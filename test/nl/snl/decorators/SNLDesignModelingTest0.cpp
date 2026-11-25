@@ -2176,3 +2176,67 @@ TEST_F(SNLDesignModelingTest0, PowerGroundTerms) {
   wrongType->addUInt64Value(1);
   EXPECT_TRUE(SNLDesignModeling::getPowerGroundTerms(cell).empty());
 }
+
+TEST_F(SNLDesignModelingTest0, AdderCells) {
+  NLUniverse::create();
+  using Kind = SNLDesignModeling::AdderCell::Kind;
+  auto full = SNLDesignModeling::getAdderCell(NLDB0::getFA());
+  ASSERT_TRUE(full);
+  EXPECT_EQ(Kind::FullAdder, full->kind);
+  EXPECT_THAT(full->inputs, ElementsAre(NLDB0::getFAInputA(), NLDB0::getFAInputB(), NLDB0::getFAInputCI()));
+  EXPECT_EQ(NLDB0::getFAOutputS(), full->sum);
+  EXPECT_EQ(NLDB0::getFAOutputCO(), full->carry);
+  EXPECT_FALSE(full->sumInverted);
+  EXPECT_FALSE(full->carryInverted);
+  EXPECT_FALSE(SNLDesignModeling::getAdderCell(nullptr));
+  auto* db = NLDB::create(NLUniverse::get());
+  auto* library = NLLibrary::create(db, NLLibrary::Type::Primitives);
+  // Exercise every output polarity and both declaration orders, with interleaved pins.
+  for (size_t n : {2, 3}) {
+    for (unsigned variant = 0; variant < 8; ++variant) {
+      auto* design = SNLDesign::create(library, SNLDesign::Type::Primitive);
+      auto* p = SNLScalarTerm::create(design, SNLTerm::Direction::Input);
+      auto* first = SNLScalarTerm::create(design, SNLTerm::Direction::Output);
+      auto* q = SNLScalarTerm::create(design, SNLTerm::Direction::Input);
+      auto* second = SNLScalarTerm::create(design, SNLTerm::Direction::Output);
+      std::vector<SNLBitTerm*> inputs{p,q};
+      if (n == 3) inputs.push_back(SNLScalarTerm::create(design, SNLTerm::Direction::Input));
+      std::vector<size_t> ids;
+      for (auto* input : inputs) ids.push_back(input->getOrderID());
+      const auto deps = NLBitDependencies::encodeBits(ids);
+      const uint64_t allRows = n == 2 ? 0xf : 0xff;
+      const auto sum = SNLTruthTable(n, (n == 2 ? 0x6 : 0x96) ^ ((variant & 1) ? allRows : 0), deps);
+      const auto carry = SNLTruthTable(n, (n == 2 ? 0x8 : 0xe8) ^ ((variant & 2) ? allRows : 0), deps);
+      const bool carryFirst = variant & 4;
+      SNLDesignModeling::setTruthTables(design, carryFirst ? std::vector{carry,sum} : std::vector{sum,carry});
+      auto adder = SNLDesignModeling::getAdderCell(design);
+      ASSERT_TRUE(adder);
+      EXPECT_EQ(n == 2 ? Kind::HalfAdder : Kind::FullAdder, adder->kind);
+      EXPECT_EQ(inputs, adder->inputs);
+      EXPECT_EQ(carryFirst ? second : first, adder->sum);
+      EXPECT_EQ(carryFirst ? first : second, adder->carry);
+      EXPECT_EQ(bool(variant & 1), adder->sumInverted);
+      EXPECT_EQ(bool(variant & 2), adder->carryInverted);
+      SNLDesignModeling::addInputsToClockArcs({p}, q);
+      EXPECT_FALSE(SNLDesignModeling::getAdderCell(design));
+    }
+  }
+  auto* parameterDesign = SNLDesign::create(library, SNLDesign::Type::Primitive);
+  auto* p = SNLScalarTerm::create(parameterDesign, SNLTerm::Direction::Input);
+  auto* q = SNLScalarTerm::create(parameterDesign, SNLTerm::Direction::Input);
+  auto* sum = SNLScalarTerm::create(parameterDesign, SNLTerm::Direction::Output);
+  auto* carry = SNLScalarTerm::create(parameterDesign, SNLTerm::Direction::Output);
+  auto* init = SNLParameter::create(parameterDesign, NLName("INIT"), SNLParameter::Type::Binary, "0110");
+  SNLDesignModeling::setTruthTableFromParameter(parameterDesign, sum, {p,q}, init);
+  SNLDesignModeling::setTruthTableFromParameter(parameterDesign, carry, {p,q}, init);
+  EXPECT_FALSE(SNLDesignModeling::getAdderCell(parameterDesign));
+  auto* unused = SNLDesign::create(library, SNLDesign::Type::Primitive);
+  SNLScalarTerm::create(unused, SNLTerm::Direction::Input);
+  SNLScalarTerm::create(unused, SNLTerm::Direction::Input);
+  SNLScalarTerm::create(unused, SNLTerm::Direction::Input);
+  SNLScalarTerm::create(unused, SNLTerm::Direction::Output);
+  SNLScalarTerm::create(unused, SNLTerm::Direction::Output);
+  // Dependency metadata says three inputs, but these masks ignore the third.
+  SNLDesignModeling::setTruthTables(unused, {SNLTruthTable(3, 0x66, {7}), SNLTruthTable(3, 0x88, {7})});
+  EXPECT_FALSE(SNLDesignModeling::getAdderCell(unused));
+}

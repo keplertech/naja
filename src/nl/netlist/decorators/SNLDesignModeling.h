@@ -314,6 +314,17 @@ class SNLDesignModeling {
     static bool isConst(const SNLDesign* design);
     static bool isInv(const SNLDesign* design);
     static bool isBuf(const SNLDesign* design);
+    struct AdderCell {
+      enum class Kind { HalfAdder, FullAdder } kind;
+      std::vector<SNLBitTerm*> inputs;
+      SNLBitTerm* sum;
+      bool sumInverted;
+      SNLBitTerm* carry;
+      bool carryInverted;
+    };
+    /// Recognize parity and carry together, without input inversions.
+    static std::optional<AdderCell> getAdderCell(const SNLDesign* design);
+
     struct GatePolarity {
       SNLTruthTable::GenericType type;
       std::vector<SNLBitTerm*> invertedInputs;

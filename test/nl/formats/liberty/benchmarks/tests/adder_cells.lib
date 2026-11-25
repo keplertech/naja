@@ -1,0 +1,79 @@
+// SPDX-FileCopyrightText: 2026 The Naja authors <https://github.com/najaeda/naja/blob/main/AUTHORS>
+// SPDX-License-Identifier: Apache-2.0
+library(adder_cells) {
+  cell(half) {
+    pin(P) { direction : input; }
+    pin(Q) { direction : input; }
+    pin(Y) { direction : output; function : "P^Q"; }
+    pin(Z) { direction : output; function : "P*Q"; }
+  }
+  cell(full_factored) {
+    pin(P) { direction : input; }
+    pin(Q) { direction : input; }
+    pin(R) { direction : input; }
+    pin(Y) { direction : output; function : "P^Q^R"; }
+    pin(Z) { direction : output; function : "(P*Q)+(R*(P+Q))"; }
+  }
+  cell(full_expanded) {
+    pin(P) { direction : input; }
+    pin(Q) { direction : input; }
+    pin(R) { direction : input; }
+    pin(Y) { direction : output; function : "P^Q^R"; }
+    pin(Z) { direction : output; function : "(P*Q)+(P*R)+(Q*R)"; }
+  }
+  cell(carry_inverted) {
+    pin(P) { direction : input; }
+    pin(Q) { direction : input; }
+    pin(R) { direction : input; }
+    pin(Y) { direction : output; function : "P^Q^R"; }
+    pin(Z) { direction : output; function : "!((P*Q)+(P*R)+(Q*R))"; }
+  }
+  cell(sum_inverted) {
+    pin(P) { direction : input; }
+    pin(Q) { direction : input; }
+    pin(R) { direction : input; }
+    pin(Y) { direction : output; function : "!(P^Q^R)"; }
+    pin(Z) { direction : output; function : "(P*Q)+(P*R)+(Q*R)"; }
+  }
+  cell(carry_first) {
+    pin(P) { direction : input; }
+    pin(Q) { direction : input; }
+    pin(R) { direction : input; }
+    pin(Z) { direction : output; function : "(P*Q)+(P*R)+(Q*R)"; }
+    pin(Y) { direction : output; function : "P^Q^R"; }
+  }
+  cell(other) {
+    pin(P) { direction : input; }
+    pin(Q) { direction : input; }
+    pin(Y) { direction : output; function : "P*Q"; }
+    pin(Z) { direction : output; function : "P+Q"; }
+  }
+  cell(unused) {
+    pin(P) { direction : input; }
+    pin(Q) { direction : input; }
+    pin(R) { direction : input; }
+    pin(S) { direction : input; }
+    pin(Y) { direction : output; function : "P^Q^R"; }
+    pin(Z) { direction : output; function : "(P*Q)+(P*R)+(Q*R)"; }
+  }
+  cell(inverted_input) {
+    pin(P) { direction : input; }
+    pin(Q) { direction : input; }
+    pin(R) { direction : input; }
+    pin(Y) { direction : output; function : "!P^Q^R"; }
+    pin(Z) { direction : output; function : "(!P*Q)+(!P*R)+(Q*R)"; }
+  }
+  cell(single) {
+    pin(P) { direction : input; }
+    pin(Q) { direction : input; }
+    pin(Y) { direction : output; function : "P^Q"; }
+  }
+  cell(sequential) {
+    ff(I, IN) { clocked_on : "R"; next_state : "P"; }
+    pin(P) { direction : input; }
+    pin(Q) { direction : input; }
+    pin(R) { direction : input; }
+    pin(Y) { direction : output; function : "I"; }
+    pin(Z) { direction : output; function : "IN"; }
+  }
+}
