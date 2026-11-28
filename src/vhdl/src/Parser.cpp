@@ -60,6 +60,10 @@ public:
                     result_.syntax.packages.push_back(std::move(*package));
                 }
             }
+            else if (word("configuration")) {
+                error("configuration declarations are not supported", current().span);
+                break;
+            }
             else {
                 error("expected an entity or architecture design unit", current().span);
                 advance();
@@ -1002,6 +1006,10 @@ private:
                       " declarations are not supported", current().span);
                 return std::nullopt;
             }
+        }
+        if (word("for")) {
+            error("explicit component binding indications are not supported", current().span);
+            return std::nullopt;
         }
         if (!expectWord("begin"))
             return std::nullopt;

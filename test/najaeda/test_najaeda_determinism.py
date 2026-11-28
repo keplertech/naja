@@ -1624,6 +1624,28 @@ begin
 end;
 """)
 
+    def test_vhdl_component_generic_defaults(self):
+        self.check_determinism("vhd", """
+package settings is constant base : natural := 5; end;
+entity leaf is generic(enabled : boolean := false; count : natural := 2;
+                       extra : natural := 9);
+  port(a : in bit; y : out bit); end;
+architecture rtl of leaf is begin
+  yes_g: if enabled generate y <= not a; end generate;
+  no_g: if not enabled generate y <= a; end generate;
+end;
+use work.settings.all;
+entity top is port(a : in bit; y0, y1, y2 : out bit); end;
+architecture rtl of top is
+  component leaf is generic(count : natural := base + 2; enabled : boolean := true);
+    port(a : in bit; y : out bit); end component;
+begin
+  first_i: leaf port map(a, y0);
+  second_i: leaf generic map(enabled => false) port map(a, y1);
+  direct_i: entity work.leaf port map(a, y2);
+end;
+""")
+
     def test_vhdl_retained_intent(self):
         from test_najaeda_vhdl_intent import PACKAGE, SOURCE
         self.check_determinism("vhd_intent", PACKAGE + SOURCE)

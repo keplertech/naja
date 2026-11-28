@@ -8824,3 +8824,122 @@ TEST_F(VHDLConstructorTest, ProgressAndCancellation) {
   EXPECT_THROW(cancelled.construct(source), naja::NajaCancelled);
   // Fixture teardown destroys the entire partially loaded database.
 }
+
+TEST_F(VHDLConstructorTest, ComponentDefaultsBindByNameBeforeEntityDefaults) {
+  auto* top = VHDLConstructor(library_).construct(R"(
+package settings is constant base : natural := 5; end;
+entity leaf is generic(enabled : boolean := false; count : natural := 2; extra : natural := 9);
+  port(a : in bit; y : out bit); end;
+architecture rtl of leaf is begin
+  yes_g: if enabled generate y <= not a; end generate;
+  no_g: if not enabled generate y <= a; end generate;
+end;
+use work.settings.all;
+entity top is port(a : in bit; y0, y1, y2 : out bit); end;
+architecture rtl of top is
+  component leaf is generic(count : natural := base + 2; enabled : boolean := true);
+    port(a : in bit; y : out bit); end component;
+begin
+  first_i: leaf port map(a, y0);
+  second_i: leaf generic map(enabled => false) port map(a, y1);
+  direct_i: entity work.leaf port map(a, y2);
+end;
+)", "top");
+  for (const auto* name : {"first_i", "second_i", "direct_i"}) {
+    auto* model = top->getInstance(NLName(name))->getModel();
+    const bool direct = std::string(name) == "direct_i";
+    const bool enabled = std::string(name) == "first_i";
+    EXPECT_EQ(model->getParameter(NLName("enabled"))->getValue(), enabled ? "true" : "false");
+    EXPECT_EQ(model->getParameter(NLName("count"))->getValue(), direct ? "2" : "7");
+    EXPECT_EQ(model->getParameter(NLName("extra"))->getValue(), "9");
+    EXPECT_EQ(model->getName().getString(), enabled ? "leaf__enabled_true__count_7" :
+              direct ? "leaf" : "leaf__count_7");
+    for (const bool input : {false, true}) {
+      std::unordered_map<SNLBitNet*, bool> values{{model->getScalarTerm(NLName("a"))->getNet(), input}};
+      std::unordered_set<SNLBitNet*> visiting;
+      EXPECT_EQ(evaluateRTL(model->getScalarTerm(NLName("y"))->getNet(), values, visiting),
+                enabled ? !input : input);
+    }
+  }
+}
+
+TEST_F(VHDLConstructorTest, PackageComponentDefaultsUsePackageScopeAndEnableDrivers) {
+  auto* top = VHDLConstructor(library_).construct(R"(
+package settings is
+  constant base : natural := 3;
+  component leaf is generic(enabled : boolean := true; count : natural := base * 2);
+    port(a : in bit; y : out bit); end component;
+end;
+entity leaf is generic(enabled : boolean := false; count : natural := 1);
+  port(a : in bit; y : out bit); end;
+architecture rtl of leaf is begin
+  g: if enabled generate y <= not a; end generate;
+end;
+use work.settings.all;
+entity top is port(a : in bit; y : out bit); end;
+architecture rtl of top is constant base : natural := 17;
+begin u: leaf port map(a, y); end;
+)", "top");
+  auto* model = top->getInstance(NLName("u"))->getModel();
+  EXPECT_EQ(model->getParameter(NLName("count"))->getValue(), "6");
+  EXPECT_EQ(model->getParameter(NLName("enabled"))->getValue(), "true");
+  std::unordered_map<SNLBitNet*, bool> values{{model->getScalarTerm(NLName("a"))->getNet(), false}};
+  std::unordered_set<SNLBitNet*> visiting;
+  EXPECT_TRUE(evaluateRTL(model->getScalarTerm(NLName("y"))->getNet(), values, visiting));
+}
+
+TEST_F(VHDLConstructorTest, ComponentGenericsResolveActualsInCallerAndDefaultsInInterface) {
+  auto* top = VHDLConstructor(library_).construct(R"(
+entity leaf is generic(first : natural := 1; second : natural := 2; third : natural := 3);
+  port(a : in bit; y : out bit); end;
+architecture rtl of leaf is begin y <= a; end;
+entity top is generic(first : natural := 11); port(a : in bit; y : out bit); end;
+architecture rtl of top is
+  component leaf is generic(first : natural := 5; second : natural := first + 2; third : natural := 4);
+    port(a : in bit; y : out bit); end component;
+begin u: leaf generic map(third => first + 1) port map(a, y); end;
+)", "top");
+  auto* model = top->getInstance(NLName("u"))->getModel();
+  EXPECT_EQ(model->getParameter(NLName("first"))->getValue(), "5");
+  EXPECT_EQ(model->getParameter(NLName("second"))->getValue(), "7");
+  EXPECT_EQ(model->getParameter(NLName("third"))->getValue(), "12");
+}
+
+TEST_F(VHDLConstructorTest, MissingComponentDefaultDoesNotUseEntityDefault) {
+  EXPECT_THROW(VHDLConstructor(library_).construct(R"(
+entity leaf is generic(n : natural := 3); port(a : in bit; y : out bit); end;
+architecture rtl of leaf is begin y <= a; end;
+entity top is port(a : in bit; y : out bit); end;
+architecture rtl of top is
+  component leaf is generic(n : natural); port(a : in bit; y : out bit); end component;
+begin u: leaf port map(a, y); end;
+)", "top"), NLException);
+  EXPECT_TRUE(library_->getSNLDesigns().empty());
+}
+
+TEST_F(VHDLConstructorTest, UnsupportedConfigurationBindingsAreExplicitErrors) {
+  for (const auto* binding : {
+      "for all : leaf use entity work.leaf generic map(n => 7);",
+      "for u : leaf use entity work.leaf;"}) {
+    const auto source = std::string(R"(
+entity leaf is port(a : in bit; y : out bit); end;
+architecture rtl of leaf is begin y <= a; end;
+entity top is port(a : in bit; y : out bit); end;
+architecture rtl of top is
+  component leaf is port(a : in bit; y : out bit); end component;
+)") + binding + " begin u: leaf port map(a, y); end;";
+    try {
+      VHDLConstructor(library_).construct(source, "top");
+      FAIL() << "expected unsupported binding diagnostic";
+    } catch (const NLException& error) {
+      EXPECT_NE(std::string(error.what()).find("explicit component binding indications are not supported"), std::string::npos);
+    }
+    EXPECT_TRUE(library_->getSNLDesigns().empty());
+  }
+  try {
+    VHDLConstructor(library_).construct("configuration chosen of top is end;", "top");
+    FAIL() << "expected unsupported configuration diagnostic";
+  } catch (const NLException& error) {
+    EXPECT_NE(std::string(error.what()).find("configuration declarations are not supported"), std::string::npos);
+  }
+}

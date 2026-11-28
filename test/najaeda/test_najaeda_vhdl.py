@@ -14,6 +14,41 @@ class NajaEDAVHDLTest(unittest.TestCase):
     def tearDown(self):
         netlist.reset()
 
+    def test_component_generic_defaults(self):
+        from najaeda import naja
+
+        source = """
+entity leaf is generic(enabled : boolean := false; count : natural := 2);
+  port(a : in bit; y : out bit); end;
+architecture rtl of leaf is begin
+  yes_g: if enabled generate y <= not a; end generate;
+  no_g: if not enabled generate y <= a; end generate;
+end;
+entity top is port(a : in bit; y0, y1, y2 : out bit); end;
+architecture rtl of top is
+  component leaf is generic(enabled : boolean := true; count : natural := 7);
+    port(a : in bit; y : out bit); end component;
+begin
+  first_i: leaf port map(a, y0);
+  second_i: leaf generic map(enabled => false) port map(a, y1);
+  direct_i: entity work.leaf port map(a, y2);
+end;
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "input.vhd"
+            path.write_text(source, encoding="utf-8")
+            db = naja.NLDB.create(naja.NLUniverse.create())
+            top = db.loadVHDL(str(path), top="top", diagnostics_report_path=None)
+            expected = {
+                "first_i": {"enabled": "true", "count": "7"},
+                "second_i": {"enabled": "false", "count": "7"},
+                "direct_i": {"enabled": "false", "count": "2"},
+            }
+            for instance in top.getNonPrimitiveInstances():
+                self.assertEqual(expected[instance.getName()], {
+                    parameter.getName(): parameter.getValue()
+                    for parameter in instance.getModel().getParameters()})
+
     def test_dump_defaulted_bus_constants(self):
         from najaeda import naja
 
