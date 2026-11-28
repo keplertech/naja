@@ -639,21 +639,33 @@ class RTLConstructor {
     prepareEntity();
     std::vector<Shape> portShapes;
     for (const auto& port : entity_.ports) {
-      if (port.mode != vhdl::PortMode::In && port.mode != vhdl::PortMode::Out)
-        fail("RTL ports must be in or out");
-      if (port.defaultValue && port.mode != vhdl::PortMode::In)
-        fail("port defaults are supported only for input ports");
+      DiagnosticScope location(port.span);
+      if (port.mode != vhdl::PortMode::In && port.mode != vhdl::PortMode::Out &&
+          port.mode != vhdl::PortMode::Buffer)
+        fail("RTL port '" + port.names.front().spelling + "' must be in, out or buffer; inout/linkage ports are unsupported");
       portShapes.push_back(shape(port.type));
     }
     // Ports become visible after the interface clause; generic objects are
     // already visible while resolving its bounds.
     for (size_t i = 0; i < entity_.ports.size(); ++i) {
       const auto& port = entity_.ports[i];
+      DiagnosticScope location(port.span);
+      const bool output = port.mode != vhdl::PortMode::In;
+      const auto initial = output && port.defaultValue ?
+          std::optional<Value>{initializer(*port.defaultValue, portShapes[i])} : std::nullopt;
       for (const auto& name : port.names) {
         interfaceBindings_->declare(key(name));
         objectIntent(name, port.type, portShapes[i], "port");
         addObject(name, portShapes[i], port.mode == vhdl::PortMode::In,
-                  port.mode == vhdl::PortMode::Out, false, true);
+                  output, false, true);
+        if (initial) {
+          const auto& bits = objects_.at(key(name)).value.bits;
+          for (size_t bit = 0; bit < bits.size(); ++bit) {
+            portInitialValues_.insert(bits[bit]);
+            initialValues_[bits[bit]] = initial->bits[bit];
+            initialDeclarations_[bits[bit]] = {name.spelling, port.span};
+          }
+        }
       }
     }
     context(architecture_.context);
@@ -684,7 +696,7 @@ class RTLConstructor {
       for (auto* bit : object.value.bits) {
         const auto initial = initialValues_.find(bit);
         if (initial != initialValues_.end() && !drivers_.contains(bit))
-          drive(bit, constant(initial->second));
+          drive(bit, initial->second);
       }
     };
     for (const auto& [name, object] : objects_) initializeUndriven(object);
@@ -1023,9 +1035,7 @@ class RTLConstructor {
       for (const auto& name : signal.names) {
         const auto& bits = objects_.at(key(name)).value.bits;
         for (size_t i = 0; i < bits.size(); ++i) {
-          const auto initial = constantValue(value.bits[i]);
-          if (!initial) fail("signal initializer must be a constant binary value");
-          initialValues_[bits[i]] = *initial;
+          initialValues_[bits[i]] = value.bits[i];
           initialDeclarations_[bits[i]] = {name.spelling, signal.span};
         }
       }
@@ -1045,9 +1055,7 @@ class RTLConstructor {
     addObject(pending.name, type);
     const auto& bits = objects_.at(name).value.bits;
     for (size_t i = 0; i < pending.initial.size(); ++i) {
-      const auto value = constantValue(pending.initial[i]);
-      if (!value) fail("register initializer must be a constant binary value");
-      initialValues_[bits[i]] = *value;
+      initialValues_[bits[i]] = pending.initial[i];
       initialDeclarations_[bits[i]] = {pending.name.spelling, pending.span};
     }
   }
@@ -1910,10 +1918,13 @@ class RTLConstructor {
           !actuals.emplace(name, association.actual.get()).second) fail("invalid generic association");
       overrides.emplace(name, GenericValue{});
     }
+    std::unique_ptr<RTLConstructor> componentDefaultScope;
     if (instance.component) {
       // Resolve the component interface before default binding by name. Actuals
       // belong to the caller; defaults belong to the component declaration.
-      RTLConstructor componentScope(design_, interface, architecture_, syntax_, libraryContext_, overrides, build_);
+      componentDefaultScope = std::make_unique<RTLConstructor>(
+          design_, interface, architecture_, syntax_, libraryContext_, overrides, build_);
+      auto& componentScope = *componentDefaultScope;
       const vhdl::PackageDeclaration* owner = nullptr;
       for (const auto& package : syntax_.packages)
         for (const auto& component : package.components)
@@ -2098,8 +2109,12 @@ class RTLConstructor {
         DiagnosticScope location(instance.actuals[i].span);
         if (!instance.formalIndices.empty() && !instance.formalIndices[i].empty())
           fail("open cannot be associated with an individual port subelement or slice");
+        if (port->getDirection() == SNLTerm::Direction::Input) {
+          std::fill(covered.begin(), covered.end(), false);
+          continue; // Apply the declaration default in its own scope below.
+        }
         if (port->getDirection() != SNLTerm::Direction::Output)
-          fail("open input ports require defaults, which are not yet supported");
+          fail("open requires an input with a default or an output port");
         // As in the SV loader, an explicit empty connection leaves inst terms unconnected.
         continue;
       }
@@ -2151,15 +2166,18 @@ class RTLConstructor {
         if (port->getDirection() == SNLTerm::Direction::Output && !bound.contains(port)) continue;
         const auto* defaultValue = declaration.defaultValue.get();
         if (!defaultValue) fail("incomplete port association: " + port->getName().getString());
-        if (port->getDirection() != SNLTerm::Direction::Input) // LCOV_EXCL_START: run() rejects non-input defaults while building the child.
-          fail("port defaults are supported only for input ports");
-        // LCOV_EXCL_STOP
+        if (port->getDirection() != SNLTerm::Direction::Input)
+          fail("incomplete output port association: " + name.spelling);
         const auto expected = formalShapes.at(id);
-        const auto value = expression(*defaultValue, State{}, &expected);
+        auto& defaultScope = componentDefaultScope ? *componentDefaultScope : childScope;
+        const auto value = defaultScope.initializer(*defaultValue, expected);
         if (value.bits.size() != port->getWidth() || !compatible(value.shape, expected))
           fail("port default type or width mismatch");
         size_t bit = 0;
-        for (auto* term : port->getBits()) child->getInstTerm(term)->setNet(value.bits[bit++]);
+        for (auto* term : port->getBits()) {
+          if (!bound.contains(port) || !bound.at(port)[bit]) child->getInstTerm(term)->setNet(value.bits[bit]);
+          ++bit;
+        }
         bound[port].assign(port->getWidth(), true);
       }
     }
@@ -3905,9 +3923,16 @@ class RTLConstructor {
     return origin(net);
   }
   SNLBitNet* logicLiteral(char value, const Shape& type) {
+    if (type.types.back() == "std_logic") {
+      // Synthesis uses strength-free RTL values, including in comparisons.
+      value = std::toupper(static_cast<unsigned char>(value));
+      if (value == 'L') value = '0';
+      else if (value == 'H') value = '1';
+      else if (value == 'U' || value == 'W' || value == '-') value = 'X';
+    }
     if (value == '0' || value == '1') return constant(value == '1');
     if (type.types.back() != "std_logic" || (value != 'X' && value != 'Z'))
-      fail("RTL literals require '0' or '1', or 'X'/'Z' for std_logic elements");
+      fail("RTL literals require '0' or '1' for bit, or one of UX01ZWLH- for std_logic elements");
     auto*& net = value == 'X' ? unknown_ : highImpedance_;
     if (!net) {
       net = SNLScalarNet::create(design_);
@@ -4498,7 +4523,8 @@ class RTLConstructor {
       if (expression.kind == Expr::Kind::BitStringLiteral) {
         if (c == '_') continue;
         const unsigned width = expression.canonical == "x" ? 4 : expression.canonical == "o" ? 3 : 1;
-        if (c == '-' || c == 'X' || c == 'Z') result.append(width, c);
+        if (std::string("UXZWLH-").find(c) != std::string::npos)
+          result.append(width, c == 'L' ? '0' : c == 'H' ? '1' : c);
         else {
           const int digit = c >= '0' && c <= '9' ? c-'0' : c >= 'A' && c <= 'F' ? c-'A'+10 : -1;
           if (digit < 0 || digit >= (1 << width)) fail("invalid matching bit-string digit");
@@ -5068,7 +5094,7 @@ class RTLConstructor {
           if (expr.kind == Expr::Kind::BitStringLiteral) {
             if (c == '_') continue;
             const int width = expr.canonical == "x" ? 4 : expr.canonical == "o" ? 3 : 1;
-            if (c == 'X' || c == 'Z') {
+            if (std::string("UXZWLH-uxzwlh").find(c) != std::string::npos) {
               value.bits.insert(value.bits.end(), width, logicLiteral(c, *expected));
               continue;
             }
@@ -5242,7 +5268,10 @@ class RTLConstructor {
           if (leftNumeric) scalarOperand(right, left);
           else if (rightNumeric) scalarOperand(left, right);
         }
-        if (arithmetic || comparison || expr.text == "*") {
+        const bool logicEquality = comparison && !ordering && !left.shape.integerWidth &&
+            left.shape.types.back() == "std_logic" &&
+            (left.shape.types.front() == "std_logic" || left.shape.types.front() == "std_logic_vector");
+        if (arithmetic || (comparison && !logicEquality) || expr.text == "*") {
           const auto nonbinary = [](SNLBitNet* bit) { return bit->isConstantX() || bit->isConstantZ(); };
           if (std::any_of(left.bits.begin(), left.bits.end(), nonbinary) ||
               std::any_of(right.bits.begin(), right.bits.end(), nonbinary))
@@ -5352,7 +5381,7 @@ class RTLConstructor {
       if (!net) return std::nullopt;
       if (auto value = constantValue(net)) return value;
       if (const auto found = values.find(net); found != values.end()) return found->second;
-      if (initializedFlops_.contains(net)) return initialValues_.at(net);
+      if (initializedFlops_.contains(net)) return constantValue(initialValues_.at(net));
       if (!visiting.insert(net).second) return std::nullopt;
       SNLInstTerm* output = nullptr;
       for (auto* term : net->getInstTerms()) if (term->getDirection() == SNLTerm::Direction::Output) {
@@ -5427,6 +5456,9 @@ class RTLConstructor {
       return safe;
     };
     for (const auto& [bit, value] : initialValues_) if (!initializedFlops_.contains(bit)) {
+      // Output defaults initialize local drivers; combinational drivers replace
+      // them without the startup-value proof required for internal signals.
+      if (portInitialValues_.contains(bit)) continue;
       // A connected child's output supplies the driver and its initial value.
       // The actual signal's declaration default does not initialize that child.
       // Each RTL child has already checked its own drivers and initializers.
@@ -5437,7 +5469,8 @@ class RTLConstructor {
       });
       if (childDriven) continue;
       const auto actual = evaluate(bit);
-      if ((!actual || *actual != value) && !behindRegister(behindRegister, bit)) {
+      const bool sameConstant = bit->isConstant() && bit->getType() == value->getType();
+      if (!sameConstant && (!actual || actual != constantValue(value)) && !behindRegister(behindRegister, bit)) {
         const auto found = initialDeclarations_.find(bit);
         if (found != initialDeclarations_.end()) {
           DiagnosticScope location(found->second.second);
@@ -5703,6 +5736,7 @@ class RTLConstructor {
         (!type.enumeration && !type.integerWidth && type.types.back() != "bit" && type.types.back() != "std_logic" &&
          type.types.back() != "boolean")) fail("unsupported case selector type");
     std::set<std::string> seen;
+    size_t binaryChoices = 0;
     std::vector<SNLBitNet*> matches;
     const bool otherwise = alternatives.back().empty();
     for (const auto& choices : alternatives) {
@@ -5712,10 +5746,13 @@ class RTLConstructor {
         std::string bits;
         for (auto* bit : choice.bits) {
           const auto value = constantValue(bit);
-          if (!value) fail("case choices must be static binary values");
-          bits += *value ? '1' : '0';
+          if (value) bits += *value ? '1' : '0';
+          else if (bit && bit->isConstantX()) bits += 'X';
+          else if (bit && bit->isConstantZ()) bits += 'Z';
+          else fail("case choices must be static logic values");
         }
         if (!seen.insert(bits).second) fail("duplicate or overlapping case choices");
+        if (bits.find_first_of("XZ") == std::string::npos) ++binaryChoices;
         match = gate("or", match, equal(selector.bits, choice.bits));
       };
       for (const auto& choice : choices) {
@@ -5750,7 +5787,7 @@ class RTLConstructor {
       matches.push_back(match);
     }
     if (!otherwise && (type.integerWidth || selector.bits.size() > 12 ||
-        seen.size() != (type.enumeration ? type.enumeration->literals.size() : (size_t(1) << selector.bits.size()))))
+        binaryChoices != (type.enumeration ? type.enumeration->literals.size() : (size_t(1) << selector.bits.size()))))
       fail("case alternatives must cover every selector value; add others");
     return matches;
   }
@@ -6342,7 +6379,7 @@ class RTLConstructor {
         if (unsupportedVariableInitials.contains(targets[i]))
           fail("retained variables require supported initial values; integer defaults and Z initializers are unsupported");
         written[i] = true;
-        if (const auto initial = variableInitials.at(targets[i])) initialValues_[targets[i]] = *initial;
+        if (const auto initial = variableInitials.at(targets[i])) initialValues_[targets[i]] = constant(*initial);
         resetWritten[i] = resetState.variables.at(name)[i] != targets[i];
       }
     }
@@ -6414,7 +6451,8 @@ class RTLConstructor {
           flop->setTermNet(dataTerm, bits[i]);
           flop->setTermNet(outputTerm, target);
           if (initialized) {
-            initialBits += initialValues_.at(target) ? '1' : '0';
+            auto* initial = initialValues_.at(target);
+            initialBits += initial->isConstant0() ? '0' : initial->isConstant1() ? '1' : initial->isConstantX() ? 'x' : 'z';
             initializedFlops_.insert(target);
           }
         }
@@ -6503,7 +6541,8 @@ class RTLConstructor {
   std::map<std::tuple<SNLBitNet*, Bits, Bits>, Bits> muxes_;
   std::map<std::pair<SNLDesign*, Bits>, Bits> tables_;
   std::set<SNLBitNet*> drivers_, reads_;
-  std::map<SNLBitNet*, bool> initialValues_;
+  std::map<SNLBitNet*, SNLBitNet*> initialValues_;
+  std::set<SNLBitNet*> portInitialValues_;
   std::map<SNLBitNet*, std::pair<std::string, vhdl::SourceSpan>> initialDeclarations_;
   std::set<SNLBitNet*> initializedFlops_;
   std::set<std::string> libraries_{"std", "work"};
@@ -6537,7 +6576,7 @@ bool requiresVHDLRTL(const vhdl::DesignFile& syntax) {
         expression->kind == Expr::Kind::Others || expression->kind == Expr::Kind::Aggregate ||
         expression->kind == Expr::Kind::BitStringLiteral || expression->kind == Expr::Kind::Attribute ||
         ((expression->kind == Expr::Kind::CharacterLiteral || expression->kind == Expr::Kind::StringLiteral) &&
-         expression->text.find_first_of("XZ") != std::string::npos) ||
+         expression->text.find_first_of("UXZWLH-uxzwlh") != std::string::npos) ||
         self(self, expression->left.get()) ||
         self(self, expression->right.get()) || self(self, expression->condition.get()));
   };
@@ -6551,7 +6590,8 @@ bool requiresVHDLRTL(const vhdl::DesignFile& syntax) {
           key(generic.type.name) == "bit_vector" || key(generic.type.name) == "std_logic_vector" ||
           key(generic.type.name) == "std_ulogic_vector" || key(generic.type.name) == "unsigned" ||
           key(generic.type.name) == "signed") return true;
-    for (const auto& port : entity.ports) if (key(port.type.name) == "boolean" || (port.type.constraint &&
+    for (const auto& port : entity.ports) if (port.mode == vhdl::PortMode::Buffer ||
+        key(port.type.name) == "boolean" || (port.type.constraint &&
         (port.type.constraint->attribute ||
          extendedExpression(extendedExpression, port.type.constraint->leftExpression.get()) ||
          extendedExpression(extendedExpression, port.type.constraint->rightExpression.get()))) || port.defaultValue || key(port.type.name) == "std_ulogic" || key(port.type.name) == "std_ulogic_vector" || key(port.type.name) == "unsigned" || key(port.type.name) == "signed") return true;

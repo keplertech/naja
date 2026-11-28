@@ -14,7 +14,9 @@ static string generics, standard simulation-package imports, and initializer
 semantics. Exported Verilog cycle checks use Icarus Verilog when available.
 Run them with the built raw `naja` module on `PYTHONPATH`, or through
 `ctest -R '^VHDLSocFrontend$'` / `bazel test //regress/vhdl:soc_frontend_tests`.
-Output defaults and runtime impure function calls remain explicit diagnostics.
+Output-default probes verify that combinational drivers replace defaults and
+undriven outputs retain their default values. Runtime impure function calls
+remain explicit diagnostics.
 Constrained string generics, general runtime file operations,
 aliases outside architecture declarative parts, falling-edge asynchronous
 resets, and falling-edge inferred memory writes are not added by these probes.

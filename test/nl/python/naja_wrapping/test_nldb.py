@@ -381,11 +381,18 @@ end;
     self.assertEqual("values__mode_fast", top.getInstance("enumeration").getModel().getName())
     self.assertEqual("2.5", top.getInstance("real_value").getModel().getParameter("rate").getValue())
     self.assertEqual("fast", top.getInstance("enumeration").getModel().getParameter("mode").getValue())
-    # Unsupported std_ulogic values retain an explicit diagnostic.
+    # Logic generics retain the strength-free synthesis values.
+    _, top = self._load_specializations("vhd", """
+library ieee;use ieee.std_logic_1164.all;
+entity top is generic(mask:std_ulogic_vector(1 to 9):="UX01ZWLH-");end;
+architecture rtl of top is begin end;
+""")
+    self.assertEqual('"XX01ZX01X"', top.getParameter("mask").getValue())
+    # Values outside std_ulogic still require an explicit diagnostic.
     with self.assertRaisesRegex(RuntimeError, "RTL literals require"):
       self._load_specializations("vhd", """
 library ieee;use ieee.std_logic_1164.all;
-entity top is generic(mask:std_ulogic_vector(3 downto 0):="1-X0");end;
+entity top is generic(mask:std_ulogic_vector(3 downto 0):="1QX0");end;
 architecture rtl of top is begin end;
 """)
 

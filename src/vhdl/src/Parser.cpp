@@ -1968,7 +1968,7 @@ private:
                 auto c = literal.text[i];
                 if (c == '_') continue;
                 if (c >= 'a' && c <= 'z') c += 'A' - 'a';
-                if (c == 'X' || c == 'Z') bits.append(width, c);
+                if (std::string("UXZWLH-").find(c) != std::string::npos) bits.append(width, c);
                 else {
                     const int digit = c >= '0' && c <= '9' ? c - '0' :
                         c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;

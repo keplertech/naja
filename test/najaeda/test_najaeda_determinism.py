@@ -1460,6 +1460,28 @@ entity top is port(a : in std_logic; y : out std_logic_vector(5 downto 0)); end;
 architecture rtl of top is begin u : entity work.source port map(a, y); end;
 """)
 
+    def test_vhdl_weak_literals_and_output_defaults(self):
+        self.check_determinism("vhd", """
+library ieee; use ieee.std_logic_1164.all;
+package shapes is
+  type pair_t is record flag : std_ulogic; data : std_ulogic_vector(1 to 3); end record;
+  constant initial : pair_t := (flag => 'H', data => "LHL");
+  component leaf is port(a : in std_ulogic := 'H'; y : out std_ulogic); end component;
+end;
+library ieee; use ieee.std_logic_1164.all;
+entity leaf is port(a : in std_ulogic; y : out std_ulogic := 'L'); end;
+architecture rtl of leaf is begin y <= a; end;
+library ieee; use ieee.std_logic_1164.all; use work.shapes.all;
+entity top is port(clk, d : in std_ulogic; r : out pair_t := initial;
+  q : buffer std_ulogic_vector(1 to 5) := "LHUWZ";
+  idle : out std_ulogic_vector(1 to 9) := "UX01ZWLH-"); end;
+architecture rtl of top is begin
+  u: leaf port map(a => open, y => r.flag);
+  r.data(2) <= d;
+  process(clk) begin if rising_edge(clk) then q <= (others => d); end if; end process;
+end;
+""")
+
     def test_vhdl_internal_constant_slices(self):
         self.check_determinism("vhd", """
 entity top is port(s : in bit; a : in bit_vector(2 downto 0);
