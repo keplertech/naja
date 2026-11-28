@@ -1721,12 +1721,25 @@ using the raw API is not required. See :doc:`loading` for matching semantics.
    twice that width for multiplication. Comparisons retain the full integer value.
    ``std_logic``/``std_ulogic`` literals preserve ``X`` and ``Z`` as SNL constant
    nets in scalar/vector assignments, aggregates, constants, input port actuals,
-   mux inputs, and register data. ``bit`` remains binary; other nonbinary values
-   and lowercase ``x``/``z`` are rejected. Explicit ``X``/``Z`` operands in
-   arithmetic and comparisons are rejected. Register initialization and
-   asynchronous reset parameters require binary values.
-   Explicit binary signal initializers on locally clocked registers become DFF
-   ``INIT`` parameters. Initialization on other drivers is rejected.
+   mux inputs, and register data. All nine logic literals are accepted, including
+   lowercase letters: ``L`` maps to zero, ``H`` to one, and ``U``, ``W`` and ``-``
+   to X. This synthesis mapping also applies in defaults, initializers,
+   equality/inequality and case choices (``enable = 'H'`` tests for one).
+   X remains an unknown operand, not a wildcard; mapped duplicate case choices
+   are rejected. ``bit`` remains binary. Explicit ``X``/``Z`` operands in
+   numeric arithmetic and ordering comparisons are rejected. Asynchronous reset
+   parameters require binary values.
+   Explicit constant logic signal initializers on locally clocked registers
+   become DFF ``INIT`` parameters. Undriven signals retain their initial values;
+   combinational signal initializers require the startup-value proof described
+   in :doc:`loading`.
+   ``out`` and ``buffer`` port defaults support scalar, vector and record values,
+   including package constants. Defaults initialize locally registered bits,
+   supply constant drivers for undriven bits, and are ignored for combinational
+   drivers. Partially driven ports apply these rules per bit. Input defaults
+   apply to omitted and explicitly ``open`` associations, including component
+   ports, in the interface's declaration scope. Top-level inputs stay external.
+   Unsupported ``inout``/``linkage`` ports are diagnosed by name at their declaration.
    Static ``numeric_std.to_unsigned(value, size)`` accepts natural values through
    2147483647 and sizes from 1 through 65536; values wider than the result retain
    their low bits, as specified by the conversion. Dynamic conversions and null

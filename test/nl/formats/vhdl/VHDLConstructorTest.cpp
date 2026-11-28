@@ -475,18 +475,18 @@ end;
 }
 
 TEST_F(VHDLConstructorTest, RejectsUnsupportedLogicLiteralValuesAndUses) {
-  for (const auto* type : {"bit", "std_logic"}) for (const auto* value : {"'X'", "'Z'", "'U'", "'W'", "'L'", "'H'", "'-'", "'x'"}) {
-    if (std::string(type) == "std_logic" && (std::string(value) == "'X'" || std::string(value) == "'Z'")) continue;
+  for (const auto* type : {"bit", "std_logic"}) for (const auto* value : {"'X'", "'Z'", "'U'", "'W'", "'L'", "'H'", "'-'", "'x'", "'Q'"}) {
+    if (std::string(type) == "std_logic" && std::string(value) != "'Q'") continue;
     EXPECT_THROW(VHDLConstructor(library_).construct(std::string("library ieee; use ieee.std_logic_1164.all; ") +
         "entity invalid is port(y : out " + type + "); end; architecture rtl of invalid is begin y <= " + value + "; end;"), NLException);
     EXPECT_TRUE(library_->getSNLDesigns().empty());
   }
-  for (const auto* value : {"X\"xZ\"", "B\"10zX\""}) {
+  for (const auto* value : {"X\"xQ\"", "B\"10zQ\""}) {
     EXPECT_THROW(VHDLConstructor(library_).construct(std::string("library ieee; use ieee.std_logic_1164.all; ") +
         "entity invalid is port(y : out std_logic_vector(7 downto 0)); end; architecture rtl of invalid is begin y <= " + value + "; end;"), NLException);
     EXPECT_TRUE(library_->getSNLDesigns().empty());
   }
-  for (const auto* expression : {"a = 'X'", "a /= 'Z'", "unsigned(\"X0\") + 1 = 0"}) {
+  for (const auto* expression : {"unsigned(\"X0\") + 1 = 0"}) {
     try {
       VHDLConstructor(library_).construct(std::string("library ieee; use ieee.std_logic_1164.all; use ieee.numeric_std.all; ") +
         "entity invalid is port(a : in std_logic; y : out bit); end; architecture rtl of invalid is begin "
@@ -643,7 +643,7 @@ TEST_F(VHDLConstructorTest, InvalidIndexedRTLPublishesNoDesign) {
       {"temp(i+1)", "temp(ena)"},
       {"feedback := temp(0);", "feedback := absent;"},
       {"process(clk, rst, temp)", "process(clk, rst)"},
-      {"temp <= (others => '1')", "temp <= (others => 'U')"},
+      {"temp <= (others => '1')", "temp <= (others => 'Q')"},
       {"signal taps : tap_table", "signal taps : missing_type"},
       {"taps(n) <=", "taps(n+1) <="},
       {"temp(n-1) <= feedback", "clk <= feedback"},
@@ -1299,7 +1299,6 @@ TEST_F(VHDLConstructorTest, ClockedPortTypesAndInitializationAreRejected) {
   for (const auto* ports : {
       "clk, d : in std_logic; q : out std_logic",
       "clk : in bit; d : in bit_vector(1 downto 0); q : out bit",
-      "clk, d : in bit; q : out bit := '1'",
       "clk : out bit; d : in bit; q : out bit"}) {
     SCOPED_TRACE(ports);
     const std::string source = std::string("entity reg is port(") + ports +
@@ -2212,7 +2211,7 @@ architecture rtl of lookup is begin y <= rom(conv_integer(a)); end;
 )";
   for (const auto& [before, after] : std::vector<std::pair<std::string, std::string>>{
       {"(x\"A\", x\"5\")", "(x\"A\", x\"5\", x\"0\")"},
-      {"x\"A\"", "x\"U\""},
+      {"x\"A\"", "x\"Q\""},
       {"rom(conv_integer(a))", "rom(a)"},
       {"rom(conv_integer(a))", "rom(2)"},
       {"use work.constants.all;", ""},
@@ -2712,6 +2711,208 @@ end;
     EXPECT_EQ(initial->getValue(), flop->getModel()->getBusTerm(NLName("Q")) ? "3'b101" : "1'b1");
   }
   EXPECT_EQ(count, 3u);
+}
+
+TEST_F(VHDLConstructorTest, AllLogicLiteralsUseSynthesisValues) {
+  const std::string literals = "UX01ZWLH-";
+  const std::string mapped = "XX01ZX01X";
+  for (size_t i = 0; i < literals.size(); ++i) {
+    const std::string digit(1, literals[i]);
+    SCOPED_TRACE(digit);
+    auto* top = VHDLConstructor(library_).construct(
+        "library ieee; use ieee.std_logic_1164.all; entity leaf is "
+        "generic(g : std_ulogic := '" + digit + "'); "
+        "port(a : in std_ulogic := '" + digit + "'; "
+        "v : in std_ulogic_vector(1 to 3) := (others => '" + digit + "'); "
+        "y : out std_ulogic_vector(1 to 15); flags : out std_ulogic_vector(1 to 2)); end; "
+        "architecture rtl of leaf is constant c : std_ulogic := '" + digit + "'; "
+        "signal s : std_ulogic := '" + digit + "'; begin "
+        "y <= a & v & \"" + digit + digit + "\" & ('" + digit + "' & c & s & g) & "
+        "b\"" + digit + digit + "\" & 3sb\"" + digit + "\"; "
+        "flags(1) <= '1' when a = '" + digit + "' else '0'; "
+        "process(all) begin case a is when '" + digit + "' => flags(2) <= '1'; "
+        "when others => flags(2) <= '0'; end case; end process; end; "
+        "library ieee; use ieee.std_logic_1164.all; "
+        "entity top is port(y : out std_ulogic_vector(1 to 15)); end; "
+        "architecture rtl of top is begin u: entity work.leaf port map(y => y); end;", "top");
+    auto* child = top->getInstance(NLName("u"));
+    ASSERT_NE(child, nullptr);
+    for (auto* bit : child->getModel()->getBusTerm(NLName("y"))->getBits()) {
+      SNLEquipotential value(child->getInstTerm(bit), SNLEquipotential::Mode::TraverseAssigns);
+      EXPECT_EQ(value.isConst0(), mapped[i] == '0');
+      EXPECT_EQ(value.isConst1(), mapped[i] == '1');
+      EXPECT_EQ(value.isConstX(), mapped[i] == 'X');
+      EXPECT_EQ(value.isConstZ(), mapped[i] == 'Z');
+    }
+    top->destroy();
+    // Specializations have distinct generic values; clear models between cases.
+    while (!library_->getSNLDesigns().empty()) (*library_->getSNLDesigns().begin())->destroy();
+  }
+  EXPECT_THROW(VHDLConstructor(library_).construct(
+      "entity invalid is port(y : out bit); end; architecture rtl of invalid is begin y <= 'L'; end;"), NLException);
+}
+
+TEST_F(VHDLConstructorTest, WeakDefaultsAndConcatenationsPreserveHierarchyLogic) {
+  auto* top = VHDLConstructor(library_).construct(R"(
+library ieee; use ieee.std_logic_1164.all;
+entity leaf is port(a : in std_ulogic_vector(2 downto 0) := (others => 'L');
+  enable : in std_ulogic := 'H'; y : out std_ulogic_vector(2 downto 0)); end;
+architecture rtl of leaf is begin y <= a when enable = 'H' else "LLL"; end;
+library ieee; use ieee.std_logic_1164.all;
+entity top is port(a : in std_ulogic_vector(2 downto 0);
+  y0, y1, y2 : out std_ulogic_vector(2 downto 0)); end;
+architecture rtl of top is begin
+  first_i: entity work.leaf port map(y => y0);
+  second_i: entity work.leaf port map(a => a, y => y1);
+  y2 <= a(2) & 'H' & 'L';
+end;
+)", "top");
+  for (unsigned input = 0; input < 8; ++input) {
+    std::unordered_map<SNLBitNet*, bool> values;
+    std::unordered_set<SNLBitNet*> visiting;
+    for (int bit = 0; bit < 3; ++bit) values[top->getBusTerm(NLName("a"))->getBit(bit)->getNet()] = (input >> bit) & 1;
+    for (const auto& [instance, port, expected] : std::vector<std::tuple<std::string, std::string, unsigned>>{
+        {"first_i", "y0", 0}, {"second_i", "y1", input}}) {
+      auto* child = top->getInstance(NLName(instance));
+      auto* model = child->getModel();
+      std::unordered_map<SNLBitNet*, bool> childValues;
+      for (auto* term : model->getBitTerms()) if (term->getDirection() == SNLTerm::Direction::Input)
+        childValues[term->getNet()] = evaluateRTL(child->getInstTerm(term)->getNet(), values, visiting);
+      for (int bit = 0; bit < 3; ++bit) {
+        auto* term = model->getBusTerm(NLName("y"))->getBit(bit);
+        EXPECT_EQ(child->getInstTerm(term)->getNet(), top->getBusTerm(NLName(port))->getBit(bit)->getNet());
+        EXPECT_EQ(evaluateRTL(term->getNet(), childValues, visiting), bool((expected >> bit) & 1));
+      }
+    }
+    for (int bit = 0; bit < 3; ++bit)
+      EXPECT_EQ(evaluateRTL(top->getBusTerm(NLName("y2"))->getBit(bit)->getNet(), values, visiting), bool((((input & 4) | 2) >> bit) & 1));
+  }
+}
+
+TEST_F(VHDLConstructorTest, PackageComponentWeakDefaultsApplyToOpenPorts) {
+  auto* top = VHDLConstructor(library_).construct(R"(
+library ieee; use ieee.std_logic_1164.all;
+package settings is
+  constant bias : std_ulogic := 'H';
+  component leaf is port(a : in std_ulogic := 'L';
+    b : in std_ulogic := bias; y : out std_ulogic_vector(1 downto 0)); end component;
+end;
+library ieee; use ieee.std_logic_1164.all;
+entity leaf is port(a : in std_ulogic := 'H'; b : in std_ulogic := 'L';
+  y : out std_ulogic_vector(1 downto 0)); end;
+architecture rtl of leaf is begin y <= a & b; end;
+library ieee; use ieee.std_logic_1164.all; use work.settings.all;
+entity top is port(y, z : out std_ulogic_vector(1 downto 0)); end;
+architecture rtl of top is constant bias : std_ulogic := 'L';
+begin
+  u: leaf port map(a => open, b => open, y => y);
+  v: leaf port map(y => z);
+end;
+)", "top");
+  for (const auto* name : {"u", "v"}) {
+    auto* child = top->getInstance(NLName(name));
+    ASSERT_NE(child, nullptr);
+    EXPECT_TRUE(child->getInstTerm(child->getModel()->getScalarTerm(NLName("a")))->getNet()->isConstant0());
+    EXPECT_TRUE(child->getInstTerm(child->getModel()->getScalarTerm(NLName("b")))->getNet()->isConstant1());
+  }
+}
+
+TEST_F(VHDLConstructorTest, OutputDefaultsRespectDriversPerBit) {
+  for (const std::string mode : {"out", "buffer"}) {
+    SCOPED_TRACE(mode);
+    auto* destination = NLLibrary::create(library_->getDB(), NLLibrary::Type::Standard, NLName(mode));
+    auto* design = VHDLConstructor(destination).construct(std::string(R"(
+library ieee; use ieee.std_logic_1164.all;
+package shapes is
+  type packet_t is record flag : std_ulogic; data : std_ulogic_vector(1 to 3); end record;
+  constant initial : packet_t := (flag => 'H', data => "LHL");
+end;
+library ieee; use ieee.std_logic_1164.all; use work.shapes.all;
+entity sample is port(a : in std_ulogic_vector(1 to 3);
+  y : )") + mode + " std_ulogic := 'H'; idle : " + mode + " std_ulogic := 'H'; "
+        "r : " + mode + " packet_t := initial; v : " + mode + R"( std_ulogic_vector(1 to 3) := "HLH"); end;
+architecture rtl of sample is begin
+  y <= a(1) and a(2);
+  r.data(2) <= a(3);
+  v(1) <= a(1);
+end;
+)");
+    EXPECT_TRUE(assignSource(design->getScalarTerm(NLName("idle"))->getNet())->isConstant1());
+    auto* record = design->getBusTerm(NLName("r"));
+    ASSERT_NE(record, nullptr);
+    for (unsigned input = 0; input < 8; ++input) {
+      std::unordered_map<SNLBitNet*, bool> values;
+      std::unordered_set<SNLBitNet*> visiting;
+      for (int bit = 0; bit < 3; ++bit) values[design->getBusTerm(NLName("a"))->getBit(bit + 1)->getNet()] = (input >> bit) & 1;
+      EXPECT_EQ(evaluateRTL(design->getScalarTerm(NLName("y"))->getNet(), values, visiting), bool((input & 1) && (input & 2)));
+      const std::vector<bool> expectedRecord{true, false, bool(input & 4), false};
+      for (size_t bit = 0; bit < expectedRecord.size(); ++bit)
+        EXPECT_EQ(evaluateRTL(record->getBitAtPosition(bit)->getNet(), values, visiting), expectedRecord[bit]);
+      const std::vector<bool> expectedVector{bool(input & 1), false, true};
+      for (size_t bit = 0; bit < expectedVector.size(); ++bit)
+        EXPECT_EQ(evaluateRTL(design->getBusTerm(NLName("v"))->getBitAtPosition(bit)->getNet(), values, visiting), expectedVector[bit]);
+    }
+    design->destroy();
+  }
+}
+
+TEST_F(VHDLConstructorTest, OutputDefaultsInitializeRegistersAndUndrivenLogic) {
+  auto* design = VHDLConstructor(library_).construct(R"(
+library ieee; use ieee.std_logic_1164.all;
+entity sample is port(clk, d : in std_ulogic;
+  q : out std_ulogic_vector(1 to 5) := "LHUXZ";
+  idle : out std_ulogic_vector(1 to 5) := "LHUXZ"); end;
+architecture rtl of sample is signal s : std_ulogic_vector(1 to 5) := "LHUXZ";
+begin process(clk) begin if rising_edge(clk) then
+  q <= (others => d); s <= (others => d);
+end if; end process; end;
+)");
+  unsigned count = 0;
+  for (auto* flop : design->getInstances()) if (NLDB0::isDFF(flop->getModel())) {
+    ++count;
+    auto* initial = flop->getInstParameter(NLName("INIT"));
+    ASSERT_NE(initial, nullptr);
+    EXPECT_EQ(initial->getValue(), "5'b01xxz");
+  }
+  EXPECT_EQ(count, 2u);
+  const std::string expected = "01XXZ";
+  for (size_t i = 0; i < expected.size(); ++i) {
+    SNLEquipotential value(design->getBusTerm(NLName("idle"))->getBitAtPosition(i), SNLEquipotential::Mode::TraverseAssigns);
+    EXPECT_EQ(value.isConst0(), expected[i] == '0');
+    EXPECT_EQ(value.isConst1(), expected[i] == '1');
+    EXPECT_EQ(value.isConstX(), expected[i] == 'X');
+    EXPECT_EQ(value.isConstZ(), expected[i] == 'Z');
+  }
+}
+
+TEST_F(VHDLConstructorTest, WeakCaseChoicesAndComparisonsUseBinaryValues) {
+  auto* design = VHDLConstructor(library_).construct(R"(
+library ieee; use ieee.std_logic_1164.all;
+entity sample is port(a : in std_ulogic; y, z : out std_ulogic); end;
+architecture rtl of sample is begin
+  process(all) begin case a is when 'L' => y <= 'H'; when 'H' => y <= 'L'; end case; end process;
+  z <= 'H' when a = 'H' else 'L';
+end;
+)");
+  for (const bool input : {false, true}) {
+    std::unordered_map<SNLBitNet*, bool> values{{design->getScalarTerm(NLName("a"))->getNet(), input}};
+    std::unordered_set<SNLBitNet*> visiting;
+    EXPECT_EQ(evaluateRTL(design->getScalarTerm(NLName("y"))->getNet(), values, visiting), !input);
+    EXPECT_EQ(evaluateRTL(design->getScalarTerm(NLName("z"))->getNet(), values, visiting), input);
+  }
+}
+
+TEST_F(VHDLConstructorTest, PortDefaultErrorsNameThePortAndItsLocation) {
+  try {
+    VHDLConstructor(library_).construct("entity sample is\nport(\n  link : inout bit := '1'\n); end;\n"
+        "architecture rtl of sample is begin end;");
+    FAIL() << "expected unsupported inout port";
+  } catch (const NLException& error) {
+    const std::string message = error.what();
+    EXPECT_NE(message.find("link"), std::string::npos) << message;
+    EXPECT_NE(message.find("line 3, column 3"), std::string::npos) << message;
+  }
+  EXPECT_EQ(library_->getSNLDesign(NLName("sample")), nullptr);
 }
 
 TEST_F(VHDLConstructorTest, RejectsUnrepresentableSignalInitializers) {
@@ -6110,14 +6311,14 @@ end;
 }
 
 TEST_F(VHDLConstructorTest, RTLPortModesAreRejectedBeforePublishing) {
-  for (const auto* mode : {"inout", "buffer", "linkage"}) {
+  for (const auto* mode : {"inout", "linkage"}) {
     SCOPED_TRACE(mode);
     try {
       VHDLConstructor(library_).construct(std::string("entity modes is port(a : ") + mode +
           " bit_vector(1 downto 0)); end; architecture rtl of modes is constant marker : integer := 0; begin end;");
       FAIL() << "unsupported port mode accepted";
     } catch (const NLException& error) {
-      EXPECT_NE(std::string(error.what()).find("RTL ports must be in or out"), std::string::npos);
+      EXPECT_NE(std::string(error.what()).find("RTL port 'a' must be in, out or buffer"), std::string::npos);
     }
     EXPECT_TRUE(library_->getSNLDesigns().empty());
   }

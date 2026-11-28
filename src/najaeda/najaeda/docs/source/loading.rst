@@ -58,7 +58,9 @@ when more than one distinct model is needed.
 Resolved values and the original source identifier are available from the raw
 API; see :doc:`raw_api`. Names do not replace that metadata. Supported generic
 types remain subject to each frontend's language subset. VHDL logic generics
-preserve supported X/Z constants; other std_ulogic states and unsupported composite generic types produce diagnostics.
+preserve supported X/Z constants. VHDL logic generics use the synthesis mapping
+``L`` to zero, ``H`` to one, and ``U``, ``W`` and ``-`` to X.
+Unsupported composite generic types produce diagnostics.
 VHDL real generics support finite static real expressions; they do not imply
 real-valued hardware support. Enumeration generics use their declared literal names.
 
@@ -758,10 +760,26 @@ names remain distinct for assignment checking. ``std_ulogic`` and
 multiple drivers remain unsupported. ``std_logic`` and ``std_ulogic`` literals
 preserve ``X`` and ``Z`` as SNL constant nets, including vector strings,
 binary/octal/hex bit strings, aggregates, constants, mux inputs, and register
-data. Other nonbinary enumeration values and lowercase ``x``/``z`` are rejected.
-``bit`` and ``bit_vector`` remain binary. Explicit ``X``/``Z`` operands in
-arithmetic and comparisons are rejected; nine-valued simulation is unsupported.
-Register initialization and asynchronous reset values must remain binary.
+data. All nine logic literals are accepted: ``L`` maps to zero, ``H`` to one,
+and ``U``, ``W`` and ``-`` to X. This strength-free synthesis mapping also
+applies to generic and port defaults, signal initializers, expressions,
+equality/inequality and case choices; for example, ``enable = 'H'`` tests
+for one. Lowercase logic letters are accepted too. ``bit`` and ``bit_vector``
+remain binary. Equality and case choices use RTL logic operations with the
+mapped values; X is an unknown operand, not a wildcard. Choices that map to
+the same value are diagnosed as duplicates. Explicit ``X``/``Z`` operands in
+numeric arithmetic and ordering comparisons remain unsupported.
+Nine-valued simulation is unsupported. Asynchronous reset values must remain binary.
+
+Defaults on ``out`` and ``buffer`` ports are supported for scalars, vectors
+and records, including package constants. Each undriven bit receives its
+default value; locally registered bits retain it as DFF ``INIT``, and
+combinationally driven bits ignore it. This applies independently to fields
+and slices of partially driven ports. Defaults on input ports apply to omitted
+or explicitly ``open`` associations, including package component declarations,
+and are evaluated in the interface's declaration scope. Top-level input ports
+remain external inputs. ``inout`` and ``linkage`` ports are unsupported;
+diagnostics identify the port at its declaration.
 
 Array objects and constrained user-defined array types support ``'left``,
 ``'right``, ``'low``, ``'high``, ``'length``, and ``'ascending``. Bounds and
@@ -1028,7 +1046,7 @@ and run ``naja.NLUniverse.get().applyDLE()`` after loading; this also removes
 unused RTL registers. Loading does not run DLE automatically.
 VHDL signal wiring can retain explicit Assign
 primitives; traverse Assigns when comparing arithmetic connectivity.
-Explicit binary signal initializers on locally clocked registers are preserved
+Explicit constant logic signal initializers on locally clocked registers are preserved
 as DFF ``INIT`` parameters. A combinational initializer must either match the
 startup value proved from constant logic and explicitly initialized local
 registers, or affect only registered data/enable paths after combinational
