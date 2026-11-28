@@ -1139,6 +1139,17 @@ conditions can select generate branches or drive supported boolean expressions.
 Required boolean generics follow the same deferred dependency-loading convention
 as required integer generics. Vector generic values are not yet supported.
 
+Default component binding resolves each component generic from the instance's
+actual or, when omitted, its component declaration default. Those values bind to
+entity generics by name, regardless of declaration order or grouping. Entity
+generics absent from the component use their entity defaults; a component generic
+without an actual or default is an error even if the entity supplies a default.
+Direct entity instantiation continues to use entity defaults. Component defaults
+can reference earlier component generics and visible package constants. Effective
+values appear on the specialized model's parameters, with model names based on
+values that differ from the entity defaults. Configuration declarations and
+explicit component binding indications are unsupported and produce errors.
+
 VHDL semantic intent through the raw API
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 

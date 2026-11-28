@@ -299,6 +299,37 @@ class RTLConstructor {
       work_(libraries.owner(entity.span.start.offset)),
       genericOverrides_(std::move(generics)), build_(std::move(build)) {}
 
+  void inheritStaticScope(const RTLConstructor& scope) {
+    work_ = scope.work_;
+    libraries_ = scope.libraries_;
+    imported_ = scope.imported_;
+    stdLogic_ = scope.stdLogic_;
+    numeric_ = scope.numeric_;
+    unsigned_ = scope.unsigned_;
+    arith_ = scope.arith_;
+    signed_ = scope.signed_;
+    textio_ = scope.textio_;
+    integers_ = scope.integers_;
+    booleans_ = scope.booleans_;
+    strings_ = scope.strings_;
+    reals_ = scope.reals_;
+    locallyStaticIntegers_ = scope.locallyStaticIntegers_;
+    subtypes_ = scope.subtypes_;
+    functions_ = scope.functions_;
+    localFunctionEnvironments_ = scope.localFunctionEnvironments_;
+    records_ = scope.records_;
+    recordOffsets_ = scope.recordOffsets_;
+    arrays_ = scope.arrays_;
+    arrayTypeOffsets_ = scope.arrayTypeOffsets_;
+    arrayTypeRanges_ = scope.arrayTypeRanges_;
+    arrayDeclarations_ = scope.arrayDeclarations_;
+    enumerations_ = scope.enumerations_;
+    objects_ = scope.objects_;
+    enumLiterals_ = scope.enumLiterals_;
+    integerTables_ = scope.integerTables_;
+    aliases_ = scope.aliases_;
+  }
+
   void prepareEntity() {
     DiagnosticScope location(entity_.span);
     context(entity_.context);
@@ -363,6 +394,7 @@ class RTLConstructor {
           } else record["default_value_status"] = "unsupported_without_additional_elaboration";
           intentDeclarations_.emplace_back(record);
         }
+        resolvedGenerics_[id] = value;
         SNLHDLParameter parameter;
         parameter.name = id;
         if (value.real) {
@@ -1878,8 +1910,31 @@ class RTLConstructor {
           !actuals.emplace(name, association.actual.get()).second) fail("invalid generic association");
       overrides.emplace(name, GenericValue{});
     }
+    if (instance.component) {
+      // Resolve the component interface before default binding by name. Actuals
+      // belong to the caller; defaults belong to the component declaration.
+      RTLConstructor componentScope(design_, interface, architecture_, syntax_, libraryContext_, overrides, build_);
+      const vhdl::PackageDeclaration* owner = nullptr;
+      for (const auto& package : syntax_.packages)
+        for (const auto& component : package.components)
+          if (&component == &interface) owner = &package;
+      if (owner) {
+        componentScope.context(owner->context);
+        for (const auto& function : owner->functions)
+          componentScope.functions_.emplace(key(function.name), FunctionBinding{owner, &function});
+        componentScope.declarations(owner->arrayTypes, owner->constants, owner->recordTypes,
+            {}, owner->enumerationTypes, {}, owner->subtypes);
+      } else {
+        componentScope.inheritStaticScope(*this);
+      }
+      componentScope.genericActual_ = [&](const std::string& name, const Shape* expected) {
+        return genericValue(*actuals.at(name), expected);
+      };
+      componentScope.prepareEntity();
+      overrides = componentScope.resolvedGenerics_;
+    }
     RTLConstructor childScope(design_, *entity, architecture_, syntax_, libraryContext_, overrides, build_);
-    childScope.genericActual_ = [&](const std::string& name, const Shape* expected) {
+    if (!instance.component) childScope.genericActual_ = [&](const std::string& name, const Shape* expected) {
       return genericValue(*actuals.at(name), expected);
     };
     if (primitive) {
@@ -1928,16 +1983,17 @@ class RTLConstructor {
         // preserves position even when their index bounds differ.
         formalShapes.at(id) = declaredShape;
       }
-      if (declaredPorts.size() != modes.size() || component.generics.size() != entity->generics.size())
+      if (declaredPorts.size() != modes.size())
         fail("component declaration does not match entity interface");
-      for (size_t i = 0; i < component.generics.size(); ++i) {
-        const auto& declared = component.generics[i];
-        const auto& actual = entity->generics[i];
-        if (declared.names.size() != actual.names.size() || key(declared.type.name) != key(actual.type.name))
-          fail("component generic interface mismatch");
-        for (size_t j = 0; j < declared.names.size(); ++j)
-          if (key(declared.names[j]) != key(actual.names[j])) fail("component generic name mismatch");
-      }
+      std::map<std::string, std::string> entityGenerics;
+      for (const auto& generic : entity->generics)
+        for (const auto& name : generic.names) entityGenerics.emplace(key(name), key(generic.type.name));
+      for (const auto& generic : component.generics)
+        for (const auto& name : generic.names) {
+          const auto id = key(name);
+          if (!entityGenerics.contains(id) || entityGenerics.at(id) != key(generic.type.name))
+            fail("component generic interface mismatch: " + id);
+        }
     }
     objects_ = parentObjects;
     integers_ = parentIntegers;
@@ -6399,6 +6455,7 @@ class RTLConstructor {
   const LibraryContext& libraryContext_;
   NLLibrary* work_;
   GenericValues genericOverrides_;
+  GenericValues resolvedGenerics_;
   std::vector<SNLHDLParameter> specializationParameters_;
   std::function<GenericValue(const std::string&, const Shape*)> genericActual_;
   std::function<SNLDesign*(NLLibrary*, const std::string&, const GenericValues&)> build_;
