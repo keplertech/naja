@@ -192,9 +192,17 @@ $finish; end endmodule''')
         with self.assertRaisesRegex(RuntimeError, 'impure functions require a static initializer'):
             self.load('02_file_initializer.vhdl')
 
-    def test_output_default_is_not_silently_dropped(self):
-        with self.assertRaisesRegex(RuntimeError, 'port defaults are supported only for input ports'):
-            self.load('09_output_default.vhdl')
+    def test_output_default_is_replaced_by_combinational_driver(self):
+        self.check_unary(self.load('09_output_default.vhdl'))
+
+    def test_undriven_output_preserves_its_default(self):
+        design = self.load(source='''entity probe is port(q : out bit := '1'); end;
+architecture rtl of probe is begin end;''')
+        output = naja.SNLEquipotential(design.getScalarTerm('q'),
+                                      mode=naja.SNLEquipotential.Mode.TraverseAssigns)
+        self.assertTrue(output.isConst1())
+        self.simulate(design, "module tb; wire q; probe dut(.q(q)); "
+                      "initial begin #1; if(q !== 1) $fatal; $finish; end endmodule")
 
     def test_impure_function_is_not_silently_dropped(self):
         with self.assertRaisesRegex(RuntimeError, 'impure functions require a static initializer'):
