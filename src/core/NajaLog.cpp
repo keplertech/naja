@@ -15,10 +15,34 @@
 #include <spdlog/sinks/basic_file_sink.h>
 #include <spdlog/sinks/stdout_color_sinks.h>
 
+#ifdef _WIN32
+#include <spdlog/details/windows_include.h>
+#endif
+
 namespace naja::log {
 namespace {
 thread_local unsigned callback_suppression_ = 0;
 std::atomic<SinkHandle> next_handle_{1};
+
+#ifdef _WIN32
+// Capture frameworks can replace and close stdout handles after sink creation.
+// Resolve the current destination before each write so a recycled handle cannot
+// send console output into an unrelated file.
+class ConsoleSink final: public spdlog::sinks::stdout_color_sink_mt {
+ public:
+  void log(const spdlog::details::log_msg& message) override {
+    std::lock_guard<std::mutex> lock(redirectionMutex_);
+    out_handle_ = ::GetStdHandle(STD_OUTPUT_HANDLE);
+    set_color_mode(spdlog::color_mode::automatic);
+    spdlog::sinks::stdout_color_sink_mt::log(message);
+  }
+
+ private:
+  std::mutex redirectionMutex_;
+};
+#else
+using ConsoleSink = spdlog::sinks::stdout_color_sink_mt;
+#endif
 
 // The logger's sink vector never changes. Configuration affects only this
 // dispatcher's destinations; no configuration lock is held during delivery.
@@ -73,7 +97,7 @@ class Dispatcher final: public spdlog::sinks::sink {
     entries_.erase(std::remove_if(entries_.begin(), entries_.end(),
       [](const auto& entry) { return entry.console; }), entries_.end());
     if (enabled) {
-      auto sink = std::make_shared<spdlog::sinks::stdout_color_sink_mt>();
+      auto sink = std::make_shared<ConsoleSink>();
       sink->set_level(spdlog::level::info);
       sink->set_pattern(pattern_);
       entries_.push_back({next_handle_++, sink, true});
@@ -82,7 +106,7 @@ class Dispatcher final: public spdlog::sinks::sink {
 
   void clear() {
     flush();
-    auto sink = std::make_shared<spdlog::sinks::stdout_color_sink_mt>();
+    auto sink = std::make_shared<ConsoleSink>();
     sink->set_level(spdlog::level::info);
     std::vector<Entry> retired;
     {
@@ -127,7 +151,7 @@ std::shared_ptr<spdlog::logger> ensureLogger() {
   std::lock_guard<std::mutex> lock(logger_mutex_);
   if (logger_) return logger_;
   auto dispatcher = std::make_shared<Dispatcher>();
-  auto console = std::make_shared<spdlog::sinks::stdout_color_sink_mt>();
+  auto console = std::make_shared<ConsoleSink>();
   console->set_level(spdlog::level::info);
   dispatcher->add(console, true);
   logger_ = std::make_shared<spdlog::logger>("naja", dispatcher);
@@ -176,7 +200,7 @@ void setPattern(const std::string& pattern) {
 }
 
 void addConsoleSink(spdlog::level::level_enum level) {
-  auto sink = std::make_shared<spdlog::sinks::stdout_color_sink_mt>();
+  auto sink = std::make_shared<ConsoleSink>();
   sink->set_level(level);
   dispatcher()->add(sink, true);
 }
