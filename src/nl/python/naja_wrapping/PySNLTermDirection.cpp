@@ -15,6 +15,7 @@ extern void PySNLTermDirection_postModuleInit() {
   LoadObjectConstant(PyTypeSNLTermDirection.tp_dict, SNLTerm::Direction::Input,   "Input");
   LoadObjectConstant(PyTypeSNLTermDirection.tp_dict, SNLTerm::Direction::Output,  "Output");
   LoadObjectConstant(PyTypeSNLTermDirection.tp_dict, SNLTerm::Direction::InOut,   "InOut");
+  LoadObjectConstant(PyTypeSNLTermDirection.tp_dict, SNLTerm::Direction::Undefined, "Undefined");
 }
 
 PyMethodDef PySNLTermDirection_Methods[] = {

@@ -1077,6 +1077,12 @@ The C++ SNL API remains the semantic source of truth.
       :meth:`getLibrary <najaeda.naja.SNLDesign.getLibrary>`,
       :meth:`getID <najaeda.naja.SNLDesign.getID>`.
 
+    * :meth:`isPrimitive <najaeda.naja.SNLDesign.isPrimitive>`,
+      :meth:`isBlackBox <najaeda.naja.SNLDesign.isBlackBox>`,
+      :meth:`isUserBlackBox <najaeda.naja.SNLDesign.isUserBlackBox>`,
+      :meth:`isAutoBlackBox <najaeda.naja.SNLDesign.isAutoBlackBox>`,
+      :meth:`isLeaf <najaeda.naja.SNLDesign.isLeaf>`.
+
     * :meth:`getNLID <najaeda.naja.SNLDesign.getNLID>`,
       :meth:`getRevisionCount <najaeda.naja.SNLDesign.getRevisionCount>`,
       :meth:`getTerms <najaeda.naja.SNLDesign.getTerms>`,
@@ -2898,6 +2904,19 @@ camelCase. Each alias emits ``DeprecationWarning`` and will be removed in a
 future release; no removal version is scheduled. Python normally hides this
 warning in imported code; use ``-Wd`` to display it. The high-level ``Term`` API
 keeps its snake_case convention and is not deprecated.
+
+User and auto black boxes
+~~~~~~~~~~~~~~~~~~~~~~~~~
+
+:meth:`isBlackBox() <najaeda.naja.SNLDesign.isBlackBox>` is true for both kinds of black box, which
+:meth:`isUserBlackBox() <najaeda.naja.SNLDesign.isUserBlackBox>` and :meth:`isAutoBlackBox() <najaeda.naja.SNLDesign.isAutoBlackBox>` tell apart.
+A user black box is a module the design declares, with its ports and their
+directions, and no contents. An auto black box is what a loader creates, with
+``blackbox_unknown_modules=True``, for an instance of a module nothing
+defines: its terms are known by name only, so the structural Verilog loader
+leaves their direction ``SNLTerm.Direction.Undefined`` (a term tied to a
+constant becomes an input). Tools that draw or traverse such a netlist should
+check for it rather than read ``Undefined`` as an input.
 
 Structural Verilog provenance
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

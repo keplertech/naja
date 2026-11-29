@@ -33,6 +33,39 @@ class SNLDesignTest(unittest.TestCase):
       self.assertIn("child_i /* verilator split_var */", text)
       self.assertNotIn("public_i /* verilator split_var */", text)
 
+  def test_blackbox_kinds(self):
+    source = (
+      "module declared(input a, output y);\n"
+      "endmodule\n"
+      "module top(input i, output o, output p);\n"
+      "  declared u_declared (.a(i), .y(o));\n"
+      "  unknown u_unknown (.A(i), .Y(p), .T(1'b0));\n"
+      "endmodule\n")
+    with tempfile.TemporaryDirectory() as directory:
+      path = Path(directory, "design.v")
+      path.write_text(source)
+      db = self.lib.getDB()
+      db.loadGateLevelVerilog([str(path)], blackbox_unknown_modules=True)
+    designs = {d.getName(): d for lib in db.getLibraries() for d in lib.getSNLDesigns()}
+    for lib in db.getLibraries():
+      for sub in lib.getLibraries():
+        designs.update({d.getName(): d for d in sub.getSNLDesigns()})
+    declared, unknown, top = designs["declared"], designs["unknown"], designs["top"]
+    self.assertTrue(declared.isBlackBox())
+    self.assertTrue(declared.isUserBlackBox())
+    self.assertFalse(declared.isAutoBlackBox())
+    self.assertTrue(unknown.isBlackBox())
+    self.assertTrue(unknown.isAutoBlackBox())
+    self.assertFalse(unknown.isUserBlackBox())
+    self.assertFalse(top.isBlackBox())
+    self.assertFalse(top.isUserBlackBox())
+    self.assertFalse(top.isAutoBlackBox())
+    # Known by name only: no direction, except a term tied to a constant.
+    self.assertEqual(naja.SNLTerm.Direction.Undefined, unknown.getScalarTerm("A").getDirection())
+    self.assertEqual(naja.SNLTerm.Direction.Undefined, unknown.getScalarTerm("Y").getDirection())
+    self.assertEqual(naja.SNLTerm.Direction.Input, unknown.getScalarTerm("T").getDirection())
+    self.assertEqual(naja.SNLTerm.Direction.Input, declared.getScalarTerm("a").getDirection())
+
   def assertNLID(self, obj):
     nlid = obj.getNLID()
     self.assertIsInstance(nlid, naja.NLID)
