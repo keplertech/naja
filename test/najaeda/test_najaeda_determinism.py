@@ -585,6 +585,19 @@ end;
     def test_systemverilog(self):
         self.check_determinism("sv", SYSTEMVERILOG)
 
+    def test_systemverilog_multi_initial_registers(self):
+        self.check_determinism("sv", """
+module top(input logic clk, input logic [4:0] d,
+           output logic [4:0] q, r, output logic flag);
+  initial begin
+    q = 5'(19);
+    begin r[4:2] = 3'b101; r[1:0] = '0; end
+    flag = 1'b1;
+  end
+  always_ff @(posedge clk) begin q <= d; r <= q; flag <= ^r; end
+endmodule
+""")
+
     def test_systemverilog_generate_memories(self):
         self.check_determinism("sv", """
 module top(input logic clk, we, input logic [1:0] addr,

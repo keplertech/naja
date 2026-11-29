@@ -5337,56 +5337,86 @@ endmodule
       SNLDesign* design,
       const slang::ast::ProceduralBlockSymbol& block,
       std::string& failureReason) {
-      const Statement* stmt = getOnlyInitialStatement(block.getBody());
-      const Expression* lhs = nullptr;
-      AssignAction action;
-      if (!stmt || !extractAssignment(*stmt, lhs, action) || !lhs || !action.rhs ||
-          action.scheduling != ProceduralAssignmentScheduling::Blocking ||
-          action.stepDelta != 0 || action.compoundOp) {
-        failureReason = "initial block is not a single blocking constant register assignment";
-        return false;
-      }
-
-      const slang::ast::ValueSymbol* rootSymbol = nullptr;
-      if (!tryGetRootValueSymbolReference(*lhs, rootSymbol) || !rootSymbol ||
-          rootSymbol->kind != SymbolKind::Variable) {
-        // LCOV_EXCL_START
-        failureReason = "initial assignment target is not a register variable";
-        return false;
-        // LCOV_EXCL_STOP
-      }
-
-      std::vector<SNLBitNet*> lhsBits;
-      if (!resolveAssignmentLHSBits(design, *lhs, lhsBits, &failureReason, true) ||
-          lhsBits.empty()) {
-        // LCOV_EXCL_START
-        if (failureReason.empty()) {
-          failureReason = "unable to resolve initial register assignment target";
-        }
-        return false;
-        // LCOV_EXCL_STOP
-      }
-
-      auto digits = getConstantDFFInitDigits(*action.rhs, *rootSymbol, lhsBits.size());
-      if (!digits || digits->size() != lhsBits.size()) {
-        // LCOV_EXCL_START
-        failureReason = "initial register value is not a constant integral value";
-        return false;
-        // LCOV_EXCL_STOP
-      }
-
+      std::vector<std::pair<SNLBitNet*, DFFInitBit>> pendingInitBits;
       std::unordered_set<SNLBitNet*> seenLHSBits;
-      for (auto* bit : lhsBits) {
-        if (!seenLHSBits.insert(bit).second ||
-            dffInitDigitByOutputBit_.contains(bit)) {
-          failureReason = "multiple initial register assignments target the same bit";
+      auto analyzeStatement = [&](auto&& self, const Statement& stmt) -> bool {
+        const auto* current = unwrapStatement(stmt);
+        if (!current) return false; // LCOV_EXCL_LINE
+        if (current->kind == slang::ast::StatementKind::List) {
+          for (const auto* item : current->as<slang::ast::StatementList>().list) {
+            if (item && !self(self, *item)) return false;
+          }
+          return true;
+        }
+        if (current->kind == slang::ast::StatementKind::Empty ||
+            (current->kind == slang::ast::StatementKind::VariableDeclaration &&
+             !current->as<slang::ast::VariableDeclStatement>().symbol.getInitializer())) {
+          return true;
+        }
+        const Expression* lhs = nullptr;
+        AssignAction action;
+        if (!extractAssignment(*current, lhs, action) || !lhs || !action.rhs ||
+            action.scheduling != ProceduralAssignmentScheduling::Blocking ||
+            action.stepDelta != 0 || action.compoundOp) {
+          failureReason = "initial block must contain only blocking constant register assignments";
           return false;
         }
+
+        const auto& assignment = current->as<slang::ast::ExpressionStatement>().expr;
+        if (assignment.as<slang::ast::AssignmentExpression>().timingControl) {
+          failureReason = "initial register assignment has a timing control";
+          return false;
+        }
+
+        const slang::ast::ValueSymbol* rootSymbol = nullptr;
+        if (!tryGetRootValueSymbolReference(*lhs, rootSymbol) || !rootSymbol ||
+            rootSymbol->kind != SymbolKind::Variable) {
+          // LCOV_EXCL_START
+          failureReason = "initial assignment target is not a register variable";
+          return false;
+          // LCOV_EXCL_STOP
+        }
+
+        std::vector<SNLBitNet*> lhsBits;
+        if (!resolveAssignmentLHSBits(design, *lhs, lhsBits, &failureReason, true) ||
+            lhsBits.empty()) {
+          // LCOV_EXCL_START
+          if (failureReason.empty()) {
+            failureReason = "unable to resolve initial register assignment target";
+          }
+          return false;
+          // LCOV_EXCL_STOP
+        }
+
+        auto digits = getConstantDFFInitDigits(*action.rhs, *rootSymbol, lhsBits.size());
+        if (!digits || digits->size() != lhsBits.size()) {
+          // LCOV_EXCL_START
+          failureReason = "initial register value is not a constant integral value";
+          return false;
+          // LCOV_EXCL_STOP
+        }
+
+        for (size_t bit = 0; bit < lhsBits.size(); ++bit) {
+          if (!seenLHSBits.insert(lhsBits[bit]).second ||
+              dffInitDigitByOutputBit_.contains(lhsBits[bit])) {
+            failureReason = "multiple initial register assignments target the same bit";
+            return false;
+          }
+          pendingInitBits.emplace_back(
+            lhsBits[bit], DFFInitBit{(*digits)[bit], &block, nullptr, false});
+        }
+        return true;
+      };
+      if (!analyzeStatement(analyzeStatement, block.getBody())) {
+        return false;
       }
-      for (size_t bit = 0; bit < lhsBits.size(); ++bit) {
-        dffInitDigitByOutputBit_.emplace(
-          lhsBits[bit],
-          DFFInitBit{(*digits)[bit], &block, nullptr, false});
+      if (pendingInitBits.empty()) {
+        failureReason = "initial block has no constant register assignments";
+        return false;
+      }
+      // Commit only after every statement and target bit has been validated.
+      for (const auto& [bit, init] : pendingInitBits) {
+        dffInitDigitByOutputBit_.emplace(bit, init);
       }
       reportUnsupportedWarning(
         "lowered_initial_register_init",
@@ -35372,7 +35402,11 @@ endmodule
                 block.getBody(), evaluatedIterations, initialFailureReason)) {
             std::ostringstream reason;
             reason << "Unsupported initial block in module '" << moduleName << "'";
-            if (!initialFailureReason.empty()) {
+            std::unordered_set<const slang::ast::ValueSymbol*> assignmentRoots;
+            collectInitialAssignmentRoots(block.getBody(), assignmentRoots);
+            if (!assignmentRoots.empty() && !dffInitFailureReason.empty()) {
+              reason << ": " << dffInitFailureReason;
+            } else if (!initialFailureReason.empty()) {
               reason << ": " << initialFailureReason;
             } else if (!dffInitFailureReason.empty()) {
               reason << ": " << dffInitFailureReason; // LCOV_EXCL_LINE - fallback when configuration analysis has no reason
