@@ -2687,7 +2687,9 @@ is suppressed for nested logs and for messages sent by Python through :func:`log
 
 :func:`set_console_logging(False) <najaeda.naja.set_console_logging>` disables native console sinks while preserving
 callbacks and file sinks. ``True`` restores one console sink at its default
-``info`` threshold. Console logging is enabled by default.
+``info`` threshold. Console logging is enabled by default. Console output follows
+the current standard-output destination, including redirection after logger
+creation on Windows.
 
 Experts can use callbacks directly to integrate with an application UI. For
 standard Python logging, use :func:`najaeda.forward_native_logging` instead.
