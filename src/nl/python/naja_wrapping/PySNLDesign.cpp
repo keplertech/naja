@@ -727,6 +727,8 @@ DirectGetNumericMethod(PySNLDesign_getRevisionCount, getRevisionCount, PySNLDesi
 DirectGetNLIDMethod(PySNLDesign_getNLID, PySNLDesign, SNLDesign)
 GetBoolAttribute(SNLDesign, isUnnamed)
 GetBoolAttribute(SNLDesign, isBlackBox)
+GetBoolAttribute(SNLDesign, isUserBlackBox)
+GetBoolAttribute(SNLDesign, isAutoBlackBox)
 GetBoolAttribute(SNLDesign, isPrimitive)
 GetBoolAttribute(SNLDesign, isLeaf)
 GetBoolAttribute(SNLDesign, isAssign)
@@ -1097,7 +1099,12 @@ PyMethodDef PySNLDesign_Methods[] = {
   { "setName", (PyCFunction)PySNLDesign_setName, METH_O,
     "Set the NLName of this SNLDesign."},
   { "isBlackBox", (PyCFunction)PySNLDesign_isBlackBox, METH_NOARGS,
-    "Returns True if the SNLDesign is a Blackbox"},
+    "Returns True if the SNLDesign is a Blackbox (user or auto)"},
+  { "isUserBlackBox", (PyCFunction)PySNLDesign_isUserBlackBox, METH_NOARGS,
+    "Returns True if the SNLDesign is a user Blackbox: a module declared with its ports and no contents"},
+  { "isAutoBlackBox", (PyCFunction)PySNLDesign_isAutoBlackBox, METH_NOARGS,
+    "Returns True if the SNLDesign is an auto Blackbox: created by a loader for an unknown module "
+    "(blackbox_unknown_modules=True), its terms' directions Undefined unless inferred"},
   { "isPrimitive", (PyCFunction)PySNLDesign_isPrimitive, METH_NOARGS,
     "Returns True if the SNLDesign is a Primitive"},
   { "isLeaf", (PyCFunction)PySNLDesign_isLeaf, METH_NOARGS,
