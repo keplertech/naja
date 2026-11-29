@@ -40817,6 +40817,161 @@ endmodule
   EXPECT_EQ("4'b1010", init->getValue());
 }
 
+TEST_F(SNLSVConstructorTestSimple, parseMultipleAndNestedInitialRegisterAssignments) {
+  SNLSVConstructor constructor(library_);
+  const auto svPath = writeSVTestFile(
+    "multiple_initial_register_assignments",
+    R"(module multiple_initial_register_assignments(
+  input logic clk, clear, data,
+  output logic flag, pulse,
+  output logic [1:0] pair,
+  output logic [4:0] word
+);
+  localparam int W = 5;
+  localparam int START = 19;
+  logic saved, spare;
+  initial begin
+    saved = 1'b0;
+    pair = '0;
+    flag = 1'b1;
+    word = W'(START);
+  end
+  initial begin
+    begin
+      pulse = 1'b1;
+      begin
+        spare = 1'b0;
+      end
+    end
+  end
+  always_ff @(posedge clk) begin
+    saved <= data;
+    pair <= {data, ~data};
+    flag <= word[2];
+    pulse <= spare;
+    spare <= data;
+    if (clear) word <= '0;
+    else word <= word ^ W'(data);
+  end
+endmodule
+)");
+  const auto reportPath = svPath.parent_path() / "diagnostics.txt";
+  SNLSVConstructor::ConstructOptions options;
+  options.diagnosticsReportPath = reportPath;
+  constructor.construct(svPath, options);
+  auto* top = library_->getSNLDesign(NLName("multiple_initial_register_assignments"));
+  ASSERT_NE(top, nullptr);
+  const std::vector<std::pair<std::string, std::string>> expected = {
+    {"saved", "0"}, {"pair", "00"}, {"flag", "1"},
+    {"word", "10011"}, {"pulse", "1"}, {"spare", "0"}};
+  for (const auto& [name, digits] : expected) {
+    auto* net = top->getNet(NLName(name));
+    ASSERT_NE(net, nullptr);
+    size_t index = 0;
+    for (auto* bit : net->getBits()) {
+      bool found = false;
+      for (auto* term : bit->getInstTerms()) {
+        auto* inst = term->getInstance();
+        if (!isSequentialDFFPrimitive(inst->getModel()) ||
+            term->getDirection() != SNLTerm::Direction::Output) continue;
+        auto* init = inst->getInstParameter(NLName("INIT"));
+        ASSERT_NE(init, nullptr) << name;
+        const auto& value = init->getValue();
+        const auto offset = term->getBitTerm()->getBit();
+        EXPECT_EQ(digits[index], value[value.size() - 1 - offset]) << name;
+        found = true;
+      }
+      EXPECT_TRUE(found) << name;
+      ++index;
+    }
+    EXPECT_EQ(digits.size(), index);
+  }
+  const auto report = readTextFile(reportPath);
+  EXPECT_EQ(2u, countSubstring(report, "code=\"lowered_initial_register_init\""));
+}
+
+TEST_F(SNLSVConstructorTestSimple, parseDuplicateBitInInitialBlockUnsupported) {
+  SNLSVConstructor constructor(library_);
+  const auto svPath = writeSVTestFile(
+    "duplicate_bit_initial_block",
+    R"(module duplicate_bit_initial_block(input logic clk, d, output logic [1:0] q);
+  initial begin
+    q = '0;
+    begin q[1] = 1'b1; end
+  end
+  always_ff @(posedge clk) q <= {d, d};
+endmodule
+)");
+  expectUnsupportedConstruct(constructor, svPath,
+    {"multiple initial register assignments target the same bit"});
+}
+
+TEST_F(SNLSVConstructorTestSimple, parseNonconstantMultiInitialBlockIsAtomic) {
+  SNLSVConstructor constructor(library_);
+  const auto svPath = writeSVTestFile(
+    "nonconstant_multi_initial_block",
+    R"(module nonconstant_multi_initial_block(input logic clk, d, output logic q, r);
+  initial begin
+    q = 1'b1;
+    r = d;
+  end
+  always_ff @(posedge clk) begin q <= d; r <= d; end
+endmodule
+)");
+  const auto reportPath = svPath.parent_path() / "diagnostics.txt";
+  SNLSVConstructor::ConstructOptions options;
+  options.diagnosticsReportPath = reportPath;
+  try {
+    constructor.construct(svPath, options);
+    FAIL() << "Expected a nonconstant initial value to be rejected";
+  } catch (const SNLSVConstructorException& error) {
+    EXPECT_NE(std::string::npos, std::string(error.what()).find(
+      "initial register value is not a constant integral value"));
+  }
+  const auto report = readTextFile(reportPath);
+  EXPECT_EQ(std::string::npos, report.find("lowered_initial_register_init"));
+  EXPECT_EQ(std::string::npos, report.find("multiple initial register assignments"));
+  auto* top = library_->getSNLDesign(NLName("nonconstant_multi_initial_block"));
+  ASSERT_NE(top, nullptr);
+  for (auto* inst : top->getInstances()) {
+    if (isSequentialDFFPrimitive(inst->getModel())) {
+      EXPECT_EQ(nullptr, inst->getInstParameter(NLName("INIT")));
+    }
+  }
+}
+
+TEST_F(SNLSVConstructorTestSimple, parseMixedInitialRegisterBlockUnsupported) {
+  SNLSVConstructor constructor(library_);
+  const auto svPath = writeSVTestFile(
+    "mixed_initial_register_block",
+    R"(module mixed_initial_register_block(input logic clk, d, output logic q);
+  initial begin
+    q = 1'b0;
+    $display("configuration");
+  end
+  always_ff @(posedge clk) q <= d;
+endmodule
+)");
+  expectUnsupportedConstruct(constructor, svPath,
+    {"initial block must contain only blocking constant register assignments"});
+}
+
+TEST_F(SNLSVConstructorTestSimple, parseDelayedInitialRegisterBlockUnsupported) {
+  SNLSVConstructor constructor(library_);
+  const auto svPath = writeSVTestFile(
+    "delayed_initial_register_block",
+    R"(module delayed_initial_register_block(input logic clk, d, output logic q, r);
+  initial begin
+    q = 1'b0;
+    r = #1 1'b1;
+  end
+  always_ff @(posedge clk) begin q <= d; r <= d; end
+endmodule
+)");
+  expectUnsupportedConstruct(constructor, svPath,
+    {"initial register assignment has a timing control"});
+}
+
 TEST_F(SNLSVConstructorTestSimple, parseInitialRegisterInitZDigit) {
   SNLSVConstructor constructor(library_);
   auto svPath = writeSVTestFile(
@@ -40937,7 +41092,7 @@ endmodule
     svPath,
     {"Unsupported initial block in module "
      "'duplicate_initial_register_init_unsupported'",
-     "arbitrary runtime expression is not representable"});
+     "multiple initial register assignments target the same bit"});
 }
 
 TEST_F(SNLSVConstructorTestSimple, parseInitialRegisterInitWithoutRegisterUseUnsupported) {
