@@ -7,6 +7,10 @@ import io
 import logging
 import os
 import re
+import subprocess
+import sys
+import tempfile
+import textwrap
 import unittest
 from unittest import mock
 
@@ -56,6 +60,87 @@ class NajaedaLoggingTest(unittest.TestCase):
         )
         self.assertIn("[warning] python warning through native logger", contents)
         self.assertIn("[error] python error through native logger", contents)
+
+    def test_console_follows_stdout_redirection(self):
+        # Isolate OS stdout changes from the test runner's own capture handles.
+        script = textwrap.dedent(r"""
+            import os
+            from pathlib import Path
+            import sys
+
+            if sys.platform == "win32":
+                import ctypes
+                from ctypes import wintypes
+                import msvcrt
+
+                kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+                kernel.GetStdHandle.argtypes = [wintypes.DWORD]
+                kernel.GetStdHandle.restype = wintypes.HANDLE
+                kernel.SetStdHandle.argtypes = [wintypes.DWORD, wintypes.HANDLE]
+                kernel.SetStdHandle.restype = wintypes.BOOL
+                stdout_id = wintypes.DWORD(-11)
+                original = kernel.GetStdHandle(stdout_id)
+
+                def redirect(file):
+                    if not kernel.SetStdHandle(stdout_id, msvcrt.get_osfhandle(file.fileno())):
+                        raise ctypes.WinError(ctypes.get_last_error())
+
+                def restore():
+                    if not kernel.SetStdHandle(stdout_id, original):
+                        raise ctypes.WinError(ctypes.get_last_error())
+            else:
+                original = os.dup(1)
+
+                def redirect(file):
+                    os.dup2(file.fileno(), 1)
+
+                def restore():
+                    os.dup2(original, 1)
+                    os.close(original)
+
+            directory = Path(sys.argv[1])
+            source = directory / "input.vhd"
+            report = directory / "diagnostics.log"
+            source.write_text("entity e is port(y : out bit); end; "
+                              "architecture rtl of e is begin assert false; "
+                              "assert false; y <= '1'; end;", encoding="utf-8")
+            try:
+                with (directory / "first.log").open("wb") as first, \
+                     (directory / "second.log").open("wb") as second:
+                    redirect(first)
+                    from najaeda import naja, netlist
+                    if sys.argv[2] == "clear":
+                        naja.clearLogSinks()
+                    elif sys.argv[2] == "enable":
+                        naja.set_console_logging(False)
+                        naja.set_console_logging(True)
+                    naja.setLogLevel("warning")
+                    naja.log("warning", "first destination")
+                    redirect(second)
+                    naja.log("warning", "second destination")
+                    # Match capture teardown: retire the original handle before
+                    # opening the diagnostics report, which may reuse its value.
+                    first.close()
+                    netlist.load_vhdl(source, diagnostics_report_path=report)
+            finally:
+                restore()
+
+            first = (directory / "first.log").read_bytes()
+            second = (directory / "second.log").read_bytes()
+            diagnostics = report.read_bytes()
+            assert b"first destination" in first, first
+            assert b"second destination" not in first, first
+            assert b"second destination" in second, second
+            assert second.count(b"[ignored-assertion]") == 1, second
+            assert diagnostics.startswith(b"=== Naja VHDL Diagnostics ==="), diagnostics
+            assert diagnostics.count(b"[ignored-assertion]") == 2, diagnostics
+        """)
+        for configuration in ("initial", "clear", "enable"):
+            with self.subTest(configuration=configuration), tempfile.TemporaryDirectory() as directory:
+                result = subprocess.run(
+                    [sys.executable, "-c", script, directory, configuration],
+                    capture_output=True, text=True, timeout=60)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_forward_native_logging_without_echo(self):
         from najaeda import forward_native_logging
