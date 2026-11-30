@@ -668,6 +668,31 @@ size_t countMemoryInstances(SNLDesign* design) {
   return count;
 }
 
+// A memory-inference rejection can still lower to ordinary array registers.
+// Check that the fallback retains real storage and a unique driver on every bit.
+void expectGenericArrayRegisterFallback(
+  SNLSVConstructor& constructor,
+  const std::filesystem::path& svPath,
+  NLLibrary* library,
+  const char* moduleName) {
+  ASSERT_NO_THROW(constructor.construct(svPath));
+  auto* top = library->getSNLDesign(NLName(moduleName));
+  ASSERT_NE(top, nullptr);
+  EXPECT_EQ(0u, countMemoryInstances(top));
+  auto* state = top->getBusNet(NLName("mem_q"));
+  ASSERT_NE(state, nullptr);
+  for (auto* bit : state->getBusBits()) {
+    EXPECT_EQ(1u, countInstanceDrivers(bit));
+  }
+  size_t storageBits = 0;
+  for (auto* instance : top->getInstances()) {
+    if (SNLDesignModeling::isSequential(instance->getModel())) {
+      storageBits += getPrimitiveWidth(instance);
+    }
+  }
+  EXPECT_GE(storageBits, state->getWidth());
+}
+
 }
 
 class SNLSVConstructorTestMemoryInference: public ::testing::Test {
@@ -1330,7 +1355,7 @@ endmodule
     FAIL() << "Expected unsupported sequential array assignment after async reset mismatch";
   } catch (const SNLSVConstructorException& e) {
     const std::string reason = e.what();
-    EXPECT_NE(std::string::npos, reason.find("Unsupported RHS in sequential assignment"));
+    EXPECT_NE(std::string::npos, reason.find("unable to preserve asynchronous reset"));
   }
 }
 
@@ -1441,7 +1466,7 @@ endmodule
     FAIL() << "Expected unsupported sequential array assignment after unknown-bit reset init";
   } catch (const SNLSVConstructorException& e) {
     const std::string reason = e.what();
-    EXPECT_NE(std::string::npos, reason.find("Unsupported RHS in sequential assignment"));
+    EXPECT_NE(std::string::npos, reason.find("unable to preserve asynchronous reset"));
   }
 }
 
@@ -2689,10 +2714,8 @@ endmodule
 )";
   svFile.close();
 
-  expectUnsupportedConstruct(
-    constructor,
-    svPath,
-    {"unsupported statement pattern for sequential lowering"});
+  expectGenericArrayRegisterFallback(
+    constructor, svPath, library_, "qd_memory_inference_casez_fallback");
 }
 
 TEST_F(SNLSVConstructorTestMemoryInference, parseQDMemoryInferenceIfFalseBranchFailureFallback) {
@@ -2736,10 +2759,8 @@ endmodule
 )";
   svFile.close();
 
-  expectUnsupportedConstruct(
-    constructor,
-    svPath,
-    {"unsupported statement pattern for sequential lowering"});
+  expectGenericArrayRegisterFallback(
+    constructor, svPath, library_, "qd_memory_inference_iffalse_branch_failure_fallback");
 }
 
 TEST_F(SNLSVConstructorTestMemoryInference, parseQDMemoryInferenceCaseItemFailureFallback) {
@@ -2783,10 +2804,8 @@ endmodule
 )";
   svFile.close();
 
-  expectUnsupportedConstruct(
-    constructor,
-    svPath,
-    {"unsupported statement pattern for sequential lowering"});
+  expectGenericArrayRegisterFallback(
+    constructor, svPath, library_, "qd_memory_inference_case_item_failure_fallback");
 }
 
 TEST_F(SNLSVConstructorTestMemoryInference, parseQDMemoryInferenceCaseDefaultFailureFallback) {
@@ -2830,10 +2849,8 @@ endmodule
 )";
   svFile.close();
 
-  expectUnsupportedConstruct(
-    constructor,
-    svPath,
-    {"unsupported statement pattern for sequential lowering"});
+  expectGenericArrayRegisterFallback(
+    constructor, svPath, library_, "qd_memory_inference_case_default_failure_fallback");
 }
 
 TEST_F(SNLSVConstructorTestMemoryInference, parseQDMemoryInferenceConditionGuardFailureFallback) {
@@ -2877,7 +2894,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"unsupported statement pattern for sequential lowering"});
+    {"unable to resolve always_comb condition bit"});
 }
 
 TEST_F(
@@ -2921,10 +2938,8 @@ endmodule
 )";
   svFile.close();
 
-  expectUnsupportedConstruct(
-    constructor,
-    svPath,
-    {"unsupported statement pattern for sequential lowering"});
+  expectGenericArrayRegisterFallback(
+    constructor, svPath, library_, "qd_memory_inference_no_indexed_writes_after_late_constant_false_guard");
 }
 
 TEST_F(SNLSVConstructorTestMemoryInference, parseQDMemoryInferenceCaseItemGuardFailureFallback) {
@@ -2970,7 +2985,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"unsupported statement pattern for sequential lowering"});
+    {"unable to resolve always_comb case item match"});
 }
 
 TEST_F(SNLSVConstructorTestMemoryInference, parseQDMemoryInferenceCompoundShadowActionFallback) {
@@ -3009,10 +3024,8 @@ endmodule
 )";
   svFile.close();
 
-  expectUnsupportedConstruct(
-    constructor,
-    svPath,
-    {"unsupported statement pattern for sequential lowering"});
+  expectGenericArrayRegisterFallback(
+    constructor, svPath, library_, "qd_memory_inference_compound_shadow_action_fallback");
 }
 
 TEST_F(SNLSVConstructorTestMemoryInference, parseQDMemoryInferenceNestedBaseCopyFallback) {
@@ -3055,10 +3068,8 @@ endmodule
 )";
   svFile.close();
 
-  expectUnsupportedConstruct(
-    constructor,
-    svPath,
-    {"unsupported statement pattern for sequential lowering"});
+  expectGenericArrayRegisterFallback(
+    constructor, svPath, library_, "qd_memory_inference_nested_base_copy_fallback");
 }
 
 TEST_F(SNLSVConstructorTestMemoryInference, parseQDMemoryInferenceCaseAndForSupported) {
@@ -4407,8 +4418,8 @@ endmodule
 )";
   svFile.close();
 
-  expectUnsupportedConstruct(
-    constructor, svPath, {"Unsupported RHS in sequential assignment"});
+  expectGenericArrayRegisterFallback(
+    constructor, svPath, library_, "qd_memory_inference_shared_sequential_missing_default_chain");
 }
 
 TEST_F(
@@ -4459,8 +4470,8 @@ endmodule
 )";
   svFile.close();
 
-  expectUnsupportedConstruct(
-    constructor, svPath, {"Unsupported RHS in sequential assignment"});
+  expectGenericArrayRegisterFallback(
+    constructor, svPath, library_, "qd_memory_inference_shared_sequential_invalid_default_commit_target");
 }
 
 TEST_F(
@@ -7771,10 +7782,8 @@ endmodule
 )";
   svFile.close();
 
-  expectUnsupportedConstruct(
-    constructor,
-    svPath,
-    {"unsupported statement pattern for sequential lowering"});
+  expectGenericArrayRegisterFallback(
+    constructor, svPath, library_, "qd_next_indexed_commit_selector_mismatch_fallback");
 }
 
 TEST_F(SNLSVConstructorTestMemoryInference, parseQDNextIndexedCommitRhsSelectorMismatchFallback) {
@@ -7820,10 +7829,8 @@ endmodule
 )";
   svFile.close();
 
-  expectUnsupportedConstruct(
-    constructor,
-    svPath,
-    {"unsupported statement pattern for sequential lowering"});
+  expectGenericArrayRegisterFallback(
+    constructor, svPath, library_, "qd_next_indexed_commit_rhs_selector_mismatch_fallback");
 }
 
 TEST_F(SNLSVConstructorTestMemoryInference, parseQDNextDynamicIndexedCommitTargetFallback) {
@@ -7870,15 +7877,8 @@ endmodule
 )";
   svFile.close();
 
-  try {
-    constructor.construct(svPath);
-    FAIL() << "Expected unsupported dynamic indexed commit target";
-  } catch (const SNLSVConstructorException& e) {
-    const std::string reason = e.what();
-    EXPECT_NE(
-      std::string::npos,
-      reason.find("unsupported statement pattern for sequential lowering"));
-  }
+  expectGenericArrayRegisterFallback(
+    constructor, svPath, library_, "qd_next_dynamic_indexed_commit_target_fallback");
 }
 
 TEST_F(SNLSVConstructorTestMemoryInference, parseQDNextIfTrueIndexedCommitFailureFallback) {
@@ -7929,15 +7929,8 @@ endmodule
 )";
   svFile.close();
 
-  try {
-    constructor.construct(svPath);
-    FAIL() << "Expected unsupported indexed commit action in ifTrue branch";
-  } catch (const SNLSVConstructorException& e) {
-    const std::string reason = e.what();
-    EXPECT_NE(
-      std::string::npos,
-      reason.find("unsupported statement pattern for sequential lowering"));
-  }
+  expectGenericArrayRegisterFallback(
+    constructor, svPath, library_, "qd_next_iftrue_indexed_commit_failure_fallback");
 }
 
 TEST_F(SNLSVConstructorTestMemoryInference, parseQDNextIfFalseIndexedCommitFailureFallback) {
@@ -7988,15 +7981,8 @@ endmodule
 )";
   svFile.close();
 
-  try {
-    constructor.construct(svPath);
-    FAIL() << "Expected unsupported indexed commit action in ifFalse branch";
-  } catch (const SNLSVConstructorException& e) {
-    const std::string reason = e.what();
-    EXPECT_NE(
-      std::string::npos,
-      reason.find("unsupported statement pattern for sequential lowering"));
-  }
+  expectGenericArrayRegisterFallback(
+    constructor, svPath, library_, "qd_next_iffalse_indexed_commit_failure_fallback");
 }
 
 TEST_F(SNLSVConstructorTestMemoryInference, parseQDNextIgnoresEmptyAndUnrelatedCommitCandidates) {
@@ -8194,10 +8180,8 @@ endmodule
 )";
   svFile.close();
 
-  expectUnsupportedConstruct(
-    constructor,
-    svPath,
-    {"unsupported statement pattern for sequential lowering"});
+  expectGenericArrayRegisterFallback(
+    constructor, svPath, library_, "qd_next_compound_commit_block_fallback");
 }
 
 TEST_F(SNLSVConstructorTestMemoryInference, parseQDNextSelfCopyCommitBlockFallback) {
@@ -8241,10 +8225,8 @@ endmodule
 )";
   svFile.close();
 
-  expectUnsupportedConstruct(
-    constructor,
-    svPath,
-    {"unsupported statement pattern for sequential lowering"});
+  expectGenericArrayRegisterFallback(
+    constructor, svPath, library_, "qd_next_self_copy_commit_block_fallback");
 }
 
 TEST_F(SNLSVConstructorTestMemoryInference, parseQDNextLocalCommitFieldFallbackSupported) {
@@ -8602,15 +8584,8 @@ endmodule
 )";
   svFile.close();
 
-  try {
-    constructor.construct(svPath);
-    FAIL() << "Expected unsupported out-of-range packed element shadow write";
-  } catch (const SNLSVConstructorException& e) {
-    const std::string reason = e.what();
-    EXPECT_NE(
-      std::string::npos,
-      reason.find("unsupported statement pattern for sequential lowering"));
-  }
+  expectGenericArrayRegisterFallback(
+    constructor, svPath, library_, "qd_memory_inference_out_of_range_packed_element_write_fallback");
 }
 
 TEST_F(SNLSVConstructorTestMemoryInference, parseQDMemoryInferenceIndexedUpRangeWriteSupported) {
@@ -8926,10 +8901,8 @@ endmodule
 )";
     svFile.close();
 
-    expectUnsupportedConstruct(
-      constructor,
-      svPath,
-      {"unsupported statement pattern for sequential lowering"});
+    expectGenericArrayRegisterFallback(
+      constructor, svPath, library, "qd_next_local_commit_equality_operand_failure_fallback");
   }
 }
 
@@ -9044,10 +9017,8 @@ endmodule
 )";
   svFile.close();
 
-  expectUnsupportedConstruct(
-    constructor,
-    svPath,
-    {"unsupported statement pattern for sequential lowering"});
+  expectGenericArrayRegisterFallback(
+    constructor, svPath, library_, "qd_next_local_commit_logical_and_lhs_failure_fallback");
 }
 
 TEST_F(SNLSVConstructorTestMemoryInference, parseQDNextLocalCommitLogicalAndRhsFailureFallback) {
@@ -9096,10 +9067,8 @@ endmodule
 )";
   svFile.close();
 
-  expectUnsupportedConstruct(
-    constructor,
-    svPath,
-    {"unsupported statement pattern for sequential lowering"});
+  expectGenericArrayRegisterFallback(
+    constructor, svPath, library_, "qd_next_local_commit_logical_and_rhs_failure_fallback");
 }
 
 TEST_F(SNLSVConstructorTestMemoryInference, wildcardLocalConditionsKeepMemoryInference) {
@@ -10677,15 +10646,8 @@ endmodule
 )";
   svFile.close();
 
-  try {
-    constructor.construct(svPath);
-    FAIL() << "Expected unsupported dynamic indexed range shadow write";
-  } catch (const SNLSVConstructorException& e) {
-    const std::string reason = e.what();
-    EXPECT_NE(
-      std::string::npos,
-      reason.find("unsupported statement pattern for sequential lowering"));
-  }
+  expectGenericArrayRegisterFallback(
+    constructor, svPath, library_, "qd_memory_inference_dynamic_indexed_range_write_fallback");
 }
 
 TEST_F(SNLSVConstructorTestMemoryInference, parseQDMemoryInferenceCurrentEntryBitsSelectorFallback) {
@@ -10732,7 +10694,7 @@ endmodule
     const std::string reason = e.what();
     EXPECT_NE(
       std::string::npos,
-      reason.find("unsupported statement pattern for sequential lowering"));
+      reason.find("unable to resolve dynamic index bits in always_comb assignment LHS"));
   }
 }
 
@@ -10773,15 +10735,8 @@ endmodule
 )";
   svFile.close();
 
-  try {
-    constructor.construct(svPath);
-    FAIL() << "Expected unsupported out-of-range simple range shadow write";
-  } catch (const SNLSVConstructorException& e) {
-    const std::string reason = e.what();
-    EXPECT_NE(
-      std::string::npos,
-      reason.find("unsupported statement pattern for sequential lowering"));
-  }
+  expectGenericArrayRegisterFallback(
+    constructor, svPath, library_, "qd_memory_inference_out_of_range_simple_range_write_fallback");
 }
 
 TEST_F(SNLSVConstructorTestMemoryInference, parseQDMemoryInferenceWholeEntryWriteDataBitsFallback) {
@@ -10822,7 +10777,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"unsupported statement pattern for sequential lowering"});
+    {"unable to resolve always_comb RHS bits"});
 }
 
 TEST_F(SNLSVConstructorTestMemoryInference, parseQDMemoryInferencePartialWriteAssignBitsFallback) {
@@ -10863,7 +10818,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"unsupported statement pattern for sequential lowering"});
+    {"unable to resolve always_comb RHS bits"});
 }
 
 TEST_F(SNLSVConstructorTestMemoryInference, parseQDMemoryInferenceDuplicateDynamicSelectorPartialWritesSupported) {
@@ -11299,10 +11254,8 @@ endmodule
 )";
   svFile.close();
 
-  expectUnsupportedConstruct(
-    constructor,
-    svPath,
-    {"unsupported statement pattern for sequential lowering"});
+  expectGenericArrayRegisterFallback(
+    constructor, svPath, library_, "qd_memory_inference_sequential_nedge_clock_fallback");
 }
 
 TEST_F(SNLSVConstructorTestMemoryInference, parseQDMemoryInferenceSequentialClockNetFallback) {
@@ -11451,10 +11404,8 @@ endmodule
 )";
   svFile.close();
 
-  expectUnsupportedConstruct(
-    constructor,
-    svPath,
-    {"direct multi-assignment LHS is not an integral signal"});
+  expectGenericArrayRegisterFallback(
+    constructor, svPath, library_, "qd_next_indexed_commit_expression_selector_name_fallback");
 }
 
 TEST_F(

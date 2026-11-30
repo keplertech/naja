@@ -33397,14 +33397,22 @@ endmodule
           continue; // LCOV_EXCL_LINE
         }
         switch (strippedLhs->kind) {
-          case slang::ast::ExpressionKind::NamedValue:
-            if (!getIntegralExpressionBitWidth(*strippedLhs)) {
+          case slang::ast::ExpressionKind::NamedValue: {
+            // Use the same flattened storage order as combinational assignments
+            // and sequential selections, including nested fixed unpacked arrays.
+            auto width = getRepresentableExpressionBitWidth(*strippedLhs);
+            std::vector<SNLBitNet*> targetBits;
+            if (!getIntegralExpressionBitWidth(*strippedLhs) &&
+                (!width || !*width ||
+                 !resolveAssignmentLHSBits(design, *lhsExpr, targetBits) ||
+                 targetBits.size() != *width)) {
               failureReason = formatDescribedFailure(
-                "direct multi-assignment LHS is not an integral signal: ",
+                "direct multi-assignment LHS is not a supported fixed-width signal: ",
                 describeExpression(*lhsExpr));
               return false;
             }
             break;
+          }
           case slang::ast::ExpressionKind::ElementSelect:
           case slang::ast::ExpressionKind::RangeSelect:
           case slang::ast::ExpressionKind::MemberAccess:
@@ -33755,16 +33763,6 @@ endmodule
             sourceRange);
           auto* constant = static_cast<SNLBitNet*>(getConstNet(design, value));
           return std::vector<SNLBitNet*>(lhsBits.size(), constant);
-        }
-      } // LCOV_EXCL_LINE
-      if (rhsExpr &&
-          rhsExpr->kind == slang::ast::ExpressionKind::SimpleAssignmentPattern) {
-        const auto& pattern =
-          rhsExpr->as<slang::ast::SimpleAssignmentPatternExpression>();
-        if (pattern.type &&
-            pattern.type->getCanonicalType().isUnpackedArray()) {
-          reportUnsupportedError("Unsupported RHS in sequential assignment", sourceRange);
-          return {};
         }
       } // LCOV_EXCL_LINE
       if (rhsExpr && rhsExpr->kind == slang::ast::ExpressionKind::BinaryOp) {
