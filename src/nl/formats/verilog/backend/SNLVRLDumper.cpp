@@ -2930,12 +2930,12 @@ void SNLVRLDumper::dumpSpecializedMemoryModels(std::ostream& o) {
       << ", RST_ENABLE=" << (s.resetMode != Reset::None)
       << ", RST_ASYNC=" << (s.resetMode == Reset::AsyncLow || s.resetMode == Reset::AsyncHigh)
       << ", RST_ACTIVE_LOW=" << (s.resetMode == Reset::AsyncLow || s.resetMode == Reset::SyncLow)
-      << ",\n  parameter INIT_ENABLE=0, INIT=1'b0";
+      << ",\n  parameter INIT_ENABLE=0, INIT=" << s.width*s.depth << "'b0";
     if (!s.readConfigs.empty()) {
       auto* model = NLDB0::getOrCreateMemory(s);
       o << ",\n  parameter RD_CONFIG=\"" << model->getParameter(NLName("RD_CONFIG"))->getValue()
         << "\", RD_INIT=" << NLDB0::getUndefinedDFFInitValue(s.width * s.readPorts)
-        << ", RD_RESET_VALUE=1'b0";
+        << ", RD_RESET_VALUE=" << s.width*s.readPorts << "'b0";
     }
     o << "\n) (\n";
     std::vector<std::string> ports;
@@ -2970,6 +2970,14 @@ void SNLVRLDumper::dumpSpecializedMemoryModels(std::ostream& o) {
     const auto wa = [&](size_t p) { return slice("WADDR", p, s.abits); };
     const auto wd = [&](size_t p) { return slice("WDATA", p, s.width); };
     const auto we = [](size_t p) { return "WE[" + std::to_string(p) + "]"; };
+    size_t depthBits = 0;
+    for (size_t depth = s.depth; depth; depth >>= 1) ++depthBits;
+    const auto comparisonBits = std::max(s.abits, depthBits);
+    const auto inRange = [&](const std::string& address) {
+      const auto extended = comparisonBits == s.abits ? address :
+        "{" + std::to_string(comparisonBits - s.abits) + "'b0, " + address + "}";
+      return extended + " < " + std::to_string(comparisonBits) + "'d" + std::to_string(s.depth);
+    };
     for (size_t p = 0; p < s.writePorts; ++p) {
       o << "  always @(posedge " << (s.independentWriteClocks ? "WCLK["+std::to_string(p)+"]" : "CLK");
       if (s.resetMode == Reset::AsyncLow) o << " or negedge RST";
@@ -2980,7 +2988,7 @@ void SNLVRLDumper::dumpSpecializedMemoryModels(std::ostream& o) {
           << "      integer i;\n      for (i=0; i<" << s.depth << "; i=i+1)\n"
           << "        mem[i] <= INIT_BITS[i*" << s.width << " +: " << s.width << "];\n    end else\n";
       }
-      std::string condition = we(p) + " && " + wa(p) + " < " + std::to_string(s.depth);
+      std::string condition = we(p) + " && " + inRange(wa(p));
       if (!s.independentWriteClocks) for (size_t later = p+1; later < s.writePorts; ++later)
         condition += " && !(" + we(later) + " && " + wa(later) + " == " + wa(p) + ")";
       if (s.independentWriteClocks) {
@@ -2995,7 +3003,7 @@ void SNLVRLDumper::dumpSpecializedMemoryModels(std::ostream& o) {
       const auto config = s.readConfigs.empty() ? NLDB0::MemoryReadConfig{} : s.readConfigs[p];
       const auto addr = slice("RADDR", p, s.abits);
       const auto data = slice("RDATA", p, s.width);
-      const auto read = "(" + addr + " < " + std::to_string(s.depth) + ") ? mem[" + addr + "] : " +
+      const auto read = "(" + inRange(addr) + ") ? mem[" + addr + "] : " +
         std::to_string(s.width) + (s.writePorts ? "'b0" : "'bx");
       if (!config.clocked) { o << "  always @* " << data << " = " << read << ";\n"; continue; }
       o << "  initial " << data << " = " << slice("READ_INIT", p, s.width) << ";\n"

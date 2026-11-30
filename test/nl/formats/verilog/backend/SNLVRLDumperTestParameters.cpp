@@ -578,6 +578,51 @@ TEST_F(SNLVRLDumperTestParameters, testMemoryPrimitiveFileDump) {
 
 }
 
+TEST_F(SNLVRLDumperTestParameters, testMemoryDefaultParameterWidths) {
+  NLDB0::MemorySignature signature;
+  signature.width = 8;
+  signature.depth = 8;
+  signature.abits = 3;
+  signature.readPorts = 1;
+  signature.writePorts = 1;
+  for (bool clocked : {false, true}) {
+    if (clocked) {
+      signature.readConfigs.resize(1);
+      for (auto& read : signature.readConfigs) {
+        read.clocked = true;
+        read.resetMode = NLDB0::MemoryResetMode::SyncHigh;
+      }
+    }
+    auto* model = NLDB0::getOrCreateMemory(signature);
+    SNLInstance::create(top_, model, NLName(clocked ? "registered" : "asynchronous"));
+  }
+  const auto directory = std::filesystem::path(SNL_VRL_DUMPER_TEST_PATH) / "memory_default_widths";
+  std::filesystem::create_directories(directory);
+  SNLVRLDumper dumper;
+  dumper.dumpDesign(top_, directory);
+  const auto primitives = directory / "naja_primitives.v";
+  const auto text = readTextFile(primitives);
+  EXPECT_NE(std::string::npos, text.find("INIT_ENABLE=0, INIT=64'b0"));
+  EXPECT_NE(std::string::npos, text.find("RD_RESET_VALUE=8'b0"));
+  std::vector<std::string> models;
+  size_t offset = 0;
+  while ((offset = text.find("module naja_mem__", offset)) != std::string::npos) {
+    offset += std::string("module ").size();
+    const auto end = text.find(" #(", offset);
+    ASSERT_NE(std::string::npos, end);
+    models.push_back(text.substr(offset, end - offset));
+    offset = end;
+  }
+  ASSERT_EQ(2, models.size());
+  if (std::system("command -v verilator >/dev/null 2>&1") == 0) {
+    for (const auto& model : models) {
+      const auto command = "verilator --lint-only --language 1364-2001 --top-module " +
+        model + " \"" + primitives.string() + "\"";
+      EXPECT_EQ(0, std::system(command.c_str())) << model;
+    }
+  }
+}
+
 TEST_F(SNLVRLDumperTestParameters, testSequentialPrimitiveFileDump) {
   ASSERT_NE(nullptr, createDFFInstance());
 
