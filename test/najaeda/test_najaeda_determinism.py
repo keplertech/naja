@@ -105,11 +105,25 @@ module sampled_load(input logic clk, load, enable, input logic [4:0] a,b,
     if (!load) q <= {1'b0, a[3], 1'b1, a[1], q[0]};
     else if (enable) q <= b;
 endmodule
+module array_register(input logic clk, enable, input logic [4:0] data,
+                      output wire [4:0] q);
+  logic [4:0] stages [1:0][0:1], next_stages [1:0][0:1];
+  logic [4:0] samples [1:0];
+  assign next_stages[0][0] = data;
+  assign next_stages[0][1] = stages[0][0];
+  assign next_stages[1] = stages[0];
+  always_ff @(posedge clk) if (enable) begin
+    stages <= next_stages;
+    samples <= '{data, ~data};
+  end
+  assign q = stages[1][1] ^ samples[0];
+endmodule
 module top(input logic [9:0] a, b, input logic [1:0] op,
            input logic clk_a, clk_b, rst, enable,
            output wire [9:0] y, z, output wire [1:0] flag,
-           output wire [4:0] q, r, s, mixed_q, load_q, output wire mixed_valid,
+           output wire [4:0] q, r, s, mixed_q, load_q, array_q, output wire mixed_valid,
            output wire [2:0] mem_q, mem_r);
+  array_register array_regs(clk_a, enable, b[4:0], array_q);
   sampled_load sampled(clk_a, rst, enable, a[4:0], b[4:0], load_q);
   stateful regs(clk_a, rst, enable, a[4:0], b[4:0], q, r, s);
   mixed_reset_storage mixed(clk_a, clk_b, rst, enable, a[2:0], b[4:0], mixed_q, mixed_valid);

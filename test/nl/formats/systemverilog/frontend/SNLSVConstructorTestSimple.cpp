@@ -482,7 +482,8 @@ bool isSequentialDFFPrimitive(const SNLDesign* design) {
          NLDB0::isDFFSSE(design) || NLDB0::isDFFSSNE(design);
 }
 
-SNLNet* getDFFDataForOutputBit(SNLDesign* design, SNLBitNet* outputBit) {
+SNLNet* getDFFDataForOutputBit(
+  SNLDesign* design, SNLBitNet* outputBit, bool fallingEdge = false) {
   if (!design || !outputBit) {
     ADD_FAILURE() << "Missing design or DFF output bit";
     return nullptr;
@@ -490,7 +491,7 @@ SNLNet* getDFFDataForOutputBit(SNLDesign* design, SNLBitNet* outputBit) {
 
   for (auto* instance : design->getInstances()) {
     auto* model = instance ? instance->getModel() : nullptr;
-    if (!model || !NLDB0::isDFF(model)) {
+    if (!model || !(fallingEdge ? NLDB0::isDFFN(model) : NLDB0::isDFF(model))) {
       continue;
     }
 
@@ -37325,6 +37326,153 @@ endmodule
     }
   }
   EXPECT_EQ(32u, dffCount);
+}
+
+// Compare every next-state bit with an independently written element-wise
+// implementation and with the shift/pattern equations.
+TEST_F(SNLSVConstructorTestSimple, parseSequentialWholeArrayTransitions) {
+  for (bool nested : {false, true}) {
+    for (int mode = 0; mode < 3; ++mode) {
+      SCOPED_TRACE(::testing::Message() << "nested=" << nested << " mode=" << mode);
+      const auto name = "whole_array_" + std::to_string(nested) + "_" + std::to_string(mode);
+      const auto dir = std::filesystem::path(SNL_SV_DUMPER_TEST_PATH) / name;
+      std::filesystem::create_directories(dir);
+      const auto path = dir / "input.sv";
+      std::ofstream file(path);
+      for (bool reference : {false, true}) {
+        file << "module " << name << (reference ? "_reference" : "") << R"((
+  input logic clk, input logic [6:0] a,
+  output wire [19:0] q, output wire [14:0] p, output logic [4:0] aux);
+  typedef struct packed { logic [1:0] tag; logic [2:0] value; } word_t;
+)";
+        const std::vector<std::string> elements = nested
+          ? std::vector<std::string>{"[0][1]", "[0][2]", "[1][1]", "[1][2]"}
+          : std::vector<std::string>{"[0]", "[1]", "[2]", "[3]"};
+        if (reference) {
+          // Packed reference storage keeps the element-wise baseline out of
+          // memory inference, so both designs use the same DFF representation.
+          file << (nested ? "  logic [1:0][1:2][4:0] state_q, state_d;\n"
+                          : "  logic [3:0][4:0] state_q, state_d;\n");
+          file << "  logic [2:0][4:0] pattern_q;\n";
+        } else {
+          file << (nested ? "  logic [4:0] state_q [1:0][1:2], state_d [1:0][1:2];\n"
+                          : "  word_t state_q [3:0], state_d [3:0];\n");
+          file << "  logic [4:0] pattern_q [2:0];\n";
+        }
+        for (size_t i = 0; i < elements.size(); ++i) {
+          if (nested || !i) {
+            file << "  assign state_d" << elements[i] << " = ";
+            if (!i) file << (nested ? "a[4:0]" : "word_t'(a[4:0])");
+            else file << "state_q" << elements[i-1];
+            file << ";\n";
+          } else if (i == 1) {
+            file << "  assign state_d[3:1] = state_q[2:0];\n";
+          }
+          file << "  assign q[" << i*5 << " +: 5] = state_q" << elements[i] << ";\n";
+        }
+        file << "  assign p = {pattern_q[2], pattern_q[1], pattern_q[0]};\n";
+        file << "  always_ff @(" << (mode ? "negedge" : "posedge") << " clk) begin\n";
+        if (mode == 2) {
+          file << "    if (!a[5]) begin\n";
+          if (reference) {
+            for (const auto& element : elements) file << "      state_q" << element << " <= '0;\n";
+            for (int i = 0; i < 3; ++i) file << "      pattern_q[" << i << "] <= '0;\n";
+          } else {
+            file << (nested ? "      state_q <= '{default: '{default: '0}};\n"
+                            : "      state_q <= '{default: '0};\n");
+            file << "      pattern_q <= '{default: '0};\n";
+          }
+          file << "      aux <= '0;\n    end else ";
+        }
+        if (mode) file << "    if (a[6]) begin\n";
+        if (reference) {
+          for (const auto& element : elements) file << "      state_q" << element << " <= state_d" << element << ";\n";
+          file << "      pattern_q[2] <= a[4:0];\n"
+                  "      pattern_q[1] <= ~a[4:0];\n"
+                  "      pattern_q[0] <= a[4:0] ^ 5'd19;\n";
+        } else {
+          if (nested && mode == 1) {
+            file << "      state_q <= '{'{state_d[1][1], state_d[1][2]}, "
+                    "'{state_d[0][1], state_d[0][2]}};\n";
+          } else {
+            file << "      state_q <= state_d" << (mode == 1 ? "[3:0]" : "") << ";\n";
+          }
+          if (!mode) file << "  end\n  always_ff @(posedge clk) begin\n";
+          file << "      pattern_q <= '{a[4:0], ~a[4:0], a[4:0] ^ 5'd19};\n";
+        }
+        file << "      aux <= a[4:0];\n";
+        if (mode) file << "    end\n";
+        file << "  end\nendmodule\n";
+      }
+      file.close();
+      SNLSVConstructor constructor(library_);
+      ASSERT_NO_THROW(constructor.construct(path));
+      library_->getDB()->mergeAssigns();
+      auto* top = library_->getSNLDesign(NLName(name));
+      auto* reference = library_->getSNLDesign(NLName(name + "_reference"));
+      ASSERT_NE(top, nullptr);
+      ASSERT_NE(reference, nullptr);
+      for (auto* design : {top, reference}) {
+        EXPECT_EQ(40u, mode ? countDFFNBits(design) : countDFFBits(design));
+      }
+      for (auto* design : {top, reference}) {
+        std::vector<SNLBitNet*> stateBits;
+        std::vector<SNLBitNet*> dataBits;
+        for (const char* portName : {"q", "p", "aux"}) {
+          auto* port = design->getBusTerm(NLName(portName));
+          ASSERT_NE(port, nullptr);
+          for (unsigned bit = 0; bit < port->getWidth(); ++bit) {
+            auto* q = port->getBit(bit)->getNet();
+            auto* d = dynamic_cast<SNLBitNet*>(getDFFDataForOutputBit(design, q, mode != 0));
+            ASSERT_NE(d, nullptr);
+            stateBits.push_back(q);
+            dataBits.push_back(d);
+          }
+        }
+        for (unsigned input = 0; input < 128; ++input) {
+          // Every state bit is exercised independently, as well as all-zero/all-one.
+          for (unsigned sample = 0; sample < 42; ++sample) {
+            const uint64_t state = sample < 40 ? uint64_t{1} << sample
+              : sample == 40 ? 0 : (uint64_t{1} << 40) - 1;
+            std::unordered_map<SNLBitNet*, std::optional<bool>> memo;
+            for (size_t bit = 0; bit < stateBits.size(); ++bit)
+              memo[stateBits[bit]] = (state >> bit) & 1;
+            const uint64_t data = input & 31;
+            uint64_t expected = ((state << 5) & 0xfffff) | data;
+            expected |= ((data << 10) | ((data ^ 31) << 5) | (data ^ 19)) << 20;
+            expected |= data << 35;
+            if (mode && !(input & 64)) expected = state;
+            if (mode == 2 && !(input & 32)) expected = 0;
+            for (size_t bit = 0; bit < dataBits.size(); ++bit) {
+              EXPECT_EQ(bool((expected >> bit) & 1),
+                        evaluateFunctionResultBit(design, dataBits[bit], input, 0, &memo))
+                << "input=" << input << " state=" << state << " bit=" << bit;
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+TEST_F(SNLSVConstructorTestSimple, parseSequentialWholeArrayUnbasedZeroTypeError) {
+  const auto dir = std::filesystem::path(SNL_SV_DUMPER_TEST_PATH) / "whole_array_zero_type_error";
+  std::filesystem::create_directories(dir);
+  const auto path = dir / "input.sv";
+  std::ofstream file(path);
+  file << R"(module whole_array_zero_type_error(input logic clk);
+  logic [4:0] q [1:0];
+  always_ff @(posedge clk) q <= '0;
+endmodule
+)";
+  file.close();
+  SNLSVConstructor constructor(library_);
+  try {
+    constructor.construct(path);
+    FAIL() << "Expected slang to reject an integral literal assigned to an unpacked array";
+  } catch (const SNLSVSyntaxError& error) {
+    EXPECT_NE(std::string::npos, std::string(error.what()).find("cannot be assigned to type"));
+  }
 }
 
 TEST_F(
