@@ -30,7 +30,10 @@ jobs:
         repository-cache: true
 
     - name: Install simulation test dependencies
-      run: sudo apt-get update && sudo apt-get install -yq iverilog verilator yosys ghdl-gcc
+      run: sudo apt-get update && sudo apt-get install -yq iverilog yosys ghdl-gcc
+
+    - name: Set up pinned Verilator
+      uses: ./.github/actions/setup-verilator
 
     - name: Build
       # --jobs=auto: Bazel already parallelizes across all local cores by

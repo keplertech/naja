@@ -22,7 +22,10 @@ jobs:
     - name: Install build dependencies
       run: |
         sudo apt-get update
-        sudo apt-get install -yq ccache libboost-dev libfl-dev capnproto libcapnp-dev libtbb-dev iverilog verilator yosys ghdl-gcc
+        sudo apt-get install -yq ccache libboost-dev libfl-dev capnproto libcapnp-dev libtbb-dev iverilog yosys ghdl-gcc
+
+    - name: Set up pinned Verilator
+      uses: ./.github/actions/setup-verilator
 
     - name: Set up canonical Linux Release toolchain
       uses: ./.github/actions/setup-linux-release
