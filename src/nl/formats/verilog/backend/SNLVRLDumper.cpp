@@ -2930,12 +2930,12 @@ void SNLVRLDumper::dumpSpecializedMemoryModels(std::ostream& o) {
       << ", RST_ENABLE=" << (s.resetMode != Reset::None)
       << ", RST_ASYNC=" << (s.resetMode == Reset::AsyncLow || s.resetMode == Reset::AsyncHigh)
       << ", RST_ACTIVE_LOW=" << (s.resetMode == Reset::AsyncLow || s.resetMode == Reset::SyncLow)
-      << ",\n  parameter INIT_ENABLE=0, INIT=" << s.width*s.depth << "'b0";
+      << ",\n  parameter INIT_ENABLE=0, INIT=1'b0";
     if (!s.readConfigs.empty()) {
       auto* model = NLDB0::getOrCreateMemory(s);
       o << ",\n  parameter RD_CONFIG=\"" << model->getParameter(NLName("RD_CONFIG"))->getValue()
         << "\", RD_INIT=" << NLDB0::getUndefinedDFFInitValue(s.width * s.readPorts)
-        << ", RD_RESET_VALUE=" << s.width*s.readPorts << "'b0";
+        << ",\n  parameter [" << s.width*s.readPorts-1 << ":0] RD_RESET_VALUE=0";
     }
     o << "\n) (\n";
     std::vector<std::string> ports;
@@ -2960,10 +2960,15 @@ void SNLVRLDumper::dumpSpecializedMemoryModels(std::ostream& o) {
     bus("output reg", s.readPorts * s.width, "RDATA");
     for (size_t i = 0; i < ports.size(); ++i) o << ports[i] << (i + 1 == ports.size() ? "\n" : ",\n");
     o << ");\n  reg [" << s.width-1 << ":0] mem [0:" << s.depth-1 << "];\n"
-      << "  localparam [" << s.width*s.depth-1 << ":0] INIT_BITS = INIT;\n"
+      << "  function [" << s.width-1 << ":0] init_word;\n"
+      << "    input integer word_index;\n    begin\n"
+      << "      // Assignment deliberately converts the shifted image to one word.\n"
+      << "      /* verilator lint_off WIDTH */\n"
+      << "      init_word = INIT >>> (word_index*" << s.width << ");\n"
+      << "      /* verilator lint_on WIDTH */\n    end\n  endfunction\n"
       << "  integer init_index;\n  initial if (INIT_ENABLE)\n"
       << "    for (init_index=0; init_index<" << s.depth << "; init_index=init_index+1)\n"
-      << "      mem[init_index] = INIT_BITS[init_index*" << s.width << " +: " << s.width << "];\n";
+      << "      mem[init_index] = init_word(init_index);\n";
     const auto slice = [](const char* port, size_t index, size_t width) {
       return std::string(port) + "[" + std::to_string(index*width) + " +: " + std::to_string(width) + "]";
     };
@@ -2986,7 +2991,7 @@ void SNLVRLDumper::dumpSpecializedMemoryModels(std::ostream& o) {
       if (s.resetMode != Reset::None) {
         o << "    if (" << ((s.resetMode == Reset::AsyncLow || s.resetMode == Reset::SyncLow) ? "!RST" : "RST") << ") begin : reset_" << p << "\n"
           << "      integer i;\n      for (i=0; i<" << s.depth << "; i=i+1)\n"
-          << "        mem[i] <= INIT_BITS[i*" << s.width << " +: " << s.width << "];\n    end else\n";
+          << "        mem[i] <= init_word(i);\n    end else\n";
       }
       std::string condition = we(p) + " && " + inRange(wa(p));
       if (!s.independentWriteClocks) for (size_t later = p+1; later < s.writePorts; ++later)

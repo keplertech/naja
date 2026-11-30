@@ -425,7 +425,7 @@ TEST_F(SNLVRLDumperTestParameters, testWideMemoryControlTieOffs) {
     dumper.dumpDesign(top_, directory);
     const auto dumped = readTextFile(directory / "top.v");
     const auto primitive = readTextFile(directory / "naja_primitives.v");
-    EXPECT_NE(std::string::npos, primitive.find("INIT_BITS[init_index*"));
+    EXPECT_NE(std::string::npos, primitive.find("mem[init_index] = init_word(init_index);"));
     EXPECT_EQ(std::string::npos, primitive.find("task automatic"));
     EXPECT_EQ(std::string::npos, dumped.find(".WMASK("));
     EXPECT_EQ(std::string::npos, dumped.find(".WCLK("));
@@ -581,20 +581,24 @@ TEST_F(SNLVRLDumperTestParameters, testMemoryPrimitiveFileDump) {
 TEST_F(SNLVRLDumperTestParameters, testMemoryDefaultParameterWidths) {
   NLDB0::MemorySignature signature;
   signature.width = 8;
-  signature.depth = 8;
-  signature.abits = 3;
   signature.readPorts = 1;
   signature.writePorts = 1;
-  for (bool clocked : {false, true}) {
-    if (clocked) {
-      signature.readConfigs.resize(1);
-      for (auto& read : signature.readConfigs) {
-        read.clocked = true;
-        read.resetMode = NLDB0::MemoryResetMode::SyncHigh;
+  for (size_t depth : {8, 10001, 100000003}) {
+    signature.depth = depth;
+    signature.abits = depth == 8 ? 3 : depth == 10001 ? 14 : 27;
+    for (bool clocked : {false, true}) {
+      signature.readConfigs.clear();
+      if (clocked) {
+        signature.readConfigs.resize(1);
+        for (auto& read : signature.readConfigs) {
+          read.clocked = true;
+          read.resetMode = NLDB0::MemoryResetMode::SyncHigh;
+        }
       }
+      auto* model = NLDB0::getOrCreateMemory(signature);
+      SNLInstance::create(top_, model, NLName("mem_" + std::to_string(depth) +
+        (clocked ? "_registered" : "_asynchronous")));
     }
-    auto* model = NLDB0::getOrCreateMemory(signature);
-    SNLInstance::create(top_, model, NLName(clocked ? "registered" : "asynchronous"));
   }
   const auto directory = std::filesystem::path(SNL_VRL_DUMPER_TEST_PATH) / "memory_default_widths";
   std::filesystem::create_directories(directory);
@@ -602,8 +606,10 @@ TEST_F(SNLVRLDumperTestParameters, testMemoryDefaultParameterWidths) {
   dumper.dumpDesign(top_, directory);
   const auto primitives = directory / "naja_primitives.v";
   const auto text = readTextFile(primitives);
-  EXPECT_NE(std::string::npos, text.find("INIT_ENABLE=0, INIT=64'b0"));
-  EXPECT_NE(std::string::npos, text.find("RD_RESET_VALUE=8'b0"));
+  EXPECT_NE(std::string::npos, text.find("parameter INIT_ENABLE=0, INIT=1'b0"));
+  EXPECT_NE(std::string::npos, text.find("mem[init_index] = init_word(init_index);"));
+  EXPECT_EQ(std::string::npos, text.find("INIT_BITS"));
+  EXPECT_NE(std::string::npos, text.find("parameter [7:0] RD_RESET_VALUE=0"));
   std::vector<std::string> models;
   size_t offset = 0;
   while ((offset = text.find("module naja_mem__", offset)) != std::string::npos) {
@@ -613,13 +619,45 @@ TEST_F(SNLVRLDumperTestParameters, testMemoryDefaultParameterWidths) {
     models.push_back(text.substr(offset, end - offset));
     offset = end;
   }
-  ASSERT_EQ(2, models.size());
+  ASSERT_EQ(6, models.size());
   if (std::system("command -v verilator >/dev/null 2>&1") == 0) {
     for (const auto& model : models) {
       const auto command = "verilator --lint-only --language 1364-2001 --top-module " +
         model + " \"" + primitives.string() + "\"";
       EXPECT_EQ(0, std::system(command.c_str())) << model;
+      EXPECT_EQ(0, std::system((command + " -GINIT_ENABLE=1").c_str())) << model;
     }
+  }
+  if (std::system("command -v iverilog >/dev/null 2>&1") == 0 &&
+      std::system("command -v vvp >/dev/null 2>&1") == 0) {
+    std::string smallModel;
+    for (const auto& model : models) {
+      if (model.find("_d8_") != std::string::npos && model.find("_rd") == std::string::npos)
+        smallModel = model;
+    }
+    ASSERT_FALSE(smallModel.empty());
+    const std::vector<std::string> images {
+      "8'h5a", "4'bz01x", "8'sha5", "64'h0123456789abcdef"};
+    const auto testbench = directory / "tb.v";
+    std::ofstream tb(testbench);
+    tb << "module tb;\n  reg [2:0] address;\n  integer i;\n";
+    for (size_t i = 0; i < images.size(); ++i) {
+      tb << "  wire [7:0] q" << i << ";\n  localparam [63:0] image" << i << "=" << images[i] << ";\n"
+        << "  " << smallModel << " #(.INIT_ENABLE(1), .INIT(" << images[i] << ")) mem" << i
+        << "(.CLK(1'b0), .RST(1'b0), .WADDR(3'b0), .WDATA(8'b0), .WE(1'b0),"
+        << " .RADDR(address), .RDATA(q" << i << "));\n";
+    }
+    tb << "  initial begin\n    for (i=0; i<8; i=i+1) begin\n      address=i; #1;\n";
+    for (size_t i = 0; i < images.size(); ++i)
+      tb << "      if (q" << i << " !== image" << i << "[address*8 +: 8]) $fatal(1, \"image "
+        << i << " mismatch at %d\", address);\n";
+    tb << "    end\n    $finish;\n  end\nendmodule\n";
+    tb.close();
+    const auto simulation = directory / "simulation.vvp";
+    const auto compile = "iverilog -g2001 -s tb -o \"" + simulation.string() +
+      "\" \"" + testbench.string() + "\" \"" + primitives.string() + "\"";
+    ASSERT_EQ(0, std::system(compile.c_str()));
+    EXPECT_EQ(0, std::system(("vvp \"" + simulation.string() + "\"").c_str()));
   }
 }
 
