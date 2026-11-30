@@ -78,6 +78,13 @@ class SNLDesignModeling {
       BitTerms address {};
       BitTerms data    {};
       BitTerms enables {};
+      bool clocked {false};
+      bool enableActiveLow {false};
+      SNLBitTerm* clock {nullptr};
+      SNLBitTerm* reset {nullptr};
+      MemoryResetMode resetMode {MemoryResetMode::None};
+      enum class Mode { ReadFirst, WriteFirst, NoChange };
+      Mode mode {Mode::ReadFirst};
     };
     struct MemoryWritePort {
       BitTerms address {};

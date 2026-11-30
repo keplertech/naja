@@ -1132,15 +1132,20 @@ class TimingAnalysisTests(unittest.TestCase):
         self.primary(top, "b", "b")
         self.primary(top, "g", "g")
         self.analyze()
-        target = self.state_pin(self.state_output(top, "q"), "D")
+        memory = next(i for i in top.getInstances() if i.getModel().hasMemoryInterface())
+        registered = next(p for p in memory.getMemoryInterface()['readPorts'] if p['clocked'])
+        target = naja.SNLOccurrence(memory.getInstTerm(registered['address'][0]))
         rows = target.getFaninStartpoints()
-        memory = [r for r in rows if r["kind"] == "register" and r["launchPin"].getInstTerm().getInstance().getModel().hasMemoryInterface()]
-        self.assertEqual(1, len(memory))
-        self.assertEqual({"a"}, {c.getNLClock().getName() for c in memory[0]["launchClocks"]})
-        self.assertTrue(memory[0]["direct"])
-        address = next(r for r in rows if r["launchPin"] == self.state_output(top, "ra"))
-        self.assertFalse(address["direct"])
-        self.assertEqual(1, len(address["cells"]))
+        address = next(r for r in rows if r['launchPin'] == self.state_output(top, 'ra'))
+        self.assertTrue(address['direct'])
+        self.assertEqual({'b'}, {c.getNLClock().getName() for c in target.getCaptureClocks()})
+        q = self.state_output(top, 'q')
+        self.assertTrue(q.getInstTerm().getInstance().getModel().hasMemoryInterface())
+        self.assertEqual({'b'}, {c.getNLClock().getName() for c in q.getLaunchClocks()})
+        rows = self.signal(top, 'read').getFaninStartpoints()
+        stored = [r for r in rows if r['kind'] == 'register' and r['launchPin'].getInstTerm().getInstance().getModel().hasMemoryInterface()]
+        self.assertEqual(1, len(stored))
+        self.assertEqual({'a'}, {c.getNLClock().getName() for c in stored[0]['launchClocks']})
         self.assertEqual("register", self.signal(top, "l").getFaninStartpoints()[0]["kind"])
         self.assert_cones(top)
 
@@ -1218,16 +1223,15 @@ class TimingAnalysisTests(unittest.TestCase):
         self.primary(top, "a", "a")
         self.primary(top, "b", "b")
         self.analyze()
-        target = next(e for e in top.getEndpoints() if not e.getInstTerm().getInstance().getModel().hasMemoryInterface())
-        rows = [r for r in target.getFaninStartpoints() if r["kind"] == "register"]
+        rows = [r for r in naja.SNLOccurrence(top.getBusTerm('read').getBusTermBit(0)).getFaninStartpoints() if r['kind'] == 'register']
         self.assertEqual(2, len(rows))
         self.assertEqual(rows[0]["launchPin"], rows[1]["launchPin"])
         self.assertNotEqual(rows[0]["startpoint"], rows[1]["startpoint"])
         self.assertEqual({frozenset({"a"}), frozenset({"b"})},
                          {frozenset(c.getNLClock().getName() for c in r["launchClocks"]) for r in rows})
         self.assertTrue(all(r["direct"] for r in rows))
-        for row in rows:
-            self.assertTrue(any(r["endpoint"] == target for r in row["startpoint"].getFanoutEndpoints()))
+        q = next(r['launchPin'] for r in naja.SNLOccurrence(top.getBusTerm('q').getBusTermBit(0)).getFaninStartpoints() if r['kind'] == 'register')
+        self.assertEqual({'b'}, {c.getNLClock().getName() for c in q.getLaunchClocks()})
         self.assert_cones(top)
 
     def test_structural_clock_gating_and_data_clock(self):

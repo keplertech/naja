@@ -43,6 +43,30 @@ class SNLMemoryInterfaceTest(unittest.TestCase):
       self.assertIsInstance(term, naja.SNLBitTerm)
       self.assertEqual(model, term.getDesign())
 
+  def testRegisteredReadControls(self):
+    instance = self.loadSV("""module sample(input clk, we, en, rst,
+      input [2:0] a, input [4:0] d, output reg [4:0] q, output [4:0] r);
+      reg [4:0] cells[0:7];
+      always @(posedge clk) begin
+        if (we) cells[a] <= d;
+        if (rst) q <= 5'b10101;
+        else if (en) q <= cells[a];
+      end
+      assign r = cells[a];
+    endmodule""")
+    memory = instance.getMemoryInterface()
+    reads = memory['readPorts']
+    self.assertEqual([False, True], [p['clocked'] for p in reads])
+    port = reads[1]
+    self.assertEqual('read_first', port['mode'])
+    self.assertEqual('sync_high', port['resetMode'])
+    self.assertEqual(port['enables'], port['enable'])
+    self.assertEqual(1, len(port['enable']))
+    self.assertFalse(port['enableActiveLow'])
+    self.assertEqual(instance.getModel().getScalarTerm('CLK'), port['clock'])
+    self.assertIsInstance(port['reset'], naja.SNLBitTerm)
+    self.assertTrue(instance.getModel().isSequential())
+
   def testWritableAndMultipleReadPorts(self):
     instance = self.writable()
     model = instance.getModel()

@@ -16,8 +16,13 @@
 #include "SNLInstance.h"
 #include "SNLInstParameter.h"
 #include "SNLDesignModeling.h"
+#include "SNLAttributes.h"
+#include "SNLRTLInfos.h"
+#include "SNLInstTerm.h"
 
 #include <cstdint>
+#include <charconv>
+#include <functional>
 #include <cctype>
 #include <limits>
 #include <locale>
@@ -418,6 +423,35 @@ namespace {
     return "unknown"; // LCOV_EXCL_LINE
   }
 
+  std::string memoryReadConfigValue(const naja::NL::NLDB0::MemorySignature& signature) {
+    std::string result;
+    for (const auto& port : signature.readConfigs) {
+      if (!result.empty()) result += "_";
+      result += std::to_string(unsigned(port.clocked) | (unsigned(port.enabled) << 1) |
+        (unsigned(port.resetMode) << 2) | (unsigned(port.mode) << 5) | (unsigned(port.enableActiveLow) << 7) | (unsigned(port.sharedWriteClock) << 8));
+    }
+    return result;
+  }
+
+  void parseMemoryReadConfigs(naja::NL::NLDB0::MemorySignature& signature,
+      const std::string& value) {
+    if (value.empty()) return;
+    std::istringstream stream(value);
+    std::string token;
+    while (std::getline(stream, token, '_')) {
+      unsigned config = 0;
+      const auto end = std::from_chars(token.data(), token.data()+token.size(), config);
+      if (end.ec != std::errc() || end.ptr != token.data()+token.size() || config > 479 || ((config >> 2) & 7) > 4 ||
+          ((config >> 5) & 3) > 2)
+        throw naja::NL::NLException("Invalid memory read configuration");
+      signature.readConfigs.push_back({bool(config & 1), bool(config & 2),
+        naja::NL::NLDB0::MemoryResetMode((config >> 2) & 7),
+        naja::NL::NLDB0::MemoryReadMode((config >> 5) & 3), bool(config & 128), bool(config & 256)});
+    }
+    if (signature.readConfigs.size() != signature.readPorts || memoryReadConfigValue(signature) != value)
+      throw naja::NL::NLException("Invalid or noncanonical memory read configuration");
+  }
+
   std::string getMemoryInternalName(const naja::NL::NLDB0::MemorySignature& signature) {
     std::ostringstream name;
     name << MemoryPrefix
@@ -428,6 +462,7 @@ namespace {
          << "_w" << signature.writePorts
          << "_rst_" << getMemoryResetModeSuffix(signature.resetMode);
     if (signature.independentWriteClocks) name << "_multi_clock";
+    if (!signature.readConfigs.empty()) name << "_rd_" << memoryReadConfigValue(signature);
     return name.str();
   }
 
@@ -500,6 +535,16 @@ namespace {
       SNLBusTerm::create(memory, SNLTerm::Direction::Input, static_cast<NLID::Bit>(signature.writePorts - 1), 0, NLName("WE"));
     }
 
+    if (!signature.readConfigs.empty()) {
+      SNLParameter::create(memory, NLName("RD_CONFIG"), SNLParameter::Type::String,
+        memoryReadConfigValue(signature));
+      SNLParameter::create(memory, NLName("RD_INIT"), SNLParameter::Type::Binary,
+        NLDB0::getUndefinedDFFInitValue(signature.width * signature.readPorts));
+      SNLParameter::create(memory, NLName("RD_RESET_VALUE"), SNLParameter::Type::Binary, "1'b0");
+      for (const auto* name : {"RCLK", "REN", "RRST"})
+        SNLBusTerm::create(memory, SNLTerm::Direction::Input,
+          static_cast<NLID::Bit>(signature.readPorts - 1), 0, NLName(name));
+    }
     auto* clk = memory->getScalarTerm(NLName("CLK"));
     auto* rst = memory->getScalarTerm(NLName("RST"));
     auto* raddr = memory->getBusTerm(NLName("RADDR"));
@@ -507,9 +552,13 @@ namespace {
     auto* waddr = memory->getBusTerm(NLName("WADDR"));
     auto* wdata = memory->getBusTerm(NLName("WDATA"));
     auto* we = memory->getBusTerm(NLName("WE"));
-    auto rdataBits = collectBitTerms(*rdata);
+    SNLDesignModeling::BitTerms rdataBits;
+    for (size_t port = 0; port < signature.readPorts; ++port)
+      if (signature.readConfigs.empty() || !signature.readConfigs[port].clocked)
+        for (size_t bit = 0; bit < signature.width; ++bit)
+          rdataBits.push_back(rdata->getBit(port*signature.width+bit));
     if (signature.writePorts) {
-      if (!signature.independentWriteClocks) {
+      if (!signature.independentWriteClocks && !rdataBits.empty()) {
         SNLDesignModeling::addClockToOutputsArcs(clk, rdataBits);
       }
 
@@ -537,7 +586,7 @@ namespace {
             SNLDesignModeling::setTermRole(masks->getBit(static_cast<NLID::Bit>(port * signature.width + bit)),
               SNLDesignModeling::SNLTermRole::MemoryWriteEnable);
           SNLDesignModeling::addInputsToClockArcs(inputs, clock);
-          SNLDesignModeling::addClockToOutputsArcs(clock, rdataBits);
+          if (!rdataBits.empty()) SNLDesignModeling::addClockToOutputsArcs(clock, rdataBits);
         }
       } else {
         SNLDesignModeling::addInputsToClockArcs(writeInputs, clk);
@@ -555,7 +604,24 @@ namespace {
         readDataBits.push_back(static_cast<SNLBitTerm*>(
           rdata->getBit(static_cast<NLID::Bit>(readPort * signature.width + bit))));
       }
-      SNLDesignModeling::addCombinatorialArcs(readAddrBits, readDataBits);
+      if (!signature.readConfigs.empty() && signature.readConfigs[readPort].clocked) {
+        const auto& config = signature.readConfigs[readPort];
+        SNLBitTerm* clock = config.sharedWriteClock ? static_cast<SNLBitTerm*>(clk) :
+          memory->getBusTerm(NLName("RCLK"))->getBit(readPort);
+        SNLDesignModeling::setTermRole(clock, SNLDesignModeling::SNLTermRole::Clock);
+        if (config.enabled) {
+          auto* enable = memory->getBusTerm(NLName("REN"))->getBit(readPort);
+          SNLDesignModeling::setTermRole(enable, SNLDesignModeling::SNLTermRole::Enable,
+            config.enableActiveLow ? SNLDesignModeling::SNLActiveLevel::Low : SNLDesignModeling::SNLActiveLevel::High);
+          readAddrBits.push_back(enable);
+        }
+        if (config.resetMode != NLDB0::MemoryResetMode::None)
+          readAddrBits.push_back(memory->getBusTerm(NLName("RRST"))->getBit(readPort));
+        SNLDesignModeling::addInputsToClockArcs(readAddrBits, clock);
+        SNLDesignModeling::addClockToOutputsArcs(clock, readDataBits);
+      } else {
+        SNLDesignModeling::addCombinatorialArcs(readAddrBits, readDataBits);
+      }
     }
   }
 
@@ -1259,6 +1325,8 @@ namespace {
         getBooleanParameter(parameters, "RST_ENABLE"),
         getBooleanParameter(parameters, "RST_ASYNC"),
         getBooleanParameter(parameters, "RST_ACTIVE_LOW"));
+    if (auto config = parameters.find("RD_CONFIG"); config != parameters.end())
+      parseMemoryReadConfigs(signature, config->second);
     return signature;
   }
 
@@ -1521,6 +1589,8 @@ NLDB0::MemorySignature NLDB0::getMemorySignature(const SNLDesign* design) {
       getBooleanParameter(design, "RST_ENABLE"),
       getBooleanParameter(design, "RST_ASYNC"),
       getBooleanParameter(design, "RST_ACTIVE_LOW"));
+  if (auto* config = design->getParameter(NLName("RD_CONFIG")))
+    parseMemoryReadConfigs(signature, config->getValue());
   return signature;
 }
 
@@ -1540,6 +1610,12 @@ NLDB0::MemorySignature NLDB0::getMemorySignature(const SNLInstance* instance) {
       getBooleanParameter(instance, "RST_ENABLE"),
       getBooleanParameter(instance, "RST_ASYNC"),
       getBooleanParameter(instance, "RST_ACTIVE_LOW"));
+  if (auto* config = instance->getModel()->getParameter(NLName("RD_CONFIG"))) {
+    if (auto* override = instance->getInstParameter(NLName("RD_CONFIG"));
+        override && override->getValue() != config->getValue())
+      throw NLException("Memory RD_CONFIG is structural and cannot be overridden");
+    parseMemoryReadConfigs(signature, config->getValue());
+  }
   return signature;
 }
 
@@ -2326,6 +2402,8 @@ SNLTruthTable NLDB0::getRomTruthTable(
            << design->getName().getString() << ">";
     throw NLException(reason.str());
   }
+  const auto readPortIndex = static_cast<const SNLBusTermBit*>(outputTerm)->getBit() / signature.width;
+  if (!signature.readConfigs.empty() && signature.readConfigs[readPortIndex].clocked) return SNLTruthTable();
   if (signature.abits >= 64 ||
       signature.depth > (uint64_t{1} << signature.abits)) {
     throw NLException(
@@ -2548,12 +2626,386 @@ SNLDesign* NLDB0::getOrCreateMemory(const MemorySignature& signature) {
       (signature.independentWriteClocks && signature.resetMode != MemoryResetMode::None)) {
     throw NLException("NLDB0::getOrCreateMemory: invalid memory signature");
   }
+  if (!signature.readConfigs.empty()) {
+    if (signature.readConfigs.size() != signature.readPorts)
+      throw NLException("NLDB0::getOrCreateMemory: invalid read configuration count");
+    for (const auto& port : signature.readConfigs) {
+      if ((port.sharedWriteClock && (!port.clocked || signature.independentWriteClocks || !signature.writePorts)) ||
+          (port.mode != MemoryReadMode::ReadFirst &&
+           (signature.independentWriteClocks || signature.resetMode != MemoryResetMode::None || !port.sharedWriteClock)) ||
+          unsigned(port.resetMode) > 4 || unsigned(port.mode) > 2 ||
+          (!port.enabled && port.enableActiveLow) ||
+          (!port.clocked && (port.enabled || port.resetMode != MemoryResetMode::None ||
+                            port.mode != MemoryReadMode::ReadFirst)))
+        throw NLException("NLDB0::getOrCreateMemory: invalid read configuration");
+    }
+  }
   const auto name = NLName(getMemoryInternalName(signature));
   if (auto* existing = memoryLibrary->getSNLDesign(name)) {
     return existing;
   }
   createMemoryPrimitive(memoryLibrary, signature);
   return memoryLibrary->getSNLDesign(name);
+}
+
+void NLDB0::registerMemoryReads(SNLDesign* design,
+    const std::function<void(SNLInstance*, SNLInstance*)>& onReplace) {
+  using Bits = std::vector<SNLBitNet*>;
+  const auto nets = [](SNLInstance* instance, const char* name) {
+    Bits result;
+    auto* term = instance->getModel()->getTerm(NLName(name));
+    if (!term) return result;
+    if (auto* bus = dynamic_cast<SNLBusTerm*>(term)) {
+      for (size_t bit = 0; bit < size_t(bus->getWidth()); ++bit)
+        result.push_back(instance->getInstTerm(bus->getBit(bit))->getNet());
+    } else result.push_back(instance->getInstTerm(static_cast<SNLBitTerm*>(term))->getNet());
+    return result;
+  };
+  const auto control = [&](SNLInstance* instance, const char* name) -> SNLBitNet* {
+    const auto bits = nets(instance, name);
+    return bits.empty() ? nullptr : bits.front();
+  };
+  struct Register {
+    SNLInstance* instance;
+    Bits input, output;
+    SNLBitNet *clock, *enable, *reset;
+    MemoryReadConfig config;
+    std::string initial;
+    char resetValue;
+    std::vector<SNLInstance*> logic {};
+    std::string resetBits {};
+  };
+  std::vector<Register> registers;
+  std::vector<SNLInstance*> memories;
+  for (auto* instance : design->getInstances()) {
+    auto* model = instance->getModel();
+    if (isMemory(model)) { memories.push_back(instance); continue; }
+    const bool syncLow = isDFFSRN(model) || isDFFSRNE(model);
+    const bool syncHigh = isDFFSR(model) || isDFFSRE(model) || isDFFSS(model) || isDFFSSE(model);
+    const bool asyncLow = isDFFRN(model);
+    const bool asyncHigh = isDFFR(model) || isDFFRE(model) || isDFFS(model) || isDFFSE(model);
+    if (!(isDFF(model) || isDFFE(model) || syncLow || syncHigh || asyncLow || asyncHigh)) continue;
+    Register reg {instance, nets(instance, "D"), nets(instance, "Q"), control(instance, "C"),
+      control(instance, "E"), nullptr, {}, {}, '0'};
+    reg.config.clocked = true;
+    reg.config.enabled = reg.enable != nullptr;
+    reg.config.resetMode = syncLow ? MemoryResetMode::SyncLow : syncHigh ? MemoryResetMode::SyncHigh :
+      asyncLow ? MemoryResetMode::AsyncLow : asyncHigh ? MemoryResetMode::AsyncHigh : MemoryResetMode::None;
+    reg.reset = control(instance, syncLow || asyncLow ? "RN" : "R");
+    if (isDFFS(model) || isDFFSE(model) || isDFFSS(model) || isDFFSSE(model)) {
+      reg.reset = control(instance, "S"); reg.resetValue = '1';
+    }
+    if (!reg.clock || reg.input.empty() || reg.input.size() != reg.output.size() ||
+        (reg.config.resetMode != MemoryResetMode::None && !reg.reset)) continue;
+    auto* initial = instance->getInstParameter(NLName("INIT"));
+    reg.initial = initial ? initial->getValue() : model->getParameter(NLName("INIT"))->getValue();
+    const auto prefix = std::to_string(reg.input.size()) + "'b";
+    if (!reg.initial.starts_with(prefix) || reg.initial.size() != prefix.size()+reg.input.size()) continue;
+    reg.initial.erase(0, prefix.size());
+    registers.push_back(std::move(reg));
+  }
+  // Resolve assign aliases without letting cyclic connectivity recurse forever.
+  const auto source = [](SNLBitNet* net, bool boolean = false) {
+    std::set<SNLBitNet*> visited;
+    while (net && visited.insert(net).second) {
+      SNLBitNet* input = nullptr;
+      for (auto* term : net->getInstTerms()) {
+        if (isAssign(term->getInstance()->getModel()) && term->getBitTerm() == getAssignOutput()) {
+          input = term->getInstance()->getInstTerm(getAssignInput())->getNet(); break;
+        }
+      }
+      if (!input && boolean) {
+        for (auto* term : net->getInstTerms()) {
+          auto* instance = term->getInstance();
+          auto* model = instance->getModel();
+          if (!isMux2(model) || term->getDirection() != SNLTerm::Direction::Output ||
+              getMux2InputA(model)->getWidth() != 1) continue;
+          auto* a = instance->getInstTerm(getMux2InputA(model)->getBit(0))->getNet();
+          auto* b = instance->getInstTerm(getMux2InputB(model)->getBit(0))->getNet();
+          if (a && b && a->isConstant0() && b->isConstant1())
+            input = instance->getInstTerm(getMux2Select(model))->getNet();
+        }
+      }
+      if (!input) break;
+      net = input;
+    }
+    return net;
+  };
+  std::set<SNLInstance*> consumed;
+  for (auto* memory : memories) {
+    auto signature = getMemorySignature(memory);
+    if (!signature.readConfigs.empty()) continue;
+    const auto data = nets(memory, "RDATA");
+    const auto addresses = nets(memory, "RADDR");
+    struct Port { Bits address, data; MemoryReadConfig config; SNLBitNet *clock, *enable, *reset;
+      std::string initial, resetValue; };
+    std::vector<Port> ports;
+    std::vector<SNLInstance*> remove;
+    auto candidates = registers;
+    const auto writeData = nets(memory, "WDATA");
+    const auto writeAddress = nets(memory, "WADDR");
+    for (auto& reg : candidates) {
+      bool valid = true;
+      std::optional<MemoryReadConfig> config;
+      SNLBitNet *enable = reg.enable, *reset = reg.reset;
+      for (size_t bit = 0; bit < reg.input.size(); ++bit) {
+        auto resolved = reg;
+        std::set<SNLBitNet*> visiting;
+        std::function<SNLBitNet*(SNLBitNet*)> resolve = [&](SNLBitNet* net) -> SNLBitNet* {
+          net = source(net);
+          if (!net || !visiting.insert(net).second) return nullptr;
+          if (std::find(data.begin(), data.end(), net) != data.end()) return net;
+          SNLInstTerm* output = nullptr;
+          for (auto* term : net->getInstTerms())
+            if (isMux2(term->getInstance()->getModel()) && term->getDirection() == SNLTerm::Direction::Output)
+              output = term;
+          if (!output) return nullptr;
+          auto* mux = output->getInstance();
+          auto* model = mux->getModel();
+          const auto index = static_cast<SNLBusTermBit*>(output->getBitTerm())->getBit();
+          auto* select = control(mux, "S");
+          auto* a = mux->getInstTerm(getMux2InputA(model)->getBit(index))->getNet();
+          auto* b = mux->getInstTerm(getMux2InputB(model)->getBit(index))->getNet();
+          for (bool memoryInB : {false, true}) {
+            auto saved = resolved;
+            auto* result = resolve(memoryInB ? b : a);
+            if (!result) { resolved = std::move(saved); continue; }
+            auto* other = source(memoryInB ? a : b);
+            if (other == source(reg.output[bit]) && !resolved.enable && !resolved.reset) {
+              resolved.config.enabled = true;
+              resolved.config.enableActiveLow = !memoryInB;
+              resolved.enable = select;
+            } else if (other && (other->isConstant0() || other->isConstant1()) && !resolved.reset) {
+              resolved.config.resetMode = memoryInB ? MemoryResetMode::SyncLow : MemoryResetMode::SyncHigh;
+              resolved.reset = select;
+              resolved.resetValue = other->isConstant1() ? '1' : '0';
+            } else if (!memoryInB && signature.writePorts == 1 && !signature.independentWriteClocks &&
+                       signature.resetMode == MemoryResetMode::None &&
+                       source(select, true) == source(control(memory, "WE"), true) &&
+                       reg.clock == control(memory, "CLK")) {
+              const auto position = std::find(data.begin(), data.end(), result) - data.begin();
+              const auto port = position / signature.width;
+              const auto wordBit = position % signature.width;
+              bool sameAddress = true;
+              for (size_t i = 0; i < signature.abits; ++i)
+                sameAddress &= source(addresses[port*signature.abits+i]) == source(writeAddress[i]);
+              if (!sameAddress || source(writeData[wordBit]) != other) { resolved = std::move(saved); continue; }
+              resolved.config.mode = MemoryReadMode::WriteFirst;
+            } else if (memoryInB && !resolved.enable && !resolved.reset) {
+              // Sequential lowering can factor `if reset ... else if enable`
+              // into read_guard ? memory : (reset ? value : Q). Preserve the
+              // reset's priority only when the read guard excludes it.
+              SNLInstTerm* resetOutput = nullptr;
+              if (other) for (auto* term : other->getInstTerms())
+                if (isMux2(term->getInstance()->getModel()) && term->getDirection() == SNLTerm::Direction::Output)
+                  resetOutput = term;
+              if (!resetOutput) { resolved = std::move(saved); continue; }
+              auto* resetMux = resetOutput->getInstance();
+              const auto resetBit = static_cast<SNLBusTermBit*>(resetOutput->getBitTerm())->getBit();
+              auto* resetA = source(resetMux->getInstTerm(getMux2InputA(resetMux->getModel())->getBit(resetBit))->getNet());
+              auto* resetB = source(resetMux->getInstTerm(getMux2InputB(resetMux->getModel())->getBit(resetBit))->getNet());
+              auto* reset = source(control(resetMux, "S"), true);
+              const bool low = resetB == source(reg.output[bit]);
+              auto* value = low ? resetA : resetB;
+              auto* feedback = low ? resetB : resetA;
+              if (feedback != source(reg.output[bit]) || !value || (!value->isConstant0() && !value->isConstant1())) {
+                resolved = std::move(saved); continue;
+              }
+              std::function<bool(SNLBitNet*, size_t)> excludesReset = [&](SNLBitNet* guard, size_t depth) {
+                if (!guard || depth > 64) return false;
+                guard = source(guard, true);
+                if (low && guard == reset) return true;
+                for (auto* pin : guard->getInstTerms()) {
+                  if (pin->getDirection() != SNLTerm::Direction::Output) continue;
+                  auto* gate = pin->getInstance();
+                  if (!isGate(gate->getModel())) continue;
+                  const auto name = getGateName(gate->getModel());
+                  if (name == "not" && !low && source(gate->getInstTerm(getGateSingleTerm(gate->getModel()))->getNet(), true) == reset) return true;
+                  if (name == "and")
+                    for (auto* input : getGateNTerms(gate->getModel())->getBits())
+                      if (excludesReset(gate->getInstTerm(input)->getNet(), depth+1)) return true;
+                }
+                return false;
+              };
+              if (!excludesReset(select, 0)) { resolved = std::move(saved); continue; }
+              resolved.config.enabled = true;
+              resolved.config.resetMode = low ? MemoryResetMode::SyncLow : MemoryResetMode::SyncHigh;
+              resolved.enable = select; resolved.reset = reset;
+              resolved.resetValue = value->isConstant1() ? '1' : '0';
+              resolved.logic.push_back(resetMux);
+            } else { resolved = std::move(saved); continue; }
+            resolved.logic.push_back(mux);
+            return result;
+          }
+          return nullptr;
+        };
+        auto* input = resolve(reg.input[bit]);
+        if (!input || (config && (*config != resolved.config || enable != resolved.enable || reset != resolved.reset))) {
+          valid = false; break;
+        }
+        config = resolved.config; enable = resolved.enable; reset = resolved.reset;
+        reg.input[bit] = input;
+        reg.resetBits.push_back(resolved.resetValue);
+        for (auto* logic : resolved.logic)
+          if (std::find(reg.logic.begin(), reg.logic.end(), logic) == reg.logic.end()) reg.logic.push_back(logic);
+      }
+      if (!valid) { reg.input.clear(); continue; }
+      reg.config = *config; reg.enable = enable; reg.reset = reset;
+      reg.config.sharedWriteClock = signature.writePorts && !signature.independentWriteClocks &&
+        source(reg.clock) == source(control(memory, "CLK"));
+      bool holdsOnWrite = reg.config.enableActiveLow &&
+        source(enable, true) == source(control(memory, "WE"), true);
+      if (reg.config.enabled && !reg.config.enableActiveLow && enable) {
+        auto* enableSource = source(enable, true);
+        for (auto* pin : enableSource->getInstTerms()) {
+          auto* gate = pin->getInstance();
+          if (pin->getDirection() == SNLTerm::Direction::Output && isGate(gate->getModel()) &&
+              getGateName(gate->getModel()) == "not" &&
+              source(gate->getInstTerm(getGateSingleTerm(gate->getModel()))->getNet(), true) ==
+                source(control(memory, "WE"), true)) holdsOnWrite = true;
+        }
+      }
+      if (reg.config.enabled && holdsOnWrite && signature.writePorts == 1 &&
+          !signature.independentWriteClocks && signature.resetMode == MemoryResetMode::None &&
+          reg.clock == control(memory, "CLK")) {
+        const auto position = std::find(data.begin(), data.end(), reg.input.front()) - data.begin();
+        const auto port = position / signature.width;
+        bool sameAddress = true;
+        for (size_t i = 0; i < signature.abits; ++i)
+          sameAddress &= source(addresses[port*signature.abits+i]) == source(writeAddress[i]);
+        if (sameAddress) {
+          reg.config.mode = MemoryReadMode::NoChange;
+          reg.config.enabled = false; reg.config.enableActiveLow = false; reg.enable = nullptr;
+        }
+      }
+    }
+    for (size_t p = 0; p < signature.readPorts; ++p) {
+      const auto offset = p * signature.width;
+      Port original {Bits(addresses.begin()+p*signature.abits, addresses.begin()+(p+1)*signature.abits),
+        Bits(data.begin()+offset, data.begin()+offset+signature.width), {}, nullptr, nullptr, nullptr,
+        std::string(signature.width, 'x'), std::string(signature.width, '0')};
+      std::set<SNLInstance*> portAbsorbed;
+      std::vector<Port> registeredPorts;
+      while (true) {
+        std::vector<std::pair<Register*, size_t>> matched;
+        for (size_t bit = 0; bit < signature.width; ++bit) {
+          Register* match = nullptr; size_t position = 0;
+          for (auto& reg : candidates) {
+            if (consumed.contains(reg.instance)) continue;
+            for (size_t i = 0; i < reg.input.size(); ++i)
+              if (source(reg.input[i]) == original.data[bit]) { match = &reg; position = i; break; }
+            if (match) break;
+          }
+          if (!match || (!matched.empty() &&
+              (match->clock != matched.front().first->clock || match->enable != matched.front().first->enable ||
+               match->reset != matched.front().first->reset || match->config != matched.front().first->config))) break;
+          matched.emplace_back(match, position);
+        }
+        if (matched.size() != signature.width) break;
+        // A word register may not be split across memory and non-memory bits.
+        bool complete = true;
+        for (const auto& [reg, position] : matched) {
+          size_t count = 0;
+          for (const auto& item : matched) if (item.first == reg) ++count;
+          if (count != reg->input.size()) complete = false;
+        }
+        if (!complete) break;
+        Port registered = original;
+        auto* first = matched.front().first;
+        registered.config = first->config; registered.clock = first->clock;
+        registered.enable = first->enable; registered.reset = first->reset;
+        std::set<SNLInstance*> absorbed;
+        for (size_t bit = 0; bit < matched.size(); ++bit) {
+          auto [reg, position] = matched[bit];
+          registered.data[bit] = reg->output[position];
+          registered.initial[signature.width-1-bit] = reg->initial[reg->input.size()-1-position];
+          registered.resetValue[signature.width-1-bit] = reg->resetBits.empty() ? reg->resetValue : reg->resetBits[position];
+          absorbed.insert(reg->instance);
+        }
+        std::set<SNLInstance*> logic;
+        for (const auto& [reg, position] : matched)
+          for (auto* mux : reg->logic) logic.insert(mux);
+        bool changed;
+        do {
+          changed = false;
+          for (auto it = logic.begin(); it != logic.end();) {
+            bool shared = false;
+            for (auto* term : (*it)->getInstTerms()) if (term->getDirection() == SNLTerm::Direction::Output) {
+              auto* net = term->getNet();
+              if (!net) continue;
+              if (!net->getBitTerms().empty()) shared = true;
+              for (auto* user : net->getInstTerms())
+                if (user->getInstance() != *it && !absorbed.contains(user->getInstance()) && !consumed.contains(user->getInstance()) && !logic.contains(user->getInstance()))
+                  shared = true;
+            }
+            if (shared) { it = logic.erase(it); changed = true; } else ++it;
+          }
+        } while (changed);
+        for (auto* instance : logic) absorbed.insert(instance);
+        registeredPorts.push_back(std::move(registered));
+        for (auto* instance : absorbed) {
+          portAbsorbed.insert(instance);
+          consumed.insert(instance);
+        }
+      }
+      bool otherReader = registeredPorts.empty();
+      for (auto* net : original.data) {
+        if (!net->getBitTerms().empty()) otherReader = true;
+        for (auto* term : net->getInstTerms())
+          if (term->getInstance() != memory && !portAbsorbed.contains(term->getInstance()) &&
+              !consumed.contains(term->getInstance())) otherReader = true;
+      }
+      if (otherReader) ports.push_back(original);
+      for (auto& port : registeredPorts) ports.push_back(std::move(port));
+      for (auto* instance : design->getInstances())
+        if (portAbsorbed.contains(instance) && std::find(remove.begin(), remove.end(), instance) == remove.end())
+          remove.push_back(instance);
+    }
+    if (remove.empty()) continue;
+    signature.readPorts = ports.size();
+    for (const auto& port : ports) signature.readConfigs.push_back(port.config);
+    auto* model = getOrCreateMemory(signature);
+    auto* replacement = SNLInstance::create(design, model);
+    SNLAttributes::cloneAttributes(memory, replacement);
+    if (auto* infos = memory->getRTLInfos()) SNLRTLInfos::create(replacement)->cloneInfos(*infos);
+    for (auto* term : memory->getConnectedInstTerms()) {
+      const auto name = term->getBitTerm()->getName();
+      auto* oldBus = dynamic_cast<SNLBusTermBit*>(term->getBitTerm());
+      const auto busName = oldBus ? oldBus->getBus()->getName() : name;
+      if (busName == NLName("RADDR") || busName == NLName("RDATA")) continue;
+      auto* target = oldBus ? static_cast<SNLBitTerm*>(model->getBusTerm(busName)->getBit(oldBus->getBit())) :
+        static_cast<SNLBitTerm*>(model->getScalarTerm(name));
+      replacement->getInstTerm(target)->setNet(term->getNet());
+    }
+    for (auto* parameter : memory->getInstParameters()) {
+      const auto name = parameter->getName();
+      if (name != NLName("RD_PORTS"))
+        SNLInstParameter::create(replacement, model->getParameter(name), parameter->getValue());
+    }
+    std::string initial, resetValue;
+    for (size_t p = 0; p < ports.size(); ++p) {
+      const auto& port = ports[p];
+      for (size_t bit = 0; bit < signature.width; ++bit)
+        replacement->getInstTerm(getMemoryReadData(model)->getBit(p*signature.width+bit))->setNet(port.data[bit]);
+      for (size_t bit = 0; bit < signature.abits; ++bit)
+        replacement->getInstTerm(getMemoryReadAddress(model)->getBit(p*signature.abits+bit))->setNet(port.address[bit]);
+      for (const auto& [name, net] : std::vector<std::pair<const char*, SNLBitNet*>>{
+          {"RCLK", port.clock}, {"REN", port.enable}, {"RRST", port.reset}})
+        replacement->getInstTerm(model->getBusTerm(NLName(name))->getBit(p))->setNet(net);
+      initial = port.initial + initial; resetValue = port.resetValue + resetValue;
+    }
+    SNLInstParameter::create(replacement, model->getParameter(NLName("RD_INIT")),
+      formatBitVectorValue(initial.size(), initial));
+    SNLInstParameter::create(replacement, model->getParameter(NLName("RD_RESET_VALUE")),
+      formatBitVectorValue(resetValue.size(), resetValue));
+    const auto name = memory->getName();
+    if (onReplace) onReplace(memory, replacement);
+    memory->destroy(); replacement->setName(name);
+    for (auto* instance : remove) {
+      if (onReplace) onReplace(instance, replacement);
+      instance->destroy();
+    }
+  }
 }
 
 SNLDesign* NLDB0::getOrCreateTableSelect(const TableSelectSignature& signature) {

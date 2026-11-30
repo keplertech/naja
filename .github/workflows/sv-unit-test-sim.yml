@@ -22,7 +22,7 @@ jobs:
     - name: Install build dependencies
       run: |
         sudo apt-get update
-        sudo apt-get install -yq ccache libboost-dev libfl-dev capnproto libcapnp-dev libtbb-dev iverilog
+        sudo apt-get install -yq ccache libboost-dev libfl-dev capnproto libcapnp-dev libtbb-dev iverilog verilator yosys ghdl-gcc
 
     - name: Set up canonical Linux Release toolchain
       uses: ./.github/actions/setup-linux-release
@@ -56,6 +56,13 @@ jobs:
                 raise SystemExit(f"{path}: no tests ran")
             print(f"{path}: all {report.get('tests')} tests ran without skips")
         PYTHON
+
+    - name: Validate memory models against source RTL
+      env:
+        PYTHONPATH: ${{ github.workspace }}/build/src/nl/python/naja_wrapping
+        NAJA_MEMORY_REQUIRE_TOOLS: "1"
+        GHDL: ghdl-gcc
+      run: python3 -m unittest discover -s test/nl/python/naja_wrapping -p test_memory_models.py -v
 
     - name: Prepare najaeda Python package for script execution
       run: |

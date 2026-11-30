@@ -2832,3 +2832,33 @@ TEST_F(NLDB0Test, SampledAsynchronousLoadPrimitive) {
     EXPECT_EQ(NLDB0::getUndefinedDFFInitValue(width), model->getParameter(NLName("INIT"))->getValue());
   }
 }
+
+TEST_F(NLDB0Test, RegisteredMemoryReadPortsAndTiming) {
+  NLUniverse::create();
+  NLDB0::MemorySignature signature {5, 7, 3, 2, 0};
+  signature.readConfigs = {{true, true, NLDB0::MemoryResetMode::SyncHigh}, {}};
+  auto* model = NLDB0::getOrCreateMemory(signature);
+  EXPECT_EQ(signature, NLDB0::getMemorySignature(model));
+  EXPECT_EQ(model, NLDB0::getOrCreateMemory(signature));
+  EXPECT_TRUE(SNLDesignModeling::isSequential(model));
+  const auto memory = SNLDesignModeling::getMemoryInterface(model);
+  EXPECT_TRUE(memory.readPorts[0].clocked);
+  EXPECT_FALSE(memory.readPorts[1].clocked);
+  auto* clock = model->getBusTerm(NLName("RCLK"))->getBit(0);
+  auto* address = model->getBusTerm(NLName("RADDR"))->getBit(0);
+  auto* data = model->getBusTerm(NLName("RDATA"))->getBit(0);
+  auto* asyncData = model->getBusTerm(NLName("RDATA"))->getBit(5);
+  EXPECT_EQ(clock, memory.readPorts[0].clock);
+  EXPECT_TRUE(SNLDesignModeling::getCombinatorialInputs(data).empty());
+  EXPECT_EQ(3u, SNLDesignModeling::getCombinatorialInputs(asyncData).size());
+  EXPECT_EQ(1u, SNLDesignModeling::getInputRelatedClocks(address).size());
+  EXPECT_EQ(1u, SNLDesignModeling::getOutputRelatedClocks(data).size());
+  EXPECT_TRUE(SNLDesignModeling::getOutputRelatedClocks(asyncData).empty());
+  EXPECT_EQ(5u, SNLDesignModeling::getClockRelatedOutputs(clock).size());
+  EXPECT_EQ(SNLDesignModeling::SNLTermRole::SyncReset,
+    SNLDesignModeling::getTermRole(memory.readPorts[0].reset));
+  signature.readConfigs.pop_back();
+  EXPECT_THROW(NLDB0::getOrCreateMemory(signature), NLException);
+  signature.readConfigs = {{false, true}, {}};
+  EXPECT_THROW(NLDB0::getOrCreateMemory(signature), NLException);
+}

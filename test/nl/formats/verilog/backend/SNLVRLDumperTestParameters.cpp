@@ -384,14 +384,14 @@ TEST_F(SNLVRLDumperTestParameters, testMemoryInstanceDump) {
   dumper.dumpDesign(top_, out);
   const auto dumped = out.str();
 
-  EXPECT_NE(std::string::npos, dumped.find("naja_mem #("));
+  EXPECT_NE(std::string::npos, dumped.find("naja_mem__w8_d16_a4_r2_w2_rst2_mc0 #("));
   EXPECT_NE(std::string::npos, dumped.find(".WIDTH(8)"));
   EXPECT_NE(std::string::npos, dumped.find(".DEPTH(16)"));
   EXPECT_NE(std::string::npos, dumped.find(".ABITS(4)"));
   EXPECT_NE(std::string::npos, dumped.find(".RD_PORTS(2)"));
   EXPECT_NE(std::string::npos, dumped.find(".WR_PORTS(2)"));
-  EXPECT_NE(std::string::npos, dumped.find(".WCLK(2'b0)"));
-  EXPECT_NE(std::string::npos, dumped.find(".WMASK(16'b0)"));
+  EXPECT_EQ(std::string::npos, dumped.find(".WCLK(2'b0)"));
+  EXPECT_EQ(std::string::npos, dumped.find(".WMASK(16'b0)"));
   EXPECT_NE(std::string::npos, dumped.find(".RST_ENABLE(1)"));
   EXPECT_NE(std::string::npos, dumped.find(".RST_ASYNC(1)"));
   EXPECT_EQ(std::string::npos, dumped.find("\"TRUE\""));
@@ -425,22 +425,20 @@ TEST_F(SNLVRLDumperTestParameters, testWideMemoryControlTieOffs) {
     dumper.dumpDesign(top_, directory);
     const auto dumped = readTextFile(directory / "top.v");
     const auto primitive = readTextFile(directory / "naja_primitives.v");
-    EXPECT_NE(std::string::npos, primitive.find("mem[init_idx] = WIDTH'(0);"));
-    EXPECT_NE(std::string::npos, primitive.find("WR_PORTS == 0 ? WIDTH'(1'sbx) : WIDTH'(0)"));
-    EXPECT_NE(std::string::npos, dumped.find(writePorts ? ".WMASK(9219'b0)" : ".WMASK(9217'b0)"));
-    EXPECT_NE(std::string::npos, dumped.find(writePorts ? ".WCLK(3'b0)" : ".WCLK(1'b0)"));
+    EXPECT_NE(std::string::npos, primitive.find("INIT_BITS[init_index*"));
+    EXPECT_EQ(std::string::npos, primitive.find("task automatic"));
+    EXPECT_EQ(std::string::npos, dumped.find(".WMASK("));
+    EXPECT_EQ(std::string::npos, dumped.find(".WCLK("));
     EXPECT_EQ(std::string::npos, dumped.find("('0)"));
     if (!writePorts) {
-      EXPECT_NE(std::string::npos, dumped.find(".WADDR(1'b0)"));
-      EXPECT_NE(std::string::npos, dumped.find(".WDATA(9217'b0)"));
-      EXPECT_NE(std::string::npos, dumped.find(".WE(1'b0)"));
+      EXPECT_EQ(std::string::npos, dumped.find(".WADDR("));
+      EXPECT_EQ(std::string::npos, dumped.find(".WDATA("));
+      EXPECT_EQ(std::string::npos, dumped.find(".WE("));
     }
-    // The generic module's effective widths follow instance overrides.
     SNLInstParameter::create(instance, memory->getParameter(NLName("WIDTH")), "4097");
     std::ostringstream overridden;
     dumper.dumpDesign(top_, overridden);
-    EXPECT_NE(std::string::npos, overridden.str().find(
-      writePorts ? ".WMASK(12291'b0)" : ".WMASK(4097'b0)"));
+    EXPECT_NE(std::string::npos, overridden.str().find("naja_mem__w4097_d2_a1"));
     instance->destroy();
   }
 }
@@ -545,9 +543,9 @@ TEST_F(SNLVRLDumperTestParameters, testMemoryPrimitiveFileDump) {
   dumper.dumpDesign(top_, outPath);
 
   const auto topDump = readTextFile(outPath / "top.v");
-  EXPECT_NE(std::string::npos, topDump.find("naja_mem #("));
-  EXPECT_NE(std::string::npos, topDump.find(".WCLK(2'b0)"));
-  EXPECT_NE(std::string::npos, topDump.find(".WMASK(16'b0)"));
+  EXPECT_NE(std::string::npos, topDump.find("naja_mem__w8_d16_a4_r2_w2_rst2_mc0 #("));
+  EXPECT_EQ(std::string::npos, topDump.find(".WCLK(2'b0)"));
+  EXPECT_EQ(std::string::npos, topDump.find(".WMASK(16'b0)"));
   EXPECT_EQ(std::string::npos, topDump.find("module naja_mem #("));
 
   const auto primitivePath = outPath / "naja_primitives.v";
@@ -571,23 +569,13 @@ TEST_F(SNLVRLDumperTestParameters, testMemoryPrimitiveFileDump) {
   EXPECT_NE(std::string::npos, primitiveDump.find("module naja_dffsrne #("));
   EXPECT_NE(std::string::npos, primitiveDump.find("module naja_dffsse #("));
   EXPECT_NE(std::string::npos, primitiveDump.find("module naja_dffssne #("));
-  EXPECT_NE(std::string::npos, primitiveDump.find("module naja_mem #("));
-  EXPECT_NE(std::string::npos, primitiveDump.find("reg [WIDTH-1:0] mem [0:DEPTH-1];"));
-  EXPECT_NE(std::string::npos, primitiveDump.find("integer addr_index;"));
-  EXPECT_NE(std::string::npos, primitiveDump.find("task automatic write_ports;"));
-  EXPECT_NE(std::string::npos, primitiveDump.find("allow_write = WE[wp];"));
-  EXPECT_NE(
-    std::string::npos,
-    primitiveDump.find("if (WE[later] && WADDR[later*ABITS +: ABITS] == addr_value)"));
-  EXPECT_NE(std::string::npos, primitiveDump.find("if (allow_write && addr_index < DEPTH)"));
-  EXPECT_NE(
-    std::string::npos,
-    primitiveDump.find("if (RST_ENABLE && RST_ASYNC && RST_ACTIVE_LOW)"));
-  EXPECT_NE(std::string::npos, primitiveDump.find("always @(posedge CLK or negedge RST)"));
+  EXPECT_NE(std::string::npos, primitiveDump.find("module naja_mem__w8_d16_a4_r2_w2_rst2_mc0 #("));
+  EXPECT_NE(std::string::npos, primitiveDump.find("reg [7:0] mem [0:15];"));
+  EXPECT_NE(std::string::npos, primitiveDump.find("!(WE[1] && WADDR[4 +: 4] == WADDR[0 +: 4])"));
   EXPECT_NE(std::string::npos, primitiveDump.find("always @(posedge CLK or posedge RST)"));
-  EXPECT_EQ(
-    std::string::npos,
-    primitiveDump.find("always @(posedge CLK or posedge RST or negedge RST)"));
+  EXPECT_EQ(std::string::npos, primitiveDump.find("task automatic"));
+  EXPECT_EQ(std::string::npos, primitiveDump.find("WIDTH'("));
+
 }
 
 TEST_F(SNLVRLDumperTestParameters, testSequentialPrimitiveFileDump) {
@@ -622,7 +610,7 @@ TEST_F(SNLVRLDumperTestParameters, testSequentialPrimitiveFileDump) {
   EXPECT_NE(
     std::string::npos,
     primitiveDump.find("module naja_dffn #(\n  parameter WIDTH = 1,\n  parameter INIT = {WIDTH{1'bx}}"));
-  EXPECT_NE(std::string::npos, primitiveDump.find("module naja_mem #("));
+  EXPECT_EQ(std::string::npos, primitiveDump.find("module naja_mem"));
 }
 
 TEST_F(SNLVRLDumperTestParameters, testWideMuxInstanceDump) {
@@ -1051,7 +1039,7 @@ TEST_F(SNLVRLDumperTestParameters, testWideMuxAndMemoryPrimitiveFileDump) {
   const auto topDump = readTextFile(outPath / "top.v");
   EXPECT_NE(std::string::npos, topDump.find("naja_mux2 #("));
   EXPECT_NE(std::string::npos, topDump.find(".WIDTH(8)"));
-  EXPECT_NE(std::string::npos, topDump.find("naja_mem #("));
+  EXPECT_NE(std::string::npos, topDump.find("naja_mem__w8_d16_a4_r2_w2_rst2_mc0 #("));
   EXPECT_EQ(std::string::npos, topDump.find("naja_mux2__w8"));
   EXPECT_EQ(std::string::npos, topDump.find("module naja_mux2 #("));
   EXPECT_EQ(std::string::npos, topDump.find("module naja_mem #("));
@@ -1067,7 +1055,7 @@ TEST_F(SNLVRLDumperTestParameters, testWideMuxAndMemoryPrimitiveFileDump) {
     return count;
   };
   EXPECT_EQ(1u, countSubstring(primitiveDump, "module naja_mux2 #("));
-  EXPECT_EQ(1u, countSubstring(primitiveDump, "module naja_mem #("));
+  EXPECT_EQ(1u, countSubstring(primitiveDump, "module naja_mem__w8_d16_a4_r2_w2_rst2_mc0 #("));
   EXPECT_EQ(1u, countSubstring(primitiveDump, "module naja_fa("));
   EXPECT_EQ(1u, countSubstring(primitiveDump, "module naja_dff #("));
   EXPECT_EQ(1u, countSubstring(primitiveDump, "module naja_dlatch #("));
