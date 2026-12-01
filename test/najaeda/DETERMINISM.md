@@ -19,9 +19,14 @@ Elapsed-time diagnostics and logs are outside this artifact contract.
 
 ## Automated checks
 
-`test_najaeda_determinism.py` is discovered by the ordinary Python suite and is
-also exposed as a dedicated CTest and Bazel target. It uses independently written,
-synthetic fixtures; no external design or checkout is needed:
+`test_najaeda_determinism.py` is exposed as a dedicated CTest and Bazel target.
+CMake also discovers it in the ordinary Python suite. Bazel excludes it from
+that suite's runfiles so `bazel test //...` runs the contract only once. The
+source CI steps use matching test environments so the full Bazel run can reuse
+the dedicated step's result. Both aggregate Bazel Python targets use the large
+test size (900-second default timeout) to allow for slower runners.
+It uses independently written, synthetic fixtures; no external design or
+checkout is needed:
 
 - SV branch replay with several assigned variables, repeated automatic function
   calls, nested conditions, loops, generate blocks, guarded registers and multiple
