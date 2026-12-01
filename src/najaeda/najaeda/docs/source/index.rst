@@ -29,6 +29,7 @@ available through :mod:`najaeda.netlist`.
    concepts
    quickstart
    loading
+   timing_model
    editing
    schematic
    netlist_classes

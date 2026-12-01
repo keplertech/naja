@@ -8,6 +8,7 @@ SET(sources
   TGraphTestMain.cpp
   TGraphTests.cpp
   TSNLGraphConstructorTests.cpp
+  TStaticTimingAnalysisTests.cpp
 )
 
 ADD_EXECUTABLE(tgraphTests ${sources})

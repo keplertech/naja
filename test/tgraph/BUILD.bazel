@@ -10,6 +10,7 @@ cc_test(
         "TGraphTestMain.cpp",
         "TGraphTests.cpp",
         "TSNLGraphConstructorTests.cpp",
+        "TStaticTimingAnalysisTests.cpp",
     ],
     deps = [
         "//src/nl/netlist:naja_nl",
