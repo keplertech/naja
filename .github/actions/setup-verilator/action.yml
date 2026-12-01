@@ -7,6 +7,11 @@ description: Build and cache Verilator 5.052 for host HDL tests.
 runs:
   using: composite
   steps:
+    - name: Install simulation compiler cache
+      shell: bash
+      # Cached Verilator Makefiles may invoke ccache in downstream simulations.
+      run: sudo apt-get install -yq ccache
+
     - name: Identify host toolchain
       id: host
       shell: bash
