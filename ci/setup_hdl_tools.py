@@ -75,7 +75,22 @@ def expose_tools(destination):
         if not executable.is_file():
             raise RuntimeError(f'Missing pinned tool: {executable}')
         launcher = tool_bin / tool
-        launcher.write_text('#!/bin/sh\nexec ' + shlex.quote(str(executable)) + ' "$@"\n')
+        script = '#!/bin/sh\n'
+        loader = destination / 'lib' / 'ld-linux-x86-64.so.2'
+        if tool == 'ghdl' and loader.is_file():
+            # The Linux LLVM backend links a simulation with the host compiler.
+            # Its archived GRT was built against the suite's newer glibc, so
+            # select that same libc and loader for the generated executable.
+            library = destination / 'lib'
+            options = [f'-Wl,-L{library}', f'-Wl,-Wl,-rpath,{library}',
+                       f'-Wl,-Wl,--dynamic-linker={loader}', '-Wl,-l:libc.so.6',
+                       f'-Wl,-l:{loader.name}']
+            script += ('case "${1-}" in\n'
+                       '  -e|elaborate|--elab-run|elab-run|-c|compile|-m|make|--link|link|--gen-makefile|gen-makefile)\n'
+                       '    command=$1; shift\n'
+                       '    set -- "$command" ' + ' '.join(map(shlex.quote, options)) + ' "$@";;\n'
+                       'esac\n')
+        launcher.write_text(script + 'exec ' + shlex.quote(str(executable)) + ' "$@"\n')
         launcher.chmod(0o755)
     return tool_bin
 
@@ -86,6 +101,46 @@ def verify(tool_bin):
         result = subprocess.run([str(tool_bin / tool), option], check=True,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         print(f'{tool}: {result.stdout.splitlines()[0]}', flush=True)
+    smoke_test_ghdl(tool_bin)
+
+
+def smoke_test_ghdl(tool_bin):
+    # A version banner does not exercise the linker or simulation runtime.
+    with tempfile.TemporaryDirectory(prefix='naja-ghdl-smoke-') as directory:
+        work = Path(directory)
+        (work / 'smoke.vhdl').write_text('''\
+-- SPDX-FileCopyrightText: 2026 The Naja authors <https://github.com/najaeda/naja/blob/main/AUTHORS>
+-- SPDX-License-Identifier: Apache-2.0
+library ieee;
+use ieee.std_logic_1164.all;
+use ieee.numeric_std.all;
+use std.textio.all;
+entity smoke is end;
+architecture test of smoke is begin
+  process
+    file result_file : text open write_mode is "smoke.txt";
+    variable row : line;
+  begin
+    wait for 1 ns;
+    assert to_integer(unsigned'("0110")) = 6 severity failure;
+    write(row, string'("PINNED_GHDL_OK"));
+    writeline(result_file, row);
+    std.env.finish;
+    wait;
+  end process;
+end;
+''')
+        for args in (('-a', '--std=08', 'smoke.vhdl'),
+                     ('-e', '--std=08', 'smoke'), ('-r', '--std=08', 'smoke')):
+            result = subprocess.run([str(tool_bin / 'ghdl'), *args], cwd=work,
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                    text=True, timeout=60)
+            if result.returncode:
+                raise RuntimeError(f'Pinned GHDL smoke test failed at {args[0]}:\n{result.stdout}')
+        output = work / 'smoke.txt'
+        if not output.is_file() or output.read_text().strip() != 'PINNED_GHDL_OK':
+            raise RuntimeError('Pinned GHDL smoke test did not produce the expected simulation output')
+    print('ghdl: analyze/elaborate/simulate smoke test passed', flush=True)
 
 
 def main():

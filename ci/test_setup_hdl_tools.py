@@ -53,6 +53,53 @@ class HDLToolSetupTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'use a fresh directory'):
                 setup.install(self.destination, self.target, self.archive)
 
+    def test_version_success_does_not_hide_link_failure(self):
+        tool_bin = self.root / 'source' / 'oss-cad-suite' / 'bin'
+        (tool_bin / 'ghdl').write_text('''#!/bin/sh
+case "$1" in
+  --version) echo 'GHDL test version';;
+  -a) exit 0;;
+  -e) echo 'link failed' >&2; exit 7;;
+  *) exit 99;;
+esac
+''')
+        with patch.object(setup, 'host_platform', return_value='linux-x64'):
+            with self.assertRaisesRegex(RuntimeError, 'failed at -e:\\nlink failed'):
+                setup.verify(tool_bin)
+
+    def test_linux_launcher_preserves_arguments_and_uses_bundled_runtime(self):
+        suite = self.root / 'source' / 'oss-cad-suite'
+        library = suite / 'lib'
+        library.mkdir()
+        (library / 'ld-linux-x86-64.so.2').touch()
+        (suite / 'bin' / 'ghdl').write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+        launcher = setup.expose_tools(suite) / 'ghdl'
+        for args in (('--version',), ('-a', '--std=08', 'source with spaces.vhd')):
+            output = subprocess.check_output([str(launcher), *args], text=True).splitlines()
+            self.assertEqual(list(args), output)
+        for command in ('-e', '--elab-run', '-c', '-m', '--link'):
+            args = [command, '--std=08', 'top']
+            output = subprocess.check_output([str(launcher), *args], text=True).splitlines()
+            self.assertEqual(command, output[0])
+            self.assertEqual(args[1:], output[-2:])
+            self.assertIn(f'-Wl,-Wl,--dynamic-linker={library / "ld-linux-x86-64.so.2"}', output)
+            self.assertIn('-Wl,-l:libc.so.6', output)
+            self.assertIn('-Wl,-l:ld-linux-x86-64.so.2', output)
+
+    def test_smoke_requires_output_from_running_simulation(self):
+        tool_bin = self.root / 'source' / 'oss-cad-suite' / 'bin'
+        with self.assertRaisesRegex(RuntimeError, 'expected simulation output'):
+            setup.smoke_test_ghdl(tool_bin)
+        (tool_bin / 'ghdl').write_text('''#!/bin/sh
+case "$1" in
+  -a) touch analyzed;;
+  -e) test -f analyzed && touch elaborated;;
+  -r) test -f elaborated && echo PINNED_GHDL_OK > smoke.txt;;
+  *) exit 99;;
+esac
+''')
+        setup.smoke_test_ghdl(tool_bin)
+
 
 if __name__ == '__main__':
     unittest.main()

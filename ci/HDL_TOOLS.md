@@ -7,7 +7,9 @@ Ordinary CMake and Bazel HDL validation uses the **2026-11-30 OSS CAD Suite**
 snapshot selected in `ci/setup_hdl_tools.py`. Each platform archive has an exact
 SHA-256 pin. CI never resolves `latest`, builds a moving branch, or installs HDL
 tools from apt/Homebrew. The installer verifies the archive before extraction,
-and checks and logs all tool versions even when restored from the cache.
+and checks and logs all tool versions even when restored from the cache. GHDL
+must also analyze, elaborate and run a VHDL-2008 smoke test that writes a checked
+output file. A successful version banner alone does not establish compatibility.
 
 This is a deliberately selected development snapshot, not a collection of stable
 releases. The macOS ARM64 archive reports Yosys 0.71+140 (`0aea618d4`),
@@ -30,6 +32,15 @@ installation directory when changing the pin. The installer exposes only
 `iverilog`, `vvp`, `verilator`, `yosys`, and `ghdl`; it preserves the caller's
 Python, C/C++ compiler and library environment. Do not source the suite's global
 `environment` file for a Naja build.
+
+On Linux, GHDL's LLVM backend invokes the host compiler to link simulations.
+The launcher explicitly selects the suite's bundled libc, library search path
+and ELF interpreter for those executables. This keeps its GHDL runtime linked
+against the C library it was built for, including on Ubuntu 22.04. It does not
+change the host C library or export a global `LD_LIBRARY_PATH`. The pinned
+archive stays unmodified; launchers are regenerated and the smoke test reruns
+on cache restores. Keep the suite installed while running its simulation
+executables, since they refer to its runtime by absolute path.
 
 ## What each tool checks
 
