@@ -3545,6 +3545,45 @@ bool SNLDesignModeling::isInvertedInput(const SNLInstTerm* term) {
   return term && isInvertedInput(term->getBitTerm());
 }
 
+namespace {
+// Alternating term name and pg_type strings, in name order.
+const std::string PowerGroundTermsPropertyName = "SNLPowerGroundTerms";
+} // namespace
+
+void SNLDesignModeling::setPowerGroundTerms(
+    SNLDesign* design, const PowerGroundTerms& terms) {
+  if (auto* property = dynamic_cast<naja::NajaDumpableProperty*>(
+          design->getProperty(PowerGroundTermsPropertyName))) {
+    property->destroy();
+  }
+  if (terms.empty()) return;
+  auto* property = naja::NajaDumpableProperty::create(design, PowerGroundTermsPropertyName);
+  for (const auto& [name, type] : terms) {
+    property->addStringValue(name);
+    property->addStringValue(type);
+  }
+}
+
+SNLDesignModeling::PowerGroundTerms SNLDesignModeling::getPowerGroundTerms(const SNLDesign* design) {
+  if (!design) return {};
+  auto* property = dynamic_cast<naja::NajaDumpableProperty*>(
+      design->getProperty(PowerGroundTermsPropertyName));
+  if (!property) return {};
+  const auto values = property->getValues();
+  if (values.size() % 2 != 0) return {};
+  PowerGroundTerms terms;
+  for (size_t i = 0; i < values.size(); i += 2) {
+    if (values[i].index() != naja::NajaDumpableProperty::String ||
+        values[i + 1].index() != naja::NajaDumpableProperty::String) return {};
+    terms.emplace(property->getStringValue(i), property->getStringValue(i + 1));
+  }
+  return terms;
+}
+
+bool SNLDesignModeling::isPowerGroundTerm(const SNLDesign* design, const std::string& name) {
+  return getPowerGroundTerms(design).contains(name);
+}
+
 std::optional<SNLDesignModeling::GatePolarity>
 SNLDesignModeling::getGatePolarity(const SNLDesign* design) {
   if (auto gate = getInvertedInputGate(design)) return gate;
