@@ -15,6 +15,8 @@
 #include "SNLBusTermBit.h"
 #include "SNLDesignModeling.h"
 #include "SNLInstance.h"
+#include "SNLInstTerm.h"
+#include "SNLScalarNet.h"
 #include "SNLParameter.h"
 #include "SNLInstParameter.h"
 #include "NLException.h"
@@ -2861,4 +2863,55 @@ TEST_F(NLDB0Test, RegisteredMemoryReadPortsAndTiming) {
   EXPECT_THROW(NLDB0::getOrCreateMemory(signature), NLException);
   signature.readConfigs = {{false, true}, {}};
   EXPECT_THROW(NLDB0::getOrCreateMemory(signature), NLException);
+}
+
+TEST_F(NLDB0Test, RegisterMemoryReadsFindsEarlierRegisters) {
+  auto* universe = NLUniverse::create();
+  auto* top = SNLDesign::create(NLLibrary::create(NLDB::create(universe)));
+  auto* clock = SNLScalarNet::create(top, NLName("clock"));
+  auto* data = SNLScalarNet::create(top, NLName("data"));
+  auto* output = SNLScalarNet::create(top, NLName("output"));
+  auto* otherData = SNLScalarNet::create(top, NLName("other_data"));
+  auto* otherOutput = SNLScalarNet::create(top, NLName("other_output"));
+  auto* capture = SNLInstance::create(top, NLDB0::getDFF(), NLName("capture"));
+  auto* unrelated = SNLInstance::create(top, NLDB0::getDFF(), NLName("unrelated"));
+  for (auto* instance : {capture, unrelated})
+    instance->getInstTerm(NLDB0::getDFFClock())->setNet(clock);
+  capture->getInstTerm(NLDB0::getDFFData())->setNet(data);
+  capture->getInstTerm(NLDB0::getDFFOutput())->setNet(output);
+  unrelated->getInstTerm(NLDB0::getDFFData())->setNet(otherData);
+  unrelated->getInstTerm(NLDB0::getDFFOutput())->setNet(otherOutput);
+  const auto unrelatedID = unrelated->getID();
+  NLDB0::registerMemoryReads(top);
+  EXPECT_EQ(2u, top->getInstances().size());
+  EXPECT_EQ(capture, top->getInstance(NLName("capture")));
+
+  auto* model = NLDB0::getOrCreateMemory({1, 4, 2, 1, 0});
+  NLDB0::registerMemoryReads(top);
+  EXPECT_EQ(2u, top->getInstances().size());
+  EXPECT_EQ(capture, top->getInstance(NLName("capture")));
+  auto* memory = SNLInstance::create(top, model, NLName("storage"));
+  memory->getInstTerm(NLDB0::getMemoryReadData(model)->getBit(0))->setNet(data);
+  for (auto* bit : NLDB0::getMemoryReadAddress(model)->getBits())
+    memory->getInstTerm(bit)->setNet(SNLScalarNet::create(top));
+
+  std::vector<std::string> replaced;
+  NLDB0::registerMemoryReads(top, [&](SNLInstance* from, SNLInstance*) {
+    replaced.push_back(from->getName().getString());
+  });
+  EXPECT_EQ((std::vector<std::string>{"storage", "capture"}), replaced);
+  EXPECT_EQ(2u, top->getInstances().size());
+  EXPECT_EQ(nullptr, top->getInstance(NLName("capture")));
+  EXPECT_EQ(unrelated, top->getInstance(NLName("unrelated")));
+  EXPECT_EQ(unrelatedID, unrelated->getID());
+  EXPECT_EQ(otherData, unrelated->getInstTerm(NLDB0::getDFFData())->getNet());
+  EXPECT_EQ(otherOutput, unrelated->getInstTerm(NLDB0::getDFFOutput())->getNet());
+  auto* registered = top->getInstance(NLName("storage"));
+  ASSERT_NE(nullptr, registered);
+  const auto signature = NLDB0::getMemorySignature(registered);
+  ASSERT_EQ(1u, signature.readConfigs.size());
+  EXPECT_TRUE(signature.readConfigs[0].clocked);
+  auto* registeredModel = registered->getModel();
+  EXPECT_EQ(output, registered->getInstTerm(NLDB0::getMemoryReadData(registeredModel)->getBit(0))->getNet());
+  EXPECT_EQ(clock, registered->getInstTerm(registeredModel->getBusTerm(NLName("RCLK"))->getBit(0))->getNet());
 }

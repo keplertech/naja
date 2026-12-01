@@ -2650,6 +2650,14 @@ SNLDesign* NLDB0::getOrCreateMemory(const MemorySignature& signature) {
 
 void NLDB0::registerMemoryReads(SNLDesign* design,
     const std::function<void(SNLInstance*, SNLInstance*)>& onReplace) {
+  if (!getMemoryLibrary()) return;
+  std::vector<SNLInstance*> memories;
+  for (auto* instance : design->getInstances())
+    if (isMemory(instance->getModel())) memories.push_back(instance);
+  // Most elaborated designs contain no memories. Avoid classifying every
+  // instance and collecting register connectivity unless there is work to do.
+  if (memories.empty()) return;
+
   using Bits = std::vector<SNLBitNet*>;
   const auto nets = [](SNLInstance* instance, const char* name) {
     Bits result;
@@ -2676,10 +2684,9 @@ void NLDB0::registerMemoryReads(SNLDesign* design,
     std::string resetBits {};
   };
   std::vector<Register> registers;
-  std::vector<SNLInstance*> memories;
   for (auto* instance : design->getInstances()) {
     auto* model = instance->getModel();
-    if (isMemory(model)) { memories.push_back(instance); continue; }
+    if (isMemory(model)) continue;
     const bool syncLow = isDFFSRN(model) || isDFFSRNE(model);
     const bool syncHigh = isDFFSR(model) || isDFFSRE(model) || isDFFSS(model) || isDFFSSE(model);
     const bool asyncLow = isDFFRN(model);
