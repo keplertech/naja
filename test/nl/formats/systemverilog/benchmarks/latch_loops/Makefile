@@ -4,6 +4,6 @@
 TOP := latch_loops_top
 SV := latch_loops.sv
 TB := tb_latch_loops.cpp
-VERILATOR_FLAGS := -Wno-COMBDLY -Wno-NOLATCH
+VERILATOR_FLAGS := -Wno-COMBDLY -Wno-LATCHDLY -Wno-NOLATCH
 
 include ../Makefile.verilator

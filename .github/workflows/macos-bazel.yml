@@ -29,8 +29,8 @@ jobs:
         disk-cache: ${{ github.workflow }}-${{ matrix.os }}
         repository-cache: true
 
-    - name: Install simulation test dependencies
-      run: brew install icarus-verilog
+    - name: Set up controlled HDL tools
+      uses: ./.github/actions/setup-hdl-tools
 
     - name: Build
       # --jobs=auto: Bazel already parallelizes across all local cores by
@@ -46,7 +46,7 @@ jobs:
 
     - name: Test
       run: >-
-        bazel test //... --test_env=PATH --test_output=errors --jobs=auto
+        bazel test //... --test_env=PATH --test_env=NAJA_MEMORY_REQUIRE_TOOLS=1 --test_output=errors --jobs=auto
         --experimental_ui_max_stdouterr_bytes=10485760
 
     - name: Upload Bazel test logs on failure

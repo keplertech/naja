@@ -534,21 +534,19 @@ endmodule
         self.assertIn("Run CV32E40P extended example TB simulations", workflow)
         self.assertIn("cva6-pr-sim:", workflow)
         self.assertNotIn("cva6-full-sim:", workflow)
-        self.assertIn("ghcr.io/keplertech/naja/sv-sim:latest", workflow)
+        self.assertNotIn("sv-sim:latest", workflow)
         job = workflow_config["jobs"]["cva6-pr-sim"]
         self.assertIn("pull_request", job["if"])
         self.assertIn("push", job["if"])
         self.assertIn("workflow_dispatch", job["if"])
         self.assertNotIn("container", job)
         self.assertEqual(
-            "ghcr.io/keplertech/naja/sv-sim:latest",
+            "naja-sv-sim:${{ github.sha }}",
             job["env"]["SV_SIM_IMAGE"],
         )
-        self.assertIn("Pull or build SV simulation image", workflow)
-        self.assertIn("Log in to GHCR", workflow)
-        self.assertIn("continue-on-error: true", workflow)
+        self.assertIn("Build controlled SV simulation image", workflow)
         self.assertIn("Set up Docker Buildx", workflow)
-        self.assertIn('docker pull "${SV_SIM_IMAGE}"', workflow)
+        self.assertNotIn('docker pull "${SV_SIM_IMAGE}"', workflow)
         self.assertIn("docker buildx build", workflow)
         self.assertIn("--load", workflow)
         self.assertIn("--cache-from type=gha,scope=sv-sim", workflow)

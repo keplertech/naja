@@ -9,12 +9,16 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import naja
 
 
 def run(args, work):
-    result = subprocess.run(args, cwd=work, text=True, stdout=subprocess.PIPE,
+    # Verilator's generated Makefiles may default to host ccache, whose cache
+    # and temporary directories are not writable inside a Bazel sandbox.
+    env = dict(os.environ, OBJCACHE='')
+    result = subprocess.run(args, cwd=work, env=env, text=True, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, timeout=120)
     if result.returncode:
         raise AssertionError(f"{args[0]} failed:\n{result.stdout[-8000:]}")
@@ -304,7 +308,12 @@ class MemoryModelsTest(unittest.TestCase):
                     # Yosys 0.9 (Ubuntu 22.04) emits the legacy $mem type.
                     if cell['type'] in ('$mem', '$mem_v2'):
                         memories += 1
-                        registered += cell['parameters']['RD_CLK_ENABLE'].count('1')
+                        enabled = cell['parameters']['RD_CLK_ENABLE']
+                        if isinstance(enabled, int):
+                            ports = cell['parameters']['RD_PORTS']
+                            ports = int(ports, 2) if isinstance(ports, str) else ports
+                            enabled = format(enabled & ((1 << ports) - 1), 'b')
+                        registered += enabled.count('1')
                     elif cell['type'] in modules:
                         m, r = counts(cell['type'])
                         memories += m
@@ -404,6 +413,39 @@ class MemoryModelsTest(unittest.TestCase):
                     actual = self.simulate(work, ['dump.v', 'naja_primitives.v'], simulator, start)
                     self.assertEqual(expected, [row.lower() for row in actual], (kind, simulator))
                 naja.NLUniverse.get().destroy()
+
+
+class MemoryInferenceCheckerTest(unittest.TestCase):
+    def test_yosys_json_encodings(self):
+        # Older Yosys JSON uses integer masks (possibly signed); newer versions
+        # use binary strings. Count each instance of a shared memory module.
+        for cell_type in ('$mem', '$mem_v2'):
+            for enabled in ('11', 3, -1):
+                with self.subTest(cell_type=cell_type, enabled=enabled), tempfile.TemporaryDirectory() as directory:
+                    work = Path(directory)
+                    data = {'modules': {
+                        'top': {'cells': {'a': {'type': 'bank'}, 'b': {'type': 'bank'}}},
+                        'bank': {'cells': {'storage': {'type': cell_type, 'parameters': {
+                            'RD_PORTS': 2, 'RD_CLK_ENABLE': enabled}}}},
+                    }}
+                    def collect(args, cwd):
+                        (cwd / 'inferred.json').write_text(json.dumps(data))
+                    memories = [{'resetMode': 'none', 'readPorts': [{'clocked': True}] * 2}] * 2
+                    with patch(__name__ + '.shutil.which', return_value='yosys'), \
+                         patch(__name__ + '.run', side_effect=collect):
+                        MemoryModelsTest().check_inference(work, memories)
+                        data['modules']['bank']['cells']['storage']['parameters']['RD_CLK_ENABLE'] = 0
+                        with self.assertRaises(AssertionError):
+                            MemoryModelsTest().check_inference(work, memories)
+
+    def test_simulation_does_not_use_host_compiler_cache(self):
+        with patch.dict(os.environ, {'OBJCACHE': 'ccache'}), \
+             patch(__name__ + '.subprocess.run') as execute:
+            execute.return_value.returncode = 0
+            execute.return_value.stdout = ''
+            run(['verilator', '--version'], Path('.'))
+            self.assertEqual(execute.call_args.kwargs['env']['OBJCACHE'], '')
+            self.assertEqual(os.environ['OBJCACHE'], 'ccache')
 
 
 if __name__ == '__main__':

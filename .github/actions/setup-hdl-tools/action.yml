@@ -1,0 +1,20 @@
+# SPDX-FileCopyrightText: 2026 The Naja authors <https://github.com/najaeda/naja/blob/main/AUTHORS>
+# SPDX-License-Identifier: Apache-2.0
+
+name: Set up controlled HDL tools
+description: Install and verify Naja's checksum-pinned OSS CAD Suite snapshot.
+runs:
+  using: composite
+  steps:
+    - name: Identify HDL tool pin
+      id: pin
+      shell: bash
+      run: echo "key=$(python3 ci/setup_hdl_tools.py --cache-key)" >> "${GITHUB_OUTPUT}"
+    - name: Cache pinned HDL tools
+      uses: actions/cache@v6
+      with:
+        path: ${{ runner.temp }}/naja-hdl-tools
+        key: ${{ steps.pin.outputs.key }}
+    - name: Install and verify HDL tools
+      shell: bash
+      run: python3 ci/setup_hdl_tools.py --install-dir "${RUNNER_TEMP}/naja-hdl-tools" --github-actions
