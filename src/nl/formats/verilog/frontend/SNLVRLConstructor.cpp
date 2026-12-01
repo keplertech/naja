@@ -32,6 +32,7 @@
 #include "SNLAttributes.h"
 #include "SNLRTLInfos.h"
 #include "SNLExceptions.h"
+#include "SNLDesignModeling.h"
 
 #include "SNLVRLConstructorUtils.h"
 #include "SNLVRLConstructorException.h"
@@ -1231,6 +1232,11 @@ void SNLVRLConstructor::addInstanceConnection(
             0,
             NLName(port.name_));
         }
+      } else if (config_.ignorePowerGroundConnections_ and
+                 SNLDesignModeling::isPowerGroundPin(model, port.name_)) {
+        NAJA_LOG_TRACE("Ignoring power/ground connection {} of {}",
+          port.getString(), currentInstance_->getString());
+        return;
       } else {
         std::ostringstream reason;
         reason << getLocationString()

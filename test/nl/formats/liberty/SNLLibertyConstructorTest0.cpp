@@ -344,6 +344,86 @@ TEST_F(SNLLibertyConstructorTest0, testUnnamedPinErrorHasGroupContext) {
   std::filesystem::remove(tempPath, ec);
 }
 
+TEST_F(SNLLibertyConstructorTest0, testPowerGroundPins) {
+  // pg_pin groups come before the logic pins, as in common libraries. They
+  // are recorded on the primitive but must not become terms or change the
+  // function.
+  auto tempPath = writeTemporaryLiberty(
+    "power_ground_pins",
+    R"liberty(
+library(test) {
+  cell(and2_pg) {
+    pg_pin(VDD) { pg_type : primary_power; voltage_name : VDD; }
+    pg_pin(VSS) { pg_type : primary_ground; voltage_name : VSS; }
+    pin(A) { direction : input; }
+    pin(B) { direction : input; }
+    pin(Y) { direction : output; function : "A & B"; }
+  }
+  cell(and2) {
+    pin(A) { direction : input; }
+    pin(B) { direction : input; }
+    pin(Y) { direction : output; function : "A & B"; }
+  }
+  cell(tap_pg) {
+    pg_pin(VDD) { pg_type : primary_power; }
+    pg_pin(VSS) { pg_type : primary_ground; }
+  }
+}
+)liberty");
+
+  SNLLibertyConstructor constructor(library_);
+  ASSERT_NO_THROW(constructor.construct(tempPath));
+
+  auto andPG = library_->getSNLDesign(NLName("and2_pg"));
+  auto andPlain = library_->getSNLDesign(NLName("and2"));
+  auto tap = library_->getSNLDesign(NLName("tap_pg"));
+  ASSERT_NE(nullptr, andPG);
+  ASSERT_NE(nullptr, andPlain);
+  ASSERT_NE(nullptr, tap);
+
+  EXPECT_EQ(3u, andPG->getTerms().size());
+  EXPECT_EQ(nullptr, andPG->getTerm(NLName("VDD")));
+  EXPECT_EQ(nullptr, andPG->getTerm(NLName("VSS")));
+  EXPECT_TRUE(SNLDesignModeling::isPowerGroundPin(andPG, "VDD"));
+  EXPECT_TRUE(SNLDesignModeling::isPowerGroundPin(andPG, "VSS"));
+  EXPECT_FALSE(SNLDesignModeling::isPowerGroundPin(andPG, "A"));
+  EXPECT_FALSE(SNLDesignModeling::isPowerGroundPin(andPlain, "VDD"));
+  EXPECT_EQ(SNLDesignModeling::getTruthTable(andPlain), SNLDesignModeling::getTruthTable(andPG));
+  EXPECT_TRUE(SNLDesignModeling::isAnd(andPG));
+
+  EXPECT_EQ(0u, tap->getTerms().size());
+  EXPECT_TRUE(SNLDesignModeling::isPowerGroundPin(tap, "VDD"));
+  EXPECT_TRUE(SNLDesignModeling::isPowerGroundPin(tap, "VSS"));
+
+  std::error_code ec;
+  std::filesystem::remove(tempPath, ec);
+}
+
+TEST_F(SNLLibertyConstructorTest0, testUnnamedPowerGroundPinError) {
+  auto tempPath = writeTemporaryLiberty(
+    "unnamed_pg_pin",
+    R"(library (UNNAMED_PG_PIN) {
+  cell (BAD) {
+    pg_pin () {
+      pg_type : primary_power;
+    }
+  }
+})");
+
+  SNLLibertyConstructor constructor(library_);
+  try {
+    constructor.construct(tempPath);
+    FAIL() << "Expected SNLLibertyConstructorException";
+  } catch (const SNLLibertyConstructorException& e) {
+    EXPECT_NE(
+        std::string::npos,
+        e.getReason().find("The `pg_pin` group must specify a name."));
+  }
+
+  std::error_code ec;
+  std::filesystem::remove(tempPath, ec);
+}
+
 TEST_F(SNLLibertyConstructorTest0, testUnnamedSequentialGroupIsIgnored) {
   auto tempPath = writeTemporaryLiberty(
     "unnamed_ff",

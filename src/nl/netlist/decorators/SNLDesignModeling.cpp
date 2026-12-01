@@ -3545,6 +3545,34 @@ bool SNLDesignModeling::isInvertedInput(const SNLInstTerm* term) {
   return term && isInvertedInput(term->getBitTerm());
 }
 
+namespace {
+const std::string PowerGroundPinsPropertyName = "SNLPowerGroundPins";
+} // namespace
+
+void SNLDesignModeling::setPowerGroundPins(
+    SNLDesign* design, const std::vector<std::string>& names) {
+  if (auto* property = dynamic_cast<naja::NajaDumpableProperty*>(
+          design->getProperty(PowerGroundPinsPropertyName))) {
+    property->destroy();
+  }
+  if (names.empty()) return;
+  auto* property = naja::NajaDumpableProperty::create(design, PowerGroundPinsPropertyName);
+  for (const auto& name : names) property->addStringValue(name);
+}
+
+bool SNLDesignModeling::isPowerGroundPin(const SNLDesign* design, const std::string& name) {
+  if (!design) return false;
+  auto* property = dynamic_cast<naja::NajaDumpableProperty*>(
+      design->getProperty(PowerGroundPinsPropertyName));
+  if (!property) return false;
+  const auto values = property->getValues();
+  for (size_t i = 0; i < values.size(); ++i) {
+    if (values[i].index() == naja::NajaDumpableProperty::String &&
+        property->getStringValue(i) == name) return true;
+  }
+  return false;
+}
+
 std::optional<SNLDesignModeling::GatePolarity>
 SNLDesignModeling::getGatePolarity(const SNLDesign* design) {
   if (auto gate = getInvertedInputGate(design)) return gate;

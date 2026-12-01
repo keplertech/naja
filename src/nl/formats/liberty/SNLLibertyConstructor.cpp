@@ -1167,14 +1167,17 @@ void parseTerms(
   TimingOnlyOutputInputs timingOnlyOutputInputs;
   LibertyMemoryInterface memoryInterface;
   populateMemoryInterfaceHeader(cell, memoryInterface);
+  std::vector<std::string> powerGroundPins;
   for (auto child: cell->children) {
     try {
       if ((child->id == "pin" || child->id == "bus" ||
-           child->id == "bundle") && child->args.empty()) {
+           child->id == "bundle" || child->id == "pg_pin") && child->args.empty()) {
         throw SNLLibertyConstructorException(
             "The `" + child->id + "` group must specify a name.");
       }
-      if (child->id == "pin" or child->id == "bus") {
+      if (child->id == "pg_pin") {
+        powerGroundPins.push_back(child->args[0]);
+      } else if (child->id == "pin" or child->id == "bus") {
         auto constructedTerm = constructTerm(primitive, top, child);
         registerConstructedTermModeling(
           child,
@@ -1241,6 +1244,9 @@ void parseTerms(
       reason << ": " << e.what();
       throw SNLLibertyConstructorException(reason.str());
     }
+  }
+  if (!powerGroundPins.empty()) {
+    SNLDesignModeling::setPowerGroundPins(primitive, powerGroundPins);
   }
   std::vector<SNLBitTerm*> outputs;
   for (auto term: primitive->getBitTerms()) {
