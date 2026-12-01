@@ -301,7 +301,8 @@ class MemoryModelsTest(unittest.TestCase):
             def counts(name):
                 memories = registered = 0
                 for cell in modules[name]['cells'].values():
-                    if cell['type'] == '$mem_v2':
+                    # Yosys 0.9 (Ubuntu 22.04) emits the legacy $mem type.
+                    if cell['type'] in ('$mem', '$mem_v2'):
                         memories += 1
                         registered += cell['parameters']['RD_CLK_ENABLE'].count('1')
                     elif cell['type'] in modules:
