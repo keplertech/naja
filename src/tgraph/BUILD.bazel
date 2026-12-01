@@ -15,6 +15,7 @@ cc_library(
         "TLoopBreaker.cpp",
         "TNode.cpp",
         "TSNLGraphConstructor.cpp",
+        "TStaticTimingAnalysis.cpp",
     ],
     hdrs = glob(["*.h"]),
     includes = ["."],
@@ -23,5 +24,6 @@ cc_library(
         "//src/nl/netlist:naja_nl",
         "//src/dnl:naja_dnl",
         "@boost.dynamic_bitset",
+        "@onetbb//:tbb",
     ],
 )
