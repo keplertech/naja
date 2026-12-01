@@ -1167,7 +1167,7 @@ void parseTerms(
   TimingOnlyOutputInputs timingOnlyOutputInputs;
   LibertyMemoryInterface memoryInterface;
   populateMemoryInterfaceHeader(cell, memoryInterface);
-  std::vector<std::string> powerGroundPins;
+  SNLDesignModeling::PowerGroundTerms powerGroundTerms;
   for (auto child: cell->children) {
     try {
       if ((child->id == "pin" || child->id == "bus" ||
@@ -1176,7 +1176,12 @@ void parseTerms(
             "The `" + child->id + "` group must specify a name.");
       }
       if (child->id == "pg_pin") {
-        powerGroundPins.push_back(child->args[0]);
+        auto pgTypeNode = findDirectChild(child, "pg_type");
+        if (!powerGroundTerms.emplace(
+              child->args[0], pgTypeNode ? pgTypeNode->value : std::string()).second) {
+          throw SNLLibertyConstructorException(
+              "The `pg_pin` group " + child->args[0] + " is declared more than once.");
+        }
       } else if (child->id == "pin" or child->id == "bus") {
         auto constructedTerm = constructTerm(primitive, top, child);
         registerConstructedTermModeling(
@@ -1245,8 +1250,8 @@ void parseTerms(
       throw SNLLibertyConstructorException(reason.str());
     }
   }
-  if (!powerGroundPins.empty()) {
-    SNLDesignModeling::setPowerGroundPins(primitive, powerGroundPins);
+  if (!powerGroundTerms.empty()) {
+    SNLDesignModeling::setPowerGroundTerms(primitive, powerGroundTerms);
   }
   std::vector<SNLBitTerm*> outputs;
   for (auto term: primitive->getBitTerms()) {

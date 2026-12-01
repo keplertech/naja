@@ -181,6 +181,7 @@ bool LibertyParser::shouldSkipStructuralChildren(const LibertyAst *ast) const
 		"pin",
 		"bus",
 		"bundle",
+		"pg_pin",
 		"ff",
 		"ff_bank",
 		"latch",
@@ -221,7 +222,6 @@ bool LibertyParser::shouldKeepStructuralChild(const LibertyAst *parent, const Li
 	if (parentId == "type")
 		return childId == "bit_from" || childId == "bit_to" || childId == "downto";
 
-	// pg_pin bodies are skipped: only the pin name is used.
 	if (parentId == "cell")
 		return childId == "pin" || childId == "bus" || childId == "bundle" ||
 				childId == "pg_pin" ||
@@ -231,6 +231,10 @@ bool LibertyParser::shouldKeepStructuralChild(const LibertyAst *parent, const Li
 
 	if (parentId == "test_cell")
 		return childId == "pin" || childId == "ff";
+
+	// A pg_pin only needs its type (primary_power, primary_ground, ...).
+	if (parentId == "pg_pin")
+		return childId == "pg_type";
 
 	if (parentId == "pin")
 		return childId == "direction" || childId == "function" ||

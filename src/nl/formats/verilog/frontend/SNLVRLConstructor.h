@@ -37,7 +37,7 @@ class SNLVRLConstructor: public naja::verilog::VerilogConstructor {
       bool                        preprocessEnabled_            {false};  ///< If true, preprocess Verilog sources before parsing.
       bool                        blackboxDetection_            {true};   ///< If true, detect blackbox designs.
       bool                        blackboxUnknownModules_       {false};  ///< If true, unknown module instantiations are created as AutoBlackBox designs.
-      bool                        ignorePowerGroundConnections_ {false};  ///< If true, named connections to a model's power/ground pins (see SNLDesignModeling::isPowerGroundPin) are dropped instead of rejected.
+      bool                        ignorePowerGroundConnections_ {true};   ///< If true, named connections to a model's power/ground terms (see SNLDesignModeling::isPowerGroundTerm) are dropped instead of rejected.
       ConflictingDesignNamePolicy conflictingDesignNamePolicy_  {ConflictingDesignNamePolicy::Forbid};
       bool                        yosysSourceAttributes_        {false};  ///< Decode src attributes with explicitly selected Yosys provenance.
     };

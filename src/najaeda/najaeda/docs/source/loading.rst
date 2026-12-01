@@ -126,6 +126,13 @@ Load Liberty or
 primitive libraries first when the design instantiates standard cells or
 technology primitives.
 
+Liberty ``pg_pin`` groups (for example ``VDD`` and ``VSS``) are recorded on the
+loaded cells with their ``pg_type``, but they are not created as terms. Gate-level
+Verilog that connects them by name, such as LVS netlists or OpenROAD
+``write_verilog -include_pwr_gnd`` output, still loads: named connections to a
+cell's ``pg_pin`` are dropped. A named connection to any other port that the
+cell does not define still raises an error.
+
 Loader arguments are validated before native parsing starts.  A missing input
 raises :class:`FileNotFoundError` with both the supplied and resolved path;
 wrong argument and configuration types raise :class:`TypeError`; empty paths

@@ -2125,3 +2125,54 @@ TEST_F(SNLDesignModelingTest0, InvertedGateSparseDependencyOrder) {
   EXPECT_FALSE(SNLDesignModeling::isInvertedInput(last));
   EXPECT_FALSE(SNLDesignModeling::isInvertedInput(output));
 }
+
+TEST_F(SNLDesignModelingTest0, PowerGroundTerms) {
+  NLUniverse::create();
+  auto* db = NLDB::create(NLUniverse::get());
+  auto* prims = NLLibrary::create(db, NLLibrary::Type::Primitives);
+  auto* cell = SNLDesign::create(prims, SNLDesign::Type::Primitive, NLName("cell"));
+  SNLScalarTerm::create(cell, SNLTerm::Direction::Input, NLName("A"));
+  using PowerGroundTerms = SNLDesignModeling::PowerGroundTerms;
+  const std::string propertyName = "SNLPowerGroundTerms";
+
+  EXPECT_TRUE(SNLDesignModeling::getPowerGroundTerms(nullptr).empty());
+  EXPECT_FALSE(SNLDesignModeling::isPowerGroundTerm(nullptr, "VDD"));
+  EXPECT_TRUE(SNLDesignModeling::getPowerGroundTerms(cell).empty());
+  EXPECT_FALSE(SNLDesignModeling::isPowerGroundTerm(cell, "VDD"));
+
+  // Stored as alternating name and pg_type strings, in name order, so the
+  // property survives snapshot dump/load like any other dumpable property.
+  const PowerGroundTerms terms {{"VSS", "primary_ground"}, {"VDD", "primary_power"}};
+  SNLDesignModeling::setPowerGroundTerms(cell, terms);
+  EXPECT_EQ(terms, SNLDesignModeling::getPowerGroundTerms(cell));
+  EXPECT_TRUE(SNLDesignModeling::isPowerGroundTerm(cell, "VDD"));
+  EXPECT_TRUE(SNLDesignModeling::isPowerGroundTerm(cell, "VSS"));
+  EXPECT_FALSE(SNLDesignModeling::isPowerGroundTerm(cell, "A"));
+  auto* property = dynamic_cast<naja::NajaDumpableProperty*>(cell->getProperty(propertyName));
+  ASSERT_NE(nullptr, property);
+  ASSERT_EQ(4u, property->getValues().size());
+  EXPECT_EQ("VDD", property->getStringValue(0));
+  EXPECT_EQ("primary_power", property->getStringValue(1));
+  EXPECT_EQ("VSS", property->getStringValue(2));
+  EXPECT_EQ("primary_ground", property->getStringValue(3));
+
+  // Setting again replaces the previous terms; an empty map clears them.
+  const PowerGroundTerms nwell {{"VNW", "nwell"}};
+  SNLDesignModeling::setPowerGroundTerms(cell, nwell);
+  EXPECT_EQ(nwell, SNLDesignModeling::getPowerGroundTerms(cell));
+  EXPECT_FALSE(SNLDesignModeling::isPowerGroundTerm(cell, "VDD"));
+  SNLDesignModeling::setPowerGroundTerms(cell, {});
+  EXPECT_EQ(nullptr, cell->getProperty(propertyName));
+  EXPECT_TRUE(SNLDesignModeling::getPowerGroundTerms(cell).empty());
+
+  // A malformed property is ignored rather than partially read.
+  auto* odd = naja::NajaDumpableProperty::create(cell, propertyName);
+  odd->addStringValue("VDD");
+  EXPECT_TRUE(SNLDesignModeling::getPowerGroundTerms(cell).empty());
+  EXPECT_FALSE(SNLDesignModeling::isPowerGroundTerm(cell, "VDD"));
+  odd->destroy();
+  auto* wrongType = naja::NajaDumpableProperty::create(cell, propertyName);
+  wrongType->addStringValue("VDD");
+  wrongType->addUInt64Value(1);
+  EXPECT_TRUE(SNLDesignModeling::getPowerGroundTerms(cell).empty());
+}

@@ -1233,7 +1233,7 @@ void SNLVRLConstructor::addInstanceConnection(
             NLName(port.name_));
         }
       } else if (config_.ignorePowerGroundConnections_ and
-                 SNLDesignModeling::isPowerGroundPin(model, port.name_)) {
+                 SNLDesignModeling::isPowerGroundTerm(model, port.name_)) {
         NAJA_LOG_TRACE("Ignoring power/ground connection {} of {}",
           port.getString(), currentInstance_->getString());
         return;

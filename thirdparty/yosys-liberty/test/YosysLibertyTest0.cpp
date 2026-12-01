@@ -257,12 +257,16 @@ library(test) {
   EXPECT_EQ(nullptr, findChild(cell, "area"));
   EXPECT_EQ(nullptr, findChild(cell, "leakage_power"));
 
-  // pg_pin keeps its name; its body is not needed.
+  // pg_pin keeps its name and pg_type; the rest of its body is not needed.
   auto pgPin = findChild(cell, "pg_pin");
   ASSERT_NE(nullptr, pgPin);
   ASSERT_EQ(1, pgPin->args.size());
   EXPECT_EQ("VDD", pgPin->args[0]);
-  EXPECT_TRUE(pgPin->children.empty());
+  ASSERT_EQ(1, pgPin->children.size());
+  auto pgType = findChild(pgPin, "pg_type");
+  ASSERT_NE(nullptr, pgType);
+  EXPECT_EQ("primary_power", pgType->value);
+  EXPECT_EQ(nullptr, findChild(pgPin, "voltage_name"));
 
   auto ff = findChild(cell, "ff");
   ASSERT_NE(nullptr, ff);
