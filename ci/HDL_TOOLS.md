@@ -58,7 +58,7 @@ installation identity, a simulated output and a fresh passing results file.
   stimulus, including the dump after a NajaIF round trip.
 - GHDL provides the independent VHDL simulation reference and VHDL smoke checks.
 - Yosys checks synthesis inference of the emitted Verilog in
-  `test/nl/python/naja_wrapping/test_memory_models.py`. The test reads the dump and
+  `test/nl/python/naja_wrapping/memory_models.py`. The test reads the dump and
   primitive modules, runs `proc; opt; memory_dff; memory_collect`, writes JSON,
   and checks memory counts before and after flattening. Before flattening it
   also checks that clocked read ports are retained inside memory modules.
@@ -75,9 +75,21 @@ to compare input and Naja-emitted netlists. Set `YOSYS` to the installed
 Memory validation disables Verilator's optional compiler cache through
 `OBJCACHE`, so host ccache configuration cannot write outside a Bazel sandbox.
 The checker accepts legacy `$mem` and current `$mem_v2` cells and integer or
-binary-string clock masks for users running older tools locally. The primary
-Bazel and dedicated CMake simulation jobs require all tools and cannot silently
-skip validation when one is missing.
+binary-string clock masks for users running older tools locally. Memory validation
+always requires Icarus (`iverilog` and `vvp`), Verilator, Yosys, and either GHDL or
+NVC. Missing tools fail the suite; simulation and inference checks never skip
+because a tool is absent.
+
+The suite is registered separately as CTest `MemoryModels` and Bazel
+`//test/nl/python/naja_wrapping:memory_models_tests`, and runs by default with
+both full test suites. Run it locally with `ctest --test-dir build -R
+'^MemoryModels$' --no-tests=error --output-on-failure` or `bazel test
+//test/nl/python/naja_wrapping:memory_models_tests --test_env=PATH
+--test_output=errors`. To run CMake tests without this suite, explicitly use
+`ctest --test-dir build -E '^MemoryModels$'`. The Alpine and Rocky Linux packaging
+builds use that exclusion: they validate packaging and Icarus-based tests without
+installing the full HDL tool suite. Full memory validation runs in the CMake and
+Bazel HDL CI jobs.
 
 ## Updating and exceptions
 

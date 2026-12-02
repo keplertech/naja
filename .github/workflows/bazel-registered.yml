@@ -36,4 +36,4 @@ jobs:
       - name: Build registered dependencies
         run: bazel build --config=registered //... --jobs=auto
       - name: Test registered dependencies
-        run: bazel test --config=registered //... --test_env=PATH --test_env=NAJA_MEMORY_REQUIRE_TOOLS=1 --test_output=errors --jobs=auto
+        run: bazel test --config=registered //... --test_env=PATH --test_output=errors --jobs=auto

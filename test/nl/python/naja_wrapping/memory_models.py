@@ -260,17 +260,13 @@ end;
 class MemoryModelsTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        required = ['iverilog', 'vvp', 'verilator']
-        if os.environ.get('NAJA_MEMORY_REQUIRE_TOOLS'):
-            required += ['yosys']
+        required = ['iverilog', 'vvp', 'verilator', 'yosys']
         missing = [tool for tool in required if not shutil.which(tool)]
         if missing:
             message = 'memory model validation requires ' + ', '.join(missing)
-            if os.environ.get('NAJA_MEMORY_REQUIRE_TOOLS'):
-                raise RuntimeError(message)
-            raise unittest.SkipTest(message)
+            raise RuntimeError(message)
         cls.ghdl = os.environ.get('GHDL') or shutil.which('ghdl') or shutil.which('ghdl-gcc')
-        if os.environ.get('NAJA_MEMORY_REQUIRE_TOOLS') and not cls.ghdl and not shutil.which('nvc'):
+        if not cls.ghdl and not shutil.which('nvc'):
             raise RuntimeError('memory model validation requires GHDL or NVC')
 
     def tearDown(self):
@@ -289,8 +285,6 @@ class MemoryModelsTest(unittest.TestCase):
         return [row for row in result.splitlines() if row.startswith('TRACE ') and int(row.split()[1]) >= start]
 
     def check_inference(self, work, memories):
-        if not shutil.which('yosys'):
-            return
         # Clearing the entire storage array on reset is simulated, but FPGA
         # block RAMs cannot implement that operation as an inferred RAM port.
         if any(m['resetMode'] != 'none' for m in memories):
@@ -369,8 +363,6 @@ class MemoryModelsTest(unittest.TestCase):
                 naja.NLUniverse.get().destroy()
 
     def test_vhdl_source_and_dump(self):
-        if not self.ghdl and not shutil.which('nvc'):
-            self.skipTest('VHDL reference simulation requires GHDL or NVC')
         for kind in ('read_first', 'write_first', 'no_change', 'simple_dual', 'enabled',
                      'reset', 'dual_clock', 'shared_read_clocks', 'async', 'masked', 'generate', 'generate_record', 'record', 'rom', 'async_rom'):
             with self.subTest(kind=kind), tempfile.TemporaryDirectory(prefix='naja-memory-') as directory:
@@ -415,6 +407,29 @@ class MemoryModelsTest(unittest.TestCase):
                 naja.NLUniverse.get().destroy()
 
 
+class MemoryValidationToolsTest(unittest.TestCase):
+    def test_missing_tools_fail(self):
+        for missing in ('iverilog', 'vvp', 'verilator', 'yosys'):
+            with self.subTest(missing=missing), patch.dict(os.environ, {}, clear=True), \
+                 patch(__name__ + '.shutil.which', side_effect=lambda tool: None if tool == missing else tool):
+                with self.assertRaisesRegex(RuntimeError, missing):
+                    MemoryModelsTest.setUpClass()
+
+    def test_missing_vhdl_simulator_fails(self):
+        with patch.dict(os.environ, {}, clear=True), \
+             patch(__name__ + '.shutil.which', side_effect=lambda tool: tool if tool in
+                   ('iverilog', 'vvp', 'verilator', 'yosys') else None):
+            with self.assertRaisesRegex(RuntimeError, 'GHDL or NVC'):
+                MemoryModelsTest.setUpClass()
+
+    def test_either_vhdl_simulator_is_supported(self):
+        for simulator in ('ghdl', 'ghdl-gcc', 'nvc'):
+            with self.subTest(simulator=simulator), patch.dict(os.environ, {}, clear=True), \
+                 patch(__name__ + '.shutil.which', side_effect=lambda tool: tool if tool in
+                       ('iverilog', 'vvp', 'verilator', 'yosys', simulator) else None):
+                MemoryModelsTest.setUpClass()
+
+
 class MemoryInferenceCheckerTest(unittest.TestCase):
     def test_yosys_json_encodings(self):
         # Older Yosys JSON uses integer masks (possibly signed); newer versions
@@ -431,8 +446,7 @@ class MemoryInferenceCheckerTest(unittest.TestCase):
                     def collect(args, cwd):
                         (cwd / 'inferred.json').write_text(json.dumps(data))
                     memories = [{'resetMode': 'none', 'readPorts': [{'clocked': True}] * 2}] * 2
-                    with patch(__name__ + '.shutil.which', return_value='yosys'), \
-                         patch(__name__ + '.run', side_effect=collect):
+                    with patch(__name__ + '.run', side_effect=collect):
                         MemoryModelsTest().check_inference(work, memories)
                         data['modules']['bank']['cells']['storage']['parameters']['RD_CLK_ENABLE'] = 0
                         with self.assertRaises(AssertionError):

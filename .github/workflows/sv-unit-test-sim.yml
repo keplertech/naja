@@ -63,8 +63,7 @@ jobs:
     - name: Validate memory models against source RTL
       env:
         PYTHONPATH: ${{ github.workspace }}/build/src/nl/python/naja_wrapping
-        NAJA_MEMORY_REQUIRE_TOOLS: "1"
-      run: python3 -m unittest discover -s test/nl/python/naja_wrapping -p test_memory_models.py -v
+      run: python3 -m unittest discover -s test/nl/python/naja_wrapping -p memory_models.py -v
 
     - name: Prepare najaeda Python package for script execution
       run: |

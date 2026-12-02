@@ -39,7 +39,8 @@ WORKDIR /naja/build
 RUN cmake -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=/usr/local .. && \
     cmake --build . --parallel 8 && \
     cmake --install . --prefix /naja/install    
-RUN command -v iverilog && command -v vvp && ctest -j8 --output-on-failure
+# Packaging validation uses Icarus; full memory-model validation runs in HDL CI.
+RUN command -v iverilog && command -v vvp && ctest -j8 --output-on-failure -E '^MemoryModels$'
 
 FROM alpine:${ALPINE_VERSION} AS release
 RUN apk --no-cache add ca-certificates

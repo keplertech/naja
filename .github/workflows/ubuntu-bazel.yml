@@ -41,7 +41,7 @@ jobs:
 
     - name: Check netlist determinism
       # Match the full suite's environment so it reuses this test result.
-      run: bazel test //test/najaeda:najaeda_determinism_tests --test_env=PATH --test_env=NAJA_MEMORY_REQUIRE_TOOLS=1 --test_output=errors
+      run: bazel test //test/najaeda:najaeda_determinism_tests --test_env=PATH --test_output=errors
 
     - name: Test
-      run: bazel test //... --test_env=PATH --test_env=NAJA_MEMORY_REQUIRE_TOOLS=1 --test_output=errors --jobs=auto
+      run: bazel test //... --test_env=PATH --test_output=errors --jobs=auto
