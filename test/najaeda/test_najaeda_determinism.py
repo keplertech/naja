@@ -506,6 +506,27 @@ class NajaEDADeterminismTest(unittest.TestCase):
                 else:
                     self.assert_artifacts_equal(baseline, original)
 
+    def test_systemverilog_initializers_async_blocking(self):
+        self.check_determinism("sv", """
+module top(input logic clk, rst, a, b, output logic y, held,
+           output wire [2:0] constants, output wire select_value);
+  logic [2:0] fixed_value = 3'b10x;
+  logic selected = 1;
+  logic temporary;
+  assign constants = fixed_value;
+  assign select_value = selected;
+  always_comb if (a) selected = b; else selected = ~b;
+  always @(posedge clk or posedge rst) begin
+    if (rst) y <= 0;
+    else begin
+      temporary = a ^ b;
+      y <= temporary;
+      if (a) held = temporary;
+    end
+  end
+endmodule
+""")
+
     def test_systemverilog_formal_properties(self):
         self.check_determinism("sv_formal", """
 `define CHECK(n,p) n: assert property (@(posedge clk) p) else $error("report");
