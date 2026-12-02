@@ -647,6 +647,26 @@ module top(input logic clk, we, input logic [1:0] addr,
 endmodule
 """)
 
+    def test_systemverilog_constant_write_bounds_and_port_resize(self):
+        self.check_determinism("sv", """
+module leaf(input signed [1:0] a, output signed [1:0] y);
+  assign y = a;
+endmodule
+module top(input clk, reset, input [4:0] a, output [3:0] y,
+           output reg [3:0] q, output reg [3:0] c);
+  logic [3:0] temporary;
+  leaf u(a[1:0], y);
+  always_ff @(posedge clk) begin
+    if (reset) q <= 0;
+    else begin q <= 0; q[5:1] <= a; q[8] <= 1; end
+  end
+  always_comb begin
+    temporary = 0; temporary[5:1] = a; temporary[-2] = 1;
+    c = temporary;
+  end
+endmodule
+""")
+
     def test_systemverilog_output_indexed_port_slices(self):
         self.check_determinism("sv", """
 module source(input [5:0] a, output [5:0] y);
