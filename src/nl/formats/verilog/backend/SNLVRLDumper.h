@@ -12,6 +12,7 @@
 #include <set>
 
 #include "SNLTerm.h"
+#include "NLDB0.h"
 
 namespace naja::NL {
 
@@ -282,7 +283,8 @@ class SNLVRLDumper {
     void dumpNajaDFFSSEModel(std::ostream& o);
     void dumpNajaDFFSSNEModel(std::ostream& o);
     void dumpNajaDivModModel(std::ostream& o);
-    void dumpNajaMemModel(std::ostream& o);
+    void dumpSpecializedMemoryModels(std::ostream& o);
+    std::map<std::string, NLDB0::MemorySignature> memoryModels_ {};
     void dumpNajaPrimitiveFile(const std::filesystem::path& path);
     void dumpParameter(const SNLParameter* parameter, std::ostream& o);
     void dumpParameters(const SNLDesign* design, std::ostream& o);

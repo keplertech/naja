@@ -5,6 +5,7 @@
 
 #pragma once
 #include <cstddef>
+#include <functional>
 #include <map>
 #include <string>
 #include <string_view>
@@ -130,6 +131,18 @@ class NLDB0 {
     static std::string formatDFFInitValue(size_t width, std::string_view msbToLsbDigits);
     static std::string getUndefinedDFFInitValue(size_t width);
 
+    enum class MemoryReadMode { ReadFirst, WriteFirst, NoChange };
+    struct MemoryReadConfig {
+      bool clocked {false};
+      bool enabled {false};
+      MemoryResetMode resetMode {MemoryResetMode::None};
+      MemoryReadMode mode {MemoryReadMode::ReadFirst};
+      bool enableActiveLow {false};
+      /// Use the shared write CLK terminal instead of an independent RCLK bit.
+      bool sharedWriteClock {false};
+      bool operator==(const MemoryReadConfig&) const = default;
+    };
+
     struct MemorySignature {
       size_t          width      {0};
       size_t          depth      {0};
@@ -141,6 +154,9 @@ class NLDB0 {
       /// Independent write clocks and per-bit masks; reads remain asynchronous.
       bool independentWriteClocks {false};
 
+      /// Empty denotes legacy asynchronous reads; otherwise one entry per port.
+      std::vector<MemoryReadConfig> readConfigs {};
+
       bool operator==(const MemorySignature& other) const {
         return width == other.width &&
                depth == other.depth &&
@@ -148,7 +164,8 @@ class NLDB0 {
                readPorts == other.readPorts &&
                writePorts == other.writePorts &&
                resetMode == other.resetMode &&
-               independentWriteClocks == other.independentWriteClocks;
+               independentWriteClocks == other.independentWriteClocks &&
+               readConfigs == other.readConfigs;
       }
     };
 
@@ -518,6 +535,9 @@ class NLDB0 {
     static SNLDesign* getOrCreateDivMod(const DivModSignature& signature);
     /// \brief Create or reuse a fully managed DB0 memory primitive.
     static SNLDesign* getOrCreateMemory(const MemorySignature& signature);
+    /// Fold directly connected read registers into DB0 memory ports, in ID order.
+    static void registerMemoryReads(SNLDesign* design,
+      const std::function<void(SNLInstance*, SNLInstance*)>& onReplace = {});
     /// \brief Create or reuse a compact combinational table-select primitive.
     static SNLDesign* getOrCreateTableSelect(const TableSelectSignature& signature);
   private:

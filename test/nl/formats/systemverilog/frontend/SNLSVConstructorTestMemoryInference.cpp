@@ -792,7 +792,7 @@ endmodule
 
   auto dumpedVerilog = dumpTopAndGetVerilogPath(top, "qd_memory_inference_supported");
   std::string dumpedText = readTextFile(dumpedVerilog);
-  EXPECT_NE(std::string::npos, dumpedText.find("naja_mem #("));
+  EXPECT_NE(std::string::npos, dumpedText.find("naja_mem__"));
   EXPECT_NE(std::string::npos, dumpedText.find(".WIDTH(8)"));
   EXPECT_NE(std::string::npos, dumpedText.find(".DEPTH(4)"));
   EXPECT_EQ(std::string::npos, dumpedText.find("module naja_mem #("));
@@ -1069,7 +1069,7 @@ endmodule
 
   auto dumpedVerilog = dumpTopAndGetVerilogPath(top, "qd_memory_inference_reset_init_supported");
   std::string dumpedText = readTextFile(dumpedVerilog);
-  EXPECT_NE(std::string::npos, dumpedText.find("naja_mem #("));
+  EXPECT_NE(std::string::npos, dumpedText.find("naja_mem__"));
   EXPECT_EQ(std::string::npos, dumpedText.find("module naja_mem #("));
   EXPECT_NE(std::string::npos, dumpedText.find(".RST_ENABLE(1)"));
   EXPECT_NE(std::string::npos, dumpedText.find(".RST_ASYNC(1)"));
@@ -1081,8 +1081,8 @@ endmodule
   const auto primitiveDumpPath = dumpedVerilog.parent_path() / "naja_primitives.v";
   ASSERT_TRUE(std::filesystem::exists(primitiveDumpPath));
   std::string primitiveDump = readTextFile(primitiveDumpPath);
-  EXPECT_NE(std::string::npos, primitiveDump.find("module naja_mem #("));
-  EXPECT_NE(std::string::npos, primitiveDump.find("reg [WIDTH-1:0] mem [0:DEPTH-1];"));
+  EXPECT_NE(std::string::npos, primitiveDump.find("module naja_mem__"));
+  EXPECT_NE(std::string::npos, primitiveDump.find("reg [7:0] mem [0:3];"));
 }
 
 TEST_F(SNLSVConstructorTestMemoryInference, parseQDMemoryInferenceAsyncHighResetInitSupported) {
@@ -3297,7 +3297,7 @@ endmodule
   auto dumpedVerilog = dumpTopAndGetVerilogPath(
     top, "qd_memory_inference_shared_sequential_reset_loop_supported");
   std::string dumpedText = readTextFile(dumpedVerilog);
-  EXPECT_NE(std::string::npos, dumpedText.find("naja_mem #("));
+  EXPECT_NE(std::string::npos, dumpedText.find("naja_mem__"));
   EXPECT_EQ(std::string::npos, dumpedText.find("module naja_mem #("));
   EXPECT_NE(
     std::string::npos,

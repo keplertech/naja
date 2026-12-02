@@ -1546,6 +1546,37 @@ begin
 end;
 """)
 
+    def test_registered_memory(self):
+        self.check_determinism("sv", """
+module top(input clk, we, en, rst, input [2:0] a,
+           input [4:0] d, output reg [4:0] q, output [4:0] r);
+  reg [4:0] cells [0:7];
+  always @(posedge clk) begin
+    if (we) cells[a] <= d;
+    if (rst) q <= 5'b10101;
+    else if (en) q <= cells[a];
+  end
+  assign r = cells[a];
+endmodule
+""")
+
+    def test_shared_registered_memory_reads(self):
+        self.check_determinism("vhd", """
+library ieee; use ieee.std_logic_1164.all; use ieee.numeric_std.all;
+entity top is port(a,b,we : in std_logic; addr : in unsigned(2 downto 0);
+  d : in std_logic_vector(2 downto 0); q,r : out std_logic_vector(2 downto 0)); end;
+architecture rtl of top is
+  type words is array(0 to 7) of std_logic_vector(2 downto 0);
+  signal cells : words;
+begin
+  process(a) begin if rising_edge(a) then
+    if we='1' then cells(to_integer(addr))<=d; end if;
+    q<=cells(to_integer(addr));
+  end if; end process;
+  process(b) begin if rising_edge(b) then r<=cells(to_integer(addr)); end if; end process;
+end;
+""")
+
     def test_vhdl_memory(self):
         self.check_determinism("vhd", """
 library ieee;

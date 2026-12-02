@@ -49,6 +49,7 @@ cc_test(
         ],
         toolchains = ["@rules_python//python:current_py_toolchain"],
         data = glob(["test*.py"]) + [
+            "memory_models.py",
             "//src/nl/python/naja_wrapping:naja.so",
             "//src/nl/python/naja_wrapping:naja_runtime",
             "//test/nl/formats/verilog:benchmarks",
@@ -62,5 +63,6 @@ cc_test(
     for name, pattern in [
         ("naja_python_tests", "test*.py"),
         ("timing_python_tests", "test_timing_analysis.py"),
+        ("memory_models_tests", "memory_models.py"),
     ]
 ]

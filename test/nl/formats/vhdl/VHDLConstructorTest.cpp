@@ -1844,7 +1844,7 @@ end;
   const auto flops = dffBits(design);
   std::unordered_map<SNLBitNet*, bool> state;
   for (const auto& flop : flops) state[flop.output] = false;
-  ASSERT_EQ(flops.size(), 10u);
+  ASSERT_EQ(flops.size(), 2u);
   auto memories = naja::NL::test::zeroMemoryState(design);
   ASSERT_EQ(memories.size(), 1u);
   const auto signature = NLDB0::getMemorySignature(memories.begin()->first);
@@ -1869,6 +1869,7 @@ end;
       EXPECT_EQ(evaluateRTL(design->getBusTerm(NLName("rotated"))->getBit(bit)->getNet(), values, visiting),
                 bool((data >> ((bit + 4) % 8)) & 1));
     }
+    naja::NL::test::nextMemoryReadState(memories, values, state);
     const auto nextMemories = naja::NL::test::nextMemoryState(memories, values);
     for (const auto& flop : flops)
       state[flop.output] =
@@ -3340,14 +3341,14 @@ TEST_F(VHDLConstructorTest, InferredMemoryReadBeforeWriteAndEnableCycles) {
   const auto signature = NLDB0::getMemorySignature(memory);
   EXPECT_EQ(signature.width, 8u);
   EXPECT_EQ(signature.depth, 4u);
-  EXPECT_EQ(signature.readPorts, 1u);
+  EXPECT_EQ(signature.readPorts, 2u);
   EXPECT_EQ(signature.writePorts, 1u);
   EXPECT_EQ(signature.resetMode, NLDB0::MemoryResetMode::None);
   EXPECT_EQ(memory->getInstTerm(NLDB0::getMemoryClock(memory->getModel()))->getNet(),
       design->getScalarTerm(NLName("clk"))->getNet());
   EXPECT_TRUE(memory->getInstTerm(NLDB0::getMemoryReset(memory->getModel()))->getNet()->isConstant0());
   const auto flops = dffBits(design);
-  ASSERT_EQ(flops.size(), 12u); // Addresses and read register, no storage DFFs.
+  ASSERT_EQ(flops.size(), 4u); // Address state; read state belongs to memory.
   std::unordered_map<SNLBitNet*, bool> state;
   for (const auto& flop : flops) state[flop.output] = false;
   unsigned words[4]{}, writeAddress = 0, readAddress = 0, registered = 0;
@@ -3368,6 +3369,7 @@ TEST_F(VHDLConstructorTest, InferredMemoryReadBeforeWriteAndEnableCycles) {
     for (unsigned bit = 0; bit < 8; ++bit)
       values[design->getBusTerm(NLName("d"))->getBit(bit)->getNet()] = (data >> bit) & 1;
     std::unordered_set<SNLBitNet*> visiting;
+    naja::NL::test::nextMemoryReadState(memories, values, state);
     const auto nextMemories = naja::NL::test::nextMemoryState(memories, values);
     for (const auto& flop : flops)
       state[flop.output] = evaluateRTL(flop.data, values, visiting, &memories);
@@ -3458,7 +3460,8 @@ TEST_F(VHDLConstructorTest, InferredMemoryBoundsWordOrderAndReadPorts) {
         EXPECT_EQ(evaluateRTL(design->getBusTerm(NLName("first_word"))->getBitAtPosition(i)->getNet(),
                              values, visiting, &memories), bool((words.front() >> (width-1-i)) & 1));
       }
-      const auto nextMemories = naja::NL::test::nextMemoryState(memories, values);
+      naja::NL::test::nextMemoryReadState(memories, values, state);
+    const auto nextMemories = naja::NL::test::nextMemoryState(memories, values);
       for (const auto& flop : flops)
         state[flop.output] = evaluateRTL(flop.data, values, visiting, &memories);
       memories = nextMemories;
@@ -7024,7 +7027,7 @@ end;
   EXPECT_NE(design->getInstance(NLName("g[0].cells_mem")), nullptr);
   EXPECT_NE(design->getInstance(NLName("g[1].cells_mem")), nullptr);
   const auto flops = dffBits(design);
-  ASSERT_EQ(flops.size(), 8u);
+  ASSERT_TRUE(flops.empty());
   std::unordered_map<SNLBitNet*, bool> state;
   for (const auto& flop : flops) state[flop.output] = false;
   unsigned expected[4]{};
@@ -7035,6 +7038,7 @@ end;
     values[design->getScalarTerm(NLName("we"))->getNet()] = write;
     for (unsigned i = 0; i < 2; ++i) values[design->getBusTerm(NLName("address"))->getBit(i)->getNet()] = (address >> i) & 1;
     for (unsigned i = 0; i < 8; ++i) values[design->getBusTerm(NLName("data"))->getBit(i)->getNet()] = (data >> i) & 1;
+    naja::NL::test::nextMemoryReadState(memories, values, state);
     auto nextMemories = naja::NL::test::nextMemoryState(memories, values);
     std::unordered_set<SNLBitNet*> visiting;
     for (const auto& flop : flops) state[flop.output] = evaluateRTL(flop.data, values, visiting, &memories);
@@ -7096,7 +7100,8 @@ end;
   EXPECT_EQ(memory->getInstTerm(memory->getModel()->getBusTerm(NLName("WCLK"))->getBit(0))->getNet(),
       design->getScalarTerm(NLName("clk"))->getNet());
   const auto flops = dffBits(design);
-  ASSERT_EQ(flops.size(), 8u);
+  ASSERT_TRUE(flops.empty());
+  EXPECT_TRUE(signature.readConfigs.front().clocked);
   std::unordered_map<SNLBitNet*, bool> state;
   for (const auto& flop : flops) state[flop.output] = false;
   unsigned expected[4]{};
@@ -7108,6 +7113,7 @@ end;
       values[design->getBusTerm(NLName("enables"))->getBit(i)->getNet()] = (enables >> i) & 1;
     }
     for (unsigned i = 0; i < 8; ++i) values[design->getBusTerm(NLName("data"))->getBit(i)->getNet()] = (data >> i) & 1;
+    naja::NL::test::nextMemoryReadState(memories, values, state);
     auto nextMemories = naja::NL::test::nextMemoryState(memories, values);
     std::unordered_set<SNLBitNet*> visiting;
     for (const auto& flop : flops) state[flop.output] = evaluateRTL(flop.data, values, visiting, &memories);

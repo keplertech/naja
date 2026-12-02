@@ -15,6 +15,7 @@
 #include "NLException.h"
 #include "NLDB0.h"
 #include "SNLBitNet.h"
+#include "SNLBusTerm.h"
 #include "SNLDesign.h"
 #include "SNLDesignModeling.h"
 #include "SNLInstTerm.h"
@@ -397,6 +398,27 @@ void buildMemory(LeafArcsBuilder& graph, const LeafNodes& nodes, const SNLPath& 
     }
   }
   for (const auto& port : memory.readPorts) {
+    if (port.clocked) {
+      if (!port.clock) fail(occurrence, "memory analysis is unsupported: missing read clock");
+      classify(port.clock, PinRole::Clock);
+      for (const auto& inputs : {port.address, port.enables}) for (auto* input : inputs) {
+        classify(input, inputs == port.address ? PinRole::DataInput : PinRole::Enable);
+        graph.createCaptureEdge(id(port.clock), id(input));
+      }
+      if (port.reset) {
+        const bool asynchronous = port.resetMode == Model::MemoryResetMode::AsyncLow ||
+          port.resetMode == Model::MemoryResetMode::AsyncHigh;
+        classify(port.reset, asynchronous ? PinRole::AsyncReset : PinRole::SyncReset);
+        if (!asynchronous) graph.createCaptureEdge(id(port.clock), id(port.reset));
+      }
+      for (auto* data : port.data) {
+        classify(data, PinRole::DataOutput);
+        const auto edge = graph.createEdge(id(port.clock), id(data),
+          new TSNLEdgeProxy(TSNLEdgeProxy::Kind::ClockToOutput, occurrence));
+        graph.getEdge(edge)->setKind(TEdge::Kind::State);
+      }
+      continue;
+    }
     for (auto* address : port.address) classify(address, PinRole::DataInput);
     for (auto* enable : port.enables) classify(enable, PinRole::Enable);
     std::set<SNLBitTerm*, SNLBitTerm::InDesignLess> allowed;
@@ -430,6 +452,11 @@ void buildMemory(LeafArcsBuilder& graph, const LeafNodes& nodes, const SNLPath& 
         graph.getEdge(edge)->setKind(TEdge::Kind::State);
       }
     }
+  }
+  if (db0Memory) {
+    for (const auto* name : {"RCLK", "REN", "RRST"})
+      if (auto* bus = instance->getModel()->getBusTerm(NLName(name)))
+        for (auto* bit : bus->getBits()) if (!classified.count(bit)) classify(bit, PinRole::Unknown);
   }
   for (auto* term : instance->getInstTerms()) {
     if (!classified.count(term->getBitTerm()))

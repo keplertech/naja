@@ -453,19 +453,43 @@ endmodule
                             self.assertEqual("1", model.getParameter("MULTI_CLOCK").getValue())
                             self.assertEqual(2, model.getBusTerm("WCLK").getWidth())
                             self.assertEqual(16, model.getBusTerm("WMASK").getWidth())
+                            reads = memory.getMemoryInterface()["readPorts"]
+                            self.assertEqual(2, len(reads))
                             for port in range(2):
                                 clock = model.getBusTerm("WCLK").getBusTermBit(port)
                                 self.assertTrue(clock.isClock())
                                 self.assertEqual(20, len(list(
                                     naja.SNLDesign.getClockRelatedInputs(clock))))
-                                self.assertEqual(16, len(list(
+                                self.assertEqual(0, len(list(
                                     naja.SNLDesign.getClockRelatedOutputs(clock))))
+                                read = reads[port]
+                                self.assertTrue(read["clocked"])
+                                self.assertEqual("read_first", read["mode"])
+                                self.assertEqual([], read["enables"])
+                                self.assertIsNone(read["reset"])
+                                read_clock = model.getBusTerm("RCLK").getBusTermBit(port)
+                                self.assertEqual(read_clock, read["clock"])
+                                self.assertTrue(read_clock.isClock())
+                                self.assertEqual(set(read["address"]), set(
+                                    naja.SNLDesign.getClockRelatedInputs(read_clock)))
+                                self.assertEqual(3, len(read["address"]))
+                                self.assertEqual(set(read["data"]), set(
+                                    naja.SNLDesign.getClockRelatedOutputs(read_clock)))
+                                self.assertEqual(8, len(read["data"]))
+                                self.assertEqual(memory.getInstTerm(clock).getNet(),
+                                                 memory.getInstTerm(read_clock).getNet())
                                 for bit in range(8):
                                     mask = model.getBusTerm("WMASK").getBusTermBit(port * 8 + bit)
                                     self.assertEqual(naja.SNLTermRole.MemoryWriteEnable,
                                                      mask.getRole())
-                            for term in memory.getInstTerms():
-                                self.assertIsNotNone(term.getNet())
+                            inactive_controls = {
+                                model.getBusTerm(name).getBusTermBit(port)
+                                for name in ("REN", "RRST") for port in range(2)
+                            }
+                            self.assertEqual(inactive_controls, {
+                                term.getBitTerm() for term in memory.getInstTerms()
+                                if term.getNet() is None
+                            })
                             self.assertIsNone(top.getNet("mem"))
                         with open(report) as stream:
                             diagnostics = stream.read()

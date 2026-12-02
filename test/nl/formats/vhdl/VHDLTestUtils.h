@@ -218,6 +218,36 @@ inline MemoryState nextMemoryState(const MemoryState& current,
   return next;
 }
 
+// Sample registered memory reads from the same pre-edge state as writes.
+inline void nextMemoryReadState(const MemoryState& current,
+    std::unordered_map<SNLBitNet*, bool>& values,
+    std::unordered_map<SNLBitNet*, bool>& state) {
+  std::unordered_set<SNLBitNet*> visiting;
+  for (const auto& [instance, words] : current) {
+    auto* model = instance->getModel();
+    const auto signature = NLDB0::getMemorySignature(instance);
+    const auto read = [&](SNLBusTerm* term, size_t offset, size_t width) {
+      uint64_t value = 0;
+      for (size_t i = 0; i < width; ++i)
+        if (evaluateRTL(instance->getInstTerm(term->getBit(offset+i))->getNet(), values, visiting, &current))
+          value |= uint64_t(1) << i;
+      return value;
+    };
+    for (size_t p = 0; p < signature.readConfigs.size(); ++p) {
+      const auto& config = signature.readConfigs[p];
+      if (!config.clocked) continue;
+      if (config.resetMode != NLDB0::MemoryResetMode::None || config.mode != NLDB0::MemoryReadMode::ReadFirst)
+        throw std::runtime_error("test read-state helper only supports read-first without reset");
+      if (config.enabled && (bool(read(model->getBusTerm(NLName("REN")), p, 1)) == config.enableActiveLow)) continue;
+      const auto address = read(NLDB0::getMemoryReadAddress(model), p*signature.abits, signature.abits);
+      for (size_t bit = 0; bit < signature.width; ++bit) {
+        auto* net = instance->getInstTerm(NLDB0::getMemoryReadData(model)->getBit(p*signature.width+bit))->getNet();
+        state[net] = address < words.size() && ((words[address] >> bit) & 1);
+      }
+    }
+  }
+}
+
 inline std::vector<unsigned> firInputs(unsigned lanes) {
   std::vector<unsigned> inputs;
   const auto mask = (1u << lanes) - 1;

@@ -37,10 +37,15 @@ add_test(NAME VHDLSocFrontend
 set_tests_properties(VHDLSocFrontend PROPERTIES
   ENVIRONMENT "PYTHONPATH=${PROJECT_BINARY_DIR}/src/nl/python/naja_wrapping:$ENV{PYTHONPATH}")
 
+add_test(NAME MemoryModels
+  COMMAND "${NAJA_PYTHON_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/memory_models.py" -v)
+set_tests_properties(MemoryModels PROPERTIES
+  ENVIRONMENT "PYTHONPATH=${PROJECT_BINARY_DIR}/src/nl/python/naja_wrapping:$ENV{PYTHONPATH}")
+
 add_test(NAME VHDLMemoryInitialization
   COMMAND "${NAJA_PYTHON_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/regress/vhdl/test_memory_initialization.py" -v)
 set_tests_properties(VHDLMemoryInitialization PROPERTIES
   ENVIRONMENT "PYTHONPATH=${PROJECT_BINARY_DIR}/src/nl/python/naja_wrapping:$ENV{PYTHONPATH}")
 
-set_tests_properties(naja-python-tests VHDLSocFrontend VHDLMemoryInitialization
+set_tests_properties(naja-python-tests VHDLSocFrontend VHDLMemoryInitialization MemoryModels
   PROPERTIES LABELS python)

@@ -201,9 +201,22 @@ signedness. Explicit overrides equal to a generated module default may be
 omitted even when the specialized model has a different default. Ordinary
 modules retain their own declared defaults.
 
+Memory dumps contain one Verilog-2001 module per effective configuration used
+in that dump. Each module declares an unpacked register array, explicit write
+processes, and the configured asynchronous or registered reads. Read registers
+and their initialization, enables, and resets are inside the memory module.
+The modules are emitted in ``naja_primitives.v`` with the other built-in models.
+Initialization contents remain instance parameters; equal configurations share
+a module. Clocked reads sample pre-write contents unless their port specifies
+write-first forwarding or no-change behavior. Independent write clocks retain
+read-first collision semantics; coincident conflicting writes across different
+clock domains have no defined priority.
+
 Read-only memories use the canonical NLDB0 memory family with ``WR_PORTS=0``.
-Their models expose only ``RADDR`` and ``RDATA``; :meth:`isSequential() <najaeda.naja.SNLDesign.isSequential>` returns
-false because clocked read registers remain separate. Instance ``INIT_ENABLE=1``
+Asynchronous ROM models expose ``RADDR`` and ``RDATA``. Registered read ports
+also expose ``RCLK``, ``REN``, and ``RRST`` buses; only configured controls are
+used. :meth:`isSequential() <najaeda.naja.SNLDesign.isSequential>` returns true
+when any read port is clocked. Instance ``INIT_ENABLE=1``
 and sized ``INIT`` literals hold the contents, with address zero occupying the
 least-significant word. Binary images use hexadecimal; X/Z images use binary.
 The existing :meth:`getInstParameter <najaeda.naja.SNLInstance.getInstParameter>` API exposes these values. The model is shared
@@ -260,6 +273,12 @@ The dictionary has the following fields (keys follow the C++ member names):
 * ``clock``, ``reset``: raw :class:`SNLBitTerm <najaeda.naja.SNLBitTerm>` objects, or ``None`` when absent.
 * ``readPorts``: an ordered list of dictionaries with ``address``, ``data``,
   and ``enables``, each an ordered list of raw :class:`SNLBitTerm <najaeda.naja.SNLBitTerm>` objects.
+  Each port also has ``clocked`` (boolean), ``clock`` and ``reset`` (raw bit terms
+  or ``None``), ``enable`` (an alias of the ``enables`` list),
+  ``enableActiveLow`` (boolean), ``resetMode`` (the reset-mode strings above), and
+  ``mode`` (``"read_first"``, ``"write_first"``, or ``"no_change"``).
+  Read controls belong to that port, independently of the shared write clock
+  and array reset. An absent enable means an unconditional read.
 * ``writePorts``: an ordered list of dictionaries with ``address``, ``data``,
   ``mask``, and ``enables`` (ordered bit-term lists), ``extraWriteInputs``
   (an ordered list of ordered bit-term lists), and ``clock`` (a raw bit term
@@ -2290,12 +2309,16 @@ An asynchronous memory read contributes one stored-data record per
 ``(launchPin, startpoint)`` pair, with that write port's clock domains. Read
 address/enable startpoints also contribute through the read arcs; their cell
 union includes the memory instance and is never direct. The stored-data record
-itself does not include the memory in ``cells``.
+itself does not include the memory in ``cells``. A registered read instead
+launches its data on its own read clock. Its address, enable, and synchronous
+reset pins are capture endpoints on that clock, and there is no combinational
+address-to-output traversal across the read register. Write inputs retain
+capture relationships to their write clocks.
 
 Fanout records contain:
 
 * ``endpoint``: the stop-pin occurrence.
-* ``kind``: ``register`` (flop/latch data and memory write-side inputs),
+* ``kind``: ``register`` (flop/latch data, memory write inputs, and clocked read controls),
   ``recovery`` (asynchronous set/reset), ``clock_gating`` (recognized gate
   enable), ``clock`` (state clock/gate reached by data), ``output`` (top output),
   or ``blackbox`` (opaque/uncovered cell input).

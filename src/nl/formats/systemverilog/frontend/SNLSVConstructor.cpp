@@ -1574,6 +1574,13 @@ class SNLSVConstructorImpl {
           SNLUtils::mergeRepeatedMuxSelections(design);
           warnUndrivenInlinedCallNets(design);
         }
+        for (auto* design : library_->getSNLDesigns()) {
+          NLDB0::registerMemoryReads(design, [this](SNLInstance* from, SNLInstance* to) {
+            if (!liveASTLink_) return;
+            if (NLDB0::isMemory(from->getModel())) cloneLiveASTLink(from, to);
+            liveASTLink_->unbind(from);
+          });
+        }
 #ifdef NAJA_ENABLE_SV_CONSTRUCTOR_PERF_REPORT
         maybeWriteSVPerfReportSnapshot();
 #endif

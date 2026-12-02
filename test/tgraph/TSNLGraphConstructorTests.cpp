@@ -2561,3 +2561,31 @@ TEST_F(TSNLGraphConstructorTests, ConstantViewDoesNotFoldWritableMemory) {
   auto values = TConstantPropagator::run(constructor, seeds);
   EXPECT_EQ(V::Unknown, values[constructor.getNode(SNLOccurrence(top_->getScalarTerm(NLName("q"))))]);
 }
+
+TEST_F(TSNLGraphConstructorTests, registeredMemoryPortsSeparateCaptureAndLaunchClocks) {
+  NLDB0::MemorySignature signature {3, 8, 3, 2, 1};
+  signature.readConfigs = {{true, true, NLDB0::MemoryResetMode::None}, {}};
+  signature.readConfigs[0].resetMode = NLDB0::MemoryResetMode::SyncHigh;
+  auto* model = NLDB0::getOrCreateMemory(signature);
+  auto* memory = SNLInstance::create(top_, model);
+  TSNLGraphConstructor constructor;
+  construct(constructor);
+  ASSERT_TRUE(constructor.getCoverageReport().empty());
+  auto& graph = constructor.getGraph();
+  const auto id = [&](const char* name, size_t bit) {
+    auto* term = model->getBusTerm(NLName(name))->getBit(bit);
+    return constructor.getNode(SNLOccurrence(memory->getInstTerm(term)));
+  };
+  const auto readClock = id("RCLK", 0);
+  const auto writeClock = constructor.getNode(SNLOccurrence(term(memory, "CLK")));
+  for (const auto* name : {"RADDR", "REN", "RRST"}) {
+    const auto inputs = graph.getNode(id(name, 0))->getCaptureInEdges();
+    ASSERT_EQ(1u, inputs.size());
+    EXPECT_EQ(readClock, graph.getCaptureEdge(inputs.front())->getSource());
+  }
+  EXPECT_NE(TGraph::kInvalidEdge, edge(graph, readClock, id("RDATA", 0)));
+  EXPECT_EQ(TGraph::kInvalidEdge, edge(graph, writeClock, id("RDATA", 0)));
+  EXPECT_EQ(TGraph::kInvalidEdge, edge(graph, id("RADDR", 0), id("RDATA", 0)));
+  EXPECT_NE(TGraph::kInvalidEdge, edge(graph, writeClock, id("RDATA", 3)));
+  EXPECT_NE(TGraph::kInvalidEdge, edge(graph, id("RADDR", 3), id("RDATA", 3)));
+}
