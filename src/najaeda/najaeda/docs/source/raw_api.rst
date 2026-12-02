@@ -1362,6 +1362,10 @@ The C++ SNL API remains the semantic source of truth.
       :meth:`isTerm <najaeda.naja.NLID.isTerm>`.
 
 :class:`~najaeda.naja.LogicCone`
+    Traverses combinational dependencies per term, including combinational
+    paths within cells that also have sequential timing. See :doc:`logicalcone`
+    for shared-instance node and frontier semantics.
+
     * :attr:`FanIn <najaeda.naja.LogicCone.FanIn>`,
       :attr:`FanOut <najaeda.naja.LogicCone.FanOut>`,
       :meth:`getDirection <najaeda.naja.LogicCone.getDirection>`,

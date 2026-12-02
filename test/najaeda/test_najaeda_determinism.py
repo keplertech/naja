@@ -174,7 +174,7 @@ end;
 """
 
 
-def dump_state(output, timing=False, resets=False, graphs=False):
+def dump_state(output, timing=False, resets=False, graphs=False, cones=False):
     from najaeda import naja
 
     # Capture the live database before invoking any dumper. A dumper-only sort
@@ -287,6 +287,20 @@ def dump_state(output, timing=False, resets=False, graphs=False):
                     [[kind, graph_occurrence_id(crossing), source, target]
                      for kind, crossing, source, target in edges]])
                 graph_dumps.append((f"equipotential-{term_index}-{mode}.dot", equi))
+    if cones:
+        top = naja.NLUniverse.get().getTopDesign()
+        for term in top.getTerms():
+            for direction in (naja.LogicCone.FanIn, naja.LogicCone.FanOut):
+                cone = naja.LogicCone(naja.SNLOccurrence(term), direction)
+                state.append(["logic_cone", term.getName(), direction,
+                    [[node_id, occurrence.getPath().getInstanceIDs(),
+                      occurrence.getObject().getNLID().toTuple(), kind, next_ids, prev_ids]
+                     for node_id, occurrence, kind, next_ids, prev_ids in cone.getNodes()],
+                    [node[0] for node in cone.getLeaves()]])
+        cone = naja.LogicCone(naja.SNLOccurrence(top.getTerm("result")), naja.LogicCone.FanIn)
+        kinds = {node[1].getObject().getName(): node[2] for node in cone.getNodes()}
+        assert kinds["cell"] == "internal" and kinds["source"] == "ports"
+        assert "control" not in kinds
     output.mkdir()
     for filename, equi in graph_dumps:
         equi.dumpDotFile(str(output / filename))
@@ -314,6 +328,19 @@ def worker(kind, source, output, run):
             db.loadVHDL(source, top="top", diagnostics_report_path=None)
         top = universe.getTopDesign()
         assert top.getInstance("u").getModel() == db.getLibrary("CELL_LIB").getSNLDesign("CELL_A")
+    elif kind == "liberty_cones":
+        db.loadLibertyPrimitives([source])
+        library = naja.NLLibrary.create(db, "designs")
+        top = naja.SNLDesign.create(library, "top")
+        universe.setTopDesign(top)
+        model = db.getLibrary("mixed_timing").getSNLDesign("mixed")
+        instance = naja.SNLInstance.create(top, model, "cell")
+        for name in ("source", "control", "result"):
+            model_term = model.getTerm(name)
+            port = naja.SNLScalarTerm.create(top, model_term.getDirection(), name)
+            net = naja.SNLScalarNet.create(top, name)
+            port.setNet(net)
+            instance.getInstTerm(model_term).setNet(net)
     elif kind == "liberty_gates":
         db.loadLibertyPrimitives([source])
         library = naja.NLLibrary.create(db, "designs")
@@ -360,14 +387,17 @@ def worker(kind, source, output, run):
     else:
         raise ValueError(kind)
     output = Path(output)
-    dump_state(output / "original", timing=kind in ("sv_timing", "sv_resets"), resets=kind == "sv_resets", graphs=kind == "v_graph")
+    dump_state(output / "original", timing=kind in ("sv_timing", "sv_resets"), resets=kind == "sv_resets", graphs=kind == "v_graph", cones=kind == "liberty_cones")
     universe.destroy()
     if kind in ("sv_liberty", "vhd_liberty"):
         universe = naja.NLUniverse.create()
         db = naja.NLDB.create(universe)
         db.loadLibertyPrimitives([str(Path(source).with_name("cells.lib"))])
+    elif kind == "liberty_cones":
+        db = naja.NLDB.create(naja.NLUniverse.create())
+        db.loadLibertyPrimitives([source])
     naja.NLDB.loadNajaIF(str(output / "original" / "snapshot"))
-    dump_state(output / "reloaded", timing=kind in ("sv_timing", "sv_resets"), resets=kind == "sv_resets", graphs=kind == "v_graph")
+    dump_state(output / "reloaded", timing=kind in ("sv_timing", "sv_resets"), resets=kind == "sv_resets", graphs=kind == "v_graph", cones=kind == "liberty_cones")
     assert allocations  # Retain heap perturbation until both dumps are complete.
 
 
@@ -453,6 +483,25 @@ class NajaEDADeterminismTest(unittest.TestCase):
                 else:
                     with self.subTest(language=kind, run=run, phase="fresh process"):
                         self.assert_artifacts_equal(baseline, original)
+
+    def test_logic_cone_mixed_timing(self):
+        self.check_determinism("liberty_cones", """
+library (mixed_timing) {
+  cell (mixed) {
+    pin (source) { direction : input; }
+    pin (control) {
+      direction : input;
+      timing () { related_pin : "source"; timing_type : setup_rising; }
+    }
+    pin (result) {
+      direction : output;
+      state_function : "held & source";
+      timing () { related_pin : "source"; timing_type : combinational_fall; }
+      timing () { related_pin : "source"; timing_type : combinational; }
+    }
+  }
+}
+""")
 
     def test_liberty_gate_intent(self):
         benchmarks = Path(os.environ.get(
@@ -1745,10 +1794,14 @@ if __name__ == "__main__":
         if len(sys.argv) > 4 and sys.argv[4] in ("sv_liberty", "vhd_liberty"):
             db = naja.NLDB.create(naja.NLUniverse.create())
             db.loadLibertyPrimitives([str(Path(sys.argv[2]).parents[2] / "cells.lib")])
+        elif len(sys.argv) > 4 and sys.argv[4] == "liberty_cones":
+            db = naja.NLDB.create(naja.NLUniverse.create())
+            db.loadLibertyPrimitives([str(Path(sys.argv[2]).parents[2] / "source.liberty_cones")])
         naja.NLDB.loadNajaIF(sys.argv[2])
         assert not naja.intentAvailable(), "cold snapshots must not expose retained intent"
         dump_state(Path(sys.argv[3]), timing=len(sys.argv) > 4 and sys.argv[4] in ("sv_timing", "sv_resets"),
                    resets=len(sys.argv) > 4 and sys.argv[4] == "sv_resets",
-                   graphs=len(sys.argv) > 4 and sys.argv[4] == "v_graph")
+                   graphs=len(sys.argv) > 4 and sys.argv[4] == "v_graph",
+                   cones=len(sys.argv) > 4 and sys.argv[4] == "liberty_cones")
     else:
         unittest.main()

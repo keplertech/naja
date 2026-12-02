@@ -126,6 +126,11 @@ struct ConeData {
           eraseLeaf(id);
         }
         nodes[id].kind = NodeKind::Root;
+      } else if (kind == NodeKind::Internal and nodes[id].kind == NodeKind::Flop) {
+        // A shared instance may be reached through both sequential and
+        // combinational terminals. Any crossed path makes it internal.
+        eraseLeaf(id);
+        nodes[id].kind = NodeKind::Internal;
       }
       return id;
     }
@@ -387,13 +392,26 @@ struct LogicConeExtractor {
       return &terminal;
     }
 
-    NodeKind getNodeKind(const DNLInstanceFull& instance) const {
-      auto model = instance.getSNLInstance()->getModel();
-      if (SNLDesignModeling::isSequential(model)) {
-        return NodeKind::Flop;
-      }
+    NodeKind getNodeKind(const DNLTerminalFull& terminal) const {
+      auto term = terminal.getSnlTerm();
+      auto model = term->getInstance()->getModel();
       if (not SNLDesignModeling::hasModeling(model)) {
         return NodeKind::Blackbox;
+      }
+      auto crossed = direction_ == Direction::FanIn ?
+        SNLDesignModeling::getCombinatorialInputs(term) :
+        SNLDesignModeling::getCombinatorialOutputs(term);
+      if (not crossed.empty()) {
+        return NodeKind::Internal;
+      }
+      auto relatedClocks = direction_ == Direction::FanIn ?
+        SNLDesignModeling::getOutputRelatedClocks(term) :
+        SNLDesignModeling::getInputRelatedClocks(term);
+      auto clockRelated = direction_ == Direction::FanIn ?
+        SNLDesignModeling::getClockRelatedInputs(term) :
+        SNLDesignModeling::getClockRelatedOutputs(term);
+      if (not relatedClocks.empty() or not clockRelated.empty()) {
+        return NodeKind::Flop;
       }
       return NodeKind::Internal;
     }
@@ -435,7 +453,7 @@ struct LogicConeExtractor {
       }
 
       auto& instance = terminal.getDNLInstance();
-      auto kind = getNodeKind(instance);
+      auto kind = getNodeKind(terminal);
       auto childID = data_.getOrCreate(
           {NodeKeyKind::Instance, instance.getID()},
           kind);

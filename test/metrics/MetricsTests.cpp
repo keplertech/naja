@@ -291,6 +291,73 @@ TEST_F(MetricsTests, logicConeSequentialAndPortFrontiers) {
   EXPECT_EQ(LogicCone::NodeKind::Ports, outputNode->kind);
 }
 
+TEST_F(MetricsTests, logicConeMixedTimingFollowsTerms) {
+  auto univ = NLUniverse::create();
+  auto db = NLDB::create(univ);
+  auto library = NLLibrary::create(db, NLName("designs"));
+  auto primitives = NLLibrary::create(
+      db, NLLibrary::Type::Primitives, NLName("primitives"));
+  auto model = SNLDesign::create(
+      primitives, SNLDesign::Type::Primitive, NLName("mixed"));
+  auto clock = SNLScalarTerm::create(model, SNLTerm::Direction::Input, NLName("clock"));
+  auto data = SNLScalarTerm::create(model, SNLTerm::Direction::Input, NLName("data"));
+  auto passed = SNLScalarTerm::create(model, SNLTerm::Direction::Output, NLName("passed"));
+  auto stored = SNLScalarTerm::create(model, SNLTerm::Direction::Output, NLName("stored"));
+  SNLDesignModeling::addInputsToClockArcs({data}, clock);
+  SNLDesignModeling::addClockToOutputsArcs(clock, {stored});
+  SNLDesignModeling::addCombinatorialArcs({clock}, {passed});
+
+  auto top = SNLDesign::create(library, NLName("top"));
+  univ->setTopDesign(top);
+  auto source = SNLScalarTerm::create(top, SNLTerm::Direction::Input, NLName("source"));
+  auto control = SNLScalarTerm::create(top, SNLTerm::Direction::Input, NLName("control"));
+  auto output = SNLBusTerm::create(top, SNLTerm::Direction::Output, 1, 0, NLName("output"));
+  auto instance = SNLInstance::create(top, model, NLName("cell"));
+  auto connect = [&](SNLBitTerm* port, SNLScalarTerm* term) {
+    auto net = SNLScalarNet::create(top);
+    port->setNet(net);
+    instance->getInstTerm(term)->setNet(net);
+  };
+  connect(source, clock);
+  connect(control, data);
+  connect(output->getBit(0), passed);
+  connect(output->getBit(1), stored);
+
+  LogicCone fanIn(SNLOccurrence(output->getBit(0)), LogicCone::Direction::FanIn);
+  ASSERT_NE(nullptr, findNode(fanIn, instance));
+  EXPECT_EQ(LogicCone::NodeKind::Internal, findNode(fanIn, instance)->kind);
+  EXPECT_NE(nullptr, findNode(fanIn, source));
+  EXPECT_EQ(nullptr, findNode(fanIn, control));
+  ASSERT_EQ(1, fanIn.getLeaves().size());
+  EXPECT_EQ(source, fanIn.getNodes()[fanIn.getLeaves()[0]].occurrence.getObject());
+
+  LogicCone fanOut(SNLOccurrence(source), LogicCone::Direction::FanOut);
+  EXPECT_EQ(LogicCone::NodeKind::Internal, findNode(fanOut, instance)->kind);
+  EXPECT_NE(nullptr, findNode(fanOut, output->getBit(0)));
+  EXPECT_EQ(nullptr, findNode(fanOut, output->getBit(1)));
+
+  LogicCone sequentialIn(SNLOccurrence(output->getBit(1)), LogicCone::Direction::FanIn);
+  EXPECT_EQ(LogicCone::NodeKind::Flop, findNode(sequentialIn, instance)->kind);
+  EXPECT_EQ(nullptr, findNode(sequentialIn, source));
+  LogicCone sequentialOut(SNLOccurrence(control), LogicCone::Direction::FanOut);
+  EXPECT_EQ(LogicCone::NodeKind::Flop, findNode(sequentialOut, instance)->kind);
+  EXPECT_EQ(2, sequentialOut.getNodeCount());
+
+  // Both arrival orders must classify a shared instance identically, including
+  // the parallel per-bit extraction used for bus roots.
+  for (int order = 0; order != 2; ++order) {
+    LogicCone shared(SNLOccurrence(output), LogicCone::Direction::FanIn);
+    EXPECT_EQ(LogicCone::NodeKind::Internal, findNode(shared, instance)->kind);
+    ASSERT_EQ(1, shared.getLeaves().size());
+    EXPECT_EQ(source, shared.getNodes()[shared.getLeaves()[0]].occurrence.getObject());
+    auto first = output->getBit(0)->getNet();
+    auto second = output->getBit(1)->getNet();
+    output->getBit(0)->setNet(second);
+    output->getBit(1)->setNet(first);
+    naja::DNL::destroy();
+  }
+}
+
 TEST_F(MetricsTests, logicConeBusOccurrenceBuildsSharedCone) {
   NLUniverse* univ = NLUniverse::create();
   NLDB* db = NLDB::create(univ);
