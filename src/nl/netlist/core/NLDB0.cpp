@@ -2712,7 +2712,13 @@ void NLDB0::registerMemoryReads(SNLDesign* design,
     registers.push_back(std::move(reg));
   }
   // Resolve assign aliases without letting cyclic connectivity recurse forever.
-  const auto source = [](SNLBitNet* net, bool boolean = false) {
+  // Boolean normalization and plain assign aliases have different sources.
+  std::unordered_map<SNLBitNet*, SNLBitNet*> sources[2];
+  const auto source = [&](SNLBitNet* net, bool boolean = false) {
+    auto& cache = sources[boolean];
+    const auto found = cache.find(net);
+    if (found != cache.end()) return found->second;
+    auto* original = net;
     std::set<SNLBitNet*> visited;
     while (net && visited.insert(net).second) {
       SNLBitNet* input = nullptr;
@@ -2736,10 +2742,28 @@ void NLDB0::registerMemoryReads(SNLDesign* design,
       if (!input) break;
       net = input;
     }
+    cache.emplace(original, net);
     return net;
+  };
+  std::unordered_map<SNLBitNet*, SNLInstTerm*> muxOutputs;
+  const auto muxOutput = [&](SNLBitNet* net) -> SNLInstTerm* {
+    if (!net) return nullptr;
+    const auto found = muxOutputs.find(net);
+    if (found != muxOutputs.end()) return found->second;
+    SNLInstTerm* output = nullptr;
+    for (auto* term : net->getInstTerms())
+      if (isMux2(term->getInstance()->getModel()) && term->getDirection() == SNLTerm::Direction::Output)
+        output = term;
+    muxOutputs.emplace(net, output);
+    return output;
   };
   std::set<SNLInstance*> consumed;
   for (auto* memory : memories) {
+    // Connectivity is stable while matching one memory. Reuse driver and
+    // alias lookups, including failed matches on high-fanout nets.
+    // Replacements below can change drivers, so start fresh for each memory.
+    for (auto& cache : sources) cache.clear();
+    muxOutputs.clear();
     auto signature = getMemorySignature(memory);
     if (!signature.readConfigs.empty()) continue;
     const auto data = nets(memory, "RDATA");
@@ -2762,10 +2786,7 @@ void NLDB0::registerMemoryReads(SNLDesign* design,
           net = source(net);
           if (!net || !visiting.insert(net).second) return nullptr;
           if (std::find(data.begin(), data.end(), net) != data.end()) return net;
-          SNLInstTerm* output = nullptr;
-          for (auto* term : net->getInstTerms())
-            if (isMux2(term->getInstance()->getModel()) && term->getDirection() == SNLTerm::Direction::Output)
-              output = term;
+          auto* output = muxOutput(net);
           if (!output) return nullptr;
           auto* mux = output->getInstance();
           auto* model = mux->getModel();
@@ -2802,10 +2823,7 @@ void NLDB0::registerMemoryReads(SNLDesign* design,
               // Sequential lowering can factor `if reset ... else if enable`
               // into read_guard ? memory : (reset ? value : Q). Preserve the
               // reset's priority only when the read guard excludes it.
-              SNLInstTerm* resetOutput = nullptr;
-              if (other) for (auto* term : other->getInstTerms())
-                if (isMux2(term->getInstance()->getModel()) && term->getDirection() == SNLTerm::Direction::Output)
-                  resetOutput = term;
+              auto* resetOutput = muxOutput(other);
               if (!resetOutput) { resolved = std::move(saved); continue; }
               auto* resetMux = resetOutput->getInstance();
               const auto resetBit = static_cast<SNLBusTermBit*>(resetOutput->getBitTerm())->getBit();

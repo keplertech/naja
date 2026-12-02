@@ -2915,3 +2915,55 @@ TEST_F(NLDB0Test, RegisterMemoryReadsFindsEarlierRegisters) {
   EXPECT_EQ(output, registered->getInstTerm(NLDB0::getMemoryReadData(registeredModel)->getBit(0))->getNet());
   EXPECT_EQ(clock, registered->getInstTerm(registeredModel->getBusTerm(NLName("RCLK"))->getBit(0))->getNet());
 }
+
+TEST_F(NLDB0Test, RegisterMemoryReadsWithSharedResetFanout) {
+  auto* top = SNLDesign::create(NLLibrary::create(NLDB::create(NLUniverse::create())));
+  auto* clock = SNLScalarNet::create(top);
+  auto* reset = SNLScalarNet::create(top);
+  auto* zero = SNLScalarNet::create(top);
+  zero->setType(SNLNet::Type::Assign0);
+  auto* muxModel = NLDB0::getMux2();
+  const auto capture = [&](SNLBitNet* input, SNLBitNet* output) {
+    auto* data = SNLScalarNet::create(top);
+    auto* flop = SNLInstance::create(top, NLDB0::getDFF());
+    flop->getInstTerm(NLDB0::getDFFClock())->setNet(clock);
+    flop->getInstTerm(NLDB0::getDFFData())->setNet(data);
+    flop->getInstTerm(NLDB0::getDFFOutput())->setNet(output);
+    auto* mux = SNLInstance::create(top, muxModel);
+    mux->getInstTerm(NLDB0::getMux2InputA(muxModel)->getBit(0))->setNet(zero);
+    mux->getInstTerm(NLDB0::getMux2InputB(muxModel)->getBit(0))->setNet(input);
+    mux->getInstTerm(NLDB0::getMux2Select(muxModel))->setNet(reset);
+    mux->getInstTerm(NLDB0::getMux2Output(muxModel)->getBit(0))->setNet(data);
+    return flop;
+  };
+  std::vector<SNLInstance*> unrelated;
+  for (size_t index = 0; index < 64; ++index) {
+    auto* output = SNLScalarNet::create(top);
+    unrelated.push_back(capture(output, output));
+  }
+  auto* model = NLDB0::getOrCreateMemory({1, 4, 2, 1, 0});
+  std::vector<SNLScalarNet*> outputs;
+  for (size_t index = 0; index < 2; ++index) {
+    auto* memory = SNLInstance::create(top, model, NLName("storage" + std::to_string(index)));
+    auto* data = SNLScalarNet::create(top);
+    auto* output = SNLScalarNet::create(top);
+    memory->getInstTerm(NLDB0::getMemoryReadData(model)->getBit(0))->setNet(data);
+    capture(data, output);
+    outputs.push_back(output);
+  }
+  NLDB0::registerMemoryReads(top);
+  EXPECT_EQ(130u, top->getInstances().size());
+  for (auto* flop : unrelated)
+    EXPECT_EQ(flop, top->getInstance(flop->getID()));
+  for (size_t index = 0; index < 2; ++index) {
+    auto* memory = top->getInstance(NLName("storage" + std::to_string(index)));
+    ASSERT_NE(nullptr, memory);
+    auto signature = NLDB0::getMemorySignature(memory);
+    ASSERT_EQ(1u, signature.readConfigs.size());
+    EXPECT_TRUE(signature.readConfigs[0].clocked);
+    EXPECT_EQ(NLDB0::MemoryResetMode::SyncLow, signature.readConfigs[0].resetMode);
+    auto* registeredModel = memory->getModel();
+    EXPECT_EQ(outputs[index], memory->getInstTerm(NLDB0::getMemoryReadData(registeredModel)->getBit(0))->getNet());
+    EXPECT_EQ(reset, memory->getInstTerm(registeredModel->getBusTerm(NLName("RRST"))->getBit(0))->getNet());
+  }
+}
