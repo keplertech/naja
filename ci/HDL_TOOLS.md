@@ -42,6 +42,16 @@ archive stays unmodified; launchers are regenerated and the smoke test reruns
 on cache restores. Keep the suite installed while running its simulation
 executables, since they refer to its runtime by absolute path.
 
+The Linux `vvp` launcher also selects the bundled ELF loader and libraries
+directly. The upstream shell wrapper forces its own `PYTHONHOME` and
+`PYTHONEXECUTABLE`; bypassing that wrapper lets cocotb use the Python executable
+and shared library selected by `cocotb-config`. The Borg adapter clears inherited
+Python home and executable overrides before querying that configuration and
+starting simulation. The suite's binaries and archive remain unmodified.
+The SV regression workflow runs `ci/smoke_cocotb.py` with its cocotb Python
+environment before building Naja. This checks Python initialization, the base
+installation identity, a simulated output and a fresh passing results file.
+
 ## What each tool checks
 
 - Icarus and Verilator compare source RTL and Naja-emitted Verilog over the same

@@ -77,6 +77,19 @@ def expose_tools(destination):
         launcher = tool_bin / tool
         script = '#!/bin/sh\n'
         loader = destination / 'lib' / 'ld-linux-x86-64.so.2'
+        if tool == 'vvp' and loader.is_file():
+            # The upstream launcher forces its bundled PYTHONHOME and
+            # PYTHONEXECUTABLE, breaking cocotb with an external Python.
+            # Keep its ELF runtime selection without replacing Python or PATH.
+            native = destination / 'libexec' / 'vvp'
+            if not native.is_file():
+                raise RuntimeError(f'Missing pinned tool runtime: {native}')
+            command = [loader, '--inhibit-cache', '--inhibit-rpath', '',
+                       '--library-path', destination / 'lib', native]
+            launcher.write_text(script + 'exec ' +
+                                ' '.join(shlex.quote(str(arg)) for arg in command) + ' "$@"\n')
+            launcher.chmod(0o755)
+            continue
         if tool == 'ghdl' and loader.is_file():
             # The Linux LLVM backend links a simulation with the host compiler.
             # Its archived GRT was built against the suite's newer glibc, so

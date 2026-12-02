@@ -67,6 +67,10 @@ jobs:
           echo "BORG_PYTHON=${BORG_PYTHON}" >> "${GITHUB_ENV}"
           echo "BORG_MILL=${BORG_MILL}" >> "${GITHUB_ENV}"
 
+      - name: Check cocotb Python runtime
+        timeout-minutes: 2
+        run: '"${BORG_PYTHON}" ci/smoke_cocotb.py'
+
       - name: Install Bender
         run: cargo install bender
 

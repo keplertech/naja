@@ -248,13 +248,21 @@ class SVRegressRunnerTest(unittest.TestCase):
                 commands.append(command)
                 if command[0] == "vvp":
                     env = kwargs["env"]
+                    for key in ("PYTHONHOME", "PYTHONEXECUTABLE", "__PYVENV_LAUNCHER__"):
+                        self.assertNotIn(key, env)
                     test_module = env["COCOTB_TEST_MODULES"]
                     name = dict(borg_cocotb_sim.TESTS.values())[test_module]
                     Path(env["COCOTB_RESULTS_FILE"]).write_text(
                         f'<testsuite><testcase classname="{test_module}" name="{name}"/></testsuite>')
             with patch.object(borg_cocotb_sim, "run_command", side_effect=fake_run), \
-                 patch.object(borg_cocotb_sim.subprocess, "check_output", return_value="/fake/config\n"):
+                 patch.dict(os.environ, {"PYTHONHOME": "/wrong/home",
+                                         "PYTHONEXECUTABLE": "/wrong/python",
+                                         "__PYVENV_LAUNCHER__": "/wrong/launcher"}), \
+                 patch.object(borg_cocotb_sim.subprocess, "check_output", return_value="/fake/config\n") as config:
                 borg_cocotb_sim.simulate(repo, artifacts, generated, primitives)
+            for call in config.call_args_list:
+                for key in ("PYTHONHOME", "PYTHONEXECUTABLE", "__PYVENV_LAUNCHER__"):
+                    self.assertNotIn(key, call.kwargs["env"])
             self.assertEqual(["iverilog", "vvp", "vvp"], [command[0] for command in commands])
             self.assertTrue((artifacts / "borg-cocotb-sim-build-command.json").exists())
             self.assertTrue((artifacts / "borg-cocotb-sim-math-run-command.json").exists())

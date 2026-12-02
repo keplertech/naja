@@ -3,6 +3,7 @@
 """Offline checks for archive integrity and isolation of the HDL tool setup."""
 
 import hashlib
+import os
 from pathlib import Path
 import subprocess
 import tarfile
@@ -72,6 +73,8 @@ esac
         library = suite / 'lib'
         library.mkdir()
         (library / 'ld-linux-x86-64.so.2').touch()
+        (suite / 'libexec').mkdir()
+        (suite / 'libexec' / 'vvp').touch()
         (suite / 'bin' / 'ghdl').write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
         launcher = setup.expose_tools(suite) / 'ghdl'
         for args in (('--version',), ('-a', '--std=08', 'source with spaces.vhd')):
@@ -85,6 +88,38 @@ esac
             self.assertIn(f'-Wl,-Wl,--dynamic-linker={library / "ld-linux-x86-64.so.2"}', output)
             self.assertIn('-Wl,-l:libc.so.6', output)
             self.assertIn('-Wl,-l:ld-linux-x86-64.so.2', output)
+
+    def test_linux_vvp_preserves_external_python_and_loader_arguments(self):
+        suite = (self.root / 'source' / 'oss-cad-suite').rename(self.root / 'suite with spaces')
+        library = suite / 'lib'
+        library.mkdir()
+        loader = library / 'ld-linux-x86-64.so.2'
+        # Exercise the generated launcher's actual argument passing, including
+        # its empty rpath and paths/arguments containing spaces.
+        loader.write_text('''#!/bin/sh
+test "$1" = --inhibit-cache || exit 11
+test "$2" = --inhibit-rpath && test "$3" = "" || exit 12
+test "$4" = --library-path && test -d "$5" || exit 13
+shift 5
+exec "$@"
+''')
+        loader.chmod(0o755)
+        native = suite / 'libexec' / 'vvp'
+        native.parent.mkdir()
+        native.write_text('''#!/bin/sh
+printf '%s\\n' "$PYTHONHOME" "$PYTHONEXECUTABLE" "$PATH" "$@"
+''')
+        native.chmod(0o755)
+        (suite / 'bin' / 'vvp').write_text('#!/bin/sh\nexit 99\n')
+        launcher = setup.expose_tools(suite) / 'vvp'
+        env = dict(os.environ, PYTHONHOME='/external python',
+                   PYTHONEXECUTABLE='/external python/bin/python')
+        args = ['-M', '/plugin path', 'simulation with spaces.vvp']
+        output = subprocess.check_output([str(launcher), *args], env=env, text=True).splitlines()
+        self.assertEqual([env['PYTHONHOME'], env['PYTHONEXECUTABLE'], env['PATH'], *args], output)
+        native.unlink()
+        with self.assertRaisesRegex(RuntimeError, 'Missing pinned tool runtime'):
+            setup.expose_tools(suite)
 
     def test_smoke_requires_output_from_running_simulation(self):
         tool_bin = self.root / 'source' / 'oss-cad-suite' / 'bin'
