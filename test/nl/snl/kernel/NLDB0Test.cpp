@@ -2917,7 +2917,8 @@ TEST_F(NLDB0Test, RegisterMemoryReadsFindsEarlierRegisters) {
 }
 
 TEST_F(NLDB0Test, RegisterMemoryReadsWithSharedResetFanout) {
-  auto* top = SNLDesign::create(NLLibrary::create(NLDB::create(NLUniverse::create())));
+  auto* universe = NLUniverse::create();
+  auto* top = SNLDesign::create(NLLibrary::create(NLDB::create(universe)));
   auto* clock = SNLScalarNet::create(top);
   auto* reset = SNLScalarNet::create(top);
   auto* zero = SNLScalarNet::create(top);
