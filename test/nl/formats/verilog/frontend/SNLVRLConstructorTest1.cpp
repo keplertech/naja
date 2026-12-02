@@ -26,6 +26,7 @@
 #include "SNLBusNetBit.h"
 #include "SNLInstTerm.h"
 #include "SNLUtils.h"
+#include "SNLDesignModeling.h"
 
 #define private public
 #include "SNLVRLConstructor.h"
@@ -615,4 +616,113 @@ TEST_F(SNLVRLConstructorTest1, testDirectSecondPassError) {
     constructor.parse(benchmarksPath/"test0.v"),
     SNLVRLConstructorException
   );
+}
+
+namespace {
+struct PowerGroundPrimitives {
+  SNLDesign* buf;
+  SNLScalarTerm* a;
+  SNLScalarTerm* z;
+  SNLDesign* tap;
+};
+
+// Liberty-like primitives whose VDD/VSS are recorded power/ground terms, not SNLTerms.
+PowerGroundPrimitives createPowerGroundPrimitives(NLLibrary* library) {
+  const SNLDesignModeling::PowerGroundTerms powerGroundTerms {
+    {"VDD", "primary_power"}, {"VSS", "primary_ground"}};
+  auto primitives = NLLibrary::create(library->getDB(), NLLibrary::Type::Primitives, NLName("PRIMS"));
+  auto buf = SNLDesign::create(primitives, SNLDesign::Type::Primitive, NLName("buf_pg"));
+  auto a = SNLScalarTerm::create(buf, SNLTerm::Direction::Input, NLName("A"));
+  auto z = SNLScalarTerm::create(buf, SNLTerm::Direction::Output, NLName("Z"));
+  SNLDesignModeling::setPowerGroundTerms(buf, powerGroundTerms);
+  auto tap = SNLDesign::create(primitives, SNLDesign::Type::Primitive, NLName("tap_pg"));
+  SNLDesignModeling::setPowerGroundTerms(tap, powerGroundTerms);
+  return {buf, a, z, tap};
+}
+
+std::filesystem::path writePowerGroundNetlist(const std::string& stem, const std::string& body) {
+  auto path = std::filesystem::temp_directory_path() / ("naja_vrl_" + stem + ".v");
+  std::ofstream stream(path);
+  stream
+    << "module top (a, z, z2);\n"
+    << "  input a;\n"
+    << "  output z;\n"
+    << "  output z2;\n"
+    << "  wire VDD, VSS;\n"
+    << body
+    << "endmodule\n";
+  return path;
+}
+
+std::string constructionError(SNLVRLConstructor& constructor, const std::filesystem::path& path) {
+  try {
+    constructor.construct(path);
+  } catch (const SNLVRLConstructorException& e) {
+    return e.getReason();
+  }
+  return {};
+}
+} // namespace
+
+TEST_F(SNLVRLConstructorTest1, testPowerGroundConnectionsRejectedWhenNotIgnored) {
+  createPowerGroundPrimitives(library_);
+  auto path = writePowerGroundNetlist(
+    "pg_rejected",
+    "  buf_pg u0 (.A(a), .Z(z), .VDD(VDD), .VSS(VSS));\n");
+
+  SNLVRLConstructor constructor(library_);
+  constructor.config_.ignorePowerGroundConnections_ = false;
+  EXPECT_NE(std::string::npos,
+    constructionError(constructor, path).find("VDD port cannot be found in buf_pg model"));
+  std::filesystem::remove(path);
+}
+
+TEST_F(SNLVRLConstructorTest1, testPowerGroundConnectionsIgnoredByDefault) {
+  auto prims = createPowerGroundPrimitives(library_);
+  auto path = writePowerGroundNetlist(
+    "pg_ignored",
+    "  buf_pg u0 (.A(a), .Z(z), .VDD(VDD), .VSS(VSS));\n"
+    "  buf_pg u1 (a, z2);\n"
+    "  tap_pg tap0 (.VDD(VDD), .VSS(VSS));\n");
+
+  SNLVRLConstructor constructor(library_);
+  EXPECT_TRUE(constructor.config_.ignorePowerGroundConnections_);
+  constructor.construct(path);
+
+  auto top = library_->getSNLDesign(NLName("top"));
+  ASSERT_NE(nullptr, top);
+  using InstTerms = std::vector<SNLInstTerm*>;
+  for (const auto* name : {"u0", "u1"}) {
+    auto instance = top->getInstance(NLName(name));
+    ASSERT_NE(nullptr, instance);
+    auto instTerms = InstTerms(instance->getInstTerms().begin(), instance->getInstTerms().end());
+    ASSERT_EQ(2, instTerms.size());
+    EXPECT_EQ(prims.a, instTerms[0]->getBitTerm());
+    EXPECT_EQ(top->getScalarNet(NLName("a")), instTerms[0]->getNet());
+    EXPECT_EQ(prims.z, instTerms[1]->getBitTerm());
+    EXPECT_EQ(top->getScalarNet(NLName(name == std::string("u0") ? "z" : "z2")),
+              instTerms[1]->getNet());
+  }
+  auto tap = top->getInstance(NLName("tap0"));
+  ASSERT_NE(nullptr, tap);
+  EXPECT_EQ(prims.tap, tap->getModel());
+  EXPECT_EQ(0, tap->getInstTerms().size());
+  for (const auto* name : {"VDD", "VSS"}) {
+    auto net = top->getScalarNet(NLName(name));
+    ASSERT_NE(nullptr, net);
+    EXPECT_EQ(0, net->getComponents().size());
+  }
+  std::filesystem::remove(path);
+}
+
+TEST_F(SNLVRLConstructorTest1, testUnknownPortRejectedWhenIgnoringPowerGround) {
+  createPowerGroundPrimitives(library_);
+  auto path = writePowerGroundNetlist(
+    "pg_unknown_port",
+    "  buf_pg u0 (.A(a), .Z(z), .NC(a));\n");
+
+  SNLVRLConstructor constructor(library_);
+  EXPECT_NE(std::string::npos,
+    constructionError(constructor, path).find("NC port cannot be found in buf_pg model"));
+  std::filesystem::remove(path);
 }

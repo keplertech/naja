@@ -53,6 +53,8 @@ class SNLCapNpTest1: public ::testing::Test {
       SNLScalarTerm::create(prim, SNLTerm::Direction::Input, NLName("B"));
       SNLScalarTerm::create(prim, SNLTerm::Direction::Output, NLName("Y"));
       SNLDesignModeling::setTruthTable(prim, SNLTruthTable(2, 0x8, SNLTruthTable::fullDependencies(2)));
+      SNLDesignModeling::setPowerGroundTerms(
+        prim, {{"VDD", "primary_power"}, {"VSS", "primary_ground"}});
     }
     void TearDown() override {
       if (NLUniverse::get()) {
@@ -166,6 +168,10 @@ TEST_F(SNLCapNpTest1, test0) {
   auto primTT = SNLDesignModeling::getTruthTable(prim);
   EXPECT_TRUE(primTT.isInitialized());
   EXPECT_EQ(SNLTruthTable(2, 0x8, SNLTruthTable::fullDependencies(2)), SNLDesignModeling::getTruthTable(prim));
+  EXPECT_EQ(
+    (SNLDesignModeling::PowerGroundTerms{{"VDD", "primary_power"}, {"VSS", "primary_ground"}}),
+    SNLDesignModeling::getPowerGroundTerms(prim));
+  EXPECT_EQ(3, prim->getTerms().size());
 
   libraries = Libraries(prims1->getLibraries().begin(), prims1->getLibraries().end());
   EXPECT_EQ(1, libraries.size());

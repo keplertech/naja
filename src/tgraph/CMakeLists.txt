@@ -11,6 +11,7 @@ set(GRAPH_SOURCES
   TLoopBreaker.cpp
   TNode.cpp
   TSNLGraphConstructor.cpp
+  TStaticTimingAnalysis.cpp
 )
 
 set(GRAPH_HEADERS
@@ -25,12 +26,13 @@ set(GRAPH_HEADERS
   TNode.h
   TNodeProxy.h
   TSNLGraphConstructor.h
+  TStaticTimingAnalysis.h
 )
 
 add_library(naja_tgraph SHARED ${GRAPH_SOURCES})
 
 # TClock retains SNL terminal identity; the constructor consumes DNL.
-target_link_libraries(naja_tgraph PUBLIC naja_nl naja_dnl)
+target_link_libraries(naja_tgraph PUBLIC naja_nl naja_dnl TBB::tbb)
 
 target_compile_options(naja_tgraph BEFORE PRIVATE ${NAJA_CXX_WARNINGS})
 

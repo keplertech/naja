@@ -217,6 +217,10 @@ library(test) {
         related_ccb_node : "net2:16";
       }
     }
+    pg_pin(VDD) {
+      pg_type : primary_power;
+      voltage_name : VDD;
+    }
     ff(IQ, IQN) {
       clocked_on : "CLK";
       next_state : "D";
@@ -252,6 +256,17 @@ library(test) {
   EXPECT_EQ(2, countChildren(cell, "pin"));
   EXPECT_EQ(nullptr, findChild(cell, "area"));
   EXPECT_EQ(nullptr, findChild(cell, "leakage_power"));
+
+  // pg_pin keeps its name and pg_type; the rest of its body is not needed.
+  auto pgPin = findChild(cell, "pg_pin");
+  ASSERT_NE(nullptr, pgPin);
+  ASSERT_EQ(1, pgPin->args.size());
+  EXPECT_EQ("VDD", pgPin->args[0]);
+  ASSERT_EQ(1, pgPin->children.size());
+  auto pgType = findChild(pgPin, "pg_type");
+  ASSERT_NE(nullptr, pgType);
+  EXPECT_EQ("primary_power", pgType->value);
+  EXPECT_EQ(nullptr, findChild(pgPin, "voltage_name"));
 
   auto ff = findChild(cell, "ff");
   ASSERT_NE(nullptr, ff);

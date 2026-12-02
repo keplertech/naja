@@ -324,6 +324,16 @@ class SNLDesignModeling {
     static bool setInvertedInputGate(SNLDesign* design, const GatePolarity& gate);
     static bool isInvertedInput(const SNLBitTerm* term);
     static bool isInvertedInput(const SNLInstTerm* term);
+    /// Power/ground terms of a primitive, keyed by name: one per Liberty
+    /// `pg_pin`, with its `pg_type` (primary_power, primary_ground, nwell, ...)
+    /// as the value, or an empty string when the library gives none.
+    using PowerGroundTerms = std::map<std::string, std::string>;
+    /// Record the power/ground terms of a primitive. They are not created as
+    /// SNLTerms: they carry no logic, so they stay out of truth tables, timing
+    /// arcs and positional connection order. An empty map clears them.
+    static void setPowerGroundTerms(SNLDesign* design, const PowerGroundTerms& terms);
+    static PowerGroundTerms getPowerGroundTerms(const SNLDesign* design);
+    static bool isPowerGroundTerm(const SNLDesign* design, const std::string& name);
     static bool isAnd(const SNLDesign* design);
     static bool isNand(const SNLDesign* design);
     static bool isOr(const SNLDesign* design);

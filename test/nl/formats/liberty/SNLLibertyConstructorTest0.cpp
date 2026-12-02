@@ -344,6 +344,120 @@ TEST_F(SNLLibertyConstructorTest0, testUnnamedPinErrorHasGroupContext) {
   std::filesystem::remove(tempPath, ec);
 }
 
+TEST_F(SNLLibertyConstructorTest0, testPowerGroundTerms) {
+  // pg_pin groups come before the logic pins, as in common libraries. They
+  // are recorded on the primitive with their pg_type but must not become
+  // SNLTerms or change the function.
+  auto tempPath = writeTemporaryLiberty(
+    "power_ground_terms",
+    R"liberty(
+library(test) {
+  cell(and2_pg) {
+    pg_pin(VDD) { pg_type : primary_power; voltage_name : VDD; }
+    pg_pin(VSS) { pg_type : primary_ground; voltage_name : VSS; }
+    pin(A) { direction : input; }
+    pin(B) { direction : input; }
+    pin(Y) { direction : output; function : "A & B"; }
+  }
+  cell(and2) {
+    pin(A) { direction : input; }
+    pin(B) { direction : input; }
+    pin(Y) { direction : output; function : "A & B"; }
+  }
+  cell(tap_pg) {
+    pg_pin(VDD) { pg_type : primary_power; }
+    pg_pin(VSS) { pg_type : primary_ground; }
+    pg_pin(VNW) { pg_type : nwell; }
+    pg_pin(VX) { voltage_name : VX; }
+  }
+}
+)liberty");
+
+  SNLLibertyConstructor constructor(library_);
+  ASSERT_NO_THROW(constructor.construct(tempPath));
+
+  auto andPG = library_->getSNLDesign(NLName("and2_pg"));
+  auto andPlain = library_->getSNLDesign(NLName("and2"));
+  auto tap = library_->getSNLDesign(NLName("tap_pg"));
+  ASSERT_NE(nullptr, andPG);
+  ASSERT_NE(nullptr, andPlain);
+  ASSERT_NE(nullptr, tap);
+
+  EXPECT_EQ(3u, andPG->getTerms().size());
+  EXPECT_EQ(nullptr, andPG->getTerm(NLName("VDD")));
+  EXPECT_EQ(nullptr, andPG->getTerm(NLName("VSS")));
+  using PowerGroundTerms = SNLDesignModeling::PowerGroundTerms;
+  EXPECT_EQ(
+    (PowerGroundTerms{{"VDD", "primary_power"}, {"VSS", "primary_ground"}}),
+    SNLDesignModeling::getPowerGroundTerms(andPG));
+  EXPECT_TRUE(SNLDesignModeling::isPowerGroundTerm(andPG, "VDD"));
+  EXPECT_TRUE(SNLDesignModeling::isPowerGroundTerm(andPG, "VSS"));
+  EXPECT_FALSE(SNLDesignModeling::isPowerGroundTerm(andPG, "A"));
+  EXPECT_FALSE(SNLDesignModeling::isPowerGroundTerm(andPlain, "VDD"));
+  EXPECT_TRUE(SNLDesignModeling::getPowerGroundTerms(andPlain).empty());
+  EXPECT_EQ(SNLDesignModeling::getTruthTable(andPlain), SNLDesignModeling::getTruthTable(andPG));
+  EXPECT_TRUE(SNLDesignModeling::isAnd(andPG));
+
+  // Well types are kept as written; a pg_pin without pg_type gets an empty type.
+  EXPECT_EQ(0u, tap->getTerms().size());
+  EXPECT_EQ(
+    (PowerGroundTerms{
+      {"VDD", "primary_power"}, {"VNW", "nwell"}, {"VSS", "primary_ground"}, {"VX", ""}}),
+    SNLDesignModeling::getPowerGroundTerms(tap));
+
+  std::error_code ec;
+  std::filesystem::remove(tempPath, ec);
+}
+
+TEST_F(SNLLibertyConstructorTest0, testDuplicatedPowerGroundPinError) {
+  auto tempPath = writeTemporaryLiberty(
+    "duplicated_pg_pin",
+    R"(library (DUPLICATED_PG_PIN) {
+  cell (BAD) {
+    pg_pin (VDD) { pg_type : primary_power; }
+    pg_pin (VDD) { pg_type : primary_ground; }
+  }
+})");
+
+  SNLLibertyConstructor constructor(library_);
+  try {
+    constructor.construct(tempPath);
+    FAIL() << "Expected SNLLibertyConstructorException";
+  } catch (const SNLLibertyConstructorException& e) {
+    EXPECT_NE(
+        std::string::npos,
+        e.getReason().find("The `pg_pin` group VDD is declared more than once."));
+  }
+
+  std::error_code ec;
+  std::filesystem::remove(tempPath, ec);
+}
+
+TEST_F(SNLLibertyConstructorTest0, testUnnamedPowerGroundPinError) {
+  auto tempPath = writeTemporaryLiberty(
+    "unnamed_pg_pin",
+    R"(library (UNNAMED_PG_PIN) {
+  cell (BAD) {
+    pg_pin () {
+      pg_type : primary_power;
+    }
+  }
+})");
+
+  SNLLibertyConstructor constructor(library_);
+  try {
+    constructor.construct(tempPath);
+    FAIL() << "Expected SNLLibertyConstructorException";
+  } catch (const SNLLibertyConstructorException& e) {
+    EXPECT_NE(
+        std::string::npos,
+        e.getReason().find("The `pg_pin` group must specify a name."));
+  }
+
+  std::error_code ec;
+  std::filesystem::remove(tempPath, ec);
+}
+
 TEST_F(SNLLibertyConstructorTest0, testUnnamedSequentialGroupIsIgnored) {
   auto tempPath = writeTemporaryLiberty(
     "unnamed_ff",
