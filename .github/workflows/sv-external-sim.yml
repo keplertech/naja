@@ -152,7 +152,7 @@ jobs:
       CCACHE_DIR: ${{ github.workspace }}/.ccache
       CCACHE_MAXSIZE: 3G
       NUM_JOBS: "2"
-      SV_SIM_IMAGE: ghcr.io/keplertech/naja/sv-sim:latest
+      SV_SIM_IMAGE: naja-sv-sim:${{ github.sha }}
       SV_REGRESS_SEED_ROOT: /opt/sv-regress-seeds
 
     steps:
@@ -169,28 +169,18 @@ jobs:
             cva6-pr-full-${{ runner.os }}-
             cva6-pr-${{ runner.os }}-
 
-      - name: Log in to GHCR
-        uses: docker/login-action@v4
-        continue-on-error: true
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
 
-      - name: Pull or build SV simulation image
+      - name: Build controlled SV simulation image
         run: |
-          if ! docker pull "${SV_SIM_IMAGE}"; then
-            docker buildx build \
-              --load \
-              --cache-from type=gha,scope=sv-sim \
-              --cache-to type=gha,mode=max,scope=sv-sim \
-              -f docker/Dockerfile.sv-sim \
-              -t "${SV_SIM_IMAGE}" \
-              .
-          fi
+          docker buildx build \
+            --load \
+            --cache-from type=gha,scope=sv-sim \
+            --cache-to type=gha,mode=max,scope=sv-sim \
+            -f docker/Dockerfile.sv-sim \
+            -t "${SV_SIM_IMAGE}" \
+            .
 
       - name: Run CVA6 full testharness simulation
         run: |

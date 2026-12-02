@@ -19,12 +19,14 @@ filegroup(
     name = "test_sources",
     srcs = glob(
         ["test_najaeda_*.py", "test_najaeda_custom_primitives/*.py"],
-        exclude = ["**/__pycache__/**"],
+        # The dedicated target owns this expensive cross-process contract.
+        exclude = ["**/__pycache__/**", "test_najaeda_determinism.py"],
     ),
 )
 
 sh_test(
     name = "najaeda_python_tests",
+    size = "large",
     srcs = ["run_najaeda_tests.sh"],
     args = [
         "src/najaeda/najaeda",
@@ -55,9 +57,10 @@ sh_test(
     ],
 )
 
-# Same contract and Python runtime as the full suite, independently selectable.
+# Dedicated cross-process contract, excluded from the ordinary Python suite.
 sh_test(
     name = "najaeda_determinism_tests",
+    size = "large",
     srcs = ["run_najaeda_tests.sh"],
     tags = ["determinism"],
     args = [
@@ -74,6 +77,7 @@ sh_test(
     env = {"NAJA_DB0_AUDIT_BINARY": "$(rootpath //test/nl/snl/serialization/capnp:snlCapnPTests)"},
     toolchains = ["@rules_python//python:current_py_toolchain"],
     data = [
+        "test_najaeda_determinism.py",
         ":test_sources",
         "//test/nl/snl/serialization/capnp:snlCapnPTests",
         "//src/najaeda/najaeda:sources",

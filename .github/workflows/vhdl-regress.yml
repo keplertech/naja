@@ -29,14 +29,16 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          # Use GCC to avoid the Ubuntu GHDL LLVM runtime-library mismatch.
-          sudo apt-get install -yq ccache libboost-dev libfl-dev capnproto libcapnp-dev libtbb-dev ghdl-gcc iverilog
+          sudo apt-get install -yq ccache libboost-dev libfl-dev capnproto libcapnp-dev libtbb-dev
+
+      - name: Set up controlled HDL tools
+        uses: ./.github/actions/setup-hdl-tools
 
       - name: Verify GHDL toolchain
         run: |
           mkdir -p build/vhdl-regress/ghdl-check
           cd build/vhdl-regress/ghdl-check
-          ghdl-gcc --version
+          ghdl --version
           cat > smoke.vhdl <<'VHDL'
           entity smoke is end entity;
           architecture test of smoke is
@@ -49,9 +51,9 @@ jobs:
             end process;
           end architecture;
           VHDL
-          ghdl-gcc -a --std=08 smoke.vhdl
-          ghdl-gcc -e --std=08 smoke
-          ./smoke
+          ghdl -a --std=08 smoke.vhdl
+          ghdl -e --std=08 smoke
+          ghdl -r --std=08 smoke
 
       - name: Set up canonical Linux Release toolchain
         uses: ./.github/actions/setup-linux-release

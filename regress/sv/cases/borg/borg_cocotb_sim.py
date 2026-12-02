@@ -88,13 +88,15 @@ def simulate(repo: Path, artifacts: Path, generated: Path, primitives: Path) -> 
     run_command(command, cwd=sim_dir, timeout=1800,
                 log_path=log_dir / "borg-cocotb-build.log")
 
-    def config(*args: str) -> str:
-        return subprocess.check_output(["cocotb-config", *args], text=True).strip()
-
     env = dict(os.environ)
     # Do not inherit a stale test selector, PDK mode, or another Python ABI.
-    for key in ("COCOTB_TESTCASE", "TESTCASE", "MODULE", "GATES", "GPI_EXTRA"):
+    for key in ("COCOTB_TESTCASE", "TESTCASE", "MODULE", "GATES", "GPI_EXTRA",
+                "PYTHONHOME", "PYTHONEXECUTABLE", "__PYVENV_LAUNCHER__"):
         env.pop(key, None)
+
+    def config(*args: str) -> str:
+        return subprocess.check_output(["cocotb-config", *args], env=env, text=True).strip()
+
     env.update({
         "COCOTB_TOPLEVEL": "tb", "TOPLEVEL_LANG": "verilog", "CLOCK_MHZ": "4",
         "PYGPI_PYTHON_BIN": config("--python-bin"),

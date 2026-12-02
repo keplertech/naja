@@ -27,7 +27,10 @@ jobs:
           libboost-dev libfl-dev \
           capnproto libcapnp-dev \
           libtbb-dev \
-          lcov iverilog
+          lcov
+
+    - name: Set up controlled HDL tools
+      uses: ./.github/actions/setup-hdl-tools
 
     - name: Set up llvm-cov gcov wrapper
       run: |
