@@ -135,6 +135,59 @@ The core `snl_bench` binary supplies 60 monitored cases. Validation failures
 throw an exception so both benchmark harnesses fail the job rather than upload
 incomplete work.
 
+## LogicCone stress and regression monitoring
+
+`snl_logic_cone_bench` adds 60 cases shared by CMake and Bazel. These fixtures
+work on `main` before the term-based traversal fix, so land this benchmark branch
+first to collect a comparable baseline before pushing the traversal change.
+
+| Workload | Sizes | Purpose |
+| --- | --- | --- |
+| `BM_LogicConeChain` | 64, 256, 1024 cells | Deep cones and cycle-check cost |
+| `BM_LogicConeReconvergent` | 16, 64, 256 diamonds | Two branches and a join per stage; shared-node and duplicate-edge handling |
+| `BM_LogicConeFanout` | 16, 64, 256 branches | One source, many sinks; shared fanin from a bus root |
+| `BM_LogicConeHierarchyBus` | 8, 32, 128 lanes | Four cells per repeated block; occurrence paths and bus-cone merging |
+| `BM_LogicConeSequentialBus` | 16, 64, 256 registers | Sequential input/output frontiers and per-term query overhead |
+
+Every size runs fanin and fanout, with a prebuilt DNL and with a freshly rebuilt
+DNL. Arguments are `(size, fanout, cold)`: `fanout=0` is fanin, `fanout=1` is
+fanout; `cold=1` includes DNL construction and destruction in every timed query.
+This describes the DNL lifecycle, not CPU-cache state. Each timed iteration
+constructs and destroys a fresh cone. Fixture creation, expected-graph generation,
+full result validation, and universe teardown are outside measurement.
+
+Validation checks exact occurrence membership (including hierarchy paths), node
+kinds, root identity, forward edges, reverse-edge consistency, and frontier
+membership before and after measurement. It does not derive expected results
+from a cone or DNL query. A validation failure throws, failing the job instead
+of uploading a benchmark that skipped required work. Node and edge counts and
+node throughput are reported alongside timings. These are structural checks,
+not memory-allocation measurements.
+
+```sh
+cmake --build build-bench --target snl_logic_cone_bench --parallel 4
+./build-bench/bench/snl_logic_cone_bench --benchmark_min_time=0.01s --benchmark_repetitions=3
+bazel run -c opt //bench:snl_logic_cone_bench -- --benchmark_min_time=0.01s
+
+# Native topology stress with several workers; keep timing results separate.
+NAJA_LOGIC_CONE_THREADS=4 ./build-bench/bench/snl_logic_cone_bench --benchmark_min_time=0.01s
+```
+
+The CodSpeed CPU job builds this target, validates all cases with one and four
+TBB workers, and measures all 60 with one worker. This controls scheduler noise;
+it does not monitor parallel scaling or peak RSS. Native runs default to one
+worker and accept `NAJA_LOGIC_CONE_THREADS` from 1 through 64. `NON_MT` must be
+unset to exercise parallel bus extraction. Compare equivalent thread counts,
+toolchains, and benchmark arguments. Native timings are not CodSpeed simulation
+timings. The fixtures intentionally use combinational cells and pure sequential
+frontiers, whose visited topology is unchanged by the traversal fix. Comparing
+an old truncated mixed-cell cone against a corrected larger cone would measure
+different work; mixed-cell correctness is covered by the focused LogicCone tests.
+
+The first upload establishes the baseline. The existing CodSpeed check remains
+advisory during calibration; this branch enables measurement and workload
+validation but does not configure hosted thresholds or branch protection.
+
 ## Frontends and output formats
 
 `snl_format_bench` supplies 39 further cases, shared by CMake and Bazel:
@@ -204,8 +257,8 @@ against a staged Bazel-built module with its matching Python interpreter.
 Local simulation-mode execution validates the benchmarks without uploading
 measurements. Omit `--codspeed` to run just the workload and correctness checks.
 
-CodSpeed CI selects all **111 cases**: 60 core C++, 39 format C++, and 12 Python.
-The three commands run under one simulation action invocation, producing one
+CodSpeed CI selects all **171 cases**: 60 core C++, 60 LogicCone C++, 39 format
+C++, and 12 Python. The four commands run under one simulation action invocation, producing one
 combined run with distinct benchmark identities. Simulation needs no macro runners.
 
 ## CodSpeed I/O walltime
