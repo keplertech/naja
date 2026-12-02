@@ -11,6 +11,18 @@
 load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
 
 cc_binary(
+    name = "snl_logic_cone_bench",
+    srcs = ["SNLLogicConeBench.cpp"],
+    deps = [
+        "//src/dnl:naja_dnl",
+        "//src/metrics:naja_metrics",
+        "//src/nl/netlist:naja_nl",
+        "@google_benchmark//:benchmark",
+        "@onetbb//:tbb",
+    ],
+)
+
+cc_binary(
     name = "snl_bench",
     srcs = ["SNLNetlistBench.cpp"],
     defines = [
