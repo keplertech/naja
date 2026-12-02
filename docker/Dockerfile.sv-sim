@@ -103,6 +103,7 @@ RUN archive="xpack-riscv-none-elf-gcc-${XPACK_RISCV_VERSION}-linux-x64.tar.gz" \
 RUN mkdir -p "${SV_REGRESS_SEED_ROOT}" \
     && git clone "${CVA6_REPO}" "${SV_REGRESS_SEED_ROOT}/cva6_testharness" \
     && cd "${SV_REGRESS_SEED_ROOT}/cva6_testharness" \
+    && git fetch --depth=1 origin "${CVA6_COMMIT}" \
     && git checkout --detach "${CVA6_COMMIT}" \
     && git submodule sync --recursive \
     && git submodule update --init --recursive

@@ -248,13 +248,21 @@ class SVRegressRunnerTest(unittest.TestCase):
                 commands.append(command)
                 if command[0] == "vvp":
                     env = kwargs["env"]
+                    for key in ("PYTHONHOME", "PYTHONEXECUTABLE", "__PYVENV_LAUNCHER__"):
+                        self.assertNotIn(key, env)
                     test_module = env["COCOTB_TEST_MODULES"]
                     name = dict(borg_cocotb_sim.TESTS.values())[test_module]
                     Path(env["COCOTB_RESULTS_FILE"]).write_text(
                         f'<testsuite><testcase classname="{test_module}" name="{name}"/></testsuite>')
             with patch.object(borg_cocotb_sim, "run_command", side_effect=fake_run), \
-                 patch.object(borg_cocotb_sim.subprocess, "check_output", return_value="/fake/config\n"):
+                 patch.dict(os.environ, {"PYTHONHOME": "/wrong/home",
+                                         "PYTHONEXECUTABLE": "/wrong/python",
+                                         "__PYVENV_LAUNCHER__": "/wrong/launcher"}), \
+                 patch.object(borg_cocotb_sim.subprocess, "check_output", return_value="/fake/config\n") as config:
                 borg_cocotb_sim.simulate(repo, artifacts, generated, primitives)
+            for call in config.call_args_list:
+                for key in ("PYTHONHOME", "PYTHONEXECUTABLE", "__PYVENV_LAUNCHER__"):
+                    self.assertNotIn(key, call.kwargs["env"])
             self.assertEqual(["iverilog", "vvp", "vvp"], [command[0] for command in commands])
             self.assertTrue((artifacts / "borg-cocotb-sim-build-command.json").exists())
             self.assertTrue((artifacts / "borg-cocotb-sim-math-run-command.json").exists())
@@ -534,21 +542,19 @@ endmodule
         self.assertIn("Run CV32E40P extended example TB simulations", workflow)
         self.assertIn("cva6-pr-sim:", workflow)
         self.assertNotIn("cva6-full-sim:", workflow)
-        self.assertIn("ghcr.io/keplertech/naja/sv-sim:latest", workflow)
+        self.assertNotIn("sv-sim:latest", workflow)
         job = workflow_config["jobs"]["cva6-pr-sim"]
         self.assertIn("pull_request", job["if"])
         self.assertIn("push", job["if"])
         self.assertIn("workflow_dispatch", job["if"])
         self.assertNotIn("container", job)
         self.assertEqual(
-            "ghcr.io/keplertech/naja/sv-sim:latest",
+            "naja-sv-sim:${{ github.sha }}",
             job["env"]["SV_SIM_IMAGE"],
         )
-        self.assertIn("Pull or build SV simulation image", workflow)
-        self.assertIn("Log in to GHCR", workflow)
-        self.assertIn("continue-on-error: true", workflow)
+        self.assertIn("Build controlled SV simulation image", workflow)
         self.assertIn("Set up Docker Buildx", workflow)
-        self.assertIn('docker pull "${SV_SIM_IMAGE}"', workflow)
+        self.assertNotIn('docker pull "${SV_SIM_IMAGE}"', workflow)
         self.assertIn("docker buildx build", workflow)
         self.assertIn("--load", workflow)
         self.assertIn("--cache-from type=gha,scope=sv-sim", workflow)

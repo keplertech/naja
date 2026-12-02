@@ -29,8 +29,8 @@ jobs:
         disk-cache: ${{ github.workflow }}-${{ matrix.os }}
         repository-cache: true
 
-    - name: Install simulation test dependencies
-      run: brew install icarus-verilog
+    - name: Set up controlled HDL tools
+      uses: ./.github/actions/setup-hdl-tools
 
     - name: Build
       # --jobs=auto: Bazel already parallelizes across all local cores by
@@ -40,8 +40,9 @@ jobs:
       run: bazel build //... --jobs=auto
 
     - name: Check netlist determinism
+      # Match the full suite's environment so it reuses this test result.
       run: >-
-        bazel test //test/najaeda:najaeda_determinism_tests --test_output=errors
+        bazel test //test/najaeda:najaeda_determinism_tests --test_env=PATH --test_output=errors
         --experimental_ui_max_stdouterr_bytes=10485760
 
     - name: Test

@@ -23,3 +23,6 @@ jobs:
 
       - name: Test dependency configuration checks
         run: python3 -m unittest discover -s ci -p test_check_submodule_bazel_sync.py
+
+      - name: Test controlled HDL tool setup
+        run: python3 -m unittest discover -s ci -p test_setup_hdl_tools.py

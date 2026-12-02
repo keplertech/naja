@@ -22,7 +22,10 @@ jobs:
     - name: Install build dependencies
       run: |
         sudo apt-get update
-        sudo apt-get install -yq ccache libboost-dev libfl-dev capnproto libcapnp-dev libtbb-dev iverilog
+        sudo apt-get install -yq ccache libboost-dev libfl-dev capnproto libcapnp-dev libtbb-dev
+
+    - name: Set up controlled HDL tools
+      uses: ./.github/actions/setup-hdl-tools
 
     - name: Set up canonical Linux Release toolchain
       uses: ./.github/actions/setup-linux-release
@@ -74,89 +77,81 @@ jobs:
     # Slang constant evaluation on partial streaming slices and target swaps.
     - name: Simulate SV benchmarks
       run: |
-        docker run --rm \
-          -v ${{ github.workspace }}:/work \
-          --entrypoint /bin/bash \
-          verilator/verilator:v5.046 \
-          -c 'set -euo pipefail
-              cd /work/test/nl/formats/systemverilog/benchmarks
-              for bench in \
-                latch_loops \
-                compound_shifts \
-                simple \
-                up_counter \
-                param_inst \
-                binary_ops_supported \
-                byte_ports \
-                implicit_width_ports \
-                port_directions \
-                non_ansi_ports \
-                model_reuse \
-                unary_not \
-                unary_not_binary_supported \
-                seq_add_out_plus_one \
-                seq_add_one_plus_out \
-                seq_enable_else_default \
-                seq_enable_bus1_supported \
-                seq_preincrement_supported \
-                seq_reset_only_supported \
-                seq_reset_all_zero_literal_wide_supported \
-                seq_list_single_wrapper_supported \
-                seq_nested_begin_wrapper_supported \
-                seq_concurrent_assertion_ignored \
-                seq_timing_event_list_negedge_reset_supported \
-                seq_binary_non_add \
-                seq_add_non_increment \
-                seq_rhs_unresolved \
-                seq_rhs_width_mismatch \
-                seq_rhs_direct_match \
-                packed_struct_enum_ports \
-                fixed_unpacked_array_variable \
-                unsupported_generic_type; do
-                make -C "$bench" clean
-                make -C "$bench" sim
-              done'
+        set -euo pipefail
+        cd "${GITHUB_WORKSPACE}"/test/nl/formats/systemverilog/benchmarks
+        for bench in \
+          latch_loops \
+          compound_shifts \
+          simple \
+          up_counter \
+          param_inst \
+          binary_ops_supported \
+          byte_ports \
+          implicit_width_ports \
+          port_directions \
+          non_ansi_ports \
+          model_reuse \
+          unary_not \
+          unary_not_binary_supported \
+          seq_add_out_plus_one \
+          seq_add_one_plus_out \
+          seq_enable_else_default \
+          seq_enable_bus1_supported \
+          seq_preincrement_supported \
+          seq_reset_only_supported \
+          seq_reset_all_zero_literal_wide_supported \
+          seq_list_single_wrapper_supported \
+          seq_nested_begin_wrapper_supported \
+          seq_concurrent_assertion_ignored \
+          seq_timing_event_list_negedge_reset_supported \
+          seq_binary_non_add \
+          seq_add_non_increment \
+          seq_rhs_unresolved \
+          seq_rhs_width_mismatch \
+          seq_rhs_direct_match \
+          packed_struct_enum_ports \
+          fixed_unpacked_array_variable \
+          unsupported_generic_type; do
+          make -C "$bench" clean
+          make -C "$bench" sim
+        done
 
     - name: Simulate generated Verilog benchmarks
       run: |
-        docker run --rm \
-          -v ${{ github.workspace }}:/work \
-          --entrypoint /bin/bash \
-          verilator/verilator:v5.022 \
-          -c 'set -euo pipefail
-              cd /work/test/nl/formats/systemverilog/benchmarks
-              primitives_sv=../najaeda_primitives.v
-              for bench in \
-                latch_loops \
-                compound_shifts \
-                streaming_lhs \
-                simple \
-                up_counter \
-                param_inst \
-                binary_ops_supported \
-                byte_ports \
-                implicit_width_ports \
-                port_directions \
-                non_ansi_ports \
-                model_reuse \
-                unary_not \
-                unary_not_binary_supported \
-                seq_add_out_plus_one \
-                seq_add_one_plus_out \
-                seq_enable_else_default \
-                seq_enable_bus1_supported \
-                seq_preincrement_supported \
-                seq_reset_only_supported \
-                seq_reset_all_zero_literal_wide_supported \
-                seq_list_single_wrapper_supported \
-                seq_nested_begin_wrapper_supported \
-                seq_timing_event_list_negedge_reset_supported \
-                seq_rhs_direct_match \
-                packed_struct_enum_ports; do
-                generated_sv="${bench}_naja.v"
-                make -C "$bench" clean
-                make -C "$bench" sim SV="$generated_sv $primitives_sv"
-              done'
+        set -euo pipefail
+        cd "${GITHUB_WORKSPACE}"/test/nl/formats/systemverilog/benchmarks
+        primitives_sv=../najaeda_primitives.v
+        for bench in \
+          latch_loops \
+          compound_shifts \
+          streaming_lhs \
+          simple \
+          up_counter \
+          param_inst \
+          binary_ops_supported \
+          byte_ports \
+          implicit_width_ports \
+          port_directions \
+          non_ansi_ports \
+          model_reuse \
+          unary_not \
+          unary_not_binary_supported \
+          seq_add_out_plus_one \
+          seq_add_one_plus_out \
+          seq_enable_else_default \
+          seq_enable_bus1_supported \
+          seq_preincrement_supported \
+          seq_reset_only_supported \
+          seq_reset_all_zero_literal_wide_supported \
+          seq_list_single_wrapper_supported \
+          seq_nested_begin_wrapper_supported \
+          seq_timing_event_list_negedge_reset_supported \
+          seq_rhs_direct_match \
+          packed_struct_enum_ports; do
+          generated_sv="${bench}_naja.v"
+          make -C "$bench" clean
+          make -C "$bench" sim SV="$generated_sv $primitives_sv"
+        done
 
     - name: Show ccache statistics
       if: always()

@@ -29,8 +29,8 @@ jobs:
         disk-cache: ${{ github.workflow }}-${{ matrix.os }}
         repository-cache: true
 
-    - name: Install simulation test dependencies
-      run: sudo apt-get update && sudo apt-get install -yq iverilog
+    - name: Set up controlled HDL tools
+      uses: ./.github/actions/setup-hdl-tools
 
     - name: Build
       # --jobs=auto: Bazel already parallelizes across all local cores by
@@ -40,7 +40,8 @@ jobs:
       run: bazel build //... --jobs=auto
 
     - name: Check netlist determinism
-      run: bazel test //test/najaeda:najaeda_determinism_tests --test_output=errors
+      # Match the full suite's environment so it reuses this test result.
+      run: bazel test //test/najaeda:najaeda_determinism_tests --test_env=PATH --test_output=errors
 
     - name: Test
       run: bazel test //... --test_env=PATH --test_output=errors --jobs=auto
