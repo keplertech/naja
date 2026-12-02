@@ -128,3 +128,7 @@ Files: regress/mux-reduction/samples.csv
  regress/mux-reduction/term-order-append-samples.csv
 Copyright: 2026 The Naja authors <https://github.com/najaeda/naja/blob/main/AUTHORS>
 License: Apache-2.0
+
+Files: regress/cvdp/cvdp_baseline.json
+Copyright: 2026 The Naja authors <https://github.com/najaeda/naja/blob/main/AUTHORS>
+License: Apache-2.0

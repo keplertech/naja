@@ -1,0 +1,106 @@
+# SPDX-FileCopyrightText: 2026 The Naja authors <https://github.com/najaeda/naja/blob/main/AUTHORS>
+# SPDX-License-Identifier: Apache-2.0
+
+# Loads the RTL of the NVIDIA CVDP benchmark (downloaded at a pinned revision, never committed)
+# through the najaeda SystemVerilog frontend and fails on datapoints that regress against
+# regress/cvdp/cvdp_baseline.json. Only summaries are uploaded, never the dataset RTL.
+name: CVDP SV Regress
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'src/nl/**'
+      - 'src/najaeda/**'
+      - 'thirdparty/slang'
+      - 'regress/cvdp/cvdp_benchmarks.py'
+      - 'regress/cvdp/cvdp_baseline.json'
+      - 'regress/cvdp/tests/test_cvdp_benchmarks.py'
+      - '.github/actions/setup-linux-release/**'
+      - '.github/scripts/configure-linux-release.sh'
+      - '.github/workflows/cvdp-sv-regress.yml'
+  push:
+    branches: [main]
+  schedule:
+    - cron: '41 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  runner-tests:
+    runs-on: ubuntu-24.04
+    name: CVDP runner tests
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - run: python3 -m unittest discover -s regress/cvdp/tests -p test_cvdp_benchmarks.py
+
+  cvdp-frontend:
+    needs: runner-tests
+    runs-on: ubuntu-24.04
+    name: CVDP frontend load
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -yq ccache libboost-dev libfl-dev capnproto libcapnp-dev libtbb-dev
+
+      - name: Set up canonical Linux Release toolchain
+        uses: ./.github/actions/setup-linux-release
+        with:
+          cache-scope: naja-module
+
+      - name: Configure canonical Release build
+        run: bash .github/scripts/configure-linux-release.sh
+
+      - name: Build najaeda Python extension
+        run: cmake --build build --target naja --config Release --parallel $(nproc)
+
+      - name: Prepare najaeda Python package for script execution
+        run: |
+          mkdir -p build/test/najaeda
+          cp -R src/najaeda/najaeda build/test/najaeda/
+          ln -sf "${GITHUB_WORKSPACE}/build/src/nl/python/naja_wrapping/naja.so" \
+            build/test/najaeda/najaeda/naja.so
+          echo "PYTHONPATH=${GITHUB_WORKSPACE}/build/test/najaeda" >> "${GITHUB_ENV}"
+
+      - name: Restore pinned CVDP dataset
+        uses: actions/cache@v5
+        with:
+          path: build/cvdp-dataset
+          key: cvdp-dataset-v1-${{ hashFiles('regress/cvdp/cvdp_benchmarks.py') }}
+
+      - name: Load CVDP RTL and compare with baseline
+        run: >-
+          python3 regress/cvdp/cvdp_benchmarks.py
+          --cache build/cvdp-dataset
+          --output build/cvdp-benchmarks
+          --jobs $(nproc)
+          --timeout 180
+
+      - name: Upload CVDP summaries
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: cvdp-sv-regress-summary
+          path: |
+            build/cvdp-benchmarks/summary.json
+            build/cvdp-benchmarks/summary.md
+          retention-days: 14
+
+      - name: Show ccache statistics
+        if: always()
+        run: ccache --show-stats
