@@ -413,7 +413,8 @@ BENCHMARK(BM_VerilogDump)->Arg(64)->Arg(512)->Arg(4096);
 // Matching unrelated registers must not rescan their entire shared fanout.
 static void BM_MemoryReadMatchingSharedFanout(benchmark::State& state) {
   const auto count = state.range(0);
-  auto* top = SNLDesign::create(createLibrary());
+  auto* library = createLibrary();
+  auto* top = SNLDesign::create(library);
   auto* clock = SNLScalarNet::create(top);
   auto* reset = SNLScalarNet::create(top);
   auto* zero = SNLScalarNet::create(top);
