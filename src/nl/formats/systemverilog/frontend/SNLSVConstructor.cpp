@@ -69,6 +69,8 @@
 #include "slang/ast/Compilation.h"
 #include "slang/ast/ASTSerializer.h"
 #include "slang/ast/ASTVisitor.h"
+#include "slang/analysis/AnalysisManager.h"
+#include "slang/analysis/ValueDriver.h"
 #include "slang/ast/EvalContext.h"
 #include "slang/ast/SemanticFacts.h"
 #include "slang/ast/Statement.h"
@@ -1435,6 +1437,8 @@ class SNLSVConstructorImpl {
       });
 #endif
 
+      driverAnalysis_.reset();
+      loweredCombinationalBlocks_.clear();
       driver_.reset();
       syntaxTrees_.clear();
       warnings_.clear();
@@ -4527,8 +4531,14 @@ endmodule
           if (variableSymbol.getInitializer() &&
               !variableSymbol.flags.has(slang::ast::VariableFlags::Const)) {
             if (loweredVariableInitializers_.contains(&variableSymbol)) {
+              if (hasMixedInitializerDrivers(variableSymbol)) {
+                reportUnsupportedError(
+                  "Unsupported variable declaration initializer with mixed drivers",
+                  getSourceRange(variableSymbol));
+              }
               continue;
             }
+            if (lowerNonStateVariableInitializer(design, variableSymbol)) continue;
             // An initializer on an otherwise unconnected variable has no
             // observable netlist behavior. This is a common lint idiom for
             // consuming intentionally unused inputs in a generate branch.
@@ -5237,8 +5247,8 @@ endmodule
       const Expression& expr,
       const Symbol& evalSymbol,
       size_t totalWidth) const {
-      const auto* stripped = stripConversions(expr);
-      if (!stripped || totalWidth == 0) {
+      const auto* stripped = &expr;
+      if (totalWidth == 0) {
         return std::nullopt; // LCOV_EXCL_LINE
       }
 
@@ -5475,6 +5485,105 @@ endmodule
             DFFInitBit{(*digits)[bit], nullptr, variable, false});
         }
       }
+    }
+
+    slang::analysis::AnalysisManager& getDriverAnalysis() {
+      if (!driverAnalysis_) {
+        driverAnalysis_ = std::make_unique<slang::analysis::AnalysisManager>();
+        compilation_->freeze();
+        const auto guard = slang::ScopeGuard([&]() { compilation_->unfreeze(); });
+        driverAnalysis_->analyze(*compilation_);
+      }
+      return *driverAnalysis_;
+    }
+
+    bool hasMixedInitializerDrivers(const slang::ast::VariableSymbol& variable) {
+      std::vector<const slang::analysis::ValueDriver*> drivers;
+      for (const auto* driver : getDriverAnalysis().getDrivers(variable)) {
+        if (driver->flags.has(slang::analysis::DriverFlags::Initializer)) continue;
+        const auto [low, high] = driver->getBounds();
+        for (const auto* other : drivers) {
+          const auto [otherLow, otherHigh] = other->getBounds();
+          // Preserve the established DFF initialization path for clocked
+          // writers; a combinational or structural writer cannot share it.
+          const bool mixed = driver->kind != other->kind ||
+            loweredCombinationalBlocks_.contains(driver->containingSymbol.get()) !=
+              loweredCombinationalBlocks_.contains(other->containingSymbol.get());
+          if (mixed && driver->containingSymbol != other->containingSymbol &&
+              low <= otherHigh && otherLow <= high) return true;
+        }
+        drivers.push_back(driver);
+      }
+      return false;
+    }
+
+    bool lowerNonStateVariableInitializer(
+      SNLDesign* design, const slang::ast::VariableSymbol& variable) {
+      auto* net = getLoweredValueSymbolNet(design, variable);
+      if (!net) return false;
+      const auto bits = collectBits(net);
+      auto digits = getConstantDFFInitDigits(*variable.getInitializer(), variable, bits.size());
+      if (!digits || bits.empty()) return false;
+
+      // Slang's whole-design driver analysis includes port connections, function
+      // side effects and hierarchical writes. Connectivity alone cannot prove
+      // that a declaration has no writer in another elaborated scope.
+      std::vector<const Symbol*> owners(bits.size(), nullptr);
+      bool driven = false;
+      for (const auto* driver : getDriverAnalysis().getDrivers(variable)) {
+        using namespace slang::analysis;
+        if (driver->flags.has(DriverFlags::Initializer)) continue;
+        if (driver->flags.has(DriverFlags::InputPort | DriverFlags::OutputPort |
+                              DriverFlags::ViaIndirectPort | DriverFlags::ClockVar)) return false;
+        const auto* owner = driver->containingSymbol.get();
+        const auto [low, high] = driver->getBounds();
+        if (high >= bits.size()) return false;
+        if (driver->kind == DriverKind::Procedural) {
+          if (!loweredCombinationalBlocks_.contains(owner)) return false;
+          const auto& block = owner->as<slang::ast::ProceduralBlockSymbol>();
+          const Statement* statement = &block.getBody();
+          if (block.procedureKind == slang::ast::ProceduralBlockKind::Always) {
+            const auto* timed = findTimedStatement(*statement);
+            if (!timed) return false;
+            statement = &timed->stmt;
+          }
+          const auto definite = makeProceduralAssignedBitMask(
+            design, *statement, *getTrackedAlwaysCombLHS(driver->path.lsp), bits, nullptr, true);
+          for (size_t bit = low; bit <= high; ++bit) {
+            if (!definite[bit]) return false;
+          }
+        } else if (owner->kind != SymbolKind::ContinuousAssign) {
+          return false;
+        }
+        for (size_t bit = low; bit <= high; ++bit) {
+          if (owners[bit] && owners[bit] != owner) return false;
+          owners[bit] = owner;
+          driven = true;
+        }
+      }
+      if (driven) {
+        if (std::any_of(owners.begin(), owners.end(), [](auto* owner) { return !owner; })) {
+          return false;
+        }
+        reportUnsupportedWarning(
+          "ignored_variable_declaration_init_combinational",
+          "ignoring constant variable declaration initializer on a fully combinational destination",
+          getSourceRange(variable));
+      } else {
+        for (size_t bit = 0; bit < bits.size(); ++bit) {
+          const auto type = (*digits)[bit] == '0' ? SNLNet::Type::Assign0 :
+            (*digits)[bit] == '1' ? SNLNet::Type::Assign1 :
+            (*digits)[bit] == 'z' ? SNLNet::Type::AssignZ : SNLNet::Type::AssignX;
+          createAssignInstance(design, getSingleBitNet(getConstNet(design, type)), bits[bit],
+                              getSourceRange(variable));
+        }
+        reportUnsupportedWarning(
+          "lowered_variable_declaration_init_constant",
+          "lowering never-written constant variable declaration initializer as a constant driver",
+          getSourceRange(variable));
+      }
+      loweredVariableInitializers_.insert(&variable);
+      return true;
     }
 
     void finalizeLoweredVariableDeclarationInitializers() {
@@ -30814,10 +30923,12 @@ endmodule
       if (current->kind == slang::ast::StatementKind::Case) {
         const auto& caseStmt = current->as<slang::ast::CaseStatement>();
         if (requireDefiniteAssignment) {
-          if (!caseStmt.defaultCase) {
-            return assignedMask;
+          const Statement* fallback = caseStmt.defaultCase;
+          if (!fallback && isExhaustiveConstantNormalCase(caseStmt) && !caseStmt.items.empty()) {
+            fallback = caseStmt.items.back().stmt;
           }
-          mergeStatement(*caseStmt.defaultCase);
+          if (!fallback) return assignedMask;
+          mergeStatement(*fallback);
           for (const auto& item : caseStmt.items) {
             const auto itemMask = makeProceduralAssignedBitMask(
               design, *item.stmt, lhsExpr, lhsBits, ignoredSymbols, true);
@@ -31332,12 +31443,108 @@ endmodule
       return true;
     }
 
+    bool isSequentialBlockingTemporary(
+      const Statement& statement, const slang::ast::ValueSymbol& symbol) {
+      if (symbol.getFirstPortBackref()) return false;
+      bool outsideReference = false;
+      auto outside = slang::ast::makeVisitor(
+        [&](auto&, const slang::ast::ValueExpressionBase& value) {
+          outsideReference |= &value.symbol == &symbol;
+        },
+        [&](auto& visitor, const std::derived_from<Statement> auto& node) {
+          if (&node != &statement) visitor.visitDefault(node);
+        });
+      compilation_->getRoot().visit(outside);
+      if (outsideReference) return false;
+
+      // A temporary never consumes an incoming value. Intersect definitions
+      // across branches, and check reads before recording each blocking write.
+      // Partial writes and unknown side effects conservatively retain storage.
+      bool safe = true;
+      auto read = [&](const Expression& expression, bool defined) {
+        std::unordered_set<const slang::ast::ValueSymbol*> reads;
+        collectExpressionRootValueSymbols(expression, reads);
+        if (!defined && reads.contains(&symbol)) safe = false;
+      };
+      std::function<bool(const Statement&, bool)> walk;
+      walk = [&](const Statement& source, bool defined) -> bool {
+        const auto* current = unwrapStatement(source);
+        using Kind = slang::ast::StatementKind;
+        if (current->kind == Kind::List) {
+          for (const auto* child : current->as<slang::ast::StatementList>().list) {
+            defined = walk(*child, defined);
+          }
+          return defined;
+        }
+        if (current->kind == Kind::Conditional) {
+          const auto& conditional = current->as<slang::ast::ConditionalStatement>();
+          for (const auto& condition : conditional.conditions) read(*condition.expr, defined);
+          const bool yes = walk(conditional.ifTrue, defined);
+          const bool no = conditional.ifFalse ? walk(*conditional.ifFalse, defined) : defined;
+          return yes && no;
+        }
+        if (current->kind == Kind::Case) {
+          const auto& cases = current->as<slang::ast::CaseStatement>();
+          read(cases.expr, defined);
+          const Statement* fallback = cases.defaultCase;
+          if (!fallback && isExhaustiveConstantNormalCase(cases) && !cases.items.empty()) {
+            fallback = cases.items.back().stmt;
+          }
+          bool result = fallback ? walk(*fallback, defined) : defined;
+          for (const auto& item : cases.items) {
+            for (const auto* expression : item.expressions) read(*expression, defined);
+            result = walk(*item.stmt, defined) && result;
+          }
+          return result;
+        }
+        if (current->kind == Kind::ForLoop || current->kind == Kind::ForeachLoop) {
+          std::string reason;
+          if (!unrollStaticLoopStatement(*current, [&]() {
+                defined = walk(getStaticLoopBody(*current), defined);
+                return true;
+              }, reason)) safe = false;
+          return defined;
+        }
+        if (current->kind == Kind::VariableDeclaration) {
+          const auto& declaration = current->as<slang::ast::VariableDeclStatement>();
+          if (const auto* init = declaration.symbol.getInitializer()) {
+            read(*init, defined);
+            if (&declaration.symbol == &symbol) return true;
+          }
+          return defined;
+        }
+        const Expression* lhs = nullptr;
+        AssignAction action;
+        if (extractAssignment(*current, lhs, action)) {
+          if (action.rhs) read(*action.rhs, defined);
+          const slang::ast::ValueSymbol* target = nullptr;
+          if (tryGetRootValueSymbolReference(*lhs, target) && target == &symbol) {
+            if (assignmentActionRequiresCurrentBits(action) && !defined) safe = false;
+            if (isValueSymbolReference(*lhs, symbol) &&
+                action.scheduling == ProceduralAssignmentScheduling::Blocking) return true;
+            safe = false;
+          } else {
+            // Index expressions can read the candidate even on a foreign LHS.
+            read(*lhs, defined);
+          }
+          return defined;
+        }
+        if (current->kind != Kind::Empty && !isIgnorableSequentialTimingStatement(*current)) {
+          safe = false;
+        }
+        return defined;
+      };
+      walk(statement, false);
+      return safe;
+    }
+
     DirectSequentialConditionalLowering lowerSequentialProceduralScheduling(
       SNLDesign* design,
       const Statement& stmt,
       SNLBitNet* clkNet,
       slang::ast::EdgeKind clockEdge,
       const Expression* asyncResetEventExpr,
+      const std::optional<slang::ast::EdgeKind>& asyncResetEventEdge,
       const std::optional<slang::SourceRange>& blockSourceRange,
       std::string& failureReason,
       const std::unordered_set<const slang::ast::ValueSymbol*>* ignoredSymbols = nullptr) {
@@ -31372,13 +31579,36 @@ endmodule
         }
       }
       if (!requiresSchedulingReplay) {
-        return DirectSequentialConditionalLowering::NotApplicable;
+        bool hasTemporary = false;
+        if (asyncResetEventExpr) {
+          for (const auto* symbol : symbolsInDeclarationOrder(schedulingSummary.schedulingBySymbol)) {
+            if (schedulingSummary.schedulingBySymbol.at(symbol) == 1u &&
+                isSequentialBlockingTemporary(stmt, *symbol)) {
+              hasTemporary = true;
+              break;
+            }
+          }
+        }
+        if (!hasTemporary) return DirectSequentialConditionalLowering::NotApplicable;
       }
+      const slang::ast::ConditionalStatement* reset = nullptr;
       if (asyncResetEventExpr) {
-        failureReason =
-          "blocking assignments in sequential blocks with asynchronous event controls "
-          "are not yet supported";
-        return DirectSequentialConditionalLowering::Failed;
+        const auto* top = unwrapStatement(stmt);
+        if (top->kind != slang::ast::StatementKind::Conditional ||
+            top->as<slang::ast::ConditionalStatement>().conditions.size() != 1 ||
+            top->as<slang::ast::ConditionalStatement>().conditions[0].pattern) {
+          failureReason = "async blocking replay requires a leading reset condition";
+          return DirectSequentialConditionalLowering::Failed;
+        }
+        reset = &top->as<slang::ast::ConditionalStatement>();
+        if (!asyncResetEventEdge ||
+            !((*asyncResetEventEdge == slang::ast::EdgeKind::NegEdge &&
+               isActiveLowResetConditionForSignal(*reset->conditions[0].expr, *asyncResetEventExpr)) ||
+              (*asyncResetEventEdge == slang::ast::EdgeKind::PosEdge &&
+               isActiveHighResetConditionForSignal(*reset->conditions[0].expr, *asyncResetEventExpr)))) {
+          failureReason = "async blocking replay reset condition does not match the event";
+          return DirectSequentialConditionalLowering::Failed;
+        }
       }
 
       std::vector<const Expression*> lhsExpressions;
@@ -31423,7 +31653,13 @@ endmodule
           replaySymbolsPtr = &replaySymbols;
         }
 
+        if (reset && trackedSymbol &&
+            schedulingSummary.schedulingBySymbol.at(trackedSymbol) == 1u &&
+            isSequentialBlockingTemporary(stmt, *trackedSymbol)) {
+          continue;
+        }
         std::vector<SNLBitNet*> dataBits = lhsBits;
+        std::vector<SNLBitNet*> resetBits = lhsBits;
         ProceduralReplayEnv replayEnv;
         if (trackedSymbol) {
           replayEnv[trackedSymbol] = lhsBits;
@@ -31434,9 +31670,18 @@ endmodule
           activeProceduralReplayEnv_ = savedActiveProceduralReplayEnv;
         });
         size_t tempIndex = 0;
-        if (!applyCombinationalStatementForLhs(
+        if (reset) {
+          if (!applyCombinationalStatementForLhs(
+                design, reset->ifTrue, *lhsExpr, lhsBits, resetBits, tempIndex,
+                failureReason, ignoredSymbols, &subtreeSummaryCache, replaySymbolsPtr, true)) {
+            return DirectSequentialConditionalLowering::Failed;
+          }
+          replayEnv.clear();
+          if (trackedSymbol) replayEnv[trackedSymbol] = lhsBits;
+        }
+        if ((!reset || reset->ifFalse) && !applyCombinationalStatementForLhs(
               design,
-              stmt,
+              reset ? *reset->ifFalse : stmt,
               *lhsExpr,
               lhsBits,
               dataBits,
@@ -31450,9 +31695,18 @@ endmodule
           return DirectSequentialConditionalLowering::Failed; // LCOV_EXCL_LINE: replay helper failure propagation.
         }
         restrictSequentialAssignmentBits(
-          design, stmt, *lhsExpr, lhsBits, dataBits, nullptr, ignoredSymbols);
+          design, stmt, *lhsExpr, lhsBits, dataBits, reset ? &resetBits : nullptr, ignoredSymbols);
         if (lhsBits.empty()) {
           continue; // LCOV_EXCL_LINE: Collected replay targets have at least one assignment after constant-control pruning.
+        }
+        if (reset) {
+          if (!emitSequentialConditionalAssignment(
+                design, *lhsExpr, getLoweredValueSymbolNet(design, *trackedSymbol),
+                lhsBits, dataBits, resetBits, *reset->conditions[0].expr, clkNet, clockEdge,
+                asyncResetEventExpr, asyncResetEventEdge, blockSourceRange, failureReason)) {
+            return DirectSequentialConditionalLowering::Failed;
+          }
+          continue;
         }
         if (!emitSequentialDataAssignment(
               design,
@@ -34904,6 +35158,7 @@ endmodule
             reportUnsupportedError(reason.str(), blockSourceRange);
             return false;
           }
+          loweredCombinationalBlocks_.insert(&block);
           return true;
         };
         auto lowerAlwaysLatchBlock =
@@ -35596,6 +35851,7 @@ endmodule
             clkNet,
             clockEdge,
             asyncResetEventExpr,
+            asyncResetEventEdge,
             statementSourceRange,
             schedulingFailureReason,
             ignoredSequentialSymbolsPtr)) {
@@ -37909,6 +38165,8 @@ endmodule
     std::vector<SNLInstance*> anonymousAssignAliasCandidates_ {};
     std::unique_ptr<SNLHDLPrimitives> primitives_;
     std::set<const slang::syntax::SyntaxTree*> primitiveTrees_;
+    std::unique_ptr<slang::analysis::AnalysisManager> driverAnalysis_;
+    std::unordered_set<const Symbol*> loweredCombinationalBlocks_;
     std::unique_ptr<slang::driver::Driver> driver_;
     std::unique_ptr<slang::ast::Compilation> compilation_;
     std::vector<std::shared_ptr<slang::syntax::SyntaxTree>> syntaxTrees_;

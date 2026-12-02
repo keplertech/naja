@@ -349,6 +349,22 @@ The macro removes the memory implementation before elaboration; the resulting
 port-only module is detected as a blackbox. It affects every module honoring
 that macro and leaves memory behavior unspecified.
 
+Constant module-variable declaration initializers are supported when the variable
+has no other writer: the frontend emits a constant driver and reports
+``lowered_variable_declaration_init_constant``. Constant initializers on fully
+assigned combinational destinations are ignored with
+``ignored_variable_declaration_init_combinational``. Combinational destinations
+with uncovered bits or paths, mixed drivers and observable nonconstant
+initializers remain unsupported.
+Initializers consumed by registers retain the existing DFF initialization policy.
+
+Clocked blocks with one asynchronous reset event support ordered blocking and
+nonblocking replay. A blocking variable whose reads are all preceded by a whole
+blocking write, and which is unused outside the block, is a temporary. Other
+blocking targets retain storage. A register omitted from the reset branch holds
+its value while reset is asserted; only reset-branch assignments acquire the
+asynchronous control. Existing mixed-scheduling diagnostics still apply.
+
 Continuous assignments can call combinational functions whose result is selected
 by ``case``, ``casez``, or ``casex``, including functions with escaped names
 and concatenated arguments. Wildcard patterns use

@@ -36398,7 +36398,7 @@ endmodule
 }
 
 TEST_F(SNLSVConstructorTestSimple,
-       parseSequentialBlockingReplayWithAsyncResetUnsupported) {
+       parseSequentialBlockingReplayWithAsyncReset) {
   SNLSVConstructor constructor(library_);
   auto outPath = std::filesystem::path(SNL_SV_DUMPER_TEST_PATH) /
                  "sequential_blocking_replay_async_reset_unsupported";
@@ -36427,11 +36427,11 @@ endmodule
 )";
   svFile.close();
 
-  expectUnsupportedConstruct(
-    constructor,
-    svPath,
-    {"blocking assignments in sequential blocks with asynchronous event controls "
-     "are not yet supported"});
+  constructor.construct(svPath);
+  auto* top = library_->getSNLDesign(NLName("top"));
+  ASSERT_NE(nullptr, top);
+  EXPECT_EQ(2u, countDFFRNBits(top));
+  EXPECT_EQ(0u, countDFFBits(top));
 }
 
 TEST_F(SNLSVConstructorTestSimple,
@@ -43935,4 +43935,344 @@ TEST_F(SNLSVConstructorTestSimple, parseContinuousUnpackedDescendingSlicesConnec
   assign v[1:0] = u[2:1]; assign v[2] = u[0];
   assign y = {v[2], v[1], v[0]};
 )", expected);
+}
+
+TEST_F(SNLSVConstructorTestSimple, variableInitializerNeverWrittenConstant) {
+  const auto path = writeSVTestFile("init_constant", R"(
+module top(output wire [5:0] y);
+  logic signed [2:0] value = -2;
+  assign y = {value, value};
+endmodule
+)");
+  SNLSVConstructor constructor(library_);
+  constructor.construct(path);
+  const auto* top = library_->getSNLDesign(NLName("top"));
+  ASSERT_NE(nullptr, top);
+  const auto dumped = readTextFile(dumpTopAndGetVerilogPath(top, "init_constant_dump"));
+  EXPECT_NE(std::string::npos, dumped.find("assign"));
+  auto* value = top->getBusNet(NLName("value"));
+  ASSERT_NE(nullptr, value);
+  for (int bit = 0; bit < 3; ++bit) {
+    auto* driver = traceSingleAssignInputDriving(value->getBit(bit));
+    ASSERT_NE(nullptr, driver);
+    EXPECT_EQ(bit != 0, driver->isConstant1());
+  }
+  EXPECT_EQ(0u, countDFFBits(top));
+}
+
+TEST_F(SNLSVConstructorTestSimple, variableInitializerFullyCombinational) {
+  const auto path = writeSVTestFile("init_combinational", R"(
+module top(input logic a, b, output logic [2:0] y);
+  logic p = 1'b1, q = 1'b0, r = 1'b1;
+  always_comb if (a) p = b; else p = ~b;
+  always @* begin q = a; if (b) q = ~a; end
+  assign r = a ^ b;
+  assign y = {p,q,r};
+endmodule
+)");
+  SNLSVConstructor constructor(library_);
+  SNLSVConstructor::ConstructOptions options;
+  options.diagnosticsReportPath = path.parent_path() / "diagnostics.log";
+  constructor.construct(path, options);
+  EXPECT_NE(std::string::npos, readTextFile(*options.diagnosticsReportPath).find(
+    "ignored_variable_declaration_init_combinational"));
+  const auto* top = library_->getSNLDesign(NLName("top"));
+  ASSERT_NE(nullptr, top);
+  EXPECT_EQ(0u, countDFFBits(top));
+  const auto dumped = readTextFile(dumpTopAndGetVerilogPath(top, "init_comb_dump"));
+  EXPECT_EQ(std::string::npos, dumped.find("naja_dff"));
+}
+
+TEST_F(SNLSVConstructorTestSimple, variableInitializerLatchRejected) {
+  const auto path = writeSVTestFile("init_latch", R"(
+module top(input logic a, b, output logic y);
+  logic value = 1'b1;
+  always @* if (a) value = b;
+  assign y = value;
+endmodule
+)");
+  SNLSVConstructor constructor(library_);
+  expectUnsupportedConstruct(constructor, path, {"Unsupported variable declaration initializer"});
+}
+
+TEST_F(SNLSVConstructorTestSimple, variableInitializerMixedDriversRejected) {
+  const auto path = writeSVTestFile("init_mixed", R"(
+module top(input logic a, b, output wire y);
+  logic value = 1'b1;
+  always @* value = a;
+  assign value = b;
+  assign y = value;
+endmodule
+)");
+  SNLSVConstructor constructor(library_);
+  expectUnsupportedConstruct(constructor, path, {"Unsupported variable declaration initializer"});
+}
+
+TEST_F(SNLSVConstructorTestSimple, variableInitializerPortDriverRejected) {
+  const auto path = writeSVTestFile("init_port_driver", R"(
+module child(input logic a, output wire y); assign y = a; endmodule
+module top(input logic a, output wire y);
+  logic value = 1'b1;
+  child u(a, value);
+  assign y = value;
+endmodule
+)");
+  SNLSVConstructor constructor(library_);
+  expectUnsupportedConstruct(constructor, path, {"Unsupported variable declaration initializer"});
+}
+
+TEST_F(SNLSVConstructorTestSimple, asyncBlockingTemporaryAndStateSimulation) {
+  const auto path = writeSVTestFile("async_blocking_values", R"(
+module top(input logic clk, rst, a, enable,
+           output logic y, held, before_write, reset_value, output wire next_value);
+  logic temporary;
+  logic next_state;
+  assign next_value = next_state;
+  always @(posedge clk or posedge rst) begin
+    if (rst) begin
+      y <= 0;
+      before_write <= 0;
+      reset_value = 1;
+    end else begin
+      temporary = a;
+      y <= temporary;
+      before_write <= held;
+      if (enable) held = temporary;
+      next_state = ~temporary;
+      reset_value = a;
+    end
+  end
+endmodule
+)");
+  SNLSVConstructor(library_).construct(path);
+  const auto* top = library_->getSNLDesign(NLName("top"));
+  ASSERT_NE(nullptr, top);
+  EXPECT_EQ(2u, countDFFRBits(top));
+  EXPECT_EQ(1u, countDFFSBits(top));
+  EXPECT_EQ(2u, countDFFBits(top));
+  auto* temporary = top->getScalarNet(NLName("temporary"));
+  ASSERT_NE(nullptr, temporary);
+  for (const auto* term : temporary->getInstTerms()) {
+    EXPECT_NE(SNLTerm::Direction::Output, term->getDirection());
+  }
+  const auto dumped = dumpTopAndGetVerilogPath(top, "async_blocking_values_dump");
+  ASSERT_EQ(0, std::system("command -v iverilog >/dev/null 2>&1"));
+  ASSERT_EQ(0, std::system("command -v vvp >/dev/null 2>&1"));
+  const auto tbPath = dumped.parent_path() / "tb.sv";
+  std::ofstream tb(tbPath);
+  tb << R"(module tb;
+  reg clk=0, rst=0, a=0, enable=0;
+  wire y, held, before_write, reset_value, next_value;
+  top dut(.*);
+  task check(input ey, eh, eb, er, en);
+    #1;
+    if ({y,held,before_write,reset_value,next_value} !== {ey,eh,eb,er,en})
+      $fatal(1,"async blocking mismatch got %b", {y,held,before_write,reset_value,next_value});
+  endtask
+  task tick;
+    #1 clk=1; #1 clk=0;
+  endtask
+  initial begin
+    #1 rst=1; check(0,1'bx,0,1,1'bx);
+    tick; check(0,1'bx,0,1,1'bx);
+    rst=0; a=1; enable=1; tick; check(1,1,1'bx,1,0);
+    a=0; enable=0; tick; check(0,1,1,0,1);
+    // Reset assertion with the clock stopped must reset only assigned state.
+    rst=1; check(0,1,0,1,1);
+    a=1; tick; check(0,1,0,1,1);
+    rst=0; a=0; enable=1; tick; check(0,0,1,0,1);
+    a=1; enable=0; tick; check(1,0,0,1,0);
+    $finish;
+  end
+endmodule
+)";
+  tb.close();
+  const auto quote = [](const std::filesystem::path& p) { return "'" + p.string() + "'"; };
+  const auto executable = dumped.parent_path() / "simulation.vvp";
+  const auto compile = "iverilog -g2012 -s tb -o " + quote(executable) + " " + quote(tbPath) +
+    " " + quote(dumped) + " " + quote(dumped.parent_path() / "naja_primitives.v");
+  ASSERT_EQ(0, std::system(compile.c_str()));
+  ASSERT_EQ(0, std::system(("vvp " + quote(executable)).c_str()));
+  const auto rtlCompile = "iverilog -g2012 -s tb -o " + quote(executable) + " " +
+    quote(tbPath) + " " + quote(path);
+  ASSERT_EQ(0, std::system(rtlCompile.c_str()));
+  ASSERT_EQ(0, std::system(("vvp " + quote(executable)).c_str()));
+}
+
+TEST_F(SNLSVConstructorTestSimple, variableInitializerExhaustiveCase) {
+  const auto path = writeSVTestFile("init_exhaustive_case", R"(
+module top(input logic a, output wire [2:0] y);
+  logic [2:0] value = 3'b011;
+  always @* case (a)
+    1'b0: value = 3'b001;
+    1'b1: value = 3'b110;
+  endcase
+  assign y = value;
+endmodule
+)");
+  SNLSVConstructor(library_).construct(path);
+  EXPECT_NE(nullptr, library_->getSNLDesign(NLName("top")));
+}
+
+TEST_F(SNLSVConstructorTestSimple, variableInitializerHierarchicalWriterRejected) {
+  const auto path = writeSVTestFile("init_hierarchical_writer", R"(
+module child(output wire y);
+  logic value = 1'b1;
+  assign y = value;
+endmodule
+module top(input logic clk, a, output wire y);
+  child u(y);
+  always @(posedge clk) u.value <= a;
+endmodule
+)");
+  SNLSVConstructor constructor(library_);
+  expectUnsupportedConstruct(constructor, path, {"Unsupported variable declaration initializer"});
+}
+
+TEST_F(SNLSVConstructorTestSimple, asyncBlockingLoopTemporary) {
+  const auto path = writeSVTestFile("async_loop_temporary", R"(
+module top(input logic clk, rst_n, input logic [2:0] a, output logic [2:0] y);
+  logic temporary;
+  always @(negedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      temporary = 0;
+      y <= {3{temporary}};
+    end else begin
+      for (int k = 0; k < 3; k++) begin
+        temporary = ~a[k];
+        y[k] <= temporary;
+      end
+    end
+  end
+endmodule
+)");
+  SNLSVConstructor(library_).construct(path);
+  const auto* top = library_->getSNLDesign(NLName("top"));
+  ASSERT_NE(nullptr, top);
+  EXPECT_EQ(3u, countDFFRNBits(top));
+  EXPECT_EQ(0u, countDFFBits(top));
+  EXPECT_EQ(0u, countDFFNBits(top));
+}
+
+TEST_F(SNLSVConstructorTestSimple, variableInitializerDisjointCombinationalDrivers) {
+  const auto path = writeSVTestFile("init_disjoint_drivers", R"(
+module top(input logic a, b, output wire [1:0] y);
+  logic [1:0] value = 2'b10;
+  always_comb value[0] = a;
+  always_comb value[1] = b;
+  assign y = value;
+endmodule
+)");
+  SNLSVConstructor(library_).construct(path);
+  const auto* top = library_->getSNLDesign(NLName("top"));
+  ASSERT_NE(nullptr, top);
+  const auto* y = top->getBusNet(NLName("value"));
+  EXPECT_EQ(top->getScalarNet(NLName("a")), traceSingleAssignInputDriving(y->getBit(0)));
+  EXPECT_EQ(top->getScalarNet(NLName("b")), traceSingleAssignInputDriving(y->getBit(1)));
+}
+
+TEST_F(SNLSVConstructorTestSimple, variableInitializerMixedSequentialDriverRejected) {
+  const auto path = writeSVTestFile("init_mixed_sequential", R"(
+module top(input logic clk, a, b, output wire y);
+  logic value = 0;
+  always @(posedge clk) value <= a;
+  assign value = b;
+  assign y = value;
+endmodule
+)");
+  SNLSVConstructor constructor(library_);
+  expectUnsupportedConstruct(constructor, path,
+    {"Unsupported variable declaration initializer with mixed drivers"});
+}
+
+TEST_F(SNLSVConstructorTestSimple, variableInitializerTypedFourStateConstant) {
+  const auto path = writeSVTestFile("init_typed_constant", R"(
+module top(output wire [7:0] y, output wire [3:0] z);
+  logic [7:0] value = 8'(3'(8'hfd));
+  logic [3:0] special = 4'b10xz;
+  assign y = value;
+  assign z = special;
+endmodule
+)");
+  SNLSVConstructor(library_).construct(path);
+  const auto* top = library_->getSNLDesign(NLName("top"));
+  ASSERT_NE(nullptr, top);
+  auto* value = top->getBusNet(NLName("value"));
+  auto* special = top->getBusNet(NLName("special"));
+  ASSERT_NE(nullptr, value);
+  ASSERT_NE(nullptr, special);
+  for (int bit = 0; bit < 8; ++bit) {
+    const auto* driver = traceSingleAssignInputDriving(value->getBit(bit));
+    ASSERT_NE(nullptr, driver);
+    EXPECT_EQ(bool((5 >> bit) & 1), driver->isConstant1());
+  }
+  EXPECT_TRUE(traceSingleAssignInputDriving(special->getBit(0))->isConstantZ());
+  EXPECT_TRUE(traceSingleAssignInputDriving(special->getBit(1))->isConstantX());
+  EXPECT_TRUE(traceSingleAssignInputDriving(special->getBit(2))->isConstant0());
+  EXPECT_TRUE(traceSingleAssignInputDriving(special->getBit(3))->isConstant1());
+}
+
+TEST_F(SNLSVConstructorTestSimple, asyncBlockingCaseTemporaryAndNextState) {
+  const auto path = writeSVTestFile("async_case_values", R"(
+module top(input logic clk, rst_n, a, output logic [1:0] state,
+           output logic y, output wire next_bit);
+  logic [1:0] next_state;
+  logic temporary;
+  assign next_bit = next_state[0];
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin state <= 0; y <= 0; end
+    else begin
+      case (state)
+        0: begin temporary = a; next_state = 1; end
+        1: begin temporary = ~a; next_state = 2; end
+        default: begin temporary = 0; next_state = 0; end
+      endcase
+      state <= next_state;
+      y <= temporary;
+    end
+  end
+endmodule
+)");
+  SNLSVConstructor(library_).construct(path);
+  const auto* top = library_->getSNLDesign(NLName("top"));
+  ASSERT_NE(nullptr, top);
+  EXPECT_EQ(3u, countDFFRNBits(top));
+  EXPECT_EQ(2u, countDFFBits(top));
+  const auto dumped = dumpTopAndGetVerilogPath(top, "async_case_values_dump");
+  const auto tbPath = dumped.parent_path() / "tb.sv";
+  std::ofstream tb(tbPath);
+  tb << R"(module tb;
+  reg clk=0, rst_n=1, a=1;
+  wire [1:0] state;
+  wire y, next_bit;
+  top dut(.*);
+  task check(input [1:0] es, input ey, en);
+    #1;
+    if ({state,y,next_bit} !== {es,ey,en}) $fatal(1,"case scheduling mismatch");
+  endtask
+  task tick;
+    #1 clk=1; #1 clk=0;
+  endtask
+  initial begin
+    #1 rst_n=0; check(0,0,1'bx);
+    rst_n=1; tick; check(1,1,1);
+    tick; check(2,0,0);
+    a=0; tick; check(0,0,0);
+    rst_n=0; check(0,0,0);
+    tick; check(0,0,0);
+    $finish;
+  end
+endmodule
+)";
+  tb.close();
+  const auto quote = [](const std::filesystem::path& p) { return "'" + p.string() + "'"; };
+  const auto executable = dumped.parent_path() / "simulation.vvp";
+  const auto compile = "iverilog -g2012 -s tb -o " + quote(executable) + " " + quote(tbPath) +
+    " " + quote(dumped) + " " + quote(dumped.parent_path() / "naja_primitives.v");
+  ASSERT_EQ(0, std::system(compile.c_str()));
+  ASSERT_EQ(0, std::system(("vvp " + quote(executable)).c_str()));
+  const auto rtlCompile = "iverilog -g2012 -s tb -o " + quote(executable) + " " +
+    quote(tbPath) + " " + quote(path);
+  ASSERT_EQ(0, std::system(rtlCompile.c_str()));
+  ASSERT_EQ(0, std::system(("vvp " + quote(executable)).c_str()));
 }
