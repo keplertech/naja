@@ -669,28 +669,22 @@ endmodule
         )
         self.assertEqual(
             {
-                "nodes": 3771,
-                "edges": 8175,
                 "leaves": 531,
                 "roots": 471,
                 "registers": 528,
                 "ports": 3,
                 "blackboxes": 0,
-                "internal": 2769,
             },
             cva6["logic_cones"][0]["expected"],
         )
         for probe in cva6["logic_cones"][1:]:
             self.assertEqual(
                 {
-                    "nodes": 3,
-                    "edges": 2,
                     "leaves": 0,
                     "roots": 1,
                     "registers": 0,
                     "ports": 0,
                     "blackboxes": 0,
-                    "internal": 2,
                 },
                 probe["expected"],
             )

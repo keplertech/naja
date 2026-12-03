@@ -262,7 +262,7 @@ TEST_F(MetricsTests, logicConeSequentialAndPortFrontiers) {
   LogicCone fanIn(
       SNLOccurrence(downstream->getInstTerm(d)),
       LogicCone::Direction::FanIn);
-  ASSERT_EQ(4, fanIn.getNodeCount());
+  ASSERT_EQ(6, fanIn.getNodeCount());
   ASSERT_EQ(2, fanIn.getLeaves().size());
   EXPECT_EQ(
       LogicCone::NodeKind::Root,
@@ -277,13 +277,19 @@ TEST_F(MetricsTests, logicConeSequentialAndPortFrontiers) {
   EXPECT_EQ(LogicCone::NodeKind::Flop, upstreamNode->kind);
   EXPECT_EQ(LogicCone::NodeKind::Ports, inputNode->kind);
   EXPECT_EQ(2, gateNode->next.size());
+  EXPECT_EQ((std::set<std::pair<SNLDesignObject*, SNLDesignObject*>> {
+      {downstream->getInstTerm(d), combinatorial->getInstTerm(o)},
+      {combinatorial->getInstTerm(o), combinatorial->getInstTerm(i0)},
+      {combinatorial->getInstTerm(o), combinatorial->getInstTerm(i1)},
+      {combinatorial->getInstTerm(i0), upstream->getInstTerm(q)},
+      {combinatorial->getInstTerm(i1), topInput}}), collectEdges(fanIn));
   EXPECT_EQ(1, upstreamNode->prev.size());
   EXPECT_EQ(1, inputNode->prev.size());
 
   LogicCone fanOut(
       SNLOccurrence(upstream->getInstTerm(q)),
       LogicCone::Direction::FanOut);
-  ASSERT_EQ(4, fanOut.getNodeCount());
+  ASSERT_EQ(5, fanOut.getNodeCount());
   ASSERT_EQ(2, fanOut.getLeaves().size());
   auto downstreamNode = findNode(fanOut, downstream->getInstTerm(d));
   auto outputNode = findNode(fanOut, topOutput);
@@ -291,6 +297,40 @@ TEST_F(MetricsTests, logicConeSequentialAndPortFrontiers) {
   ASSERT_NE(nullptr, outputNode);
   EXPECT_EQ(LogicCone::NodeKind::Flop, downstreamNode->kind);
   EXPECT_EQ(LogicCone::NodeKind::Ports, outputNode->kind);
+}
+
+TEST_F(MetricsTests, logicConeRetainsAssignPins) {
+  auto* universe = NLUniverse::create();
+  auto* library = NLLibrary::create(NLDB::create(universe), NLName("designs"));
+  auto* top = SNLDesign::create(library, NLName("top"));
+  universe->setTopDesign(top);
+  auto* input = SNLScalarTerm::create(top, SNLTerm::Direction::Input, NLName("a"));
+  auto* output = SNLScalarTerm::create(top, SNLTerm::Direction::Output, NLName("y"));
+  auto* instance = SNLInstance::create(top, NLDB0::getAssign(), NLName("wire"));
+  auto* inputPin = instance->getInstTerm(NLDB0::getAssignInput());
+  auto* outputPin = instance->getInstTerm(NLDB0::getAssignOutput());
+  auto* inputNet = SNLScalarNet::create(top);
+  input->setNet(inputNet);
+  inputPin->setNet(inputNet);
+  auto* outputNet = SNLScalarNet::create(top);
+  outputPin->setNet(outputNet);
+  output->setNet(outputNet);
+  for (auto direction : {LogicCone::Direction::FanIn, LogicCone::Direction::FanOut}) {
+    LogicCone cone(SNLOccurrence(direction == LogicCone::Direction::FanIn ? output : input), direction);
+    EXPECT_EQ(4, cone.getNodeCount());
+    const std::set<std::pair<SNLDesignObject*, SNLDesignObject*>> forward {
+      {input, inputPin}, {inputPin, outputPin}, {outputPin, output}};
+    std::set<std::pair<SNLDesignObject*, SNLDesignObject*>> expected;
+    for (auto [from, to] : forward) {
+      expected.emplace(direction == LogicCone::Direction::FanIn ? to : from,
+          direction == LogicCone::Direction::FanIn ? from : to);
+    }
+    EXPECT_EQ(expected, collectEdges(cone));
+  }
+  LogicCone rooted(SNLOccurrence(outputPin), LogicCone::Direction::FanIn);
+  EXPECT_EQ(3, rooted.getNodeCount());
+  EXPECT_NE(nullptr, findNode(rooted, inputPin));
+  EXPECT_EQ(std::set<SNLDesignObject*>({input}), collectLeaves(rooted));
 }
 
 TEST_F(MetricsTests, logicConeMixedTimingFollowsTerms) {
@@ -357,7 +397,11 @@ TEST_F(MetricsTests, logicConeMixedTimingFollowsTerms) {
     EXPECT_EQ(LogicCone::NodeKind::Flop, sequentialNode->kind);
     EXPECT_TRUE(sequentialNode->next.empty());
     ASSERT_EQ(1, combinatorialNode->next.size());
-    EXPECT_EQ(source, shared.getNodes()[combinatorialNode->next[0]].occurrence.getObject());
+    const auto& crossed = shared.getNodes()[combinatorialNode->next[0]];
+    EXPECT_EQ(instance->getInstTerm(clock), crossed.occurrence.getObject());
+    EXPECT_EQ(LogicCone::NodeKind::Internal, crossed.kind);
+    ASSERT_EQ(1, crossed.next.size());
+    EXPECT_EQ(source, shared.getNodes()[crossed.next[0]].occurrence.getObject());
     EXPECT_EQ(std::set<SNLDesignObject*>({source, instance->getInstTerm(stored)}),
         collectLeaves(shared));
     auto first = output->getBit(0)->getNet();
@@ -378,7 +422,7 @@ TEST_F(MetricsTests, logicConeBusOccurrenceBuildsSharedCone) {
 
   LogicCone cone(SNLOccurrence(design.output), LogicCone::Direction::FanIn);
 
-  ASSERT_EQ(5, cone.getNodeCount());
+  ASSERT_EQ(6, cone.getNodeCount());
   EXPECT_EQ(
       design.output,
       cone.getNodes()[cone.getRoot()].occurrence.getObject());
@@ -389,6 +433,7 @@ TEST_F(MetricsTests, logicConeBusOccurrenceBuildsSharedCone) {
       {design.bit0, LogicCone::NodeKind::Root},
       {design.bit1, LogicCone::NodeKind::Root},
       {design.terminal, LogicCone::NodeKind::Internal},
+      {design.instance->getInstTerm(design.instance->getModel()->getScalarTerm(NLName("I"))), LogicCone::NodeKind::Internal},
       {design.input, LogicCone::NodeKind::Ports},
   };
   EXPECT_EQ(expectedKinds, collectNodeKinds(cone));
@@ -401,7 +446,8 @@ TEST_F(MetricsTests, logicConeBusOccurrenceBuildsSharedCone) {
       {design.output, design.bit1},
       {design.bit0, design.terminal},
       {design.bit1, design.terminal},
-      {design.terminal, design.input},
+      {design.terminal, design.instance->getInstTerm(design.instance->getModel()->getScalarTerm(NLName("I")))},
+      {design.instance->getInstTerm(design.instance->getModel()->getScalarTerm(NLName("I"))), design.input},
   };
   EXPECT_EQ(expectedEdges, collectEdges(cone));
 }
@@ -419,7 +465,7 @@ TEST_F(MetricsTests, logicConeBusOccurrenceBuildsSharedConeNonMT) {
 
   LogicCone cone(SNLOccurrence(design.output), LogicCone::Direction::FanIn);
 
-  EXPECT_EQ(5, cone.getNodeCount());
+  EXPECT_EQ(6, cone.getNodeCount());
   EXPECT_EQ(
       design.output,
       cone.getNodes()[cone.getRoot()].occurrence.getObject());
@@ -551,7 +597,7 @@ TEST_F(MetricsTests, logicConeUsesPreciseMultiOutputDependencies) {
   for (auto direction : {LogicCone::Direction::FanIn, LogicCone::Direction::FanOut}) {
     const bool fanIn = direction == LogicCone::Direction::FanIn;
     LogicCone shared(SNLOccurrence(fanIn ? topOutputs : topInputs), direction);
-    ASSERT_EQ(7, shared.getNodeCount());
+    ASSERT_EQ(9, shared.getNodeCount());
     EXPECT_EQ(2, shared.getLeaves().size());
     for (int bit = 0; bit != 2; ++bit) {
       auto root = findNode(shared, (fanIn ? topOutputs : topInputs)->getBit(bit));
@@ -563,24 +609,33 @@ TEST_F(MetricsTests, logicConeUsesPreciseMultiOutputDependencies) {
       ASSERT_EQ(1, root->next.size());
       EXPECT_EQ(term, shared.getNodes()[root->next[0]].occurrence.getObject());
       ASSERT_EQ(1, node->next.size());
+      const auto& crossed = shared.getNodes()[node->next[0]];
+      EXPECT_EQ(instance->getInstTerm(fanIn ? (bit ? input1 : input0) : (bit ? output1 : output0)),
+          crossed.occurrence.getObject());
+      ASSERT_EQ(1, crossed.next.size());
       EXPECT_EQ((fanIn ? topInputs : topOutputs)->getBit(bit),
-          shared.getNodes()[node->next[0]].occurrence.getObject());
+          shared.getNodes()[crossed.next[0]].occurrence.getObject());
     }
   }
   // Re-entering another output on the same instance is not itself a cycle.
   instance->getInstTerm(input1)->setNet(outputNet0);
   naja::DNL::destroy();
   LogicCone chained(SNLOccurrence(topOutput1), LogicCone::Direction::FanIn);
-  ASSERT_EQ(4, chained.getNodeCount());
+  ASSERT_EQ(6, chained.getNodeCount());
   auto second = findNode(chained, instance->getInstTerm(output1));
   auto first = findNode(chained, instance->getInstTerm(output0));
   ASSERT_NE(nullptr, second);
   ASSERT_NE(nullptr, first);
   ASSERT_EQ(1, second->next.size());
-  EXPECT_EQ(instance->getInstTerm(output0),
-      chained.getNodes()[second->next[0]].occurrence.getObject());
+  const auto& crossedSecond = chained.getNodes()[second->next[0]];
+  EXPECT_EQ(instance->getInstTerm(input1), crossedSecond.occurrence.getObject());
+  ASSERT_EQ(1, crossedSecond.next.size());
+  EXPECT_EQ(instance->getInstTerm(output0), chained.getNodes()[crossedSecond.next[0]].occurrence.getObject());
   ASSERT_EQ(1, first->next.size());
-  EXPECT_EQ(topInput0, chained.getNodes()[first->next[0]].occurrence.getObject());
+  const auto& crossedFirst = chained.getNodes()[first->next[0]];
+  EXPECT_EQ(instance->getInstTerm(input0), crossedFirst.occurrence.getObject());
+  ASSERT_EQ(1, crossedFirst.next.size());
+  EXPECT_EQ(topInput0, chained.getNodes()[crossedFirst.next[0]].occurrence.getObject());
 
 }
 
@@ -639,7 +694,7 @@ TEST_F(MetricsTests, logicConeSharesReconvergentLogic) {
 
   LogicCone cone(SNLOccurrence(output), LogicCone::Direction::FanIn);
 
-  ASSERT_EQ(6, cone.getNodeCount());
+  ASSERT_EQ(11, cone.getNodeCount());
   auto sourceNode = findNode(cone, source->getInstTerm(bufferOutput));
   ASSERT_NE(nullptr, sourceNode);
   EXPECT_EQ(2, sourceNode->prev.size());
@@ -684,13 +739,16 @@ TEST_F(MetricsTests, logicConeSuppressesDuplicateEdges) {
   LogicCone cone(SNLOccurrence(topOutput), LogicCone::Direction::FanIn);
   const auto& nodes = cone.getNodes();
 
-  ASSERT_EQ(4, cone.getNodeCount());
+  ASSERT_EQ(5, cone.getNodeCount());
   ASSERT_EQ(2, nodes[cone.getRoot()].next.size());
   for (auto term : {output0, output1}) {
     auto node = findNode(cone, instance->getInstTerm(term));
     ASSERT_NE(nullptr, node);
     ASSERT_EQ(1, node->next.size());
-    EXPECT_EQ(topInput, nodes[node->next.front()].occurrence.getObject());
+    const auto& crossed = nodes[node->next.front()];
+    EXPECT_EQ(instance->getInstTerm(input), crossed.occurrence.getObject());
+    ASSERT_EQ(1, crossed.next.size());
+    EXPECT_EQ(topInput, nodes[crossed.next.front()].occurrence.getObject());
   }
   EXPECT_EQ(1, cone.getLeaves().size());
 }
@@ -724,10 +782,13 @@ TEST_F(MetricsTests, logicConeAvoidsCombinationalCycles) {
   LogicCone cone(SNLOccurrence(topOutput), LogicCone::Direction::FanIn);
   const auto& nodes = cone.getNodes();
 
-  ASSERT_EQ(2, cone.getNodeCount());
+  ASSERT_EQ(3, cone.getNodeCount());
   auto instanceNode = nodes[cone.getRoot()].next.front();
   EXPECT_EQ(instance->getInstTerm(output), nodes[instanceNode].occurrence.getObject());
-  EXPECT_TRUE(nodes[instanceNode].next.empty());
+  ASSERT_EQ(1, nodes[instanceNode].next.size());
+  const auto& crossed = nodes[nodes[instanceNode].next.front()];
+  EXPECT_EQ(instance->getInstTerm(input), crossed.occurrence.getObject());
+  EXPECT_TRUE(crossed.next.empty());
 }
 
 TEST_F(MetricsTests, logicConeAvoidsIndirectCombinationalCycles) {
@@ -764,13 +825,19 @@ TEST_F(MetricsTests, logicConeAvoidsIndirectCombinationalCycles) {
   LogicCone cone(SNLOccurrence(topOutput), LogicCone::Direction::FanIn);
   const auto& nodes = cone.getNodes();
 
-  ASSERT_EQ(3, cone.getNodeCount());
+  ASSERT_EQ(5, cone.getNodeCount());
   auto firstNode = nodes[cone.getRoot()].next.front();
   ASSERT_EQ(first->getInstTerm(output), nodes[firstNode].occurrence.getObject());
   ASSERT_EQ(1, nodes[firstNode].next.size());
-  auto secondNode = nodes[firstNode].next.front();
+  auto firstInput = nodes[firstNode].next.front();
+  EXPECT_EQ(first->getInstTerm(input), nodes[firstInput].occurrence.getObject());
+  ASSERT_EQ(1, nodes[firstInput].next.size());
+  auto secondNode = nodes[firstInput].next.front();
   EXPECT_EQ(second->getInstTerm(output), nodes[secondNode].occurrence.getObject());
-  EXPECT_TRUE(nodes[secondNode].next.empty());
+  ASSERT_EQ(1, nodes[secondNode].next.size());
+  const auto& secondInput = nodes[nodes[secondNode].next.front()];
+  EXPECT_EQ(second->getInstTerm(input), secondInput.occurrence.getObject());
+  EXPECT_TRUE(secondInput.next.empty());
 }
 
 TEST_F(MetricsTests, logicConeHandlesUnconnectedRoot) {
@@ -854,7 +921,7 @@ TEST_F(MetricsTests, logicConeHandlesHierarchicalBitTermRoot) {
   auto start = SNLOccurrence(SNLPath(childInstance), childOutput);
   LogicCone cone(start, LogicCone::Direction::FanIn);
 
-  ASSERT_EQ(3, cone.getNodeCount());
+  ASSERT_EQ(5, cone.getNodeCount());
   EXPECT_EQ(start, cone.getNodes()[cone.getRoot()].occurrence);
   EXPECT_NE(nullptr, findNode(cone, childBuffer->getInstTerm(bufferOutput)));
   EXPECT_NE(nullptr, findNode(cone, topInput));
@@ -917,14 +984,14 @@ TEST_F(MetricsTests, logicConeHandlesPartialBitTermRoots) {
 
   auto localStart = SNLOccurrence(middleOutput);
   LogicCone localCone(localStart, LogicCone::Direction::FanIn);
-  ASSERT_EQ(3, localCone.getNodeCount());
+  ASSERT_EQ(6, localCone.getNodeCount());
   EXPECT_EQ(localStart, localCone.getNodes()[localCone.getRoot()].occurrence);
   EXPECT_NE(nullptr, findNode(localCone, childBuffer->getInstTerm(bufferOutput)));
   EXPECT_NE(nullptr, findNode(localCone, middleInput));
 
   auto partialPathStart = SNLOccurrence(SNLPath(childInstance), childOutput);
   LogicCone partialCone(partialPathStart, LogicCone::Direction::FanIn);
-  ASSERT_EQ(3, partialCone.getNodeCount());
+  ASSERT_EQ(5, partialCone.getNodeCount());
   EXPECT_EQ(
       partialPathStart,
       partialCone.getNodes()[partialCone.getRoot()].occurrence);

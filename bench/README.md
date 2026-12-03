@@ -138,8 +138,8 @@ incomplete work.
 ## LogicCone stress and regression monitoring
 
 `snl_logic_cone_bench` adds 60 cases shared by CMake and Bazel. These fixtures
-measure encountered term occurrences. Each instance input reached in fanout or
-output reached in fanin has a distinct node, including at sequential boundaries.
+measure every crossed pin occurrence. Both ends of cell arcs and hierarchy
+pins have distinct nodes, while sequential boundaries stop at the reached pin.
 
 | Workload | Sizes | Purpose |
 | --- | --- | --- |
@@ -180,8 +180,8 @@ worker and accept `NAJA_LOGIC_CONE_THREADS` from 1 through 64. `NON_MT` must be
 unset to exercise parallel bus extraction. Compare equivalent thread counts,
 toolchains, and benchmark arguments. Native timings are not CodSpeed simulation
 timings. The fixtures use combinational cells and pure sequential frontiers. The
-reconvergent fanout case now retains both input terms of each join, so it has
-more nodes and edges than the former instance-level graph. Node and edge
+pin graph retains every input/output pin and hierarchy boundary, so it has
+more nodes and edges than the former compact graph. Node and edge
 counters make this intentional increase visible in performance comparisons;
 interpret timings alongside the amount of work. Mixed-cell correctness is
 covered by the focused LogicCone tests. Expected graphs are built from explicit

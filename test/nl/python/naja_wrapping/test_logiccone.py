@@ -66,7 +66,7 @@ class LogicConeTest(unittest.TestCase):
       start, direction=naja.LogicCone.FanIn)
     self.assertEqual(naja.LogicCone.FanIn,
                      fanin.getDirection())
-    self.assertEqual(4, fanin.getNodeCount())
+    self.assertEqual(6, fanin.getNodeCount())
     self.assertEqual(2, len(fanin.getLeaves()))
     self.assertEqual(
       {"flop", "ports"}, {node[2] for node in fanin.getLeaves()})
@@ -87,8 +87,18 @@ class LogicConeTest(unittest.TestCase):
     gate = nodes[root[3][0]]
     self.assertEqual("internal", gate[2])
     self.assertEqual(2, len(gate[3]))
-    for leaf_id in gate[3]:
-      self.assertEqual((gate[0],), nodes[leaf_id][4])
+    for pin_id in gate[3]:
+      pin = nodes[pin_id]
+      self.assertEqual((gate[0],), pin[4])
+      self.assertEqual("internal", pin[2])
+      self.assertEqual(self.gate, pin[1].getInstTerm().getInstance())
+      self.assertEqual(1, len(pin[3]))
+      self.assertEqual((pin_id,), nodes[pin[3][0]][4])
+    by_term = {node[1].getObject(): node for node in nodes}
+    self.assertEqual({self.gate.getInstTerm(self.i0), self.gate.getInstTerm(self.i1)},
+                     {nodes[pin][1].getInstTerm() for pin in gate[3]})
+    self.assertEqual(self.upstream.getInstTerm(self.q),
+                     nodes[by_term[self.gate.getInstTerm(self.i0)][3][0]][1].getObject())
 
     fanout = naja.LogicCone(
       naja.SNLOccurrence(self.upstream.getInstTerm(self.q)),
@@ -97,7 +107,7 @@ class LogicConeTest(unittest.TestCase):
                      fanout.getDirection())
     self.assertEqual(
       {"flop", "ports"}, {node[2] for node in fanout.getLeaves()})
-    self.assertEqual("LogicCone(nodes=4)", repr(fanin))
+    self.assertEqual("LogicCone(nodes=6)", repr(fanin))
 
   def test_mixed_terms_keep_separate_nodes(self):
     model = naja.SNLDesign.createPrimitive(self.primitives, "mixed")
@@ -133,11 +143,60 @@ class LogicConeTest(unittest.TestCase):
       self.assertEqual("internal", internal[2])
       self.assertEqual("flop", boundary[2])
       self.assertEqual((), boundary[3])
+      crossed_term = clock if direction == naja.LogicCone.FanIn else passed
+      crossed = by_term[instance.getInstTerm(crossed_term)]
+      self.assertEqual((crossed[0],), internal[3])
+      self.assertEqual("internal", crossed[2])
       self.assertNotEqual(internal[0], boundary[0])
       self.assertIn(boundary, cone.getLeaves())
       self.assertNotIn(internal, cone.getLeaves())
       self.assertEqual(instance, internal[1].getInstTerm().getInstance())
       self.assertEqual(instance, boundary[1].getInstTerm().getInstance())
+
+  def test_each_hierarchy_pin_and_shared_model_occurrence(self):
+    wrapper = naja.SNLDesign.create(self.top.getLibrary(), "wrapper")
+    source = naja.SNLScalarTerm.create(wrapper, naja.SNLTerm.Direction.Input, "a")
+    result = naja.SNLScalarTerm.create(wrapper, naja.SNLTerm.Direction.Output, "y")
+    inner = naja.SNLInstance.create(wrapper, self.gate.getModel(), "inner")
+    net = naja.SNLScalarNet.create(wrapper)
+    source.setNet(net)
+    inner.getInstTerm(self.i0).setNet(net)
+    inner.getInstTerm(self.i1).setNet(net)
+    net = naja.SNLScalarNet.create(wrapper)
+    inner.getInstTerm(self.o).setNet(net)
+    result.setNet(net)
+    output = naja.SNLBusTerm.create(self.top, naja.SNLTerm.Direction.Output, 1, 0, "wrapped")
+    expected_paths = []
+    for bit in (0, 1):
+      instance = naja.SNLInstance.create(self.top, wrapper, "wrapper" + str(bit))
+      instance.getInstTerm(source).setNet(self.top_input.getNet())
+      net = naja.SNLScalarNet.create(self.top)
+      instance.getInstTerm(result).setNet(net)
+      output.getBusTermBit(bit).setNet(net)
+      path = naja.SNLPath(instance)
+      expected_paths.append([
+        naja.SNLOccurrence(output.getBusTermBit(bit)),
+        naja.SNLOccurrence(instance.getInstTerm(result)),
+        naja.SNLOccurrence(path, inner.getInstTerm(self.o)),
+        naja.SNLOccurrence(path, inner.getInstTerm(self.i0)),
+        naja.SNLOccurrence(instance.getInstTerm(source)),
+        naja.SNLOccurrence(self.top_input)])
+    for direction in (naja.LogicCone.FanIn, naja.LogicCone.FanOut):
+      start = output if direction == naja.LogicCone.FanIn else self.top_input
+      cone = naja.LogicCone(naja.SNLOccurrence(start), direction)
+      nodes = cone.getNodes()
+      lookup = {node[1]: node for node in nodes}
+      self.assertEqual(len(nodes), len(lookup))
+      for path in expected_paths:
+        if direction == naja.LogicCone.FanOut:
+          path = list(reversed(path))
+        for source_occ, target_occ in zip(path, path[1:]):
+          source_node, target_node = lookup[source_occ], lookup[target_occ]
+          self.assertIn(target_node[0], source_node[3])
+          self.assertIn(source_node[0], target_node[4])
+      inner_outputs = [node for node in nodes if node[1].getInstTerm() == inner.getInstTerm(self.o)]
+      self.assertEqual(2, len(inner_outputs))
+      self.assertNotEqual(inner_outputs[0][1].getPath(), inner_outputs[1][1].getPath())
 
   def test_public_name(self):
     self.assertTrue(hasattr(naja, "LogicCone"))

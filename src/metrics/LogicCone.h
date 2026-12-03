@@ -21,7 +21,8 @@ class LogicCone { // LCOV_EXCL_LINE declaration attributed by gcov
 
     struct Node { // LCOV_EXCL_LINE declaration attributed by gcov
       // Internal/Flop/Blackbox nodes identify the encountered SNLInstTerm,
-      // including its parent hierarchy path; distinct terms never share a node.
+      // including hierarchy boundaries and both ends of each crossed cell arc.
+      // Its parent hierarchy path distinguishes shared-model occurrences.
       naja::NL::SNLOccurrence occurrence {};
       NodeKind kind {NodeKind::Internal};
       std::vector<NodeID> next {};

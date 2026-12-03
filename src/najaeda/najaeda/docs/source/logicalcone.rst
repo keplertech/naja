@@ -48,7 +48,25 @@ Root occurrences retain the supplied start; port frontier nodes carry bit-term
 occurrences. A bus root groups its bit roots. Bus results merge in bit-declaration
 order, giving the same node IDs and adjacency order across worker schedules.
 
-The graph remains compact: an edge to the next encountered term crosses the
-current term's selected combinational dependency and its connected net. It does
-not materialize every intermediate input/output pin or every hierarchy port.
-Sequential clock relationships classify boundaries and are never traversed.
+The graph retains every crossed pin, including both ends of each combinational
+cell arc, assign-cell pins, and hierarchical instance pins. For example, fan-in
+through a buffer is ``sink -> buffer.O -> buffer.I -> source``. Edges connect
+adjacent pins over a net or a declared combinational dependency. A hierarchy
+instance pin and its model port represent one boundary and share one node;
+its occurrence uses the instance pin and parent hierarchy path. No net nodes
+are created. Sequential clock relationships classify boundaries and are never
+traversed. Cycle-closing edges are omitted so the result remains a DAG.
+
+Clients can reconstruct the cone directly from the node tuples::
+
+    nodes = cone.getNodes()
+    for node_id, occurrence, kind, next_ids, prev_ids in nodes:
+        for target_id in next_ids:
+            source_pin = occurrence
+            target_pin = nodes[target_id][1]
+            # This edge retains the two adjacent pin occurrences.
+
+A cell contributes one node per crossed pin, not one node per instance or per
+visit. For a mixed cell, its combinational output and crossed input remain
+internal nodes, while a separately reached sequential output remains a distinct
+flop boundary. Repeated visits to the same pin occurrence share one node.

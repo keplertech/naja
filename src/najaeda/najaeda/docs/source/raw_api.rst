@@ -1367,7 +1367,10 @@ The C++ SNL API remains the semantic source of truth.
     for term-occurrence node and frontier semantics. Internal and boundary
     nodes expose ``SNLInstTerm`` occurrences; obtain their owning instance using
     ``node[1].getInstTerm().getInstance()``. Node counts count encountered terms,
-    including separate terms on the same cell.
+    including both ends of each crossed combinational arc and hierarchy pins.
+    Connections retain adjacent pins, allowing reconstruction of each crossed
+    pin path. Separate combinational and sequential pins on one cell retain
+    their individual nodes and kinds.
 
     * :attr:`FanIn <najaeda.naja.LogicCone.FanIn>`,
       :attr:`FanOut <najaeda.naja.LogicCone.FanOut>`,

@@ -21,6 +21,7 @@
 #include "NLUniverse.h"
 #include "SNLBusTerm.h"
 #include "SNLBitTerm.h"
+#include "SNLBitNet.h"
 #include "SNLDesign.h"
 #include "SNLDesignModeling.h"
 #include "SNLInstance.h"
@@ -211,12 +212,12 @@ struct LogicConeExtractor {
         NodeKind::Root);
     data_.root = root;
     data_.queue.clear();
-    data_.queue.emplace_back(root, startTerminal->getID());
+    addTerminal(root, *startTerminal);
 
     while (not data_.queue.empty()) {
       auto [parentID, terminalID] = data_.queue.front();
       data_.queue.pop_front();
-      extractIso(parentID, terminalID);
+      extractNet(parentID, terminalID);
     }
     return root;
   }
@@ -246,75 +247,6 @@ struct LogicConeExtractor {
           SNLTerm::Direction::Input :
           SNLTerm::Direction::Output;
       return terminal.getSnlBitTerm()->getDirection() == portDirection;
-    }
-
-    static void pushTerminal(std::vector<DNLID>& stack, DNLID terminalID) {
-      if (terminalID != DNLID_MAX) {
-        stack.push_back(terminalID);
-      }
-    }
-
-    std::vector<DNLID> collectLocalBoundaryPorts(DNLID seedTerminalID) const {
-      std::vector<DNLID> ports;
-      if (localTopID_ == dnl_.getTop().getID()) {
-        return ports;
-      }
-
-      std::vector<DNLID> stack {seedTerminalID};
-      std::set<DNLID> visited;
-      while (not stack.empty()) {
-        auto terminalID = stack.back();
-        stack.pop_back();
-        if (not visited.insert(terminalID).second) {
-          continue; // LCOV_EXCL_LINE repeated terminal graph visit
-        }
-
-        const auto& terminal = dnl_.getDNLTerminalFromID(terminalID);
-        // LCOV_EXCL_START
-        if (terminal.isNull()) {
-          continue;
-        }
-        // LCOV_EXCL_STOP
-        if (isLocalPort(terminal)) {
-          if (isBoundaryPortForDirection(terminal)) {
-            ports.push_back(terminalID);
-          }
-          continue;
-        }
-
-        auto pushNetTerms = [&](const DNLInstanceFull& context, auto net) {
-          for (auto instTerm : net->getInstTerms()) {
-            const auto& child =
-                context.getChildInstance(instTerm->getInstance());
-            // LCOV_EXCL_START
-            if (child.isNull()) {
-              continue;
-            }
-            // LCOV_EXCL_STOP
-            pushTerminal(stack, child.getTerminal(instTerm).getID());
-          }
-          for (auto bitTerm : net->getBitTerms()) {
-            pushTerminal(
-                stack,
-                context.getTerminalFromBitTerm(bitTerm).getID());
-          }
-        };
-
-        auto bitTermNet = terminal.getSnlBitTerm()->getNet();
-        if (bitTermNet and
-            not terminal.getDNLInstance().getSNLModel()->isAssign()) {
-          pushNetTerms(terminal.getDNLInstance(), bitTermNet);
-        }
-
-        auto instTerm = terminal.getSnlTerm();
-        if (not terminal.getDNLInstance().isTop() and
-            instTerm and instTerm->getNet()) {
-          pushNetTerms(
-              terminal.getDNLInstance().getParentInstance(),
-              instTerm->getNet());
-        }
-      }
-      return ports;
     }
 
     const DNLInstanceFull* findInstance(const SNLPath& path) const {
@@ -407,91 +339,80 @@ struct LogicConeExtractor {
       return NodeKind::Internal;
     }
 
-    void expandThroughInstance(
-      NodeID childID,
-      const DNLTerminalFull& terminal,
-      NodeKind kind,
-      const naja::NajaCollection<SNLInstTerm*>& crossed) {
-      if (kind != NodeKind::Internal) {
-        return;
-      }
-      if (not data_.expandedTerms.insert(terminal.getID()).second) {
-        return;
-      }
-
-      auto& instance = terminal.getDNLInstance();
-      for (auto nextInstTerm: crossed) {
-        auto& nextTerminal = instance.getTerminal(nextInstTerm);
-        // LCOV_EXCL_START
-        if (nextTerminal.isNull()) {
-          continue;
-        }
-        // LCOV_EXCL_STOP
-        data_.queue.emplace_back(childID, nextTerminal.getID());
-      }
+    bool entersInstance(const DNLTerminalFull& terminal) const {
+      auto direction = terminal.getSnlBitTerm()->getDirection();
+      return direction == (direction_ == Direction::FanIn ?
+          SNLTerm::Direction::Output : SNLTerm::Direction::Input);
     }
 
     void addTerminal(NodeID parentID, const DNLTerminalFull& terminal) {
-      if (isLocalPort(terminal)) {
-        auto portID = data_.getOrCreate(
-            {NodeKeyKind::Terminal, terminal.getID()},
-            NodeKind::Ports);
-        data_.addEdge(parentID, portID);
+      const bool localPort = isLocalPort(terminal);
+      const bool boundary = localPort and isBoundaryPortForDirection(terminal);
+      const bool leafEntry = not localPort and
+        terminal.getDNLInstance().getSNLModel()->isLeaf() and entersInstance(terminal);
+      auto crossed = leafEntry and
+        SNLDesignModeling::hasModeling(terminal.getSnlTerm()->getInstance()->getModel()) ?
+          (direction_ == Direction::FanIn ?
+            SNLDesignModeling::getCombinatorialInputs(terminal.getSnlTerm()) :
+            SNLDesignModeling::getCombinatorialOutputs(terminal.getSnlTerm())) :
+          naja::NajaCollection<SNLInstTerm*>();
+      auto kind = boundary ? NodeKind::Ports :
+        (leafEntry ? getNodeKind(terminal, not crossed.empty()) : NodeKind::Internal);
+      auto childID = data_.getOrCreate({NodeKeyKind::Terminal, terminal.getID()}, kind);
+      data_.addEdge(parentID, childID);
+      if (not data_.expandedTerms.insert(terminal.getID()).second or boundary) {
         return;
       }
-
-      auto term = terminal.getSnlTerm();
-      auto crossed = SNLDesignModeling::hasModeling(term->getInstance()->getModel()) ?
-        (direction_ == Direction::FanIn ?
-          SNLDesignModeling::getCombinatorialInputs(term) :
-          SNLDesignModeling::getCombinatorialOutputs(term)) :
-        naja::NajaCollection<SNLInstTerm*>();
-      auto kind = getNodeKind(terminal, not crossed.empty());
-      auto childID = data_.getOrCreate(
-          {NodeKeyKind::Terminal, terminal.getID()}, kind);
-      data_.addEdge(parentID, childID);
-      expandThroughInstance(childID, terminal, kind, crossed);
+      if (leafEntry) {
+        if (kind != NodeKind::Internal) return;
+        for (auto nextInstTerm : crossed) {
+          const auto& nextTerminal = terminal.getDNLInstance().getTerminal(nextInstTerm);
+          if (not nextTerminal.isNull()) addTerminal(childID, nextTerminal);
+        }
+      } else {
+        data_.queue.emplace_back(childID, terminal.getID());
+      }
     }
 
-    void extractIso(NodeID parentID, DNLID terminalID) {
-      auto isoID = dnl_.getIsoIdfromTermId(terminalID);
-      if (isoID == DNLID_MAX) {
-        return;
-      }
-      const auto& iso = dnl_.getDNLIsoDB().getIsoFromIsoIDconst(isoID);
-      const auto& terminals =
-        direction_ == Direction::FanIn ? iso.getDrivers() : iso.getReaders();
-      auto addTerminals = [&](const auto& terminalIDs, bool localBoundaryOnly) {
-        for (auto nextTerminalID: terminalIDs) {
-          const auto& terminal = dnl_.getDNLTerminalFromID(nextTerminalID);
-          // LCOV_EXCL_START
-          if (terminal.isNull()) {
-            continue;
+    void extractNet(NodeID parentID, DNLID terminalID) {
+      const auto& terminal = dnl_.getDNLTerminalFromID(terminalID);
+      // A hierarchy pin aliases its model port. Walk exactly one side of that
+      // binding, retaining the pin instead of jumping through a flattened iso.
+      const bool inside = isLocalPort(terminal) or
+        (not terminal.getDNLInstance().getSNLModel()->isLeaf() and entersInstance(terminal));
+      auto net = inside ? terminal.getSnlBitTerm()->getNet() : terminal.getSnlTerm()->getNet();
+      if (not net) return;
+      const auto& context = inside ? terminal.getDNLInstance() : terminal.getDNLInstance().getParentInstance();
+      auto key = std::make_pair(context.getID(), net);
+      auto [it, inserted] = netTerminals_.try_emplace(key);
+      if (inserted) {
+        const auto pinDirection = direction_ == Direction::FanIn ?
+          SNLTerm::Direction::Output : SNLTerm::Direction::Input;
+        const auto portDirection = direction_ == Direction::FanIn ?
+          SNLTerm::Direction::Input : SNLTerm::Direction::Output;
+        for (auto instTerm : net->getInstTerms()) {
+          if (instTerm->getDirection() != pinDirection) continue;
+          const auto& child = context.getChildInstance(instTerm->getInstance());
+          if (not child.isNull() and isUnderLocalTop(child)) {
+            const auto& next = child.getTerminal(instTerm);
+            if (not next.isNull()) it->second.push_back(next.getID());
           }
-          // LCOV_EXCL_STOP
-          if (not isUnderLocalTop(terminal.getDNLInstance())) {
-            continue;
-          }
-          if (localBoundaryOnly and not isBoundaryPortForDirection(terminal)) {
-            continue;
-          }
-          addTerminal(parentID, terminal);
         }
-      };
-      addTerminals(terminals, false);
-
-      const auto& localBoundaryTerminals =
-        direction_ == Direction::FanIn ? iso.getReaders() : iso.getDrivers();
-      addTerminals(localBoundaryTerminals, true);
-      for (auto boundaryTerminalID : collectLocalBoundaryPorts(terminalID)) {
-        addTerminal(parentID, dnl_.getDNLTerminalFromID(boundaryTerminalID));
+        for (auto bitTerm : net->getBitTerms()) {
+          if (bitTerm->getDirection() != portDirection) continue;
+          const auto& next = context.getTerminalFromBitTerm(bitTerm);
+          if (not next.isNull()) it->second.push_back(next.getID());
+        }
       }
+      for (auto next : it->second) addTerminal(parentID, dnl_.getDNLTerminalFromID(next));
     }
 
     DNLFull& dnl_;
     Direction direction_;
     DNLID localTopID_;
     ConeData& data_;
+    // Lookup only; endpoint order follows the net's stable SNL collections.
+    std::map<std::pair<DNLID, SNLBitNet*>, std::vector<DNLID>> netTerminals_;
 };
 
 std::vector<SNLOccurrence> getBusBitOccurrences(

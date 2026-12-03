@@ -361,7 +361,14 @@ design is loaded, before dumping Verilog. It checks stable structural counts:
 nodes, edges, leaves, roots, registers, ports, blackboxes, and internal nodes.
 Nodes identify encountered term occurrences. In particular, ``registers`` counts
 sequential term boundaries and ``internal`` counts crossed terms, rather than
-unique cell instances. Distinct outputs of one cell remain separate paths.
+unique cell instances. All crossed cell input/output and hierarchy pins are
+retained. Distinct outputs of one cell remain separate paths.
+
+The pinned CVA6 probes currently enforce their measured root/frontier counts.
+Their former compact-graph node, edge and internal counts are not full pin-graph
+baselines. Those three totals require a fresh pinned-design measurement before
+being constrained again; the report continues to include their raw values.
+The synthetic stress benchmarks validate exact full pin topology independently.
 
 ```sh
 python3 regress/sv/sv_regress.py run \

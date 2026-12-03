@@ -305,6 +305,15 @@ def dump_state(output, timing=False, resets=False, graphs=False, cones=False):
         assert any(node[1].getObject() == top.getTerm("source") and node[2] == "ports"
                    for node in cone.getNodes())
         assert not any(node[1].getObject() == top.getTerm("control") for node in cone.getNodes())
+        by_pin = {node[1].getInstTerm(): node for node in cone.getNodes()
+                  if node[1].getInstTerm() is not None}
+        source_pin = instance.getInstTerm(instance.getModel().getTerm("source"))
+        assert by_pin[source_pin][0] in by_pin[result_term][3]
+        hierarchy = naja.LogicCone(naja.SNLOccurrence(top.getTerm("hierarchy")), naja.LogicCone.FanIn)
+        inner = top.getInstance("branch0").getModel().getInstance("inner")
+        pins = [node for node in hierarchy.getNodes()
+                if node[1].getInstTerm() == inner.getInstTerm(inner.getModel().getTerm("result"))]
+        assert len(pins) == 2 and pins[0][1].getPath() != pins[1][1].getPath()
         shared = naja.LogicCone(naja.SNLOccurrence(top.getTerm("combined")), naja.LogicCone.FanIn)
         terms = {node[1].getInstTerm().getBitTerm().getName(): node
                  for node in shared.getNodes() if node[1].getInstTerm() is not None}
@@ -312,8 +321,11 @@ def dump_state(output, timing=False, resets=False, graphs=False, cones=False):
         assert terms["stored"][2] == "flop" and not terms["stored"][3]
         assert len(terms["result"][4]) == 2
         for name, source in (("result", "source"), ("other", "aux")):
+            crossed_pin = instance.getInstTerm(instance.getModel().getTerm(source))
             assert [shared.getNodes()[child][1].getObject()
-                    for child in terms[name][3]] == [top.getTerm(source)]
+                    for child in terms[name][3]] == [crossed_pin]
+            assert [shared.getNodes()[child][1].getObject()
+                    for child in terms[source][3]] == [top.getTerm(source)]
     output.mkdir()
     for filename, equi in graph_dumps:
         equi.dumpDotFile(str(output / filename))
@@ -363,6 +375,25 @@ def worker(kind, source, output, run):
         combined = naja.SNLBusTerm.create(top, naja.SNLTerm.Direction.Output, 3, 0, "combined")
         for bit, name in enumerate(("result", "stored", "other", "result")):
             combined.getBusTermBit(bit).setNet(top.getTerm(name).getNet())
+        # Repeated wrapper models exercise every hierarchy pin and full path
+        # identity without relying on pointer order or flattened equipotentials.
+        wrapper = naja.SNLDesign.create(library, "wrapper")
+        wrapper_in = naja.SNLScalarTerm.create(wrapper, naja.SNLTerm.Direction.Input, "a")
+        wrapper_out = naja.SNLScalarTerm.create(wrapper, naja.SNLTerm.Direction.Output, "y")
+        inner = naja.SNLInstance.create(wrapper, model, "inner")
+        net = naja.SNLScalarNet.create(wrapper)
+        wrapper_in.setNet(net)
+        inner.getInstTerm(model.getTerm("source")).setNet(net)
+        net = naja.SNLScalarNet.create(wrapper)
+        inner.getInstTerm(model.getTerm("result")).setNet(net)
+        wrapper_out.setNet(net)
+        outputs = naja.SNLBusTerm.create(top, naja.SNLTerm.Direction.Output, 1, 0, "hierarchy")
+        for bit in (0, 1):
+            child = naja.SNLInstance.create(top, wrapper, "branch" + str(bit))
+            child.getInstTerm(wrapper_in).setNet(top.getTerm("source").getNet())
+            net = naja.SNLScalarNet.create(top)
+            child.getInstTerm(wrapper_out).setNet(net)
+            outputs.getBusTermBit(bit).setNet(net)
     elif kind == "liberty_gates":
         db.loadLibertyPrimitives([source])
         library = naja.NLLibrary.create(db, "designs")
