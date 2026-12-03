@@ -24,7 +24,7 @@ SIGNATURE_FIELDS = (
 
 
 def summarize_cone(cone: Any) -> dict[str, int]:
-    """Return stable structural counts from a ``naja.LogicCone``."""
+    """Return stable term-node counts from a ``naja.LogicCone``."""
     nodes = cone.getNodes()
     kinds = Counter(node[2] for node in nodes)
     return {

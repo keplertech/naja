@@ -13,7 +13,6 @@
 #include <utility>
 
 #include <tbb/blocked_range.h>
-#include <tbb/enumerable_thread_specific.h>
 #include <tbb/parallel_for.h>
 #include <tbb/task_arena.h>
 
@@ -75,7 +74,7 @@ DNLID getLocalTopID(
   return localTopID;
 }
 
-enum class NodeKeyKind { BusRoot, Instance, Terminal };
+enum class NodeKeyKind { BusRoot, Terminal };
 
 struct NodeKey {
   NodeKeyKind kind {NodeKeyKind::Terminal};
@@ -126,11 +125,6 @@ struct ConeData {
           eraseLeaf(id);
         }
         nodes[id].kind = NodeKind::Root;
-      } else if (kind == NodeKind::Internal and nodes[id].kind == NodeKind::Flop) {
-        // A shared instance may be reached through both sequential and
-        // combinational terminals. Any crossed path makes it internal.
-        eraseLeaf(id);
-        nodes[id].kind = NodeKind::Internal;
       }
       return id;
     }
@@ -392,16 +386,13 @@ struct LogicConeExtractor {
       return &terminal;
     }
 
-    NodeKind getNodeKind(const DNLTerminalFull& terminal) const {
+    NodeKind getNodeKind(const DNLTerminalFull& terminal, bool combinatorial) const {
       auto term = terminal.getSnlTerm();
       auto model = term->getInstance()->getModel();
       if (not SNLDesignModeling::hasModeling(model)) {
         return NodeKind::Blackbox;
       }
-      auto crossed = direction_ == Direction::FanIn ?
-        SNLDesignModeling::getCombinatorialInputs(term) :
-        SNLDesignModeling::getCombinatorialOutputs(term);
-      if (not crossed.empty()) {
+      if (combinatorial) {
         return NodeKind::Internal;
       }
       auto relatedClocks = direction_ == Direction::FanIn ?
@@ -419,7 +410,8 @@ struct LogicConeExtractor {
     void expandThroughInstance(
       NodeID childID,
       const DNLTerminalFull& terminal,
-      NodeKind kind) {
+      NodeKind kind,
+      const naja::NajaCollection<SNLInstTerm*>& crossed) {
       if (kind != NodeKind::Internal) {
         return;
       }
@@ -427,10 +419,6 @@ struct LogicConeExtractor {
         return;
       }
 
-      auto crossed =
-        direction_ == Direction::FanIn ?
-          SNLDesignModeling::getCombinatorialInputs(terminal.getSnlTerm()) :
-          SNLDesignModeling::getCombinatorialOutputs(terminal.getSnlTerm());
       auto& instance = terminal.getDNLInstance();
       for (auto nextInstTerm: crossed) {
         auto& nextTerminal = instance.getTerminal(nextInstTerm);
@@ -452,13 +440,17 @@ struct LogicConeExtractor {
         return;
       }
 
-      auto& instance = terminal.getDNLInstance();
-      auto kind = getNodeKind(terminal);
+      auto term = terminal.getSnlTerm();
+      auto crossed = SNLDesignModeling::hasModeling(term->getInstance()->getModel()) ?
+        (direction_ == Direction::FanIn ?
+          SNLDesignModeling::getCombinatorialInputs(term) :
+          SNLDesignModeling::getCombinatorialOutputs(term)) :
+        naja::NajaCollection<SNLInstTerm*>();
+      auto kind = getNodeKind(terminal, not crossed.empty());
       auto childID = data_.getOrCreate(
-          {NodeKeyKind::Instance, instance.getID()},
-          kind);
+          {NodeKeyKind::Terminal, terminal.getID()}, kind);
       data_.addEdge(parentID, childID);
-      expandThroughInstance(childID, terminal, kind);
+      expandThroughInstance(childID, terminal, kind, crossed);
     }
 
     void extractIso(NodeID parentID, DNLID terminalID) {
@@ -578,17 +570,6 @@ SNLOccurrence resolveOccurrence(
   if (not hasBusRoot and node.kind == NodeKind::Root) {
     return startOccurrence;
   }
-  if (node.key.kind == NodeKeyKind::Instance) {
-    const auto& instance = dnl.getDNLInstanceFromID(node.key.id);
-    // LCOV_EXCL_START
-    if (instance.isNull() or instance.isTop()) {
-      return SNLOccurrence();
-    }
-    // LCOV_EXCL_STOP
-    return SNLOccurrence(
-        getRelativePath(dnl, localTopID, instance.getParentID()),
-        instance.getSNLInstance());
-  }
   if (node.key.kind == NodeKeyKind::Terminal) {
     const auto& terminal = dnl.getDNLTerminalFromID(node.key.id);
     // LCOV_EXCL_START
@@ -596,6 +577,12 @@ SNLOccurrence resolveOccurrence(
       return SNLOccurrence();
     }
     // LCOV_EXCL_STOP
+    if (node.kind == NodeKind::Internal or node.kind == NodeKind::Flop or
+        node.kind == NodeKind::Blackbox) {
+      return SNLOccurrence(
+          getRelativePath(dnl, localTopID, terminal.getDNLInstance().getParentID()),
+          terminal.getSnlTerm());
+    }
     return SNLOccurrence(
         getRelativePath(dnl, localTopID, terminal.getDNLInstance().getID()),
         terminal.getSnlBitTerm());
@@ -651,12 +638,14 @@ ConeData extractBusCone(
   // LCOV_EXCL_STOP
 
   SNLUtils::prepareForConcurrentAccess(dnl.getTopDesign());
-  tbb::enumerable_thread_specific<ConeData> localCones;
+  // Keep extraction independent and merge in declaration order, regardless of
+  // worker scheduling, so public node IDs and adjacency order are reproducible.
+  std::vector<ConeData> bitCones(bitOccurrences.size());
 
   auto extractRange = [&](size_t begin, size_t end) {
-    auto& local = localCones.local();
-    LogicConeExtractor extractor(dnl, direction, localTopID, local);
     for (size_t i = begin; i < end; ++i) {
+      auto& local = bitCones[i];
+      LogicConeExtractor extractor(dnl, direction, localTopID, local);
       local.bitRoots.push_back(extractor.extract(bitOccurrences[i]));
     }
   };
@@ -678,7 +667,7 @@ ConeData extractBusCone(
   merged.root = merged.getOrCreate(
       {NodeKeyKind::BusRoot, DNLID_MAX},
       NodeKind::Root);
-  for (const auto& local : localCones) {
+  for (const auto& local : bitCones) {
     mergeConeData(merged, local, merged.root);
   }
   return merged;

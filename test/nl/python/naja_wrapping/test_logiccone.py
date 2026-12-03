@@ -74,9 +74,9 @@ class LogicConeTest(unittest.TestCase):
     nodes = fanin.getNodes()
     for _, occurrence, kind, _, _ in nodes:
       if kind in ("internal", "flop", "blackbox"):
-        self.assertTrue(occurrence.isInstanceOccurrence())
-        self.assertIsNotNone(occurrence.getInstance())
-        self.assertIsNotNone(occurrence.getInstance().getModel())
+        self.assertFalse(occurrence.isInstanceOccurrence())
+        self.assertIsNotNone(occurrence.getInstTerm())
+        self.assertIsNotNone(occurrence.getInstTerm().getInstance().getModel())
       else:
         self.assertFalse(occurrence.isInstanceOccurrence())
         self.assertIsNone(occurrence.getInstance())
@@ -99,6 +99,46 @@ class LogicConeTest(unittest.TestCase):
       {"flop", "ports"}, {node[2] for node in fanout.getLeaves()})
     self.assertEqual("LogicCone(nodes=4)", repr(fanin))
 
+  def test_mixed_terms_keep_separate_nodes(self):
+    model = naja.SNLDesign.createPrimitive(self.primitives, "mixed")
+    clock = naja.SNLScalarTerm.create(model, naja.SNLTerm.Direction.Input, "clock")
+    data = naja.SNLScalarTerm.create(model, naja.SNLTerm.Direction.Input, "data")
+    stored = naja.SNLScalarTerm.create(model, naja.SNLTerm.Direction.Output, "stored")
+    passed = naja.SNLScalarTerm.create(model, naja.SNLTerm.Direction.Output, "passed")
+    naja.SNLDesign.addCombinatorialArcs(clock, passed)
+    naja.SNLDesign.addInputsToClockArcs(data, clock)
+    naja.SNLDesign.addClockToOutputsArcs(clock, stored)
+    instance = naja.SNLInstance.create(self.top, model, "mixed")
+    sources = naja.SNLBusTerm.create(self.top, naja.SNLTerm.Direction.Input, 1, 0, "sources")
+    outputs = naja.SNLBusTerm.create(self.top, naja.SNLTerm.Direction.Output, 1, 0, "outputs")
+    for bit, term in enumerate((clock, data)):
+      net = naja.SNLScalarNet.create(self.top)
+      sources.getBusTermBit(bit).setNet(net)
+      instance.getInstTerm(term).setNet(net)
+    net = naja.SNLScalarNet.create(self.top)
+    instance.getInstTerm(passed).setNet(net)
+    outputs.getBusTermBit(0).setNet(net)
+    stored_net = naja.SNLScalarNet.create(self.top)
+    instance.getInstTerm(stored).setNet(stored_net)
+    outputs.getBusTermBit(1).setNet(stored_net)
+    for root, direction, combinatorial, sequential in (
+        (outputs, naja.LogicCone.FanIn, passed, stored),
+        (sources, naja.LogicCone.FanOut, clock, data)):
+      cone = naja.LogicCone(naja.SNLOccurrence(root), direction)
+      nodes = cone.getNodes()
+      by_term = {node[1].getInstTerm(): node for node in nodes
+                 if node[1].getInstTerm() is not None}
+      internal = by_term[instance.getInstTerm(combinatorial)]
+      boundary = by_term[instance.getInstTerm(sequential)]
+      self.assertEqual("internal", internal[2])
+      self.assertEqual("flop", boundary[2])
+      self.assertEqual((), boundary[3])
+      self.assertNotEqual(internal[0], boundary[0])
+      self.assertIn(boundary, cone.getLeaves())
+      self.assertNotIn(internal, cone.getLeaves())
+      self.assertEqual(instance, internal[1].getInstTerm().getInstance())
+      self.assertEqual(instance, boundary[1].getInstTerm().getInstance())
+
   def test_public_name(self):
     self.assertTrue(hasattr(naja, "LogicCone"))
     self.assertFalse(hasattr(naja, "SNL" "LogicalCone"))
@@ -118,9 +158,11 @@ class LogicConeTest(unittest.TestCase):
     cone = naja.LogicCone(naja.SNLOccurrence(output), "fanin")
     self.assertEqual(("blackbox",), tuple(node[2] for node in cone.getLeaves()))
     blackbox_node = cone.getLeaves()[0]
-    self.assertTrue(blackbox_node[1].isInstanceOccurrence())
-    self.assertEqual(instance, blackbox_node[1].getInstance())
-    self.assertEqual(blackbox, blackbox_node[1].getInstance().getModel())
+    self.assertFalse(blackbox_node[1].isInstanceOccurrence())
+    term = blackbox_node[1].getInstTerm()
+    self.assertEqual(instance.getInstTerm(blackbox_output), term)
+    self.assertEqual(instance, term.getInstance())
+    self.assertEqual(blackbox, term.getInstance().getModel())
 
   def test_unbound(self):
     cone = naja.LogicCone.__new__(naja.LogicCone)

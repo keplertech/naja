@@ -79,24 +79,22 @@ cases:
       TARGET_CFG: cv64a6_imafdc_sv39
     dump:
       rtl_infos_as_attributes: true
-    # Structural integration signatures are intentionally tied to the pinned
-    # CVA6 commit above. Update these counts only after reviewing the cone diff.
-    # Repeated mux selections in the AXI adapter/shim replace 46 mux nodes
-    # with 33 OR and 5 AND nodes: 8 fewer internal nodes and 18 fewer edges.
-    # Root/port occurrences, register hierarchy/model/source identities,
-    # boundary counts and individual-bit probes are unchanged.
+    # Structural integration signatures are tied to the pinned source above.
+    # Nodes now identify encountered terms, preserving distinct outputs and
+    # sequential boundaries on one instance. Projecting the result to instances
+    # reproduces the previous baseline; roots and individual-bit probes agree.
     logic_cones:
       - term: noc_req_o
         direction: fanin
         expected:
-          nodes: 1584
-          edges: 2226
-          leaves: 19
+          nodes: 3771
+          edges: 8175
+          leaves: 531
           roots: 471
-          registers: 16
+          registers: 528
           ports: 3
           blackboxes: 0
-          internal: 1094
+          internal: 2769
       - term: noc_req_o
         bit: 468
         direction: fanin

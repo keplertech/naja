@@ -298,9 +298,22 @@ def dump_state(output, timing=False, resets=False, graphs=False, cones=False):
                      for node_id, occurrence, kind, next_ids, prev_ids in cone.getNodes()],
                     [node[0] for node in cone.getLeaves()]])
         cone = naja.LogicCone(naja.SNLOccurrence(top.getTerm("result")), naja.LogicCone.FanIn)
-        kinds = {node[1].getObject().getName(): node[2] for node in cone.getNodes()}
-        assert kinds["cell"] == "internal" and kinds["source"] == "ports"
-        assert "control" not in kinds
+        instance = top.getInstance("cell")
+        result_term = instance.getInstTerm(instance.getModel().getTerm("result"))
+        assert any(node[1].getInstTerm() == result_term and node[2] == "internal"
+                   for node in cone.getNodes())
+        assert any(node[1].getObject() == top.getTerm("source") and node[2] == "ports"
+                   for node in cone.getNodes())
+        assert not any(node[1].getObject() == top.getTerm("control") for node in cone.getNodes())
+        shared = naja.LogicCone(naja.SNLOccurrence(top.getTerm("combined")), naja.LogicCone.FanIn)
+        terms = {node[1].getInstTerm().getBitTerm().getName(): node
+                 for node in shared.getNodes() if node[1].getInstTerm() is not None}
+        assert terms["result"][2] == terms["other"][2] == "internal"
+        assert terms["stored"][2] == "flop" and not terms["stored"][3]
+        assert len(terms["result"][4]) == 2
+        for name, source in (("result", "source"), ("other", "aux")):
+            assert [shared.getNodes()[child][1].getObject()
+                    for child in terms[name][3]] == [top.getTerm(source)]
     output.mkdir()
     for filename, equi in graph_dumps:
         equi.dumpDotFile(str(output / filename))
@@ -329,18 +342,27 @@ def worker(kind, source, output, run):
         top = universe.getTopDesign()
         assert top.getInstance("u").getModel() == db.getLibrary("CELL_LIB").getSNLDesign("CELL_A")
     elif kind == "liberty_cones":
+        # Alternate serial and parallel bus extraction across fresh processes;
+        # node IDs, adjacency order and artifacts must agree without sorting.
+        if int(run) % 2:
+            os.environ["NON_MT"] = "1"
+        else:
+            os.environ.pop("NON_MT", None)
         db.loadLibertyPrimitives([source])
         library = naja.NLLibrary.create(db, "designs")
         top = naja.SNLDesign.create(library, "top")
         universe.setTopDesign(top)
         model = db.getLibrary("mixed_timing").getSNLDesign("mixed")
         instance = naja.SNLInstance.create(top, model, "cell")
-        for name in ("source", "control", "result"):
+        for name in ("source", "control", "aux", "result", "stored", "other"):
             model_term = model.getTerm(name)
             port = naja.SNLScalarTerm.create(top, model_term.getDirection(), name)
             net = naja.SNLScalarNet.create(top, name)
             port.setNet(net)
             instance.getInstTerm(model_term).setNet(net)
+        combined = naja.SNLBusTerm.create(top, naja.SNLTerm.Direction.Output, 3, 0, "combined")
+        for bit, name in enumerate(("result", "stored", "other", "result")):
+            combined.getBusTermBit(bit).setNet(top.getTerm(name).getNet())
     elif kind == "liberty_gates":
         db.loadLibertyPrimitives([source])
         library = naja.NLLibrary.create(db, "designs")
@@ -492,6 +514,15 @@ library (mixed_timing) {
     pin (control) {
       direction : input;
       timing () { related_pin : "source"; timing_type : setup_rising; }
+    }
+    pin (aux) { direction : input; }
+    pin (other) {
+      direction : output;
+      timing () { related_pin : "aux"; timing_type : combinational; }
+    }
+    pin (stored) {
+      direction : output;
+      timing () { related_pin : "source"; timing_type : rising_edge; }
     }
     pin (result) {
       direction : output;

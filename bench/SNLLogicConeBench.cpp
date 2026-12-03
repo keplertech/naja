@@ -39,6 +39,7 @@ using Edge = std::pair<size_t, size_t>;
 struct Vertex {
   SNLOccurrence occurrence;
   Kind kind;
+  SNLInstTerm* output;
 };
 struct Source {
   SNLScalarNet* net;
@@ -71,9 +72,13 @@ struct Circuit {
   Circuit(const Circuit&) = delete;
   Circuit& operator=(const Circuit&) = delete;
 
-  size_t add(SNLOccurrence occurrence, Kind kind) {
-    vertices.push_back({occurrence, kind});
+  size_t add(SNLOccurrence occurrence, Kind kind, SNLInstTerm* output = nullptr) {
+    vertices.push_back({occurrence, kind, output});
     return vertices.size() - 1;
+  }
+  void connect(size_t from, size_t to, SNLInstTerm* input) {
+    edges.emplace(from, to);
+    inputTerms.emplace(Edge{from, to}, input);
   }
   std::vector<Source> inputs(size_t width, bool bus) {
     std::vector<Source> sources;
@@ -103,8 +108,8 @@ struct Circuit {
     instance->getInstTerm(input)->setNet(source.net);
     auto net = SNLScalarNet::create(top);
     instance->getInstTerm(output)->setNet(net);
-    auto vertex = add(SNLOccurrence(instance), Kind::Internal);
-    edges.emplace(source.vertex, vertex);
+    auto vertex = add(SNLOccurrence(instance), Kind::Internal, instance->getInstTerm(output));
+    connect(source.vertex, vertex, instance->getInstTerm(input));
     return {net, vertex};
   }
   Source merge(Source a, Source b) {
@@ -113,9 +118,9 @@ struct Circuit {
     instance->getInstTerm(right)->setNet(b.net);
     auto net = SNLScalarNet::create(top);
     instance->getInstTerm(result)->setNet(net);
-    auto vertex = add(SNLOccurrence(instance), Kind::Internal);
-    edges.emplace(a.vertex, vertex);
-    edges.emplace(b.vertex, vertex);
+    auto vertex = add(SNLOccurrence(instance), Kind::Internal, instance->getInstTerm(result));
+    connect(a.vertex, vertex, instance->getInstTerm(left));
+    connect(b.vertex, vertex, instance->getInstTerm(right));
     return {net, vertex};
   }
 
@@ -126,6 +131,7 @@ struct Circuit {
   SNLTerm *start = nullptr, *finish = nullptr;
   std::vector<Vertex> vertices;
   std::set<Edge> edges;
+  std::map<Edge, SNLInstTerm*> inputTerms;
 };
 
 enum class Shape { Chain, Reconvergent, Fanout, HierarchyBus, SequentialBus };
@@ -174,8 +180,9 @@ void populate(Circuit& circuit, Shape shape, size_t size) {
       instance->getInstTerm(output)->setNet(result);
       auto previous = source.vertex;
       for (auto leaf: leaves) {
-        auto vertex = circuit.add(SNLOccurrence(SNLPath(instance), leaf), Kind::Internal);
-        circuit.edges.emplace(previous, vertex);
+        auto vertex = circuit.add(SNLOccurrence(SNLPath(instance), leaf), Kind::Internal,
+            leaf->getInstTerm(circuit.output));
+        circuit.connect(previous, vertex, leaf->getInstTerm(circuit.input));
         previous = vertex;
       }
       outputs.push_back({result, previous});
@@ -195,8 +202,8 @@ void populate(Circuit& circuit, Shape shape, size_t size) {
       instance->getInstTerm(data)->setNet(source.net);
       auto net = SNLScalarNet::create(circuit.top);
       instance->getInstTerm(output)->setNet(net);
-      auto vertex = circuit.add(SNLOccurrence(instance), Kind::Flop);
-      circuit.edges.emplace(source.vertex, vertex);
+      auto vertex = circuit.add(SNLOccurrence(instance), Kind::Flop, instance->getInstTerm(output));
+      circuit.connect(source.vertex, vertex, instance->getInstTerm(data));
       outputs.push_back({net, vertex});
     }
     circuit.outputs(outputs, true);
@@ -207,34 +214,42 @@ struct ExpectedCone {
   ExpectedCone(const Circuit& circuit, Direction direction) {
     auto term = direction == Direction::FanIn ? circuit.finish : circuit.start;
     start = SNLOccurrence(term);
-    for (size_t i = 0; i < circuit.vertices.size(); ++i) {
-      index.emplace(circuit.vertices[i].occurrence, i);
-    }
-    const bool bus = dynamic_cast<SNLBusTerm*>(term);
-    root = bus ? circuit.vertices.size() : index.at(start);
-    if (bus) index.emplace(start, root);
-    kinds.emplace(root, Kind::Root);
-    std::deque<size_t> queue;
+    auto add = [&](const SNLOccurrence& occurrence, Kind kind) {
+      auto [it, inserted] = index.emplace(occurrence, index.size());
+      kinds.emplace(it->second, kind);
+      return std::pair{it->second, inserted};
+    };
+    root = add(start, Kind::Root).first;
+    std::deque<std::pair<size_t, size_t>> queue;
     for (auto bit: term->getBits()) {
-      auto id = index.at(SNLOccurrence(bit));
-      kinds[id] = Kind::Root;
-      queue.push_back(id);
-      if (bus) edges.emplace(root, id);
+      auto occurrence = SNLOccurrence(bit);
+      auto id = add(occurrence, Kind::Root).first;
+      if (id != root) edges.emplace(root, id);
+      for (size_t i = 0; i < circuit.vertices.size(); ++i) {
+        if (circuit.vertices[i].occurrence == occurrence) queue.emplace_back(i, id);
+      }
     }
-    std::vector<std::vector<size_t>> adjacent(circuit.vertices.size());
+    std::vector<std::vector<std::pair<size_t, SNLInstTerm*>>> adjacent(circuit.vertices.size());
     for (auto [from, to]: circuit.edges) {
-      if (direction == Direction::FanIn) std::swap(from, to);
-      adjacent[from].push_back(to);
+      if (direction == Direction::FanIn) {
+        adjacent[to].emplace_back(from, circuit.vertices[from].output);
+      } else {
+        auto input = circuit.inputTerms.find({from, to});
+        adjacent[from].emplace_back(to,
+            input == circuit.inputTerms.end() ? nullptr : input->second);
+      }
     }
     while (not queue.empty()) {
-      auto id = queue.front();
+      auto [logical, id] = queue.front();
       queue.pop_front();
       if (kinds.at(id) == Kind::Ports or kinds.at(id) == Kind::Flop) continue;
-      for (auto child: adjacent[id]) {
-        edges.emplace(id, child);
-        if (kinds.emplace(child, circuit.vertices[child].kind).second) {
-          queue.push_back(child);
-        }
+      for (auto [child, term]: adjacent[logical]) {
+        const auto& vertex = circuit.vertices[child];
+        auto occurrence = term ? SNLOccurrence(vertex.occurrence.getPath(), term) :
+            vertex.occurrence;
+        auto [childID, inserted] = add(occurrence, vertex.kind);
+        edges.emplace(id, childID);
+        if (inserted) queue.emplace_back(child, childID);
       }
     }
     for (auto [id, kind]: kinds) {

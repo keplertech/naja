@@ -138,8 +138,8 @@ incomplete work.
 ## LogicCone stress and regression monitoring
 
 `snl_logic_cone_bench` adds 60 cases shared by CMake and Bazel. These fixtures
-work on `main` before the term-based traversal fix, so land this benchmark branch
-first to collect a comparable baseline before pushing the traversal change.
+measure encountered term occurrences. Each instance input reached in fanout or
+output reached in fanin has a distinct node, including at sequential boundaries.
 
 | Workload | Sizes | Purpose |
 | --- | --- | --- |
@@ -179,10 +179,13 @@ it does not monitor parallel scaling or peak RSS. Native runs default to one
 worker and accept `NAJA_LOGIC_CONE_THREADS` from 1 through 64. `NON_MT` must be
 unset to exercise parallel bus extraction. Compare equivalent thread counts,
 toolchains, and benchmark arguments. Native timings are not CodSpeed simulation
-timings. The fixtures intentionally use combinational cells and pure sequential
-frontiers, whose visited topology is unchanged by the traversal fix. Comparing
-an old truncated mixed-cell cone against a corrected larger cone would measure
-different work; mixed-cell correctness is covered by the focused LogicCone tests.
+timings. The fixtures use combinational cells and pure sequential frontiers. The
+reconvergent fanout case now retains both input terms of each join, so it has
+more nodes and edges than the former instance-level graph. Node and edge
+counters make this intentional increase visible in performance comparisons;
+interpret timings alongside the amount of work. Mixed-cell correctness is
+covered by the focused LogicCone tests. Expected graphs are built from explicit
+fixture pin connectivity, without querying the cone or DNL for expectations.
 
 The first upload establishes the baseline. The existing CodSpeed check remains
 advisory during calibration; this branch enables measurement and workload

@@ -359,6 +359,9 @@ clock cycles, and rejects unknown UART or GPIO outputs.
 The `logic_cones` stage builds manifest-selected cones while the pinned external
 design is loaded, before dumping Verilog. It checks stable structural counts:
 nodes, edges, leaves, roots, registers, ports, blackboxes, and internal nodes.
+Nodes identify encountered term occurrences. In particular, ``registers`` counts
+sequential term boundaries and ``internal`` counts crossed terms, rather than
+unique cell instances. Distinct outputs of one cell remain separate paths.
 
 ```sh
 python3 regress/sv/sv_regress.py run \

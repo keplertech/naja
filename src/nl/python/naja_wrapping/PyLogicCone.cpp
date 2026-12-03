@@ -232,7 +232,8 @@ static PyObject* PyLogicCone_getNodeCount(PyLogicCone* self) {
 
 PyMethodDef PyLogicCone_Methods[] = {
   {"getNodes", (PyCFunction)PyLogicCone_getNodes, METH_NOARGS,
-    "Return all DAG nodes as (id, occurrence, kind, next_ids, prev_ids)."},
+    "Return DAG nodes as (id, occurrence, kind, next_ids, prev_ids); "
+    "internal and boundary occurrences identify instance terms."},
   {"getRoot", (PyCFunction)PyLogicCone_getRoot, METH_NOARGS,
     "Return the root node."},
   {"getLeaves", (PyCFunction)PyLogicCone_getLeaves, METH_NOARGS,

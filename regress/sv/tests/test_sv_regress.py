@@ -669,14 +669,14 @@ endmodule
         )
         self.assertEqual(
             {
-                "nodes": 1584,
-                "edges": 2226,
-                "leaves": 19,
+                "nodes": 3771,
+                "edges": 8175,
+                "leaves": 531,
                 "roots": 471,
-                "registers": 16,
+                "registers": 528,
                 "ports": 3,
                 "blackboxes": 0,
-                "internal": 1094,
+                "internal": 2769,
             },
             cva6["logic_cones"][0]["expected"],
         )
