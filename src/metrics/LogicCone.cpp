@@ -9,8 +9,11 @@
 #include <functional>
 #include <limits>
 #include <map>
+#include <optional>
 #include <set>
 #include <utility>
+
+#include <boost/container/small_vector.hpp>
 
 #include <tbb/blocked_range.h>
 #include <tbb/concurrent_hash_map.h>
@@ -82,6 +85,8 @@ struct NodeKey {
   NodeKeyKind kind {NodeKeyKind::Terminal};
   DNLID id {DNLID_MAX};
 
+  bool operator==(const NodeKey& rhs) const = default;
+
   bool operator<(const NodeKey& rhs) const {
     if (kind != rhs.kind) {
       return kind < rhs.kind;
@@ -99,9 +104,11 @@ struct Node {
 };
 
 struct ConeData {
-  std::vector<Node> nodes {};
+  static constexpr size_t InlineNodes = 2;
+  boost::container::small_vector<Node, InlineNodes> nodes {};
   NodeID root {0};
   std::vector<NodeID> leaves {};
+  bool recordLeaves {true};
   std::map<NodeKey, NodeID> indexOf {};
 
   static bool isLeaf(NodeKind kind) {
@@ -114,14 +121,28 @@ struct ConeData {
     leaves.erase(std::remove(leaves.begin(), leaves.end(), id), leaves.end());
   }
 
+  std::optional<NodeID> find(NodeKey key) const {
+    // Most sequential per-bit cones contain only a root and a frontier pin.
+    // Use their inline nodes as the index until a larger cone needs the map.
+    if (nodes.size() <= InlineNodes) {
+      for (NodeID id = 0; id < nodes.size(); ++id) {
+        if (nodes[id].key == key) return id;
+      }
+    } else {
+      auto found = indexOf.find(key);
+      if (found != indexOf.end()) return found->second;
+    }
+    return std::nullopt;
+  }
+
   NodeID getOrCreate(
     NodeKey key,
     NodeKind kind) {
-    auto found = indexOf.find(key);
-    if (found != indexOf.end()) {
-      auto id = found->second;
+    auto found = find(key);
+    if (found) {
+      auto id = *found;
       if (kind == NodeKind::Root and nodes[id].kind != NodeKind::Root) {
-        if (isLeaf(nodes[id].kind)) {
+        if (recordLeaves and isLeaf(nodes[id].kind)) {
           eraseLeaf(id);
         }
         nodes[id].kind = NodeKind::Root;
@@ -136,8 +157,14 @@ struct ConeData {
     // LCOV_EXCL_STOP
     auto id = static_cast<NodeID>(nodes.size());
     nodes.push_back(Node {key, kind, {}, {}});
-    indexOf.emplace(key, id);
-    if (isLeaf(kind)) {
+    if (nodes.size() == InlineNodes + 1) {
+      for (NodeID i = 0; i < nodes.size(); ++i) {
+        indexOf.emplace(nodes[i].key, i);
+      }
+    } else if (nodes.size() > InlineNodes) {
+      indexOf.emplace(key, id);
+    }
+    if (recordLeaves and isLeaf(kind)) {
       leaves.push_back(id);
     }
     return id;
@@ -448,7 +475,7 @@ struct LogicConeExtractor {
     ConeData& data_;
     // Lookup only; endpoint order follows the net's stable SNL collections.
     NetTerminals& netTerminals_;
-    std::vector<std::pair<NodeID, DNLID>> queue_;
+    boost::container::small_vector<std::pair<NodeID, DNLID>, 2> queue_;
 };
 
 std::vector<SNLOccurrence> getBusBitOccurrences(
@@ -550,7 +577,7 @@ SNLOccurrence resolveOccurrence(
 
 std::vector<PublicNode> buildPublicNodes(
     DNLFull& dnl,
-    const ConeData& data,
+    ConeData& data,
     const SNLOccurrence& startOccurrence,
     DNLID localTopID) {
   std::vector<PublicNode> nodes;
@@ -558,13 +585,13 @@ std::vector<PublicNode> buildPublicNodes(
   auto hasBusRoot =
       data.root < data.nodes.size() and
       data.nodes[data.root].key.kind == NodeKeyKind::BusRoot;
-  for (const auto& node : data.nodes) {
+  for (auto& node : data.nodes) {
     nodes.push_back(PublicNode {
         resolveOccurrence(
             dnl, node, startOccurrence, localTopID, hasBusRoot),
         node.kind,
-        node.next,
-        node.prev});
+        std::move(node.next),
+        std::move(node.prev)});
   }
   return nodes;
 }
@@ -605,6 +632,8 @@ ConeData extractBusCone(
   auto extractRange = [&](size_t begin, size_t end) {
     for (size_t i = begin; i < end; ++i) {
       auto& local = bitCones[i];
+      // The merge reconstructs the final frontier in declaration order.
+      local.recordLeaves = false;
       LogicConeExtractor extractor(dnl, direction, localTopID, local, netTerminals);
       extractor.extract(bitOccurrences[i]);
     }

@@ -194,6 +194,12 @@ net scan, while the sequential bus cases expose overhead when no combinational
 pins are crossed. Per-bit graphs still merge in declaration order, preserving
 node IDs and adjacency order across worker schedules.
 
+Temporary cones keep their first two nodes and traversal queue entries inline,
+and allocate a node lookup map only when they grow beyond two nodes. Per-bit
+frontiers are reconstructed during the ordered merge, and the final adjacency
+buffers are moved into the public graph. These optimizations retain the full
+pin graph and its ordering; the existing benchmark identities remain unchanged.
+
 The first upload establishes the baseline. The existing CodSpeed check remains
 advisory during calibration; this branch enables measurement and workload
 validation but does not configure hosted thresholds or branch protection.
