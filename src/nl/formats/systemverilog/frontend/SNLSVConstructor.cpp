@@ -581,6 +581,25 @@ bool isUnpackedStructBitstreamConversion(const Expression& expr) {
     (operand.type->isIntegral() && containsUnpackedStruct(*expr.type));
 }
 
+bool hasSizingConversionToPreserve(const Expression& expr) {
+  const Expression* current = &expr;
+  while (current->kind == slang::ast::ExpressionKind::Conversion) {
+    const auto& conversion = current->as<slang::ast::ConversionExpression>();
+    const auto& operand = conversion.operand();
+    const auto targetWidth = current->type->getBitWidth();
+    const auto operandWidth = operand.type->getBitWidth();
+    // Widening needs the elaborated signedness; explicit conversions also
+    // retain intermediate truncation boundaries before a later extension.
+    if ((!conversion.isImplicit() && targetWidth != operandWidth) ||
+        (current->type->isIntegral() && operand.type->isIntegral() &&
+         targetWidth > operandWidth)) {
+      return true;
+    }
+    current = &operand;
+  }
+  return false;
+}
+
 const Expression* stripConversions(const Expression& expr) {
   const Expression* current = &expr;
   while (current && current->kind == slang::ast::ExpressionKind::Conversion) {
@@ -5201,11 +5220,9 @@ endmodule
       const Expression& expr,
       const Symbol& evalSymbol,
       size_t totalWidth) const {
-      const auto* stripped = stripConversions(expr);
-      if (!stripped) {
-        return std::nullopt; // LCOV_EXCL_LINE
-      }
-
+      // Evaluate the assignment conversion too: unsized literals can be wider
+      // than an entry, and signed values must retain their context extension.
+      const auto* stripped = &expr;
       const slang::ConstantValue* value = stripped->getConstant();
       slang::ConstantValue evaluatedValue;
       if (!value) {
@@ -5350,43 +5367,77 @@ endmodule
       SNLInstParameter::create(inst, initParam, *initValue);
     }
 
+    template<typename Callback>
+    bool visitConstantInitialAssignments(
+      const Statement& stmt,
+      const Callback& assignment,
+      std::string& failureReason,
+      bool skipInferredMemories = false) {
+      const auto* current = unwrapStatement(stmt);
+      if (!current) return false;
+      if (current->kind == slang::ast::StatementKind::List) {
+        std::unordered_set<const Symbol*> loopVariables;
+        for (const auto* item : current->as<slang::ast::StatementList>().list) {
+          const auto* child = item ? unwrapStatement(*item) : nullptr;
+          if (child && child->kind == slang::ast::StatementKind::ForLoop)
+            for (const auto* variable : child->as<slang::ast::ForLoopStatement>().loopVars)
+              loopVariables.insert(variable);
+        }
+        for (const auto* item : current->as<slang::ast::StatementList>().list) {
+          const auto* child = item ? unwrapStatement(*item) : nullptr;
+          if (child && child->kind == slang::ast::StatementKind::VariableDeclaration &&
+              loopVariables.contains(&child->as<slang::ast::VariableDeclStatement>().symbol)) continue;
+          if (item && !visitConstantInitialAssignments(*item, assignment, failureReason, skipInferredMemories)) return false;
+        }
+        return true;
+      }
+      if (current->kind == slang::ast::StatementKind::Empty ||
+          (current->kind == slang::ast::StatementKind::VariableDeclaration &&
+           !current->as<slang::ast::VariableDeclStatement>().symbol.getInitializer())) return true;
+      if (current->kind == slang::ast::StatementKind::ForLoop) {
+        const auto& loop = current->as<slang::ast::ForLoopStatement>();
+        if (skipInferredMemories) {
+          std::unordered_set<const slang::ast::ValueSymbol*> roots;
+          collectInitialAssignmentRoots(loop.body, roots);
+          if (!roots.empty() && std::all_of(roots.begin(), roots.end(), [&](const auto* root) {
+                return inferredMemoryByStateSymbol_.contains(root);
+              })) return true;
+        }
+        const Symbol* symbol = nullptr;
+        int64_t value = 0;
+        bool stop = false;
+        // Unlike general procedural replay, initialization must never silently
+        // skip a runtime loop domain.
+        if (!extractForLoopControl(loop, symbol, value, failureReason) || !loop.stopExpr ||
+            !evaluateForLoopStopCondition(*loop.stopExpr, *symbol, value, stop, failureReason)) return false;
+        return unrollForLoopStatement(loop, [&]() {
+          return visitConstantInitialAssignments(loop.body, assignment, failureReason, skipInferredMemories);
+        }, failureReason);
+      }
+      const Expression* lhs = nullptr;
+      AssignAction action;
+      if (!extractAssignment(*current, lhs, action) || !lhs || !action.rhs ||
+          action.stepDelta != 0 || action.compoundOp) {
+        failureReason = "initial block must contain only constant assignments without timing controls";
+        return false;
+      }
+      const auto& expr = current->as<slang::ast::ExpressionStatement>().expr;
+      if (expr.as<slang::ast::AssignmentExpression>().timingControl) {
+        failureReason = "initial assignment has a timing control";
+        return false;
+      }
+      return assignment(*lhs, action);
+    }
+
     bool analyzeDFFInitialBlock(
       SNLDesign* design,
       const slang::ast::ProceduralBlockSymbol& block,
       std::string& failureReason) {
       std::vector<std::pair<SNLBitNet*, DFFInitBit>> pendingInitBits;
       std::unordered_set<SNLBitNet*> seenLHSBits;
-      auto analyzeStatement = [&](auto&& self, const Statement& stmt) -> bool {
-        const auto* current = unwrapStatement(stmt);
-        if (!current) return false; // LCOV_EXCL_LINE
-        if (current->kind == slang::ast::StatementKind::List) {
-          for (const auto* item : current->as<slang::ast::StatementList>().list) {
-            if (item && !self(self, *item)) return false;
-          }
-          return true;
-        }
-        if (current->kind == slang::ast::StatementKind::Empty ||
-            (current->kind == slang::ast::StatementKind::VariableDeclaration &&
-             !current->as<slang::ast::VariableDeclStatement>().symbol.getInitializer())) {
-          return true;
-        }
-        const Expression* lhs = nullptr;
-        AssignAction action;
-        if (!extractAssignment(*current, lhs, action) || !lhs || !action.rhs ||
-            action.scheduling != ProceduralAssignmentScheduling::Blocking ||
-            action.stepDelta != 0 || action.compoundOp) {
-          failureReason = "initial block must contain only blocking constant register assignments";
-          return false;
-        }
-
-        const auto& assignment = current->as<slang::ast::ExpressionStatement>().expr;
-        if (assignment.as<slang::ast::AssignmentExpression>().timingControl) {
-          failureReason = "initial register assignment has a timing control";
-          return false;
-        }
-
+      auto analyzeAssignment = [&](const Expression& lhs, const AssignAction& action) -> bool {
         const slang::ast::ValueSymbol* rootSymbol = nullptr;
-        if (!tryGetRootValueSymbolReference(*lhs, rootSymbol) || !rootSymbol ||
+        if (!tryGetRootValueSymbolReference(lhs, rootSymbol) || !rootSymbol ||
             rootSymbol->kind != SymbolKind::Variable) {
           // LCOV_EXCL_START
           failureReason = "initial assignment target is not a register variable";
@@ -5394,8 +5445,9 @@ endmodule
           // LCOV_EXCL_STOP
         }
 
+        if (inferredMemoryByStateSymbol_.contains(rootSymbol)) return true;
         std::vector<SNLBitNet*> lhsBits;
-        if (!resolveAssignmentLHSBits(design, *lhs, lhsBits, &failureReason, true) ||
+        if (!resolveAssignmentLHSBits(design, lhs, lhsBits, &failureReason, true) ||
             lhsBits.empty()) {
           // LCOV_EXCL_START
           if (failureReason.empty()) {
@@ -5424,7 +5476,7 @@ endmodule
         }
         return true;
       };
-      if (!analyzeStatement(analyzeStatement, block.getBody())) {
+      if (!visitConstantInitialAssignments(block.getBody(), analyzeAssignment, failureReason, true)) {
         return false;
       }
       if (pendingInitBits.empty()) {
@@ -7805,7 +7857,8 @@ endmodule
       return true;
     }
 
-    const Statement* getOnlyInitialStatement(const Statement& stmt) const {
+    const Statement* getOnlyInitialStatement(
+      const Statement& stmt, const slang::ast::ValueSymbol* target = nullptr) const {
       const Statement* current = unwrapStatement(stmt);
       if (!current || current->kind != slang::ast::StatementKind::List) {
         return current;
@@ -7830,6 +7883,13 @@ endmodule
                 nullptr || loopVariables.contains(
                   &candidate->as<slang::ast::VariableDeclStatement>().symbol)))) {
           continue;
+        }
+        if (target) {
+          std::unordered_set<const slang::ast::ValueSymbol*> roots;
+          collectInitialAssignmentRoots(*candidate, roots);
+          // Preserve statements with no known target so timing and arbitrary
+          // runtime behavior cannot disappear during projection.
+          if (!roots.empty() && !roots.contains(target)) continue;
         }
         if (only) {
           return nullptr;
@@ -7977,13 +8037,14 @@ endmodule
       const Symbol& selectorSymbol,
       std::vector<bool>& entryBits,
       std::string& failureReason) const {
-      const Statement* assignmentStmt = getOnlyInitialStatement(stmt);
+      const Statement* assignmentStmt = getOnlyInitialStatement(stmt, memory.stateSymbol);
       const Expression* lhs = nullptr;
       AssignAction action;
       if (!assignmentStmt || !extractAssignment(*assignmentStmt, lhs, action) ||
-          !lhs || !action.rhs || action.scheduling != ProceduralAssignmentScheduling::Blocking ||
+          !lhs || !action.rhs ||
+          assignmentStmt->as<slang::ast::ExpressionStatement>().expr.as<slang::ast::AssignmentExpression>().timingControl ||
           action.stepDelta != 0 || action.compoundOp) {
-        failureReason = "expected one blocking constant indexed assignment";
+        failureReason = "expected one constant indexed assignment without timing controls";
         return false;
       }
       const Expression* selector = nullptr;
@@ -8017,7 +8078,7 @@ endmodule
       const InferredMemory& memory,
       std::vector<bool>& initBits,
       std::string& failureReason) const {
-      const Statement* top = getOnlyInitialStatement(stmt);
+      const Statement* top = getOnlyInitialStatement(stmt, memory.stateSymbol);
       if (!top || top->kind != slang::ast::StatementKind::ForLoop) {
         failureReason = "expected a constant for-loop fill";
         return false;
@@ -8040,7 +8101,7 @@ endmodule
 
       const auto depth = static_cast<int64_t>(memory.signature.depth);
       std::vector<bool> entryBits;
-      const Statement* outerBody = getOnlyInitialStatement(outer.body);
+      const Statement* outerBody = getOnlyInitialStatement(outer.body, memory.stateSymbol);
       if (outerBody && outerBody->kind != slang::ast::StatementKind::ForLoop) {
         if (outerStart != 0 || outerLimit != depth || outerStep != 1 ||
             !extractUniformInitialMemoryAssignment(
@@ -8114,35 +8175,70 @@ endmodule
           }
         }
         if (memoryRoots.empty()) continue;
-        handledInitialBlocks_.insert(block);
-        if (memoryRoots.size() != 1) {
-          reportUnsupportedError(
-            "unsupported initial memory initialization: one initial block targets multiple memories",
-            getSourceRange(*block));
-          continue;
+        std::sort(memoryRoots.begin(), memoryRoots.end(), [](const auto* lhs, const auto* rhs) {
+          return symbolDeclarationOrder(lhs) < symbolDeclarationOrder(rhs);
+        });
+        bool allInferred = roots.size() == memoryRoots.size();
+        for (const auto* stateSymbol : memoryRoots) {
+          const auto found = inferredMemoryByStateSymbol_.find(stateSymbol);
+          if (found == inferredMemoryByStateSymbol_.end()) {
+            allInferred = false;
+            continue;
+          }
+          auto& memory = inferredMemories_[found->second];
+          std::vector<bool> initBits;
+          std::string failureReason;
+          bool valid = analyzeUniformInitialMemoryFill(block->getBody(), memory, initBits, failureReason);
+          if (!valid) {
+            initBits.assign(memory.signature.width * memory.signature.depth, false);
+            std::vector<bool> assigned(initBits.size(), false);
+            valid = visitConstantInitialAssignments(block->getBody(),
+              [&](const Expression& lhs, const AssignAction& action) {
+                const slang::ast::ValueSymbol* root = nullptr;
+                if (!tryGetRootValueSymbolReference(lhs, root)) return false;
+                if (root != stateSymbol) return true;
+                const Expression* selector = nullptr;
+                size_t offset = 0, width = 0;
+                int32_t index = 0;
+                if (!tryExtractInferredMemoryEntryTarget(lhs, *stateSymbol, memory.signature.width,
+                      selector, offset, width, failureReason) || !selector ||
+                    !getConstantInt32(*selector, index)) return false;
+                const auto range = stateSymbol->getType().getCanonicalType().getFixedRange();
+                if (!range.containsPoint(index)) return true;
+                // Memory ports use numeric entry addresses, independently of
+                // the declaration's ascending / descending flattening order.
+                const auto entry = static_cast<size_t>(index - std::min(range.left, range.right));
+                const auto base = entry * memory.signature.width + offset;
+                auto bits = getConstantInitBits(*action.rhs, *stateSymbol, width);
+                if (!bits) return false;
+                for (size_t bit = 0; bit < width; ++bit) {
+                  if (assigned[base + bit]) {
+                    failureReason = "multiple initial memory assignments target the same bit";
+                    return false;
+                  }
+                  initBits[base + bit] = (*bits)[bit];
+                  assigned[base + bit] = true;
+                }
+                return true;
+              }, failureReason);
+            // The memory image currently stores two-state values. Keep requiring
+            // a complete fill rather than inventing values for missing entries.
+            if (valid && !std::all_of(assigned.begin(), assigned.end(), [](bool bit) { return bit; })) {
+              failureReason = "initial assignments do not fully cover memory '" +
+                std::string(stateSymbol->name) + "'";
+              valid = false;
+            }
+          }
+          if (!valid) {
+            reportUnsupportedError("unsupported initial memory initialization for memory '" +
+              std::string(stateSymbol->name) + "': " + failureReason, getSourceRange(*block));
+            continue;
+          }
+          memory.initBits = std::move(initBits);
+          memory.hasInitialValue = true;
+          memory.sourceRange = getSourceRange(*block);
         }
-        const auto* stateSymbol = memoryRoots.front();
-        const auto found = inferredMemoryByStateSymbol_.find(stateSymbol);
-        if (found == inferredMemoryByStateSymbol_.end()) {
-          reportUnsupportedError(
-            "unsupported initial memory initialization: memory '" +
-              std::string(stateSymbol->name) + "' was not inferred as naja_mem",
-            getSourceRange(*block));
-          continue;
-        }
-        auto& memory = inferredMemories_[found->second];
-        std::vector<bool> initBits;
-        std::string failureReason;
-        if (!analyzeUniformInitialMemoryFill(
-              block->getBody(), memory, initBits, failureReason)) {
-          const std::string reason = "unsupported initial memory initialization for memory '" +
-            std::string(stateSymbol->name) + "': " + failureReason;
-          reportUnsupportedError(reason, getSourceRange(*block));
-          continue;
-        }
-        memory.initBits = std::move(initBits);
-        memory.hasInitialValue = true;
-        memory.sourceRange = getSourceRange(*block);
+        if (allInferred) handledInitialBlocks_.insert(block);
       }
     }
 
@@ -28263,6 +28359,18 @@ endmodule
                 step,
                 currentOffsets,
                 nextOffsets)) {
+            if (!step.range || stepIndex + 1 != steps.size()) return true;
+            std::vector<SNLBitNet*> word;
+            for (auto offset : currentOffsets) word.push_back(dataBits[offset]);
+            auto updated = word;
+            if (!tryApplyVectorUpdate(design, assignedLHS, step.range->value(), action,
+                  updated, failureReason, handled) ||
+                (!handled && !tryApplyCombinationalRangeSelectAssignmentForLhs(
+                  design, assignedLHS, step.range->value(), action, word, updated,
+                  failureReason, handled))) return false;
+            if (!handled) return true;
+            for (size_t bit = 0; bit < currentOffsets.size(); ++bit)
+              dataBits[currentOffsets[bit]] = updated[bit];
             return true;
           }
           currentOffsets = std::move(nextOffsets);
@@ -28366,6 +28474,27 @@ endmodule
             candidateOffsets.reserve(*elementWidth);
             for (size_t bit = 0; bit < *elementWidth; ++bit) {
               candidateOffsets.push_back(currentOffsets[elementOffset + bit]);
+            }
+            const bool dynamicRange = stepIndex + 2 == steps.size() &&
+              steps.back().range && hasDynamicSelectionInLHS(*steps.back().range);
+            if (dynamicRange) {
+              std::vector<SNLBitNet*> word;
+              for (auto offset : candidateOffsets) word.push_back(dataBits[offset]);
+              auto updated = word;
+              bool rangeHandled = false;
+              if (!tryApplyVectorUpdate(design, assignedLHS, *step.element, action,
+                    updated, failureReason, rangeHandled) ||
+                  (!rangeHandled && !tryApplyCombinationalRangeSelectAssignmentForLhs(
+                    design, assignedLHS, *step.element, action, word, updated,
+                    failureReason, rangeHandled))) return false;
+              if (!rangeHandled) return giveUpDynamicSubAssignment();
+              auto* match = buildSelectorEqualsIndexBit(design, selectorBits, index, elementSourceRange);
+              std::vector<SNLBitNet*> selected;
+              if (!createMux2Instance(design, match, word, updated, selected, elementSourceRange)) return false;
+              for (size_t bit = 0; bit < candidateOffsets.size(); ++bit)
+                dataBits[candidateOffsets[bit]] = selected[bit];
+              index += stepDirection;
+              continue;
             }
             for (size_t remaining = stepIndex + 1; remaining < steps.size(); ++remaining) {
               std::vector<size_t> nextOffsets;
@@ -34147,6 +34276,19 @@ endmodule
         throw SNLSVInternalError("Internal error: missing RHS expression in sequential assignment"); // LCOV_EXCL_LINE
       }
       const auto* rhsExpr = stripConversions(*action.rhs);
+      const bool preserveConversion = hasSizingConversionToPreserve(*action.rhs);
+      const auto resolveConvertedBits = [&]() -> std::vector<SNLBitNet*> {
+        std::vector<SNLBitNet*> convertedBits;
+        if (resolveExpressionBits(design, *action.rhs, lhsBits.size(), convertedBits) &&
+            convertedBits.size() == lhsBits.size()) {
+          return convertedBits;
+        }
+        reportUnsupportedError("Unsupported RHS in sequential assignment", sourceRange);
+        return {};
+      };
+      if (preserveConversion && rhsExpr && !expressionReferencesRuntimeValueSymbol(*rhsExpr)) {
+        return resolveConvertedBits();
+      }
       std::vector<SNLBitNet*> constantBits;
       if (rhsExpr &&
           resolveConstantExpressionBits(design, *rhsExpr, lhsBits.size(), constantBits)) {
@@ -34226,6 +34368,8 @@ endmodule
       if (!rhsExpr) {
         throw SNLSVInternalError("Internal error: null RHS expression in sequential assignment"); // LCOV_EXCL_LINE
       }
+      // Preserve the existing operator checks before resolving runtime values.
+      if (preserveConversion) return resolveConvertedBits();
       auto rhsNet = resolveExpressionNet(design, *rhsExpr);
       std::vector<SNLBitNet*> rhsBits;
       if (rhsNet) {
@@ -36801,6 +36945,42 @@ endmodule
         noteSVPerfProgress();
 #endif
       }
+      // Initial-only arrays are constant tables, so dynamic reads use the
+      // existing array mux lowering. Unspecified entries retain four-state X.
+      std::vector<const slang::ast::ValueSymbol*> initialArrays;
+      for (const auto* block : proceduralBlocks) {
+        if (block->procedureKind != slang::ast::ProceduralBlockKind::Initial) continue;
+        std::unordered_set<const slang::ast::ValueSymbol*> roots;
+        collectInitialAssignmentRoots(block->getBody(), roots);
+        for (const auto* root : symbolsInDeclarationOrder(roots)) {
+          if (!root->getType().isUnpackedArray() ||
+              std::find(initialArrays.begin(), initialArrays.end(), root) != initialArrays.end()) continue;
+          initialArrays.push_back(root);
+        }
+      }
+      for (const auto* root : initialArrays) {
+        bool initialOnly = true;
+        for (const auto* driver : getDriverAnalysis().getDrivers(*root)) {
+          const auto* owner = driver->containingSymbol.get();
+          if (driver->flags.has(slang::analysis::DriverFlags::Initializer) || !owner ||
+              owner->kind != SymbolKind::ProceduralBlock ||
+              owner->as<slang::ast::ProceduralBlockSymbol>().procedureKind !=
+                slang::ast::ProceduralBlockKind::Initial) initialOnly = false;
+        }
+        if (!initialOnly) continue;
+        auto* net = getLoweredValueSymbolNet(design, *root);
+        if (!net) continue;
+        for (auto* bit : collectBits(net)) {
+          char digit = 'x';
+          if (auto found = dffInitDigitByOutputBit_.find(bit); found != dffInitDigitByOutputBit_.end()) {
+            digit = found->second.digit;
+            found->second.consumed = true;
+          }
+          const auto type = digit == '0' ? SNLNet::Type::Assign0 : digit == '1' ? SNLNet::Type::Assign1 :
+            digit == 'z' ? SNLNet::Type::AssignZ : SNLNet::Type::AssignX;
+          createAssignInstance(design, getSingleBitNet(getConstNet(design, type)), bit, getSourceRange(*root));
+        }
+      }
       std::unordered_set<const slang::ast::ProceduralBlockSymbol*> reportedUnconsumedInitBlocks;
       for (const auto& [bit, initBit] : dffInitDigitByOutputBit_) {
         (void)bit;
@@ -37005,25 +37185,20 @@ endmodule
           return true;
         };
 
-        // Preserve explicit size-conversion boundaries, and avoid sizing a
-        // direct right-shift builder from the narrower assignment destination.
+        // Preserve integral sizing conversions, including implicit assignment
+        // extension of signed selections, before taking a direct-net path.
+        // Right shifts also need their elaborated width before truncation.
         const auto lhsWidth = lhsResolvedAsBitSlice
           ? lhsBits.size() : collectBits(lhsNet).size();
-        bool hasExplicitSizeConversion = false;
-        for (const Expression* current = rhsExpression;
-             current->kind == slang::ast::ExpressionKind::Conversion;) {
-          const auto& conversion = current->as<slang::ast::ConversionExpression>();
-          const auto& operand = conversion.operand();
-          hasExplicitSizeConversion |= !conversion.isImplicit() &&
-            current->type->getBitWidth() != operand.type->getBitWidth();
-          current = &operand;
-        }
         const bool isRightShift = rhs->kind == slang::ast::ExpressionKind::BinaryOp &&
           (rhs->as<slang::ast::BinaryExpression>().op == slang::ast::BinaryOperator::LogicalShiftRight ||
            rhs->as<slang::ast::BinaryExpression>().op == slang::ast::BinaryOperator::ArithmeticShiftRight);
-        if (hasExplicitSizeConversion || (isRightShift && rhs->type->getBitWidth() > lhsWidth)) {
+        if (hasSizingConversionToPreserve(*rhsExpression) ||
+            (isRightShift && rhs->type->getBitWidth() > lhsWidth)) {
           if (!tryAssignResolvedRhsBits(*rhsExpression)) {
-            reportUnsupportedError("Unsupported RHS in continuous assign", assignSourceRange);
+            reportUnsupportedError(
+              "Unsupported RHS in continuous assign in module '" + moduleName +
+                "': " + describeExpression(*rhs), assignSourceRange);
           }
           continue;
         }

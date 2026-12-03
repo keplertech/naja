@@ -681,6 +681,50 @@ module top(input logic clk, input logic [4:0] d,
 endmodule
 """)
 
+    def test_systemverilog_initial_arrays_and_dynamic_slices(self):
+        self.check_determinism("sv", """
+module top(input logic clk, reset, we, input logic [1:0] addr,
+           input logic [3:0] offset, input logic [7:0] data,
+           output logic [7:0] q, r, s);
+  logic [7:0] rom [0:3], a [0:3], b [0:3], c [0:3];
+  logic [7:0] count;
+  initial begin
+    rom[0]=8'h35; rom[2]=8'h97;
+    count=8'h36;
+    c[0]=8'h03; c[1]=8'h91; c[2]=8'h57; c[3]=8'hc2;
+    for(int i=0;i<4;i++) begin a[i]=0; b[i]=8'h12; end
+  end
+  for(genvar k=0;k<4;k++) begin
+    always_ff @(posedge clk) if(we) a[k]<=data+k;
+  end
+  always_ff @(posedge clk or posedge reset) begin
+    if(reset) for(int i=0;i<4;i++) b[i]<=0;
+    else if(we) begin
+      b[addr][offset+:3]<=data[2:0];
+      b[addr][offset+1-:3]<=data[5:3];
+    end
+  end
+  always_ff @(posedge clk) if(we) begin count<=count+1; c[addr]<=data; end
+  assign q=rom[addr]^c[addr]; assign r=a[addr]^count; assign s=b[addr];
+endmodule
+""")
+
+    def test_systemverilog_signed_memory_read_sizing(self):
+        self.check_determinism("sv", """
+module leaf(input signed [4:0] a, output [7:0] q); assign q=a; endmodule
+module top(input logic clk,we,input logic [1:0] addr,input logic [4:0] d,
+           output [39:0] q);
+  logic signed [4:0] words [0:3];
+  initial for(int i=0;i<4;i++) words[i]=5'b11111;
+  always_ff @(posedge clk) if(we) words[addr]<=d;
+  wire [7:0] direct=words[addr], unsigned_word=$unsigned(words[addr]);
+  wire [7:0] selected=words[addr][4:0], narrowed=$signed(3'(words[addr]));
+  wire [7:0] port_word;
+  leaf u(words[addr],port_word);
+  assign q={direct,unsigned_word,selected,narrowed,port_word};
+endmodule
+""")
+
     def test_systemverilog_generate_memories(self):
         self.check_determinism("sv", """
 module top(input logic clk, we, input logic [1:0] addr,

@@ -362,6 +362,23 @@ with uncovered bits or paths, mixed drivers and observable nonconstant
 initializers remain unsupported.
 Initializers consumed by registers retain the existing DFF initialization policy.
 
+Timing-free ``initial`` blocks support constant assignments to several scalar
+and unpacked-array targets, including statically bounded fill loops and
+nonblocking assignments. Inferred memories retain initialization images;
+arrays lowered to registers carry per-register ``INIT`` metadata. Arrays written
+only by these initial assignments become constant tables using the existing
+mux lowering for dynamic reads. Unwritten table entries retain ``X``. Signed element reads retain their assignment
+sizing conversions: widening a signed word sign-extends it, while unsigned
+casts, part-selects and concatenations remain zero-extended. Delays,
+event controls, nonconstant values and conflicting initial assignments remain
+unsupported.
+
+Clocked and combinational assignments can combine an unpacked-array element
+selection with an indexed packed slice, such as ``words[index][offset +: 3]``
+or ``words[index][offset -: 3]``. Each update preserves the other words and bits;
+overlapping writes combine in procedural order. Dynamic slice updates clip to
+the selected word, so an out-of-range slice cannot modify a neighboring word.
+
 Clocked blocks with one asynchronous reset event support ordered blocking and
 nonblocking replay. A blocking variable whose reads are all preceded by a whole
 blocking write, and which is unused outside the block, is a temporary. Other
