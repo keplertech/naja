@@ -97,6 +97,16 @@ This specific use case shows how to count the number of leaf instances in a netl
     logging.info(f"nb constants={leaves['constants']}")
     logging.info(f"nb other leaves={leaves['count']}")
 
+Logic levels
+------------
+
+Use :func:`najaeda.netlist.get_max_logic_level` to obtain the maximum logic
+level and its paths through the native API. The browsing examples also include
+``logic_level_count.py``, which demonstrates a Python backward traversal.
+It caches the greatest depth reached at each driver and skips equal or shallower
+reconvergent paths, while revisiting drivers reached through a longer path.
+Sequential cells terminate the combinational traversal.
+
 Design Statistics
 -----------------
 
