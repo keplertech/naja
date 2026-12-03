@@ -13,13 +13,19 @@ endforeach()
 option(PREGENERATED_PARSER_SOURCES
   "Use bundled Verilog Flex/Bison output instead of regenerating it"
   ${naja_pregenerated_parser_default})
-if(EMSCRIPTEN AND NOT PREGENERATED_PARSER_SOURCES)
+if(EMSCRIPTEN AND NOT PREGENERATED_PARSER_SOURCES AND NOT DEFINED CACHE{FLEX_INCLUDE_DIR})
   # The generated scanner includes flex's FlexLexer.h, a host header that
-  # Emscripten's toolchain, searching only its sysroot, does not find.
-  find_path(FLEX_INCLUDE_DIR FlexLexer.h
+  # Emscripten's toolchain, searching only its sysroot, does not find. Copy
+  # it into the build tree: adding its host directory (/usr/include on
+  # Linux) to the include path would put the host's libc headers before
+  # Emscripten's.
+  find_file(NAJA_HOST_FLEXLEXER FlexLexer.h
     PATHS /opt/homebrew/opt/flex/include /usr/local/opt/flex/include
           /usr/local/include /usr/include
-    NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH)
+    NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH REQUIRED)
+  file(COPY ${NAJA_HOST_FLEXLEXER} DESTINATION ${CMAKE_CURRENT_BINARY_DIR}/flex_include)
+  set(FLEX_INCLUDE_DIR ${CMAKE_CURRENT_BINARY_DIR}/flex_include CACHE PATH
+    "Directory holding FlexLexer.h")
 endif()
 add_subdirectory(naja-verilog)
 # libnaja_python is dlopened by Python, so embedded static libraries must use
