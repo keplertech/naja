@@ -279,6 +279,10 @@ library(test) {
   ASSERT_EQ(2, stateTable->args.size());
   EXPECT_EQ("A", stateTable->args[0]);
   EXPECT_EQ("IQ", stateTable->args[1]);
+  ASSERT_EQ(1, stateTable->children.size());
+  auto table = findChild(stateTable, "table");
+  ASSERT_NE(nullptr, table);
+  EXPECT_EQ("L : - : L, H : - : H", table->value);
 
   auto pinA = cell->children[0];
   ASSERT_EQ("pin", pinA->id);

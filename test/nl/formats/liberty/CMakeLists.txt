@@ -8,6 +8,7 @@ set(tests
   SNLLibertyConstructorTest0.cpp
   SNLLibertyConstructorTest1.cpp
   SNLLibertyConstructorTest2.cpp
+  SNLLibertyConstructorStatetableTest.cpp
   SNLLibertyConstructorZlibTest.cpp
   SNLBooleanTreeTest0.cpp
   SNLBooleanTreeTest1.cpp

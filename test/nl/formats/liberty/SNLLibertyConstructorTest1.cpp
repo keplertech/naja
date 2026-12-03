@@ -719,7 +719,7 @@ TEST_F(SNLLibertyConstructorTest1, testFF) {
       SNLDesignModeling::BooleanExpression::Operator::State);
 }
 
-TEST_F(SNLLibertyConstructorTest1, testStateTableFunctionIsOpaque) {
+TEST_F(SNLLibertyConstructorTest1, testStateTableFunctionModeling) {
   SNLLibertyConstructor constructor(library_);
   const auto testPath = std::filesystem::path(SNL_LIBERTY_BENCHMARKS) /
       "benchmarks" / "tests" / "statetable_state_function.lib";
@@ -727,7 +727,9 @@ TEST_F(SNLLibertyConstructorTest1, testStateTableFunctionIsOpaque) {
   constructor.construct(testPath);
   naja::log::get()->flush();
   const auto diagnostics = testing::internal::GetCapturedStdout();
-  EXPECT_NE(std::string::npos, diagnostics.find("cell ICG"));
+  // The clock gate's statetable is a latch and is modeled; the other cells
+  // stay unmodeled.
+  EXPECT_EQ(std::string::npos, diagnostics.find("cell ICG"));
   EXPECT_NE(std::string::npos, diagnostics.find("cell STATE_FUNCTION_ONLY"));
   EXPECT_NE(std::string::npos, diagnostics.find("cell STATE_RISING_OUTPUT"));
   EXPECT_NE(std::string::npos, diagnostics.find("cell STATE_BUS_TIMING"));
@@ -761,7 +763,9 @@ TEST_F(SNLLibertyConstructorTest1, testStateTableFunctionIsOpaque) {
   EXPECT_FALSE(
       SNLDesignModeling::getTruthTable(icg, gclk->getFlatID()).isInitialized());
   EXPECT_FALSE(SNLDesignModeling::isConst0(icg));
-  EXPECT_FALSE(SNLDesignModeling::hasSequentialModel(icg));
+  ASSERT_TRUE(SNLDesignModeling::hasSequentialModel(icg));
+  EXPECT_EQ(SNLDesignModeling::SequentialModel::Kind::Latch,
+            SNLDesignModeling::getSequentialModel(icg).kind);
   EXPECT_TRUE(SNLDesignModeling::isSequential(icg));
   EXPECT_TRUE(SNLDesignModeling::isClock(clk));
 
@@ -779,7 +783,9 @@ TEST_F(SNLLibertyConstructorTest1, testStateTableFunctionIsOpaque) {
       SNLDesignModeling::getCombinatorialInputs(gclk);
   ASSERT_EQ(1u, gclkCombinatorialInputs.size());
   EXPECT_EQ(clk, *gclkCombinatorialInputs.begin());
-  EXPECT_TRUE(SNLDesignModeling::getOutputRelatedClocks(gclk).empty());
+  const auto gclkClocks = SNLDesignModeling::getOutputRelatedClocks(gclk);
+  ASSERT_EQ(1u, gclkClocks.size());
+  EXPECT_EQ(clk, *gclkClocks.begin());
 
   auto* stateFunctionOnly =
       library_->getSNLDesign(NLName("STATE_FUNCTION_ONLY"));

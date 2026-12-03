@@ -1,0 +1,195 @@
+/* Statetable cells. The tables follow the examples of the "Describing
+ * Sequential Cells With the Statetable Format" section of the Liberty User
+ * Guide and the integrated clock gates of open-source libraries. */
+library (statetable_latch_test) {
+  /* Clock gate: a latch open while CK is low samples E or SE, and the
+   * output is the clock AND the latched enable. */
+  cell (CLOCK_GATE_AND) {
+    clock_gating_integrated_cell : latch_posedge_precontrol;
+    statetable ("CK E SE", "IQ") {
+      table : "L L L : - : L ,\
+               L L H : - : H ,\
+               L H L : - : H ,\
+               L H H : - : H ,\
+               H - - : - : N ";
+    }
+    pin (IQ) {
+      direction : internal;
+      internal_node : "IQ";
+    }
+    pin (GCK) {
+      direction : output;
+      state_function : "(IQ & CK)";
+      timing () {
+        related_pin : "CK";
+        timing_type : combinational_rise;
+      }
+    }
+    pin (CK) {
+      direction : input;
+      clock : true;
+    }
+    pin (E) {
+      direction : input;
+      timing () {
+        related_pin : "CK";
+        timing_type : setup_rising;
+      }
+    }
+    pin (SE) {
+      direction : input;
+      timing () {
+        related_pin : "CK";
+        timing_type : setup_rising;
+      }
+    }
+  }
+  /* Data latch with active-low clear, concise form. */
+  cell (LATCH_CLEAR) {
+    statetable ("G CD D", "IQ") {
+      table : " - L - : - : L, \
+                H H L/H : - : L/H, \
+                L H - : - : N" ;
+    }
+    pin (Q) {
+      direction : output;
+      internal_node : "IQ";
+      inverted_output : false;
+    }
+    pin (QN) {
+      direction : output;
+      internal_node : "IQ";
+      inverted_output : true;
+    }
+    pin (G) { direction : input; }
+    pin (CD) { direction : input; }
+    pin (D) { direction : input; }
+  }
+  /* The same latch, fully expanded. */
+  cell (LATCH_CLEAR_EXPANDED) {
+    statetable (" G CD D", "IQ") {
+      table :" L L L : L :L,\
+               L L L : H :L,\
+               L L H : L :L,\
+               L L H : H :L,\
+               L H L : L :N,\
+               L H L : H :N,\
+               L H H : L :N,\
+               L H H : H :N,\
+               H L L : L :L,\
+               H L L : H :L,\
+               H L H : L :L,\
+               H L H : H :L,\
+               H H L : L :L,\
+               H H L : H :L,\
+               H H H : L :H,\
+               H H H : H :H";
+    }
+    pin (IQ) {
+      direction : internal;
+      internal_node : "IQ";
+    }
+    pin (Q) {
+      direction : output;
+      state_function : "IQ";
+    }
+    pin (G) { direction : input; }
+    pin (CD) { direction : input; }
+    pin (D) { direction : input; }
+  }
+  /* Set and reset with overlapping rows: the first covering rule wins, and a
+   * rule with next value - defines nothing. */
+  cell (SET_RESET_PRIORITY) {
+    statetable ("S R", "IQ") {
+      table : "H - : - : H,\
+               L H : - : -,\
+               - H : - : L,\
+               - - : - : N";
+    }
+    pin (Q) {
+      direction : output;
+      internal_node : "IQ";
+      inverted_output : false;
+    }
+    pin (S) { direction : input; }
+    pin (R) { direction : input; }
+  }
+  /* Edge-sensitive D flip-flop table: not modeled. */
+  cell (EDGE_TABLE) {
+    statetable ("C D", "IQ") {
+      table : "R L/H : - : L/H, \
+               ~R - : - : N";
+    }
+    pin (Q) {
+      direction : output;
+      internal_node : "IQ";
+      inverted_output : false;
+    }
+    pin (C) { direction : input; }
+    pin (D) { direction : input; }
+  }
+  /* A combination is left undefined: not modeled. */
+  cell (UNDEFINED_COMBINATION) {
+    statetable ("G D", "IQ") {
+      table : "H L/H : - : L/H";
+    }
+    pin (Q) {
+      direction : output;
+      internal_node : "IQ";
+      inverted_output : false;
+    }
+    pin (G) { direction : input; }
+    pin (D) { direction : input; }
+  }
+  /* Unknown next value: not modeled. */
+  cell (UNKNOWN_NEXT) {
+    statetable ("G D", "IQ") {
+      table : "H L/H : - : L/H, L - : - : X";
+    }
+    pin (Q) {
+      direction : output;
+      internal_node : "IQ";
+      inverted_output : false;
+    }
+    pin (G) { direction : input; }
+    pin (D) { direction : input; }
+  }
+  /* The node inverts itself while T is high: not a latch. */
+  cell (LEVEL_TOGGLE) {
+    statetable ("T", "IQ") {
+      table : "H : L/H : H/L, L : - : N";
+    }
+    pin (Q) {
+      direction : output;
+      internal_node : "IQ";
+      inverted_output : false;
+    }
+    pin (T) { direction : input; }
+  }
+  /* Two internal nodes: not modeled. */
+  cell (TWO_NODES) {
+    statetable ("D G", "MQ SQ") {
+      table : "L/H H : - - : L/H N, - L : - - : N N";
+    }
+    pin (Q) {
+      direction : output;
+      internal_node : "SQ";
+      inverted_output : false;
+    }
+    pin (D) { direction : input; }
+    pin (G) { direction : input; }
+  }
+  /* A three-state output: not modeled. */
+  cell (THREE_STATE_OUTPUT) {
+    statetable ("G D", "IQ") {
+      table : "H L/H : - : L/H, L - : - : N";
+    }
+    pin (Q) {
+      direction : output;
+      state_function : "IQ";
+      three_state : "!G";
+    }
+    pin (G) { direction : input; }
+    pin (D) { direction : input; }
+  }
+}
