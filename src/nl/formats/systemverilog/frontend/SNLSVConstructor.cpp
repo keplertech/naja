@@ -25277,6 +25277,17 @@ endmodule
       const Expression* assignedLHS = nullptr;
       AssignAction action;
       if (extractAssignment(*current, assignedLHS, action)) {
+        bool outOfRangeHandled = false;
+        if (!tryApplyOutOfRangeConstantWrite(design, *assignedLHS, lhsExpr, action,
+              lhsBits, dataBits, failureReason, outOfRangeHandled)) return false;
+        if (outOfRangeHandled) {
+          const slang::ast::ValueSymbol* symbol = nullptr;
+          if (assignmentUpdatesActiveProceduralValue(action) && activeProceduralReplayEnv_ &&
+              tryGetRootValueSymbolReference(lhsExpr, symbol)) {
+            (*activeProceduralReplayEnv_)[symbol] = dataBits;
+          }
+          return true;
+        }
         if (shouldIgnoreTrackedLHS(assignedLHS, ignoredSymbols)) {
           return true;
         }
@@ -27712,7 +27723,8 @@ endmodule
     bool applyStaticCombinationalSelectionStepOffsets(
       const CombinationalSelectionStep& step,
       const std::vector<size_t>& inputOffsets,
-      std::vector<size_t>& outputOffsets) {
+      std::vector<size_t>& outputOffsets,
+      bool ignoreInvalidWrites = false) {
       outputOffsets.clear();
       if (inputOffsets.empty()) {
         return false; // LCOV_EXCL_LINE
@@ -27791,22 +27803,27 @@ endmodule
           }
         }
 
-        outputOffsets.reserve(selectedWidth);
-        for (size_t bit = 0; bit < selectedWidth; ++bit) {
-          const auto selectedIndex = lsbIndex + static_cast<int64_t>(bit);
-          if (selectedIndex < std::numeric_limits<int32_t>::min() ||
-              selectedIndex > std::numeric_limits<int32_t>::max()) {
-            outputOffsets.clear(); // LCOV_EXCL_LINE
-            return false; // LCOV_EXCL_LINE
-          }
-          const auto translated =
-            valueRange.translateIndex(static_cast<int32_t>(selectedIndex));
-          if (translated < 0 ||
-              translated >= static_cast<int32_t>(inputOffsets.size())) {
+        const size_t elementWidth = ignoreInvalidWrites
+          ? inputOffsets.size() / valueRange.width() : 1;
+        outputOffsets.reserve(selectedWidth * elementWidth);
+        const bool ascending = valueRange.left < valueRange.right;
+        for (size_t elem = 0; elem < selectedWidth; ++elem) {
+          const auto selectedIndex = lsbIndex + static_cast<int64_t>(
+            ascending && ignoreInvalidWrites ? selectedWidth - 1 - elem : elem);
+          const bool representable = selectedIndex >= std::numeric_limits<int32_t>::min() &&
+            selectedIndex <= std::numeric_limits<int32_t>::max();
+          const auto translated = representable
+            ? valueRange.translateIndex(static_cast<int32_t>(selectedIndex)) : -1;
+          const bool valid = translated >= 0 && translated < static_cast<int32_t>(valueRange.width());
+          if (!valid && !ignoreInvalidWrites) {
             outputOffsets.clear();
             return false;
           }
-          outputOffsets.push_back(inputOffsets[static_cast<size_t>(translated)]);
+          for (size_t bit = 0; bit < elementWidth; ++bit) {
+            outputOffsets.push_back(valid
+              ? inputOffsets[static_cast<size_t>(translated) * elementWidth + bit]
+              : std::numeric_limits<size_t>::max());
+          }
         }
         return !outputOffsets.empty();
       }
@@ -27835,7 +27852,9 @@ endmodule
           valueType.getFixedRange().translateIndex(selectedIndex);
         if (translated < 0 ||
             translated >= static_cast<int32_t>(valueType.getFixedRange().width())) {
-          return false;
+          if (!ignoreInvalidWrites) return false;
+          outputOffsets.assign(*elementWidth, std::numeric_limits<size_t>::max());
+          return true;
         }
         const auto offset = static_cast<size_t>(translated) * *elementWidth;
         if (offset + *elementWidth > inputOffsets.size()) {
@@ -27849,6 +27868,85 @@ endmodule
       }
 
       return false; // LCOV_EXCL_LINE
+    }
+
+    bool tryApplyOutOfRangeConstantWrite(
+      SNLDesign* design, const Expression& assignedLHS, const Expression& trackedLHS,
+      const AssignAction& action, const std::vector<SNLBitNet*>& lhsBits,
+      std::vector<SNLBitNet*>& dataBits, std::string& failureReason, bool& handled) {
+      handled = false;
+      std::vector<CombinationalSelectionStep> steps;
+      if (!collectCombinationalSelectionStepsFromTrackedLhs(assignedLHS, trackedLHS, steps) ||
+          steps.empty()) return true;
+      std::vector<const CombinationalSelectionStep*> invalidSteps;
+      bool whollyInvalid = false;
+      for (const auto& step : steps) {
+        if (!step.element && !step.range) continue;
+        const auto& base = step.element ? step.element->value() : step.range->value();
+        const auto& type = base.type->getCanonicalType();
+        if (!type.hasFixedRange()) continue;
+        int32_t left = 0;
+        int32_t right = 0;
+        if (!getConstantInt32(step.element ? step.element->selector() : step.range->left(), left)) continue;
+        int64_t lower = left;
+        int64_t upper = left;
+        if (step.range) {
+          if (!getConstantInt32(step.range->right(), right)) continue;
+          switch (step.range->getSelectionKind()) {
+            case slang::ast::RangeSelectionKind::Simple:
+              lower = std::min(left, right); upper = std::max(left, right); break;
+            case slang::ast::RangeSelectionKind::IndexedUp:
+              upper += static_cast<int64_t>(right) - 1; break;
+            case slang::ast::RangeSelectionKind::IndexedDown:
+              lower -= static_cast<int64_t>(right) - 1; break;
+          }
+        }
+        const auto range = type.getFixedRange();
+        const auto declaredLower = std::min(range.left, range.right);
+        const auto declaredUpper = std::max(range.left, range.right);
+        if (lower < declaredLower || upper > declaredUpper) invalidSteps.push_back(&step);
+        whollyInvalid |= upper < declaredLower || lower > declaredUpper;
+      }
+      if (invalidSteps.empty()) return true;
+      // A wholly invalid constant dimension discards the write even when a
+      // preceding dimension is dynamically selected. No RHS value is needed.
+      std::vector<size_t> offsets;
+      if (!whollyInvalid) {
+        for (size_t bit = 0; bit < lhsBits.size(); ++bit) offsets.push_back(bit);
+        for (const auto& step : steps) {
+          std::vector<size_t> selected;
+          if (!applyStaticCombinationalSelectionStepOffsets(step, offsets, selected, true)) return true;
+          offsets = std::move(selected);
+        }
+      }
+      handled = true;
+      if (activeClippedCombinationalWrite_) *activeClippedCombinationalWrite_ = true;
+      for (const auto* step : invalidSteps) {
+        const auto& base = step->element ? step->element->value() : step->range->value();
+        const auto range = base.type->getCanonicalType().getFixedRange();
+        std::ostringstream reason;
+        reason << "Ignored out-of-range constant select write to " << describeLHSForDiagnostics(trackedLHS)
+               << ", declared range=[" << range.left << ":" << range.right << "]";
+        int32_t index = 0;
+        if (getConstantInt32(step->element ? step->element->selector() : step->range->left(), index))
+          reason << ", index=" << index;
+        reportWarning("ignored_out_of_range_constant_select_write", reason.str(),
+                      getSourceRange(assignedLHS));
+      }
+      if (whollyInvalid) return true;
+      const auto invalid = std::numeric_limits<size_t>::max();
+      std::vector<SNLBitNet*> currentBits;
+      if (assignmentActionRequiresCurrentBits(action)) {
+        for (const auto offset : offsets) currentBits.push_back(offset == invalid
+          ? getSingleBitNet(getConstNet(design, SNLNet::Type::AssignX)) : dataBits[offset]);
+      }
+      std::vector<SNLBitNet*> assignedBits;
+      if (!buildCombinationalAssignBits(design, action, offsets.size(), assignedBits,
+            assignmentActionRequiresCurrentBits(action) ? &currentBits : nullptr, failureReason)) return false;
+      for (size_t bit = 0; bit < offsets.size(); ++bit) {
+        if (offsets[bit] != invalid) dataBits[offsets[bit]] = assignedBits[bit];
+      }
+      return true;
     }
 
     bool createIndexedVectorSelect(
@@ -29273,6 +29371,15 @@ endmodule
         replayBits = found->second;
       }
 
+      bool clippedWriteHandled = false;
+      if (!tryApplyOutOfRangeConstantWrite(design, assignedLHS, *replayLhs, action,
+            replayLhsBits, replayBits, failureReason, clippedWriteHandled)) return false;
+      if (clippedWriteHandled) {
+        (*activeProceduralReplayEnv_)[replaySymbol] = std::move(replayBits);
+        handled = true;
+        return true;
+      }
+
       if (sameLhs(&assignedLHS, replayLhs)) {
         std::vector<SNLBitNet*> assignedBits;
         if (!buildCombinationalAssignBits(
@@ -30599,6 +30706,17 @@ endmodule
       const Expression* assignedLHS = nullptr;
       AssignAction action;
       if (extractAssignment(*current, assignedLHS, action)) {
+        bool outOfRangeHandled = false;
+        if (!tryApplyOutOfRangeConstantWrite(design, *assignedLHS, lhsExpr, action,
+              lhsBits, dataBits, failureReason, outOfRangeHandled)) return false;
+        if (outOfRangeHandled) {
+          const slang::ast::ValueSymbol* symbol = nullptr;
+          if (assignmentUpdatesActiveProceduralValue(action) && activeProceduralReplayEnv_ &&
+              tryGetRootValueSymbolReference(lhsExpr, symbol)) {
+            (*activeProceduralReplayEnv_)[symbol] = dataBits;
+          }
+          return true;
+        }
         if (isConcatenationExpression(assignedLHS)) {
           return applyCombinationalConcatenationAssignment(
             design, action, lhsExpr, lhsBits, dataBits, replaySymbols,
@@ -30853,7 +30971,7 @@ endmodule
             assignedOffsets.insert(assignedOffsets.end(), offsets.begin(), offsets.end());
           } else {
             std::vector<size_t> selected;
-            if (!applyStaticCombinationalSelectionStepOffsets(step, offsets, selected)) {
+            if (!applyStaticCombinationalSelectionStepOffsets(step, offsets, selected, true)) {
               return false;
             }
             nextCandidates.push_back(std::move(selected));
@@ -30862,7 +30980,9 @@ endmodule
         candidates = std::move(nextCandidates);
       }
       for (const auto& offsets : candidates) {
-        assignedOffsets.insert(assignedOffsets.end(), offsets.begin(), offsets.end());
+        for (auto offset : offsets) {
+          if (offset != std::numeric_limits<size_t>::max()) assignedOffsets.push_back(offset);
+        }
       }
       return true;
     }
@@ -31004,6 +31124,15 @@ endmodule
             stripConversions(*assignedExpr)->kind != slang::ast::ExpressionKind::Concatenation &&
             stripConversions(lhsExpr)->kind != slang::ast::ExpressionKind::Concatenation) {
           continue;
+        }
+
+        if (targetsTrackedLhs && !sameLhs(assignedExpr, &lhsExpr) &&
+            !hasDynamicSelectionInLHS(*assignedExpr)) {
+          std::vector<size_t> offsets;
+          if (collectProceduralAssignmentOffsets(*assignedExpr, lhsExpr, lhsBits.size(), offsets)) {
+            for (auto offset : offsets) assignedMask[offset] = true;
+            continue;
+          }
         }
 
         if (hasDynamicSelectionInLHS(*assignedExpr)) {
@@ -31266,6 +31395,12 @@ endmodule
           const auto activeProceduralReplayEnvGuard = slang::ScopeGuard([&]() {
             activeProceduralReplayEnv_ = savedActiveProceduralReplayEnv;
           });
+          bool clippedWrite = false;
+          auto* savedClippedWrite = activeClippedCombinationalWrite_;
+          activeClippedCombinationalWrite_ = &clippedWrite;
+          const auto clippedWriteGuard = slang::ScopeGuard([&]() {
+            activeClippedCombinationalWrite_ = savedClippedWrite;
+          });
           size_t tempIndex = 0;
           {
 #ifdef NAJA_ENABLE_SV_CONSTRUCTOR_PERF_REPORT
@@ -31287,6 +31422,17 @@ endmodule
                   &subtreeSummaryCache,
                   replaySymbolsPtr)) {
               return false;
+            }
+          }
+          if (clippedWrite) {
+            const auto definiteMask = makeProceduralAssignedBitMask(
+              design, stmt, *lhsExpr, lhsBits, ignoredSymbols, true);
+            for (size_t bit = 0; bit < lhsBits.size(); ++bit) {
+              if (assignedBitMask[bit] && !definiteMask[bit]) {
+                failureReason = "ignored constant select write leaves combinational target incompletely assigned: " +
+                  describeLHSForDiagnostics(*lhsExpr);
+                return false;
+              }
             }
           }
           size_t changedBits = 0;
@@ -37757,8 +37903,59 @@ endmodule
           continue;
         }
         auto exprSourceRange = getSourceRange(*expr);
-        const Expression* connectionExpr = stripConnectionLValueArgConversions(*expr);
+        const Expression* connectionExpr = stripConnectionLValueArgConversions(
+          *expr, term->getDirection() == SNLTerm::Direction::Output);
         auto net = resolveExpressionNet(inst->getDesign(), *connectionExpr);
+
+        const Expression* actualExpr = connectionExpr;
+        if (term->getDirection() == SNLTerm::Direction::Input) {
+          actualExpr = expr;
+          while (actualExpr->kind == slang::ast::ExpressionKind::Conversion &&
+                 actualExpr->as<slang::ast::ConversionExpression>().isImplicit()) {
+            actualExpr = &actualExpr->as<slang::ast::ConversionExpression>().operand();
+          }
+        }
+        const auto actualWidth = getRepresentableExpressionBitWidth(*actualExpr);
+        const auto formalWidth = static_cast<size_t>(term->getWidth());
+        const bool resizedInputStorage = term->getDirection() == SNLTerm::Direction::Input &&
+          net && static_cast<size_t>(net->getWidth()) != formalWidth;
+        if (actualWidth && (*actualWidth != formalWidth || resizedInputStorage)) {
+          const auto direction = term->getDirection();
+          if (direction == SNLTerm::Direction::InOut) {
+            reportUnsupportedError("Unsupported inout port width mismatch for port '" + portName + "'",
+                                   exprSourceRange);
+            continue;
+          }
+          std::vector<SNLBitNet*> bits;
+          if (direction == SNLTerm::Direction::Input) {
+            if (!resolveExpressionBits(inst->getDesign(), *expr, formalWidth, bits) ||
+                bits.size() != formalWidth) {
+              reportUnsupportedError("Unable to resize input port '" + portName + "'", exprSourceRange);
+              continue;
+            }
+          } else {
+            if (!resolveAssignmentLHSBits(inst->getDesign(), *connectionExpr, bits, nullptr, true) || bits.empty()) {
+              reportUnsupportedError("Unable to resolve output port '" + portName + "'", exprSourceRange);
+              continue;
+            }
+            if (bits.size() > formalWidth) {
+              const bool isSigned = conn->port.kind == SymbolKind::Port &&
+                conn->port.as<slang::ast::PortSymbol>().getType().isSigned();
+              auto* fill = isSigned ? bits[formalWidth - 1]
+                : getSingleBitNet(getConstNet(inst->getDesign(), false));
+              for (size_t bit = formalWidth; bit < bits.size(); ++bit)
+                createAssignInstance(inst->getDesign(), fill, bits[bit], exprSourceRange);
+            }
+            bits.resize(formalWidth, nullptr);
+          }
+          connectInstanceTermBits(inst, term, bits);
+          std::ostringstream reason;
+          reason << "Port '" << portName << "' on instance '" << inst->getName().getString()
+                 << "': formal width=" << formalWidth << ", actual width=" << *actualWidth;
+          if (*actualWidth != formalWidth)
+            reportWarning("port_connection_width_mismatch", reason.str(), exprSourceRange);
+          continue;
+        }
 
         auto reportInstanceConnectionFailure =
           [&](const std::string& failureReason) {
@@ -38143,6 +38340,7 @@ endmodule
     const Expression* activeProceduralReplayLHS_ {nullptr};
     const std::vector<SNLBitNet*>* activeProceduralReplayBits_ {nullptr};
     ProceduralReplayEnv* activeProceduralReplayEnv_ {nullptr};
+    bool* activeClippedCombinationalWrite_ {nullptr};
     mutable std::vector<std::pair<const Symbol*, int64_t>> activeForLoopConstants_ {};
     mutable std::vector<std::pair<std::string, int64_t>> activeForLoopNameConstants_ {};
     mutable std::vector<bool> activeForLoopBreaks_ {};

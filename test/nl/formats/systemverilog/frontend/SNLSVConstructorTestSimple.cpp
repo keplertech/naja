@@ -3199,10 +3199,10 @@ endmodule
   ASSERT_NE(nullptr, uAsc);
   ASSERT_NE(nullptr, uDesc);
 
-  EXPECT_NE(nullptr, uAsc->getInstTerm(static_cast<SNLBitTerm*>(ascY->getBit(0)))->getNet());
-  EXPECT_NE(nullptr, uAsc->getInstTerm(static_cast<SNLBitTerm*>(ascY->getBit(1)))->getNet());
-  EXPECT_EQ(nullptr, uAsc->getInstTerm(static_cast<SNLBitTerm*>(ascY->getBit(2)))->getNet());
-  EXPECT_EQ(nullptr, uAsc->getInstTerm(static_cast<SNLBitTerm*>(ascY->getBit(3)))->getNet());
+  EXPECT_EQ(nullptr, uAsc->getInstTerm(static_cast<SNLBitTerm*>(ascY->getBit(0)))->getNet());
+  EXPECT_EQ(nullptr, uAsc->getInstTerm(static_cast<SNLBitTerm*>(ascY->getBit(1)))->getNet());
+  EXPECT_NE(nullptr, uAsc->getInstTerm(static_cast<SNLBitTerm*>(ascY->getBit(2)))->getNet());
+  EXPECT_NE(nullptr, uAsc->getInstTerm(static_cast<SNLBitTerm*>(ascY->getBit(3)))->getNet());
 
   EXPECT_NE(nullptr, uDesc->getInstTerm(static_cast<SNLBitTerm*>(descY->getBit(0)))->getNet());
   EXPECT_NE(nullptr, uDesc->getInstTerm(static_cast<SNLBitTerm*>(descY->getBit(1)))->getNet());
@@ -11478,7 +11478,7 @@ TEST_F(SNLSVConstructorTestSimple, parseInstanceConnectionScalarInputWidthResize
   EXPECT_TRUE(std::filesystem::exists(dumpedVerilog));
 }
 
-TEST_F(SNLSVConstructorTestSimple, parseInstanceConnectionScalarOutputWidthMismatchReportsRTL) {
+TEST_F(SNLSVConstructorTestSimple, parseInstanceConnectionScalarOutputWidthExtensionSupported) {
   SNLSVConstructor constructor(library_);
   std::filesystem::path outPath(SNL_SV_DUMPER_TEST_PATH);
   outPath /= "instance_connection_scalar_output_width_mismatch_reports_rtl";
@@ -11497,20 +11497,22 @@ TEST_F(SNLSVConstructorTestSimple, parseInstanceConnectionScalarOutputWidthMisma
          << "endmodule\n";
   svFile.close();
 
-  try {
-    constructor.construct(svPath);
-    FAIL() << "Expected unsupported SystemVerilog element exception";
-  } catch (const SNLSVConstructorException& e) {
-    const std::string reason = e.what();
-    EXPECT_NE(std::string::npos, reason.find("Unsupported SystemVerilog elements encountered"))
-      << reason;
-    EXPECT_NE(std::string::npos, reason.find(svPath.filename().string())) << reason;
-    EXPECT_NE(std::string::npos, reason.find("Unsupported instance connection for port 'a'"))
-      << reason;
-    EXPECT_NE(std::string::npos, reason.find("cannot set u/a to a[1:0], bus width is 2"))
-      << reason;
-    EXPECT_NE(std::string::npos, reason.find("[RTL: a]")) << reason;
+  constructor.construct(svPath);
+  auto* top = library_->getSNLDesign(NLName("top"));
+  ASSERT_NE(nullptr, top);
+  auto* output = top->getBusNet(NLName("a"));
+  auto* child = top->getInstance(NLName("u"));
+  ASSERT_NE(nullptr, child);
+  EXPECT_EQ(output->getBit(0), child->getInstTerm(
+    child->getModel()->getScalarTerm(NLName("a")))->getNet());
+  bool highDrivenByZero = false;
+  for (auto* term : output->getBit(1)->getInstTerms()) {
+    if (NLDB0::isAssign(term->getInstance()->getModel()) &&
+        term->getBitTerm() == NLDB0::getAssignOutput()) {
+      highDrivenByZero = term->getInstance()->getInstTerm(NLDB0::getAssignInput())->getNet()->isConstant0();
+    }
   }
+  EXPECT_TRUE(highDrivenByZero);
 }
 
 TEST_F(SNLSVConstructorTestSimple, parseInstanceConnectionMemberAccessSupported) {
@@ -12112,7 +12114,7 @@ endmodule
 
 TEST_F(
   SNLSVConstructorTestSimple,
-  parseInstanceConnectionOutputPackedWiderActualReportsWidths) {
+  parseInstanceConnectionOutputPackedWiderActualSupported) {
   SNLSVConstructor constructor(library_);
   std::filesystem::path outPath(SNL_SV_DUMPER_TEST_PATH);
   outPath = outPath / "instance_connection_output_packed_wider_actual_reports_widths";
@@ -12141,18 +12143,15 @@ endmodule
 )";
   svFile.close();
 
-  try {
-    constructor.construct(svPath);
-    FAIL() << "Expected unsupported SystemVerilog element exception";
-  } catch (const SNLSVConstructorException& e) {
-    const std::string reason = e.what();
-    EXPECT_NE(std::string::npos, reason.find("Unsupported instance connection for port 'd_o'"))
-      << reason;
-    EXPECT_NE(
-      std::string::npos,
-      reason.find("term width is 2, actual width is 3, direction is output"))
-      << reason;
-  }
+  EXPECT_NO_THROW(constructor.construct(svPath));
+  auto* top = library_->getSNLDesign(NLName("instance_connection_output_packed_wider_actual_reports_widths"));
+  ASSERT_NE(nullptr, top);
+  auto* child = top->getInstance(NLName("u_pair"));
+  ASSERT_NE(nullptr, child);
+  auto* formal = child->getModel()->getBusTerm(NLName("d_o"));
+  auto* actual = top->getBusNet(NLName("y"));
+  for (int bit = 0; bit < 2; ++bit)
+    EXPECT_EQ(actual->getBit(bit), child->getInstTerm(formal->getBit(bit))->getNet());
 }
 
 TEST_F(SNLSVConstructorTestSimple, parseInterfacePortWithoutModportSkipped) {
@@ -25526,7 +25525,7 @@ endmodule
 
 TEST_F(
   SNLSVConstructorTestSimple,
-  parseAlwaysCombLHSSimpleRangeSelectOutOfRangeUnsupported) {
+  parseAlwaysCombLHSSimpleRangeSelectOutOfRangeSupported) {
   SNLSVConstructor constructor(library_);
   std::filesystem::path outPath(SNL_SV_DUMPER_TEST_PATH);
   outPath = outPath / "always_comb_lhs_simple_range_select_out_of_range_unsupported";
@@ -25552,10 +25551,7 @@ endmodule
 )";
   svFile.close();
 
-  expectUnsupportedConstruct(
-    constructor,
-    svPath,
-    {"constant range-select out of range in always_comb assignment"});
+  EXPECT_NO_THROW(constructor.construct(svPath));
 }
 
 TEST_F(
@@ -25792,7 +25788,7 @@ endmodule
 
 TEST_F(
   SNLSVConstructorTestSimple,
-  parseAlwaysCombLHSConstantElementSelectOutOfRangeUnsupported) {
+  parseAlwaysCombLHSConstantElementSelectOutOfRangeSupported) {
   SNLSVConstructor constructor(library_);
   std::filesystem::path outPath(SNL_SV_DUMPER_TEST_PATH);
   outPath = outPath / "always_comb_lhs_constant_element_select_out_of_range_unsupported";
@@ -25819,10 +25815,7 @@ endmodule
 )";
   svFile.close();
 
-  expectUnsupportedConstruct(
-    constructor,
-    svPath,
-    {"constant element-select index out of range in always_comb assignment"});
+  EXPECT_NO_THROW(constructor.construct(svPath));
 }
 
 TEST_F(
@@ -31492,7 +31485,7 @@ endmodule
 
 TEST_F(
   SNLSVConstructorTestSimple,
-  parseSequentialMultiAssignmentResetConstantElementSelectOutOfRangeUnsupported) {
+  parseSequentialMultiAssignmentResetConstantElementSelectOutOfRangeSupported) {
   SNLSVConstructor constructor(library_);
   std::filesystem::path outPath(SNL_SV_DUMPER_TEST_PATH);
   outPath =
@@ -31529,10 +31522,7 @@ endmodule
 )";
   svFile.close();
 
-  expectUnsupportedConstruct(
-    constructor,
-    svPath,
-    {"constant element-select index out of range in sequential assignment"});
+  EXPECT_NO_THROW(constructor.construct(svPath));
 }
 
 TEST_F(
@@ -44275,4 +44265,229 @@ endmodule
     quote(tbPath) + " " + quote(path);
   ASSERT_EQ(0, std::system(rtlCompile.c_str()));
   ASSERT_EQ(0, std::system(("vvp " + quote(executable)).c_str()));
+}
+
+
+TEST_F(SNLSVConstructorTestSimple, parseConstantOutOfRangeWritesSimulate) {
+  const auto dir = std::filesystem::path(SNL_SV_DUMPER_TEST_PATH) / "constant_write_bounds";
+  std::filesystem::create_directories(dir);
+  const auto source = dir / "source.sv";
+  std::ofstream sv(source);
+  sv << R"(module constant_write_bounds(input clk, reset, choose, input [4:0] d,
+    output reg [3:0] q, output reg [3:0] c, output [3:0] words);
+    reg [1:0] entries [0:1];
+    reg [3:0] temporary;
+    always @(posedge clk or posedge reset) begin
+      if (reset) begin q <= 0; entries[0] <= 0; entries[1] <= 0; entries[2] <= 0; end
+      else begin
+        q <= 0;
+        q[5:1] <= d;
+        q[9] <= d[0];
+        for (int i=0; i<3; i++) entries[i] <= d[i +: 2];
+        entries[choose][7] <= d[0];
+      end
+    end
+    assign words = {entries[1], entries[0]};
+    always_comb begin
+      temporary = 0;
+      if (choose) temporary[5:1] = d;
+      else temporary[8] = d[0];
+      c = temporary;
+    end
+  endmodule
+)";
+  sv.close();
+  SNLSVConstructor constructor(library_);
+  SNLSVConstructor::ConstructOptions options;
+  const auto diagnostics = dir / "diagnostics.log";
+  options.diagnosticsReportPath = diagnostics;
+  constructor.construct(source, options);
+  std::ifstream report(diagnostics);
+  const std::string reportText((std::istreambuf_iterator<char>(report)), {});
+  EXPECT_NE(std::string::npos, reportText.find("ignored_out_of_range_constant_select_write"));
+  EXPECT_NE(std::string::npos, reportText.find("declared range=[0:1], index=2"));
+  auto* top = library_->getSNLDesign(NLName("constant_write_bounds"));
+  ASSERT_NE(nullptr, top);
+  const auto dumped = dumpTopAndGetVerilogPath(top, "constant_write_bounds_dump");
+  const auto tbPath = dir / "tb.sv";
+  std::ofstream tb(tbPath);
+  tb << R"(module tb;
+    reg clk=0, reset=0, choose=0;
+    reg [4:0] d=0;
+    wire [3:0] q,c,words;
+    constant_write_bounds dut(.*);
+    integer i;
+    initial begin
+      #1; reset=1; #1;
+      if (q !== 0 || words !== 0) $fatal(1,"reset mismatch");
+      reset=0;
+      for (i=0;i<64;i=i+1) begin
+        d=i; choose=i[5]; #1; clk=1; #1;
+        if(q !== {d[2:0],1'b0} || words !== {d[2:1],d[1:0]} ||
+           c !== (choose ? {d[2:0],1'b0}:4'b0)) $fatal(1,"write mismatch %d",i);
+        clk=0;
+      end
+      $finish;
+    end
+  endmodule
+)";
+  tb.close();
+  auto quote = [](const std::filesystem::path& path) { return "'" + path.string() + "'"; };
+  for (const auto& model : {source, dumped}) {
+    const auto executable = dir / "simulation.vvp";
+    ASSERT_EQ(0, std::system(("iverilog -g2012 -s tb -o " + quote(executable) + " " +
+      quote(tbPath) + " " + quote(model) + (model == dumped && std::filesystem::exists(dumped.parent_path() / "naja_primitives.v")
+        ? " " + quote(dumped.parent_path() / "naja_primitives.v") : "")).c_str()));
+    ASSERT_EQ(0, std::system(("vvp " + quote(executable)).c_str()));
+  }
+}
+
+TEST_F(SNLSVConstructorTestSimple, parsePortWidthConversionsSimulate) {
+  const auto dir = std::filesystem::path(SNL_SV_DUMPER_TEST_PATH) / "port_width_conversions";
+  std::filesystem::create_directories(dir);
+  const auto source = dir / "source.sv";
+  std::ofstream sv(source);
+  sv << R"(module unsigned_source(input [1:0] d, output [1:0] y); assign y=d; endmodule
+    module signed_source(input [1:0] d, output signed [1:0] y); assign y=d; endmodule
+    module ascending_source(input [1:0] d, output signed [0:1] y); assign y=d; endmodule
+    module sink(input [3:0] a, output [3:0] y); assign y=a; endmodule
+    module small_sink(input [1:0] a, output [1:0] y); assign y=a; endmodule
+    module port_width_conversions(input [3:0] a, input signed [1:0] s,
+      output [3:0] uo, so, ui, si, ci, co, ei, output [0:3] ao, output [1:0] trunc);
+      unsigned_source u(.d(a[1:0]),.y(uo));
+      signed_source v(.d(a[1:0]),.y(so));
+      sink w(.a(a[1:0]),.y(ui));
+      sink x(.a(s),.y(si));
+      sink z(.a({a[0],1'b1}),.y(ci));
+      signed_source cat(.d(a[1:0]),.y({co[3:2],co[1:0]}));
+      ascending_source asc(.d(a[1:0]),.y(ao));
+      sink cast(.a(4'($unsigned(s))),.y(ei));
+      small_sink t(.a(a),.y(trunc));
+    endmodule
+)";
+  sv.close();
+  SNLSVConstructor constructor(library_);
+  constructor.construct(source);
+  auto* top = library_->getSNLDesign(NLName("port_width_conversions"));
+  ASSERT_NE(nullptr, top);
+  const auto dumped = dumpTopAndGetVerilogPath(top, "port_width_conversions_dump");
+  const auto tbPath = dir / "tb.sv";
+  std::ofstream tb(tbPath);
+  tb << R"(module tb;
+    reg [3:0] a; reg signed [1:0] s;
+    wire [3:0] uo,so,ui,si,ci,co,ei; wire [0:3] ao; wire [1:0] trunc;
+    port_width_conversions dut(.*);
+    integer i;
+    task check; begin #1;
+      if (uo !== {2'b0,a[1:0]} || so !== {{2{a[1]}},a[1:0]} ||
+          ui !== {2'b0,a[1:0]} || si !== {{2{s[1]}},s} ||
+          ci !== {2'b0,a[0],1'b1} || co !== {{2{a[1]}},a[1:0]} ||
+          ao !== {{2{a[1]}},a[1:0]} || ei !== {2'b0,s} || trunc !== a[1:0]) $fatal(1,"port mismatch %b %b",a,s);
+    end endtask
+    initial begin
+      for (i=0;i<64;i=i+1) begin a=i; s=i>>4; check; end
+      a='x; s='x; check; a='z; s='z; check;
+      $finish;
+    end
+  endmodule
+)";
+  tb.close();
+  auto quote = [](const std::filesystem::path& path) { return "'" + path.string() + "'"; };
+  for (const auto& model : {source, dumped}) {
+    const auto executable = dir / "simulation.vvp";
+    ASSERT_EQ(0, std::system(("iverilog -g2012 -s tb -o " + quote(executable) + " " +
+      quote(tbPath) + " " + quote(model) + (model == dumped && std::filesystem::exists(dumped.parent_path() / "naja_primitives.v")
+        ? " " + quote(dumped.parent_path() / "naja_primitives.v") : "")).c_str()));
+    ASSERT_EQ(0, std::system(("vvp " + quote(executable)).c_str()));
+  }
+}
+
+TEST_F(SNLSVConstructorTestSimple, parseInoutWidthMismatchStillRejected) {
+  const auto dir = std::filesystem::path(SNL_SV_DUMPER_TEST_PATH) / "inout_width_mismatch";
+  std::filesystem::create_directories(dir);
+  const auto source = dir / "source.sv";
+  std::ofstream sv(source);
+  sv << "module leaf(inout [1:0] a); endmodule\n"
+     << "module root(inout [3:0] a); leaf u(.a(a)); endmodule\n";
+  sv.close();
+  SNLSVConstructor constructor(library_);
+  EXPECT_THROW(constructor.construct(source), SNLSVConstructorException);
+}
+
+
+TEST_F(SNLSVConstructorTestSimple, parseIgnoredConstantWritePreservesLatchRejection) {
+  const auto dir = std::filesystem::path(SNL_SV_DUMPER_TEST_PATH) / "ignored_write_latch";
+  std::filesystem::create_directories(dir);
+  const auto source = dir / "source.sv";
+  std::ofstream sv(source);
+  sv << "module root(input choose, input [3:0] a, output reg [3:0] y);\n"
+     << "always_comb if (choose) y=a; else y[8]=a[0]; endmodule\n";
+  sv.close();
+  SNLSVConstructor constructor(library_);
+  EXPECT_THROW(constructor.construct(source), SNLSVConstructorException);
+}
+
+TEST_F(SNLSVConstructorTestSimple, parseConstantPartialWriteShapesSimulate) {
+  const std::vector<std::tuple<std::string, std::string, size_t, std::string>> cases {
+    {"[3:0]", "[5:1]", 5, "{d[2:0],1'b0}"},
+    {"[-1:-3]", "[-3:-5]", 3, "{2'b0,d[2]}"},
+    {"[0:3]", "[2:5]", 4, "{2'b0,d[3:2]}"},
+    {"[1:0][2:0]", "[3:1]", 9, "{d[2:0],3'b0}"},
+    {"[1:0][2:0]", "[-1 +: 2]", 6, "{3'b0,d[5:3]}"},
+    {"[3:0]", "[7:5]", 3, "4'b0"},
+    {"[3:0]", "[5 -: 5]", 5, "{d[2:0],1'b0}"},
+    {"[3:0]", "[5:1]", 5, "{d[2:0],1'b0}"},
+  };
+  for (size_t i = 0; i < cases.size(); ++i) {
+    const auto& [shape, selection, width, expected] = cases[i];
+    const bool compound = i == 7;
+    SCOPED_TRACE(shape + selection + (compound ? " compound" : ""));
+    const auto name = "partial_write_shape_" + std::to_string(i);
+    const auto dir = std::filesystem::path(SNL_SV_DUMPER_TEST_PATH) / name;
+    std::filesystem::create_directories(dir);
+    const auto source = dir / "source.sv";
+    std::ofstream sv(source);
+    sv << "module " << name << "(input clk, input [" << width-1 << ":0] d, output reg "
+       << shape << " q, c);\n"
+       << "always @(posedge clk) begin q " << (compound ? "= " : "<= ") << "0; q"
+       << selection << (compound ? " ^= " : " <= ") << "d; end\n"
+       << "always_comb begin c = 0; c" << selection << (compound ? " ^= " : " = ")
+       << "d; end endmodule\n";
+    sv.close();
+    SNLSVConstructor constructor(library_);
+    constructor.construct(source);
+    auto* top = library_->getSNLDesign(NLName(name));
+    ASSERT_NE(nullptr, top);
+    const auto dumped = dumpTopAndGetVerilogPath(top, name + "_dump");
+    const auto tbPath = dir / "tb.sv";
+    std::ofstream tb(tbPath);
+    tb << "module tb; reg clk=0; reg [" << width-1 << ":0] d; wire " << shape << " q,c;\n"
+       << name << " dut(.*); integer pattern; initial begin\n"
+       << "for(pattern=0;pattern<" << (1u << width) << ";pattern=pattern+1) begin\n"
+       << "d=pattern; #1; clk=1; #1; if(q !== " << expected << " || c !== " << expected
+       << ") $fatal(1,\"partial write mismatch %d\",pattern); clk=0; end\n"
+       << "$finish; end endmodule\n";
+    tb.close();
+    auto quote = [](const std::filesystem::path& path) { return "'" + path.string() + "'"; };
+    auto reference = source;
+    if (i == 3 || i == 4) {
+      // Icarus rejects out-of-range multidimensional packed part-selects.
+      // Use the independently flattened bit selection as the simulation oracle.
+      reference = dir / "reference.sv";
+      const auto flatSelection = i == 3 ? "[11:3]" : "[-3 +: 6]";
+      std::ofstream ref(reference);
+      ref << "module " << name << "(input clk, input [" << width-1
+          << ":0] d, output reg [5:0] q,c);\n"
+          << "always @(posedge clk) begin q<=0; q" << flatSelection << "<=d; end\n"
+          << "always_comb begin c=0; c" << flatSelection << "=d; end endmodule\n";
+    }
+    for (const auto& model : {reference, dumped}) {
+      const auto executable = dir / "simulation.vvp";
+      const auto primitives = dumped.parent_path() / "naja_primitives.v";
+      ASSERT_EQ(0, std::system(("iverilog -g2012 -s tb -o " + quote(executable) + " " +
+        quote(tbPath) + " " + quote(model) + (model == dumped && std::filesystem::exists(primitives)
+          ? " " + quote(primitives) : "")).c_str()));
+      ASSERT_EQ(0, std::system(("vvp " + quote(executable)).c_str()));
+    }
+  }
 }

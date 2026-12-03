@@ -369,6 +369,21 @@ blocking targets retain storage. A register omitted from the reset branch holds
 its value while reset is asserted; only reset-branch assignments acquire the
 asynchronous control. Existing mixed-scheduling diagnostics still apply.
 
+Constant out-of-range element writes in clocked and combinational blocks are
+ignored. Partially out-of-range constant slices update only their valid bits,
+retaining the original RHS bit positions. The warning
+``ignored_out_of_range_constant_select_write`` reports the destination, folded
+index and selected dimension's declared range. Ignored writes do not satisfy
+combinational definite-assignment checks. If dropping a write leaves a written
+combinational bit without an assignment on some path, loading fails.
+
+Input and output port connections follow assignment sizing. Inputs truncate or
+extend the actual expression; outputs truncate or extend the formal value into
+the actual storage. Signed values use sign extension, unsigned values use zero
+extension. Output formal bits beyond a narrower actual remain open. Width
+mismatches report ``port_connection_width_mismatch`` alongside Slang diagnostics.
+Inout connections still require matching widths.
+
 Continuous assignments can call combinational functions whose result is selected
 by ``case``, ``casez``, or ``casex``, including functions with escaped names
 and concatenated arguments. Wildcard patterns use
