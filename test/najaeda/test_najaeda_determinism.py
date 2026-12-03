@@ -174,7 +174,7 @@ end;
 """
 
 
-def dump_state(output, timing=False, resets=False, graphs=False):
+def dump_state(output, timing=False, resets=False, graphs=False, partial=False):
     from najaeda import naja
 
     # Capture the live database before invoking any dumper. A dumper-only sort
@@ -241,6 +241,16 @@ def dump_state(output, timing=False, resets=False, graphs=False):
                 for row in naja.SNLOccurrence(term).getFaninStartpoints()]]
             for term in top.getBitTerms()
             if term.getDirection() == naja.SNLTerm.Direction.Output]])
+        if partial:
+            result = naja.SNLOccurrence(top.getTerm("result")).getFaninStartpoints()
+            assert len(result) == 1 and result[0]["launchPin"].getObject() == top.getTerm("source")
+            stored = naja.SNLOccurrence(top.getTerm("stored")).getFaninStartpoints()
+            assert len(stored) == 1 and stored[0]["kind"] == "blackbox"
+            report = top.getTimingCoverageReport()
+            assert len(report) == 1 and report[0]["treatment"] == "partial"
+            state.append(["timing_coverage", [
+                [occurrence_id(row["occurrence"]), row["model"], row["reason"],
+                 row["treatment"], row["detail"]] for row in report]])
         if resets:
             def domains(values):
                 return sorted([d.getNLReset().getName(), [occurrence_id(o) for o in d.getSources()]] for d in values)
@@ -314,6 +324,19 @@ def worker(kind, source, output, run):
             db.loadVHDL(source, top="top", diagnostics_report_path=None)
         top = universe.getTopDesign()
         assert top.getInstance("u").getModel() == db.getLibrary("CELL_LIB").getSNLDesign("CELL_A")
+    elif kind == "liberty_timing":
+        db.loadLibertyPrimitives([source])
+        library = naja.NLLibrary.create(db, "designs")
+        top = naja.SNLDesign.create(library, "top")
+        universe.setTopDesign(top)
+        model = db.getLibrary("timing_cells").getSNLDesign("mixed")
+        instance = naja.SNLInstance.create(top, model, "cell")
+        for name in ("source", "control", "result", "stored"):
+            model_term = model.getTerm(name)
+            port = naja.SNLScalarTerm.create(top, model_term.getDirection(), name)
+            net = naja.SNLScalarNet.create(top, name)
+            port.setNet(net)
+            instance.getInstTerm(model_term).setNet(net)
     elif kind == "liberty_gates":
         db.loadLibertyPrimitives([source])
         library = naja.NLLibrary.create(db, "designs")
@@ -360,14 +383,17 @@ def worker(kind, source, output, run):
     else:
         raise ValueError(kind)
     output = Path(output)
-    dump_state(output / "original", timing=kind in ("sv_timing", "sv_resets"), resets=kind == "sv_resets", graphs=kind == "v_graph")
+    dump_state(output / "original", timing=kind in ("sv_timing", "sv_resets", "liberty_timing"), resets=kind == "sv_resets", graphs=kind == "v_graph", partial=kind == "liberty_timing")
     universe.destroy()
     if kind in ("sv_liberty", "vhd_liberty"):
         universe = naja.NLUniverse.create()
         db = naja.NLDB.create(universe)
         db.loadLibertyPrimitives([str(Path(source).with_name("cells.lib"))])
+    elif kind == "liberty_timing":
+        db = naja.NLDB.create(naja.NLUniverse.create())
+        db.loadLibertyPrimitives([source])
     naja.NLDB.loadNajaIF(str(output / "original" / "snapshot"))
-    dump_state(output / "reloaded", timing=kind in ("sv_timing", "sv_resets"), resets=kind == "sv_resets", graphs=kind == "v_graph")
+    dump_state(output / "reloaded", timing=kind in ("sv_timing", "sv_resets", "liberty_timing"), resets=kind == "sv_resets", graphs=kind == "v_graph", partial=kind == "liberty_timing")
     assert allocations  # Retain heap perturbation until both dumps are complete.
 
 
@@ -453,6 +479,28 @@ class NajaEDADeterminismTest(unittest.TestCase):
                 else:
                     with self.subTest(language=kind, run=run, phase="fresh process"):
                         self.assert_artifacts_equal(baseline, original)
+
+    def test_partial_timing_cell(self):
+        self.check_determinism("liberty_timing", """
+library (timing_cells) {
+  cell (mixed) {
+    pin (source) { direction : input; }
+    pin (control) {
+      direction : input;
+      timing () { related_pin : "source"; timing_type : setup_rising; }
+    }
+    pin (result) {
+      direction : output;
+      state_function : "held & source";
+      timing () { related_pin : "source"; timing_type : combinational; }
+    }
+    pin (stored) {
+      direction : output;
+      timing () { related_pin : "source"; timing_type : rising_edge; }
+    }
+  }
+}
+""")
 
     def test_liberty_gate_intent(self):
         benchmarks = Path(os.environ.get(
@@ -1776,10 +1824,14 @@ if __name__ == "__main__":
         if len(sys.argv) > 4 and sys.argv[4] in ("sv_liberty", "vhd_liberty"):
             db = naja.NLDB.create(naja.NLUniverse.create())
             db.loadLibertyPrimitives([str(Path(sys.argv[2]).parents[2] / "cells.lib")])
+        elif len(sys.argv) > 4 and sys.argv[4] == "liberty_timing":
+            db = naja.NLDB.create(naja.NLUniverse.create())
+            db.loadLibertyPrimitives([str(Path(sys.argv[2]).parents[2] / "source.liberty_timing")])
         naja.NLDB.loadNajaIF(sys.argv[2])
         assert not naja.intentAvailable(), "cold snapshots must not expose retained intent"
-        dump_state(Path(sys.argv[3]), timing=len(sys.argv) > 4 and sys.argv[4] in ("sv_timing", "sv_resets"),
+        dump_state(Path(sys.argv[3]), timing=len(sys.argv) > 4 and sys.argv[4] in ("sv_timing", "sv_resets", "liberty_timing"),
                    resets=len(sys.argv) > 4 and sys.argv[4] == "sv_resets",
-                   graphs=len(sys.argv) > 4 and sys.argv[4] == "v_graph")
+                   graphs=len(sys.argv) > 4 and sys.argv[4] == "v_graph",
+                   partial=len(sys.argv) > 4 and sys.argv[4] == "liberty_timing")
     else:
         unittest.main()

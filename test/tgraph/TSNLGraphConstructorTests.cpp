@@ -379,7 +379,7 @@ TEST_F(TSNLGraphConstructorTests, constantsAndUnconnectedPinsDoNotInventDependen
   EXPECT_EQ(TConstantPropagator::Value::Unknown, values[constructor.getNode(SNLOccurrence(output))]);
 }
 
-TEST_F(TSNLGraphConstructorTests, mixedSequentialOutputsAreReportedOpaque) {
+TEST_F(TSNLGraphConstructorTests, unsupportedOutputDoesNotRemoveCaptureRelationship) {
   auto* model = NLDB0::getDFF();
   auto sequence = SNLDesignModeling::getSequentialModel(model);
   sequence.outputs.front().function = {};
@@ -389,10 +389,10 @@ TEST_F(TSNLGraphConstructorTests, mixedSequentialOutputsAreReportedOpaque) {
   SNLInstance::create(top_, model, NLName("mixed"));
   TSNLGraphConstructor constructor;
   expectCoverage(constructor, "mixed combinational/sequential output is unsupported");
-  ASSERT_EQ(1u, constructor.getCoverageReport().size());
-  EXPECT_EQ(TSNLGraphConstructor::Treatment::Opaque, constructor.getCoverageReport().front().treatment);
+  ASSERT_FALSE(constructor.getCoverageReport().empty());
+  EXPECT_EQ(TSNLGraphConstructor::Treatment::Partial, constructor.getCoverageReport().front().treatment);
   EXPECT_EQ(0u, constructor.getGraph().getEdgesCount());
-  EXPECT_EQ(0u, constructor.getGraph().getCaptureEdgesCount());
+  EXPECT_EQ(1u, constructor.getGraph().getCaptureEdgesCount());
 }
 
 TEST_F(TSNLGraphConstructorTests, invertedClockAndStateOutputPreserveTimingEdges) {
@@ -428,6 +428,69 @@ TEST_F(TSNLGraphConstructorTests, sequentialTimingWithoutExplicitModelIsReported
   SNLInstance::create(top_, model, NLName("flop"));
   TSNLGraphConstructor constructor;
   expectCoverage(constructor, "sequential cell has no explicit flip-flop/latch model");
+}
+
+TEST_F(TSNLGraphConstructorTests, timingOnlyCellRetainsIndependentTerminalArcs) {
+  auto* primitives = NLLibrary::create(library_->getDB(), NLLibrary::Type::Primitives);
+  auto* model = SNLDesign::create(primitives, SNLDesign::Type::Primitive, NLName("mixed"));
+  auto* clock = port(model, "clock", SNLTerm::Direction::Input);
+  auto* enable = port(model, "enable", SNLTerm::Direction::Input);
+  auto* output = port(model, "output", SNLTerm::Direction::Output);
+  auto* stored = port(model, "stored", SNLTerm::Direction::Output);
+  SNLDesignModeling::addInputsToClockArcs({enable}, clock);
+  SNLDesignModeling::addClockToOutputsArcs(clock, {stored});
+  SNLDesignModeling::addCombinatorialArcs({clock}, {output});
+  auto* instance = SNLInstance::create(top_, model, NLName("cell"));
+  TSNLGraphConstructor constructor;
+  construct(constructor);
+  const auto& graph = constructor.getGraph();
+  auto id = [&](SNLScalarTerm* term) { return constructor.getNode(SNLOccurrence(instance->getInstTerm(term))); };
+  auto arc = edge(graph, id(clock), id(output));
+  ASSERT_NE(TGraph::kInvalidEdge, arc);
+  EXPECT_EQ(TEdge::Kind::Combinational, graph.getEdge(arc)->getKind());
+  EXPECT_TRUE(graph.getNode(id(output))->isCombinationalDriver());
+  EXPECT_EQ(TGraph::kInvalidEdge, edge(graph, id(enable), id(output)));
+  EXPECT_EQ(TGraph::kInvalidEdge, edge(graph, id(clock), id(stored)));
+  EXPECT_EQ(TNode::CellKind::Unknown, graph.getNode(id(stored))->getCellKind());
+  EXPECT_EQ(TNode::CellKind::Unknown, graph.getNode(id(enable))->getCellKind());
+  EXPECT_TRUE(graph.getNode(id(enable))->getCaptureInEdges().empty());
+  ASSERT_EQ(1u, constructor.getCoverageReport().size());
+  EXPECT_EQ(TSNLGraphConstructor::Treatment::Partial, constructor.getCoverageReport()[0].treatment);
+  EXPECT_EQ(SNLOccurrence(instance), constructor.getCoverageReport()[0].occurrence);
+}
+
+TEST_F(TSNLGraphConstructorTests, mixedOutputsKeepSeparateStateAndCombinationalDependencies) {
+  auto* model = modeledFlop();
+  auto* input = port(model, "aux", SNLTerm::Direction::Input);
+  auto* output = port(model, "result", SNLTerm::Direction::Output);
+  SNLDesignModeling::addCombinatorialArcs({input}, {output});
+  auto* instance = SNLInstance::create(top_, model, NLName("cell"));
+  TSNLGraphConstructor constructor;
+  construct(constructor);
+  const auto& graph = constructor.getGraph();
+  auto id = [&](const char* name) { return constructor.getNode(SNLOccurrence(term(instance, name))); };
+  EXPECT_TRUE(constructor.getCoverageReport().empty());
+  EXPECT_TRUE(graph.getNode(id("Q"))->isFlopDataOutput());
+  EXPECT_TRUE(graph.getNode(id("D"))->isFlopDataInput());
+  EXPECT_TRUE(graph.getNode(id("result"))->isCombinationalDriver());
+  EXPECT_NE(TGraph::kInvalidEdge, edge(graph, id("aux"), id("result")));
+  EXPECT_EQ(TGraph::kInvalidEdge, edge(graph, id("aux"), id("Q")));
+  EXPECT_EQ(TGraph::kInvalidEdge, edge(graph, id("C"), id("result")));
+  ASSERT_NE(TGraph::kInvalidEdge, edge(graph, id("C"), id("Q")));
+  EXPECT_EQ(TEdge::Kind::State, graph.getEdge(edge(graph, id("C"), id("Q")))->getKind());
+  // An unrelated incomplete pin must not remove either supported relationship.
+  naja::DNL::destroy();
+  instance->destroy();
+  auto* extra = port(model, "missing", SNLTerm::Direction::Input);
+  SNLDesignModeling::setTermRole(extra, SNLDesignModeling::SNLTermRole::DataInput);
+  instance = SNLInstance::create(top_, model, NLName("cell"));
+  construct(constructor);
+  EXPECT_NE(TGraph::kInvalidEdge, edge(constructor.getGraph(), id("aux"), id("result")));
+  EXPECT_NE(TGraph::kInvalidEdge, edge(constructor.getGraph(), id("C"), id("Q")));
+  EXPECT_EQ(1u, constructor.getGraph().getNode(id("D"))->getCaptureInEdges().size());
+  EXPECT_EQ(TNode::CellKind::Unknown, constructor.getGraph().getNode(id("missing"))->getCellKind());
+  ASSERT_FALSE(constructor.getCoverageReport().empty());
+  EXPECT_EQ(TSNLGraphConstructor::Treatment::Partial, constructor.getCoverageReport()[0].treatment);
 }
 
 TEST_F(TSNLGraphConstructorTests, compositeClockExpressionIsReported) {
@@ -493,9 +556,13 @@ TEST_F(TSNLGraphConstructorTests, outputWithoutDependencyIsReported) {
   auto* output = port(model, "output", SNLTerm::Direction::Output);
   SNLDesignModeling::addCombinatorialArcs({input}, {output});
   port(model, "extra", SNLTerm::Direction::Output);
-  SNLInstance::create(top_, model, NLName("buffer"));
+  auto* instance = SNLInstance::create(top_, model, NLName("buffer"));
   TSNLGraphConstructor constructor;
   expectCoverage(constructor, "output has no dependency model");
+  auto from = constructor.getNode(SNLOccurrence(instance->getInstTerm(input)));
+  auto to = constructor.getNode(SNLOccurrence(instance->getInstTerm(output)));
+  EXPECT_NE(TGraph::kInvalidEdge, edge(constructor.getGraph(), from, to));
+  EXPECT_EQ(TSNLGraphConstructor::Treatment::Partial, constructor.getCoverageReport()[0].treatment);
 }
 
 TEST_F(TSNLGraphConstructorTests, combinationalArcFromOutputIsReported) {
@@ -1640,7 +1707,7 @@ TEST_F(TSNLGraphConstructorTests, scalarAndBusPlainLatchesCaptureForeignDataBesi
   }
 }
 
-TEST_F(TSNLGraphConstructorTests, incompleteLeafRollsBackInternalArcsAndPublishesCoverageAtomically) {
+TEST_F(TSNLGraphConstructorTests, incompleteLeafRetainsKnownArcsAndPublishesCoverageAtomically) {
   auto* model = modeledFlop();
   auto* extra = port(model, "extra", SNLTerm::Direction::Input);
   SNLDesignModeling::setTermRole(extra, SNLDesignModeling::SNLTermRole::DataInput);
@@ -1649,11 +1716,11 @@ TEST_F(TSNLGraphConstructorTests, incompleteLeafRollsBackInternalArcsAndPublishe
   EXPECT_THROW(constructor.getCoverageReport(), NLException);
   EXPECT_THROW(constructor.getCoverageCounts(), NLException);
   construct(constructor);
-  EXPECT_EQ(0u, constructor.getGraph().getEdgesCount());
-  EXPECT_EQ(0u, constructor.getGraph().getCaptureEdgesCount());
+  EXPECT_EQ(1u, constructor.getGraph().getEdgesCount());
+  EXPECT_EQ(1u, constructor.getGraph().getCaptureEdgesCount());
   ASSERT_EQ(1u, constructor.getCoverageReport().size());
   EXPECT_EQ(TSNLGraphConstructor::CoverageReason::IncompleteModeling, constructor.getCoverageReport().front().reason);
-  EXPECT_EQ(TSNLGraphConstructor::Treatment::Opaque, constructor.getCoverageReport().front().treatment);
+  EXPECT_EQ(TSNLGraphConstructor::Treatment::Partial, constructor.getCoverageReport().front().treatment);
   EXPECT_EQ("flop", constructor.getCoverageReport().front().modelName);
   auto* previous = &constructor.getGraph();
   naja::DNL::DNLFull unprocessed(top_);
@@ -1797,8 +1864,11 @@ TEST_F(TSNLGraphConstructorTests, genericMemoryReadDependenciesMustMatchInterfac
   construct(constructor);
   ASSERT_EQ(1u, constructor.getCoverageReport().size());
   EXPECT_EQ(TSNLGraphConstructor::CoverageReason::Memory, constructor.getCoverageReport().front().reason);
-  EXPECT_EQ(TSNLGraphConstructor::Treatment::Opaque, constructor.getCoverageReport().front().treatment);
-  EXPECT_EQ(0u, constructor.getGraph().getEdgesCount());
+  EXPECT_EQ(TSNLGraphConstructor::Treatment::Partial, constructor.getCoverageReport().front().treatment);
+  EXPECT_EQ(2u, constructor.getGraph().getEdgesCount());
+  EXPECT_NE(TGraph::kInvalidEdge, edge(constructor.getGraph(), id(address), id(output)));
+  EXPECT_NE(TGraph::kInvalidEdge, edge(constructor.getGraph(), id(input), id(output)));
+  EXPECT_EQ(TGraph::kInvalidEdge, edge(constructor.getGraph(), id(clock), id(output)));
   EXPECT_EQ(0u, constructor.getGraph().getCaptureEdgesCount());
 }
 

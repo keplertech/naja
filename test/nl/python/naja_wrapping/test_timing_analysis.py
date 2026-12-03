@@ -166,6 +166,50 @@ class TimingAnalysisTests(unittest.TestCase):
         self.assertEqual([], top.getTimingDiagnostics()["noClock"])
         self.assertEqual(2, len(top.getEndpoints()))
 
+    def test_partial_cell_traversal_is_per_terminal(self):
+        designs = naja.NLLibrary.create(self.db)
+        primitives = naja.NLLibrary.createPrimitives(self.db)
+        top = naja.SNLDesign.create(designs, "sample")
+        model = naja.SNLDesign.createPrimitive(primitives, "mixed")
+        pins = {name: naja.SNLScalarTerm.create(model, direction, name)
+                for name, direction in (
+                    ("source", naja.SNLTerm.Direction.Input),
+                    ("control", naja.SNLTerm.Direction.Input),
+                    ("result", naja.SNLTerm.Direction.Output),
+                    ("stored", naja.SNLTerm.Direction.Output))}
+        naja.SNLDesign.addInputsToClockArcs([pins["control"]], pins["source"])
+        naja.SNLDesign.addClockToOutputsArcs(pins["source"], [pins["stored"]])
+        naja.SNLDesign.addCombinatorialArcs([pins["source"]], [pins["result"]])
+        instance = naja.SNLInstance.create(top, model, "cell")
+        for name, pin in pins.items():
+            terminal = naja.SNLScalarTerm.create(top, pin.getDirection(), name)
+            net = naja.SNLScalarNet.create(top, name)
+            terminal.setNet(net)
+            instance.getInstTerm(pin).setNet(net)
+        self.universe.setTopDesign(top)
+        top.analyzeTiming()
+        report = top.getTimingCoverageReport()
+        self.assertEqual(1, len(report))
+        self.assertEqual("partial", report[0]["treatment"])
+        self.assertEqual(naja.SNLOccurrence(instance), report[0]["occurrence"])
+        result = naja.SNLOccurrence(top.getScalarTerm("result"))
+        launches = result.getFaninStartpoints()
+        self.assertEqual(1, len(launches))
+        self.assertEqual("input", launches[0]["kind"])
+        self.assertEqual(naja.SNLOccurrence(top.getScalarTerm("source")), launches[0]["launchPin"])
+        self.assertEqual({naja.SNLOccurrence(instance)}, launches[0]["cells"])
+        stored = naja.SNLOccurrence(top.getScalarTerm("stored"))
+        launches = stored.getFaninStartpoints()
+        self.assertEqual(1, len(launches))
+        self.assertEqual("blackbox", launches[0]["kind"])
+        self.assertEqual(naja.SNLOccurrence(instance.getInstTerm(pins["stored"])), launches[0]["launchPin"])
+        endpoints = naja.SNLOccurrence(top.getScalarTerm("source")).getFanoutEndpoints()
+        self.assertEqual([result], [row["endpoint"] for row in endpoints])
+        endpoints = naja.SNLOccurrence(top.getScalarTerm("control")).getFanoutEndpoints()
+        self.assertEqual(["blackbox"], [row["kind"] for row in endpoints])
+        self.assertEqual([naja.SNLOccurrence(instance.getInstTerm(pins["control"]))],
+                         [row["endpoint"] for row in endpoints])
+
     def test_modeled_cycle_exception(self):
         designs = naja.NLLibrary.create(self.db)
         primitives = naja.NLLibrary.createPrimitives(self.db)
@@ -230,7 +274,7 @@ class TimingAnalysisTests(unittest.TestCase):
             self.assertIsInstance(row["occurrence"], naja.SNLOccurrence)
             self.assertTrue(row["model"])
             self.assertTrue(row["detail"])
-            self.assertEqual("opaque", row["treatment"])
+            self.assertEqual("partial" if row["reason"] == "memory" else "opaque", row["treatment"])
         self.assertEqual(3, sum(top.getTimingCoverageCounts().values()))
 
     def test_latch_and_memory_state_endpoints(self):
