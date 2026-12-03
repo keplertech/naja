@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "TConstantPropagator.h"
+#include "NajaPerf.h"
 #include <deque>
 #include <map>
 #include <set>
@@ -340,6 +341,7 @@ Evaluation evaluate(const SNLTruthTable& table, const std::vector<Value>& inputs
 }
 } // namespace
 std::vector<Value> TConstantPropagator::run(TSNLGraphConstructor& constructor, const std::vector<Seed>& seeds) {
+  NajaPerf::Scope scope("TConstantPropagator::run");
   auto& graph = constructor.getGraph();
   std::vector<Value> values(graph.getNodesStorage().size(), Value::Unknown);
   std::deque<size_t> pending;

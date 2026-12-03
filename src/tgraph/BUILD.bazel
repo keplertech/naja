@@ -21,6 +21,7 @@ cc_library(
     includes = ["."],
     visibility = ["//visibility:public"],
     deps = [
+        "//src/core:naja_core",
         "//src/nl/netlist:naja_nl",
         "//src/dnl:naja_dnl",
         "@boost.dynamic_bitset",

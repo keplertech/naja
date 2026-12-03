@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "TClockPropagator.h"
+#include "NajaPerf.h"
 
 #include <deque>
 #include <limits>
@@ -215,6 +216,7 @@ void generatedWaveforms(const TGraph& graph,
 }  // namespace
 
 TClockPropagator::Result TClockPropagator::run(TGraph& graph) {
+  NajaPerf::Scope scope("TClockPropagator::run");
   const TEdge::ClockMask empty(graph.getClocksCount());
   const auto size = graph.getNodesStorage().size();
   for (const auto& edge : graph.getEdgesStorage()) {

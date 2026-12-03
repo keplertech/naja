@@ -109,6 +109,47 @@ edge flags nor runs the lossy loop breaker. An enabled data cycle, even in an
 unreachable component, raises ``std::logic_error``. Arithmetic overflow raises
 ``std::overflow_error`` instead of returning an infinite timing result.
 
+Performance monitoring
+----------------------
+
+TGraph passes use ``naja::NajaPerf`` to report elapsed wall time, process RSS,
+peak RSS and memory deltas for graph construction, constant propagation, loop
+breaking, clock propagation and numerical timing analysis. The no-argument
+constructor scope includes DNL acquisition; its nested ``construct(DNL)`` scope
+measures graph construction from the processed DNL. Measurements cover whole
+passes, including parallel timing propagation, without logging per-node work.
+Memory figures describe the process, not allocations owned by the graph.
+
+In Python, set ``NAJA_PERF=1`` before importing Naja to write ``naja_perf.log``,
+or set ``NAJA_PERF`` to a report path. For example:
+
+.. code-block:: sh
+
+   NAJA_PERF=/tmp/timing_perf.log python timing_analysis.py
+
+C++ callers initialize the same logger before invoking the passes:
+
+.. code-block:: cpp
+
+   #include "NajaPerf.h"
+
+   naja::NajaPerf::create(
+     naja::NajaPerf::getLogPathFromEnv("NAJA_PERF", "naja_perf.log"),
+     "timing_analysis");
+
+Unset or empty ``NAJA_PERF`` disables logging in these examples. An existing
+logger receives the scopes automatically. Scopes close on normal return and
+exception unwinding; a completed scope does not imply a successful pass.
+Reports are flushed at scope boundaries and summarized at process exit.
+The logger uses one process-wide scope stack: instrumented calls must not
+overlap across caller threads. Internal TBB workers do not create scopes.
+
+``bench/TGraphBench.cpp`` provides 54 synthetic regression cases for construction,
+constant and clock propagation, loop breaking, and numerical timing analysis.
+The ``tgraph_bench`` target is available through CMake and Bazel and runs in
+the advisory CodSpeed CPU simulation workflow. See ``bench/README.md`` for
+workload shapes, measurement boundaries, validation and local commands.
+
 Execution and verification
 --------------------------
 
