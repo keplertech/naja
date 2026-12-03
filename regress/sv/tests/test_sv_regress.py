@@ -635,6 +635,7 @@ endmodule
         self.assertIn("corev_pmp_granularity", local_command)
         self.assertIn("corev_pmp_lsu_tor", local_command)
         full_command = cva6["cva6_full_sim"]["commands"][0]
+        self.assertIn("--compare-rtl", full_command)
         for program in (
             "hello_world",
             "corev_dhrystone",

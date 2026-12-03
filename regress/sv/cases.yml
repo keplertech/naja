@@ -291,6 +291,7 @@ cases:
       commands:
         - - python3
           - "{naja}/regress/sv/cases/cva6/cva6_testharness.py"
+          - "--compare-rtl"
           - "--repo"
           - "{repo}"
           - "--artifacts"
