@@ -137,6 +137,15 @@ path to select another destination. An unset or empty value disables the
 performance report, which is appropriate when embedding Naja in a host Python
 process.
 
+Timing analysis also writes native TGraph pass measurements to this report:
+graph construction (with DNL acquisition shown separately), constant propagation
+when reset constraints are present, and clock propagation. C++ loop breaking and
+numerical timing analysis use the same logger when invoked. Each scope reports
+elapsed wall time and process memory, including memory deltas; these are not
+hardware timing values or graph-specific allocation counts. Scopes close even
+when a pass raises an exception. Enable the report before importing the native
+module, for example ``NAJA_PERF=/tmp/timing_perf.log python analysis.py``.
+
 Content hashes
 --------------
 

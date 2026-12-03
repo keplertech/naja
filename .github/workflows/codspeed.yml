@@ -58,13 +58,16 @@ jobs:
             -DPython3_EXECUTABLE="$(command -v python)"
 
       - name: Build benchmarks
-        run: cmake --build build-codspeed --target snl_bench snl_format_bench snl_logic_cone_bench naja --parallel 4
+        run: cmake --build build-codspeed --target snl_bench snl_format_bench snl_logic_cone_bench tgraph_bench naja --parallel 4
 
       # Exercise every workload and its correctness checks before uploading timings.
       - name: Validate LogicCone stress workloads
         run: |
           ./build-codspeed/bench/snl_logic_cone_bench
           NAJA_LOGIC_CONE_THREADS=4 ./build-codspeed/bench/snl_logic_cone_bench
+
+      - name: Validate TGraph workloads
+        run: ./build-codspeed/bench/tgraph_bench
 
       - name: Stage Python package from this build
         run: >-
@@ -87,6 +90,7 @@ jobs:
             ./build-codspeed/bench/snl_bench --benchmark_filter='::BM_(CreateNetlist0|CreateInstances|TraversalInstances|LoadVerilogFile|HierarchyTraversal|DNLConstruction|DNLIndependentNets|Equipotential|AssignChain|ConstantPropagation|DeadLogicElimination|DesignClone|InstanceLookupByName|InstanceLookupByID|TerminalReconnect)(\[|$)'
             ./build-codspeed/bench/snl_format_bench
             ./build-codspeed/bench/snl_logic_cone_bench
+            ./build-codspeed/bench/tgraph_bench
             python -m pytest bench/python/test_workflows.py --codspeed --codspeed-mode=simulation
 
   walltime:

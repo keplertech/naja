@@ -58,3 +58,8 @@ add_executable(snl_logic_cone_bench SNLLogicConeBench.cpp)
 target_link_libraries(snl_logic_cone_bench PRIVATE
   benchmark::benchmark naja_metrics naja_dnl naja_nl
 )
+
+add_executable(tgraph_bench TGraphBench.cpp)
+target_link_libraries(tgraph_bench PRIVATE
+  benchmark::benchmark naja_tgraph naja_dnl naja_nl TBB::tbb
+)

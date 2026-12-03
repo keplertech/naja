@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "TSNLGraphConstructor.h"
+#include "NajaPerf.h"
 
 #include <algorithm>
 #include <set>
@@ -834,6 +835,7 @@ size_t TSNLGraphConstructor::OccurrenceHash::operator()(const naja::NL::SNLOccur
 }
 
 void TSNLGraphConstructor::construct() {
+  NajaPerf::Scope scope("TSNLGraphConstructor::construct");
   auto* universe = NLUniverse::get();
   auto* top = universe ? universe->getTopDesign() : nullptr;
   if (!top || top->isLeaf()) {
@@ -847,6 +849,7 @@ void TSNLGraphConstructor::construct() {
 }
 
 void TSNLGraphConstructor::construct(const naja::DNL::DNLFull& dnl) {
+  NajaPerf::Scope scope("TSNLGraphConstructor::construct(DNL)");
   const auto* top = dnl.getTopDesign();
   if (!top || top->isLeaf()) {
     throw NLException("TSNLGraphConstructor: expected a structural top design");
