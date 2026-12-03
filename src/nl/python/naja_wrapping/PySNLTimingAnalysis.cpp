@@ -265,6 +265,7 @@ const char* treatmentName(TSNLGraphConstructor::Treatment treatment) {
   using T = TSNLGraphConstructor::Treatment;
   switch (treatment) {
     case T::Opaque: return "opaque";
+    case T::Partial: return "partial";
     case T::Approximated: return "approximated";
     case T::Bidirectional: return "bidirectional";
     case T::AllDrivers: return "all_drivers";
@@ -412,7 +413,8 @@ void collectCone(SNLTimingAnalysis& state) {
   auto& constantIds = state.constantNodes;
   std::set<SNLOccurrence> opaque;
   for (const auto& entry: state.constructor.getCoverageReport())
-    if (entry.treatment == TSNLGraphConstructor::Treatment::Opaque) opaque.insert(entry.occurrence);
+    if (entry.treatment == TSNLGraphConstructor::Treatment::Opaque ||
+        entry.treatment == TSNLGraphConstructor::Treatment::Partial) opaque.insert(entry.occurrence);
   auto connect = [&](size_t from, size_t to, size_t cell = invalid, bool logic = false) {
     state.cone[from].outgoing.push_back({to, cell, logic});
     state.cone[to].incoming.push_back({from, cell, logic});

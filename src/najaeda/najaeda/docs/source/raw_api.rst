@@ -2101,10 +2101,12 @@ After :meth:`analyzeTiming() <najaeda.naja.SNLDesign.analyzeTiming>`, the analyz
 * :meth:`getTimingCoverageReport() <najaeda.naja.SNLDesign.getTimingCoverageReport>`: dictionaries containing ``occurrence``, ``model``
   (model name), ``reason``, ``treatment`` and ``detail``. Reasons are ``memory``,
   ``inout``, ``blackbox``, ``unsupported_latch``, ``multiple_drivers``,
-  ``incomplete_modeling`` and ``ambiguous_clock_gate``. Treatments are ``opaque``,
+  ``incomplete_modeling`` and ``ambiguous_clock_gate``. Treatments are ``opaque``, ``partial``,
   ``approximated``, ``bidirectional`` and ``all_drivers``. Fully modeled memories
   have no entry; ordinary latches report the existing approximation without
-  time borrowing.
+  time borrowing. ``partial`` means independently supported terminal arcs remain
+  available while unsupported relationships stay opaque. Coverage describes the
+  instance; it does not prevent traversal through its modeled terminals.
 * :meth:`getTimingCoverageCounts() <najaeda.naja.SNLDesign.getTimingCoverageCounts>`: entry counts by reason, including zeros.
 * :meth:`getTimingDiagnostics() <najaeda.naja.SNLDesign.getTimingDiagnostics>`: ``noClock`` (flop clock-pin occurrences),
   ``generatedClocks`` and ``clockControls`` (lists of dictionaries with
@@ -2271,8 +2273,9 @@ returned: sources use drive roles and destinations use load roles.
 
 Both walks follow net connectivity, assign glue, hierarchy ports and explicit
 combinational dependencies. They never cross storage. Combinational arcs of
-state cells, currently asynchronous memory read address/enable dependencies,
-are followed. Latch D-to-Q transparency is not introduced. The walks mirror the launch view: live enabled ``Combinational``,
+state cells, including independently declared combinational outputs and
+asynchronous memory read address/enable dependencies, are followed even when
+another part of the cell has incomplete modeling. Latch D-to-Q transparency is not introduced. The walks mirror the launch view: live enabled ``Combinational``,
 ``ClockPass`` and ``DataOnly`` edges are traversed, including clock buffers,
 clock-gate dependencies and hierarchy connectivity. ``State`` edges are
 boundaries; generated-clock clock-to-Q arcs are never traversed mid-walk.
