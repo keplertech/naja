@@ -44497,7 +44497,12 @@ TEST_F(SNLSVConstructorTestSimple, parseConstantPartialWriteShapesSimulate) {
 
 TEST_F(SNLSVConstructorTestSimple, nestedDynamicArraySlicesBehavior) {
   ASSERT_EQ(0, std::system("command -v iverilog >/dev/null 2>&1"));
-  struct Case { const char* name; const char* body; bool combinational = false; };
+  struct Case {
+    const char* name;
+    const char* body;
+    bool combinational = false;
+    bool packed = false;
+  };
   const Case cases[] = {
     {"indexed_up", "mem[addr][off +: 3]<=d[2:0];"},
     {"indexed_down", "mem[addr][off -: 3]<=d[2:0];"},
@@ -44505,7 +44510,9 @@ TEST_F(SNLSVConstructorTestSimple, nestedDynamicArraySlicesBehavior) {
     {"constant_slice", "mem[addr][2 +: 3]<=d[2:0];"},
     {"slice_loop", "mem[addr][off+:3]<=d[2:0]; for(int n=0;n<3;n++) if(mem[addr][n*2+:2]!=0) mem[addr][n*2+:2]<=mem[addr][n*2+:2]-1'b1;"},
     {"ordered_slices", "mem[addr][off +: 3]<=d[2:0]; mem[addr][off+1 -: 3]<=d[5:3];"},
-    {"combinational_slices", "mem[addr][off +: 3]=d[2:0]; mem[addr][off+1 -: 3]=d[5:3];", true}
+    {"combinational_slices", "mem[addr][off +: 3]=d[2:0]; mem[addr][off+1 -: 3]=d[5:3];", true},
+    {"packed_case_slices", "case(d[1:0]) 0: mem[1][off+:2]='1; 1: mem[1][off+:5]='1; "
+      "2: mem[1][off+:8]='1; default: mem[1][off]=1'b1; endcase", true, true}
   };
   for (const auto& c : cases) {
     SCOPED_TRACE(c.name);
@@ -44516,8 +44523,9 @@ TEST_F(SNLSVConstructorTestSimple, nestedDynamicArraySlicesBehavior) {
     std::ofstream rtl(source);
     rtl << "module slice_sink(input [7:0] a,output [7:0] q); assign q=a; endmodule\n"
       "module array_slices(input logic clk,rst,we,input logic [1:0] addr,input logic signed [4:0] off,"
-      "input logic [7:0] d,output [31:0] q,output [7:0] selected); logic [7:0] mem[0:2];\n";
-    if(c.combinational) rtl << "always_comb begin for(int i=0;i<3;i++) mem[i]=8'hb6; " << c.body << "end\n";
+      "input logic [7:0] d,output [31:0] q,output [7:0] selected); "
+      << (c.packed ? "logic [0:2][7:0] mem;\n" : "logic [7:0] mem[0:2];\n");
+    if(c.combinational) rtl << "always_comb begin for(int i=0;i<3;i++) mem[i]=8'hb6; " << c.body << " end\n";
     else rtl << "always_ff @(posedge clk or posedge rst) begin if(rst) for(int i=0;i<3;i++) mem[i]<=8'hb6; "
       "else if(we) begin " << c.body << "end end\n";
     rtl << "assign q={mem[0],mem[1],mem[2],8'h0}; slice_sink u(mem[addr%3],selected); endmodule\n";
@@ -44530,7 +44538,8 @@ TEST_F(SNLSVConstructorTestSimple, nestedDynamicArraySlicesBehavior) {
       for(auto* inst:top->getInstances()) EXPECT_FALSE(NLDB0::isMemory(inst->getModel()));
     const auto dumped=dumpTopAndGetVerilogPath(top,std::string(c.name)+"_dump");
     const auto tb=directory/"tb.sv";
-    std::ofstream(tb) << R"(module tb;
+    std::ofstream bench(tb);
+    bench << R"(module tb;
 reg clk=0,rst=0,we=0; reg [1:0] addr=0; reg signed [4:0] off=0; reg [7:0] d=0;
 wire [31:0] q; wire [7:0] selected; array_slices dut(.*);
 integer i,j;
@@ -44538,12 +44547,17 @@ initial begin
 #1; rst=1; #2; $display("reset %h %h",q,selected); rst=0;
 for(i=0;i<4;i=i+1) for(j=-4;j<13;j=j+1) begin
  addr=i; off=j; d=(i*37+j*19)^85; we=j%4!=0;
+)";
+    // Keep packed-array probes in bounds; unpacked cases exercise partial overlaps.
+    if (c.packed) bench << "off=(j+4)%(9-(d[1:0]==0 ? 2 : d[1:0]==1 ? 5 : d[1:0]==2 ? 8 : 1));\n";
+    bench << R"(
  #2; clk=1; #2; $display("step %d %d %h %h",i,j,q,selected); clk=0; #2;
 end
 rst=1; #2; $display("reset %h %h",q,selected); $finish;
 end
 endmodule
 )";
+    bench.close();
 
     const auto quote = [](const std::filesystem::path& path) { return "'" + path.string() + "'"; };
     std::array<std::string, 2> traces;
