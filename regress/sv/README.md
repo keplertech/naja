@@ -521,6 +521,29 @@ testbench environments:
   small `ariane` compatibility module, runs upstream `hello_world.c`, and
   expects `CVA6_HELLOWORLD_SIM_PASS`.
 
+CVA6's `cva6_full_sim` stage runs all eleven configured firmware programs.
+Completion requires an accepted memory-port write to the aligned 64-bit
+`tohost` word, initialized to zero by the firmware image. Partial writes update
+only enabled byte lanes of that word.
+RVFI retirement alone cannot signal success. A zero exit code is accepted only
+after that completion; nonzero codes, cycle-limit exhaustion and termination
+without completion fail. Nonzero codes always produce a nonzero process status,
+including codes that are multiples of 256.
+
+Four upstream assembly tests assume RV32. Their simulation copies adapt the
+sequence-hazard pointer spill to `sd`/`ld`, pack PMP entries 4–7 into the upper
+half of RV64 `pmpcfg0`, check the 54-bit PMP address mask of the pinned PLEN=56
+target, and use unsigned word loads when comparing 32-bit test data. The
+original sources and attribution are retained; changed upstream instructions
+require review. The pass/fail branches and tested operations are preserved.
+Per-program RVFI traces, including the failing program's trace, are retained in
+`<artifacts>/program-traces/<program>/`.
+
+These are firmware integration tests, not an equivalence proof. Cone signatures
+check structural changes and cannot establish functional correctness. A green
+firmware run establishes only that the selected programs completed under this
+testharness; it does not establish correctness for all CVA6 behavior.
+
 Case-specific stages must be launched per case:
 
 ```sh

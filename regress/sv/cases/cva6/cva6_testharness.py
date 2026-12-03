@@ -160,7 +160,7 @@ def compile_program(repo: Path, artifacts: Path, prefix: str, program: str) -> P
 
     command = [
         prefix + "gcc",
-        *(str(custom / source) for source in PROGRAM_SOURCES[program]),
+        *(str(source) for source in program_sources(custom, artifacts, program)),
         str(alloc_shim),
         str(common / "syscalls.c"),
         str(common / "crt.S"),
@@ -186,6 +186,46 @@ def compile_program(repo: Path, artifacts: Path, prefix: str, program: str) -> P
     print(f"[cva6-sim] compiling program={program} elf={elf}", flush=True)
     run(command, cwd=repo)
     return elf
+
+
+def program_sources(custom: Path, artifacts: Path, program: str) -> list[Path]:
+    sources = [custom / source for source in PROGRAM_SOURCES[program]]
+    # The pinned 64-bit target has PLEN=56 and eight PMP entries. Preserve
+    # the upstream tests' checks while translating their RV32 data layout.
+    adaptations = {
+        "corev_isacov_seq_hazard": (
+            ("  sw         a1, 0(s2)", "  sd         a1, 0(s2)"),
+            ("  lw         a1, 0(s2)", "  ld         a1, 0(s2)"),
+        ),
+        "corev_pmp_exact_csrr": (
+            ("    csrw pmpcfg1, t0", "    slli t0, t0, 32\n    csrs pmpcfg0, t0"),
+            ("    csrr t1, pmpcfg1", "    csrr t1, pmpcfg0"),
+            ("    csrw pmpcfg1, zero", "    csrw pmpcfg0, zero"),
+        ),
+        "corev_pmp_granularity": (
+            ("    li t3, 0xFFFFFFFE", "    li t3, ((1 << (56 - 2)) - 2)"),
+        ),
+        "corev_pmp_lsu_tor": (
+            ("    csrw pmpcfg1, t0", "    slli t0, t0, 32\n    csrs pmpcfg0, t0"),
+            ("    csrr t1, pmpcfg1", "    csrr t1, pmpcfg0\n    srli t1, t1, 32\n    srli t0, t0, 32"),
+        ),
+    }
+    if program in adaptations:
+        text = sources[0].read_text(encoding="utf-8")
+        for before, after in adaptations[program]:
+            if text.count(before) != 1:
+                raise SystemExit(f"upstream {program} changed; review RV64 adaptation")
+            text = text.replace(before, after, 1)
+        if program == "corev_pmp_lsu_tor":
+            # li materializes positive 32-bit test data in RV64 registers.
+            # lwu compares the same 32-bit value instead of sign extending it.
+            text, count = re.subn(r"(?m)^(    )lw(\s+t[23], 0\(t[01]\))$", r"\1lwu\2", text)
+            if count != 8:
+                raise SystemExit("upstream PMP word loads changed; review RV64 adaptation")
+        adapted = artifacts / f"{program}_rv64.S"
+        adapted.write_text(text, encoding="utf-8")
+        sources = [adapted]
+    return sources
 
 
 def write_baremetal_alloc_shim(artifacts: Path) -> Path:
@@ -230,6 +270,9 @@ def tohost_address(elf: Path, prefix: str) -> str:
     for line in output.splitlines():
         fields = line.split()
         if len(fields) >= 3 and fields[-1] == "tohost":
+            address = int(fields[0], 16)
+            if address == 0 or address % 8:
+                raise SystemExit("CVA6 tohost must be a nonzero, 8-byte-aligned symbol")
             return fields[0]
     raise SystemExit(f"could not find tohost symbol in {elf}")
 
@@ -696,7 +739,8 @@ def write_patched_testharness(repo: Path, path: Path) -> Path:
   end else begin
     assign harness_exit        = (jtag_enable[0]) ? jtag_exit          : dmi_exit;
   end
-  assign exit_o                = (naja_tohost_exit[0]) ? naja_tohost_exit : harness_exit;
+  // RVFI retirement alone does not establish that the memory write took effect.
+  assign exit_o                = naja_tohost_exit;
 """
     if exit_assign not in text:
         raise SystemExit("could not patch ariane_testharness.sv exit assignment")
@@ -722,7 +766,6 @@ def write_patched_testharness(repo: Path, path: Path) -> Path:
 """
     tohost_monitor = axi2mem_block + """
   longint unsigned naja_tohost_addr;
-  logic [31:0] naja_tohost_wdata;
   logic [31:0] naja_dram_req_count;
   logic [31:0] naja_dram_write_count;
   logic [31:0] naja_rom_req_count;
@@ -734,11 +777,14 @@ def write_patched_testharness(repo: Path, path: Path) -> Path:
     if (!$value$plusargs("tohost_addr=%h", naja_tohost_addr)) naja_tohost_addr = '0;
   end
 
-  assign naja_tohost_wdata = addr[2] ? wdata[63:32] : wdata[31:0];
+  naja_cva6_tohost_monitor i_naja_tohost_monitor (
+    .clk_i(clk_i), .rst_ni(rst_ni), .req_i(req), .we_i(we),
+    .addr_i(addr), .data_i(wdata), .be_i(be),
+    .tohost_addr_i(naja_tohost_addr), .exit_o(naja_tohost_exit)
+  );
 
   always_ff @(posedge clk_i or negedge rst_ni) begin : p_naja_tohost_exit
     if (!rst_ni) begin
-      naja_tohost_exit <= '0;
       naja_dram_req_count <= '0;
       naja_dram_write_count <= '0;
       naja_rom_req_count <= '0;
@@ -757,13 +803,6 @@ def write_patched_testharness(repo: Path, path: Path) -> Path:
           $display("*** [naja_axi_mem] t=%0t req=%0b we=%0b addr=0x%016h be=0x%02h wdata=0x%016h rdata=0x%016h dram_r_valid=%0b dram_r_ready=%0b dram_r_data=0x%016h",
                    $time, req, we, addr, be, wdata, rdata,
                    dram_delayed.r_valid, dram_delayed.r_ready, dram_delayed.r_data);
-        end
-      end
-      if (req && we && naja_tohost_addr != '0 &&
-          {addr[AXI_ADDRESS_WIDTH-1:3], 3'b000} == naja_tohost_addr[AXI_ADDRESS_WIDTH-1:0]) begin
-        if (naja_tohost_wdata[0]) begin
-          naja_tohost_exit <= naja_tohost_wdata;
-          $display("*** [naja_axi_tohost] INFO: tohost write 0x%08h at 0x%h", naja_tohost_wdata, addr);
         end
       end
       if ($test$plusargs("naja_axi_debug") && master[ariane_soc::ROM].ar_valid) begin
@@ -853,6 +892,24 @@ def write_patched_testharness(repo: Path, path: Path) -> Path:
     return path
 
 
+def simulation_result_cpp() -> str:
+    return """  top->final();
+
+  if (!(top->exit_o & 0x1)) {
+    fprintf(stderr, "%s *** FAILED *** (no confirmed tohost completion) after %ld cycles\\n", htif_argv[1], main_time);
+    ret = 1;
+  } else {
+    unsigned int exitcode = ((unsigned int) top->exit_o) >> 1;
+    if (exitcode) {
+      fprintf(stderr, "%s *** FAILED *** (tohost = %u) after %ld cycles\\n", htif_argv[1], exitcode, main_time);
+      ret = 1;
+    } else {
+      fprintf(stderr, "%s *** SUCCESS *** (tohost = 0) after %ld cycles\\n", htif_argv[1], main_time);
+    }
+  }
+"""
+
+
 def write_patched_ariane_tb(repo: Path, stage_dir: Path) -> Path:
     text = (repo / "corev_apu" / "tb" / "ariane_tb.cpp").read_text(encoding="utf-8")
     result_block = """  if (dtm->exit_code()) {
@@ -869,26 +926,7 @@ def write_patched_ariane_tb(repo: Path, stage_dir: Path) -> Path:
     fprintf(stderr, "%s *** SUCCESS *** (tohost = 0) after %ld cycles\\n", htif_argv[1], main_time);
   }
 """
-    patched_result_block = """  top->final();
-
-  if (top->exit_o & 0x1) {
-    int exitcode = ((unsigned int) top->exit_o) >> 1;
-    if (exitcode) {
-      fprintf(stderr, "%s *** FAILED *** (tohost = %d) after %ld cycles\\n", htif_argv[1], exitcode, main_time);
-      ret = exitcode;
-    } else {
-      fprintf(stderr, "%s *** SUCCESS *** (tohost = 0) after %ld cycles\\n", htif_argv[1], main_time);
-    }
-  } else if (dtm->done() && dtm->exit_code()) {
-    fprintf(stderr, "%s *** FAILED *** (tohost = %d) after %ld cycles\\n", htif_argv[1], dtm->exit_code(), main_time);
-    ret = dtm->exit_code();
-  } else if (jtag->done() && jtag->exit_code()) {
-    fprintf(stderr, "%s *** FAILED *** (tohost = %d, seed %d) after %ld cycles\\n", htif_argv[1], jtag->exit_code(), random_seed, main_time);
-    ret = jtag->exit_code();
-  } else {
-    fprintf(stderr, "%s *** SUCCESS *** (tohost = 0) after %ld cycles\\n", htif_argv[1], main_time);
-  }
-"""
+    patched_result_block = simulation_result_cpp()
     if result_block not in text:
         raise SystemExit("could not patch ariane_tb.cpp result handling")
     preload_block = """  // Preload memory.
@@ -957,6 +995,10 @@ def write_patched_ariane_tb(repo: Path, stage_dir: Path) -> Path:
     if preload_block not in text:
         raise SystemExit("could not patch ariane_tb.cpp memory preload")
     output = stage_dir / "ariane_tb_naja.cpp"
+    loop = "while (!dtm->done() && !jtag->done() && !(top->exit_o & 0x1)) {"
+    if text.count(loop) != 1:
+        raise SystemExit("could not patch ariane_tb.cpp simulation cycle bound")
+    text = text.replace(loop, loop.replace("while (", "while (main_time < max_cycles && "), 1)
     output.write_text(
         text.replace(result_block, patched_result_block, 1).replace(preload_block, patched_preload_block, 1),
         encoding="utf-8",
@@ -1242,6 +1284,7 @@ def build_source_lists(
         p("vendor/pulp-platform/tech_cells_generic/src/deprecated/pulp_clk_cells.sv"),
         p("vendor/pulp-platform/tech_cells_generic/src/rtl/tc_clk.sv"),
         patched_testharness,
+        Path(__file__).with_name("cva6_tohost_monitor.sv"),
         p("corev_apu/tb/ariane_peripherals.sv"),
         p("corev_apu/tb/rvfi_tracer.sv"),
         p("corev_apu/tb/common/uart.sv"),
@@ -1404,6 +1447,8 @@ def run_sim(
         "+UVM_VERBOSITY=UVM_NONE",
     ]
     command.extend(sim_plusargs)
+    for trace in executable.parent.parent.glob("trace_rvfi_*.dasm"):
+        trace.unlink()
     run(command, cwd=executable.parent.parent, env=env)
 
 
@@ -1424,6 +1469,8 @@ def main() -> int:
     parser.add_argument("--sim-plusarg", action="append", default=[])
     parser.add_argument("--jobs", default=default_jobs())
     args = parser.parse_args()
+    if args.max_cycles <= 0:
+        parser.error("--max-cycles must be positive")
 
     repo = args.repo.resolve()
     artifacts = args.artifacts.resolve()
@@ -1451,7 +1498,13 @@ def main() -> int:
         elf = compile_program(repo, artifacts, prefix, program)
         tohost = tohost_address(elf, prefix)
         print(f"[cva6-sim] running program={program}", flush=True)
-        run_sim(executable, elf, tohost, spike_dir, args.max_cycles, args.sim_plusarg)
+        try:
+            run_sim(executable, elf, tohost, spike_dir, args.max_cycles, args.sim_plusarg)
+        finally:
+            trace_dir = artifacts / "program-traces" / program
+            trace_dir.mkdir(parents=True, exist_ok=True)
+            for trace in executable.parent.parent.glob("trace_rvfi_*.dasm"):
+                shutil.copy2(trace, trace_dir / trace.name)
         print(f"[cva6-sim] program {program} passed", flush=True)
     print(PASS_MARKER)
     return 0
