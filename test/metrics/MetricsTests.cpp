@@ -333,6 +333,53 @@ TEST_F(MetricsTests, logicConeRetainsAssignPins) {
   EXPECT_EQ(std::set<SNLDesignObject*>({input}), collectLeaves(rooted));
 }
 
+TEST_F(MetricsTests, logicConeModeledPinsWithoutDependenciesRemainInternal) {
+  auto* universe = NLUniverse::create();
+  auto* db = NLDB::create(universe);
+  auto* library = NLLibrary::create(db, NLName("designs"));
+  auto* primitives = NLLibrary::create(db, NLLibrary::Type::Primitives, NLName("primitives"));
+  auto* constant = SNLDesign::create(primitives, SNLDesign::Type::Primitive, NLName("constant"));
+  auto* value = SNLScalarTerm::create(constant, SNLTerm::Direction::Output, NLName("value"));
+  SNLDesignModeling::setTruthTable(constant, SNLTruthTable(0, 0, {}));
+  auto* buffer = SNLDesign::create(primitives, SNLDesign::Type::Primitive, NLName("buffer"));
+  auto* active = SNLScalarTerm::create(buffer, SNLTerm::Direction::Input, NLName("active"));
+  auto* unused = SNLScalarTerm::create(buffer, SNLTerm::Direction::Input, NLName("unused"));
+  auto* result = SNLScalarTerm::create(buffer, SNLTerm::Direction::Output, NLName("result"));
+  SNLDesignModeling::addCombinatorialArcs({active}, {result});
+
+  auto* top = SNLDesign::create(library, NLName("top"));
+  universe->setTopDesign(top);
+  auto* input = SNLScalarTerm::create(top, SNLTerm::Direction::Input, NLName("a"));
+  auto* output = SNLScalarTerm::create(top, SNLTerm::Direction::Output, NLName("y"));
+  auto* constantInstance = SNLInstance::create(top, constant, NLName("source"));
+  auto* bufferInstance = SNLInstance::create(top, buffer, NLName("cell"));
+  auto* constantPin = constantInstance->getInstTerm(value);
+  auto* unusedPin = bufferInstance->getInstTerm(unused);
+  auto* outputNet = SNLScalarNet::create(top);
+  output->setNet(outputNet);
+  constantPin->setNet(outputNet);
+  auto* inputNet = SNLScalarNet::create(top);
+  input->setNet(inputNet);
+  unusedPin->setNet(inputNet);
+
+  for (auto direction : {LogicCone::Direction::FanIn, LogicCone::Direction::FanOut}) {
+    auto* start = direction == LogicCone::Direction::FanIn ? output : input;
+    auto* pin = direction == LogicCone::Direction::FanIn ? constantPin : unusedPin;
+    ASSERT_TRUE(SNLDesignModeling::hasModeling(pin->getInstance()->getModel()));
+    LogicCone cone(SNLOccurrence(start), direction);
+    ASSERT_EQ(2, cone.getNodeCount());
+    auto* node = findNode(cone, pin);
+    ASSERT_NE(nullptr, node);
+    EXPECT_EQ(LogicCone::NodeKind::Internal, node->kind);
+    EXPECT_EQ(SNLOccurrence(pin), node->occurrence);
+    EXPECT_TRUE(node->next.empty());
+    EXPECT_EQ(std::vector<LogicCone::NodeID>({cone.getRoot()}), node->prev);
+    EXPECT_TRUE(cone.getLeaves().empty());
+    EXPECT_EQ((std::set<std::pair<SNLDesignObject*, SNLDesignObject*>> {{start, pin}}),
+        collectEdges(cone));
+  }
+}
+
 TEST_F(MetricsTests, logicConeMixedTimingFollowsTerms) {
   auto univ = NLUniverse::create();
   auto db = NLDB::create(univ);
