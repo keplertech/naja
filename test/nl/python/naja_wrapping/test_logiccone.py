@@ -2,7 +2,9 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+import os
 import unittest
+from unittest.mock import patch
 
 import naja
 
@@ -197,6 +199,62 @@ class LogicConeTest(unittest.TestCase):
       inner_outputs = [node for node in nodes if node[1].getInstTerm() == inner.getInstTerm(self.o)]
       self.assertEqual(2, len(inner_outputs))
       self.assertNotEqual(inner_outputs[0][1].getPath(), inner_outputs[1][1].getPath())
+
+  def test_shared_bus_net_cache_preserves_hierarchy_and_order(self):
+    wrapper = naja.SNLDesign.create(self.top.getLibrary(), "shared_wrapper")
+    source = naja.SNLScalarTerm.create(wrapper, naja.SNLTerm.Direction.Input, "a")
+    results = naja.SNLBusTerm.create(wrapper, naja.SNLTerm.Direction.Output, 31, 0, "y")
+    inner = naja.SNLInstance.create(wrapper, self.gate.getModel(), "inner")
+    net = naja.SNLScalarNet.create(wrapper)
+    source.setNet(net)
+    inner.getInstTerm(self.i0).setNet(net)
+    inner.getInstTerm(self.i1).setNet(net)
+    shared = naja.SNLScalarNet.create(wrapper)
+    inner.getInstTerm(self.o).setNet(shared)
+    for bit in results.getBits():
+      bit.setNet(shared)
+
+    inputs = naja.SNLBusTerm.create(self.top, naja.SNLTerm.Direction.Input, 1, 0, "sources")
+    outputs = naja.SNLBusTerm.create(self.top, naja.SNLTerm.Direction.Output, 63, 0, "results")
+    paths = []
+    for index in range(2):
+      instance = naja.SNLInstance.create(self.top, wrapper, "block" + str(index))
+      net = naja.SNLScalarNet.create(self.top)
+      inputs.getBusTermBit(index).setNet(net)
+      instance.getInstTerm(source).setNet(net)
+      for lane in range(32):
+        shared_output = naja.SNLScalarNet.create(self.top)
+        output = outputs.getBusTermBit(32 * index + lane)
+        pin = instance.getInstTerm(results.getBusTermBit(lane))
+        pin.setNet(shared_output)
+        output.setNet(shared_output)
+        for gate_input in (self.i0, self.i1):
+          paths.append([
+            naja.SNLOccurrence(output), naja.SNLOccurrence(pin),
+            naja.SNLOccurrence(naja.SNLPath(instance), inner.getInstTerm(self.o)),
+            naja.SNLOccurrence(naja.SNLPath(instance), inner.getInstTerm(gate_input)),
+            naja.SNLOccurrence(instance.getInstTerm(source)),
+            naja.SNLOccurrence(inputs.getBusTermBit(index))])
+
+    for direction, start in ((naja.LogicCone.FanIn, outputs), (naja.LogicCone.FanOut, inputs)):
+      expected = set()
+      for path in paths:
+        if direction == naja.LogicCone.FanOut:
+          path = list(reversed(path))
+        expected.update(zip(path, path[1:]))
+        expected.add((naja.SNLOccurrence(start), path[0]))
+      with patch.dict(os.environ, {"NON_MT": "1"}):
+        serial = naja.LogicCone(naja.SNLOccurrence(start), direction)
+      with patch.dict(os.environ):
+        os.environ.pop("NON_MT", None)
+        for _ in range(5):
+          parallel = naja.LogicCone(naja.SNLOccurrence(start), direction)
+          self.assertEqual(serial.getNodes(), parallel.getNodes())
+          self.assertEqual(serial.getLeaves(), parallel.getLeaves())
+      nodes = serial.getNodes()
+      actual = {(node[1], nodes[next_id][1]) for node in nodes for next_id in node[3]}
+      self.assertEqual(expected, actual)
+      self.assertEqual({occ for edge in expected for occ in edge}, {node[1] for node in nodes})
 
   def test_public_name(self):
     self.assertTrue(hasattr(naja, "LogicCone"))

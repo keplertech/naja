@@ -187,6 +187,13 @@ interpret timings alongside the amount of work. Mixed-cell correctness is
 covered by the focused LogicCone tests. Expected graphs are built from explicit
 fixture pin connectivity, without querying the cone or DNL for expectations.
 
+Bus extraction shares net endpoint discovery across bit cones within one query.
+The cache includes the hierarchy occurrence, so repeated models remain distinct;
+point-to-point nets bypass it. The wide fanout fanin cases exercise the shared
+net scan, while the sequential bus cases expose overhead when no combinational
+pins are crossed. Per-bit graphs still merge in declaration order, preserving
+node IDs and adjacency order across worker schedules.
+
 The first upload establishes the baseline. The existing CodSpeed check remains
 advisory during calibration; this branch enables measurement and workload
 validation but does not configure hosted thresholds or branch protection.

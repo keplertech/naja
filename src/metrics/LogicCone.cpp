@@ -6,13 +6,14 @@
 
 #include <algorithm>
 #include <cstdlib>
-#include <deque>
+#include <functional>
 #include <limits>
 #include <map>
 #include <set>
 #include <utility>
 
 #include <tbb/blocked_range.h>
+#include <tbb/concurrent_hash_map.h>
 #include <tbb/parallel_for.h>
 #include <tbb/task_arena.h>
 
@@ -94,6 +95,7 @@ struct Node {
   NodeKind kind {NodeKind::Internal};
   std::vector<NodeID> next {};
   std::vector<NodeID> prev {};
+  bool expanded {false};
 };
 
 struct ConeData {
@@ -101,9 +103,6 @@ struct ConeData {
   NodeID root {0};
   std::vector<NodeID> leaves {};
   std::map<NodeKey, NodeID> indexOf {};
-  std::set<DNLID> expandedTerms {};
-  std::deque<std::pair<NodeID, DNLID>> queue {};
-  std::vector<NodeID> bitRoots {};
 
   static bool isLeaf(NodeKind kind) {
     return kind == NodeKind::Flop or
@@ -148,6 +147,10 @@ struct ConeData {
     if (parentID == childID) {
       return true;
     }
+    // A cycle needs both a path out of the child and a path into the parent.
+    if (nodes[childID].next.empty() or nodes[parentID].prev.empty()) {
+      return false;
+    }
     std::vector<NodeID> stack {childID};
     std::set<NodeID> visited;
     while (not stack.empty()) {
@@ -178,16 +181,31 @@ struct ConeData {
   }
 };
 
+struct NetKeyHash {
+  static size_t hash(const std::pair<DNLID, SNLBitNet*>& key) {
+    return std::hash<DNLID>{}(key.first) ^ (std::hash<SNLBitNet*>{}(key.second) << 1);
+  }
+  static bool equal(
+      const std::pair<DNLID, SNLBitNet*>& a,
+      const std::pair<DNLID, SNLBitNet*>& b) {
+    return a == b;
+  }
+};
+using NetTerminals = tbb::concurrent_hash_map<
+    std::pair<DNLID, SNLBitNet*>, std::vector<DNLID>, NetKeyHash>;
+
 struct LogicConeExtractor {
   LogicConeExtractor(
     DNLFull& dnl,
     Direction direction,
     DNLID localTopID,
-    ConeData& data):
+    ConeData& data,
+    NetTerminals& netTerminals):
     dnl_(dnl),
     direction_(direction),
     localTopID_(localTopID),
-    data_(data)
+    data_(data),
+    netTerminals_(netTerminals)
   {}
 
   NodeID extract(const SNLOccurrence& start) {
@@ -207,16 +225,17 @@ struct LogicConeExtractor {
     }
     // LCOV_EXCL_STOP
 
+    data_.nodes.reserve(2);
     auto root = data_.getOrCreate(
         {NodeKeyKind::Terminal, startTerminal->getID()},
         NodeKind::Root);
     data_.root = root;
-    data_.queue.clear();
+    queue_.clear();
     addTerminal(root, *startTerminal);
 
-    while (not data_.queue.empty()) {
-      auto [parentID, terminalID] = data_.queue.front();
-      data_.queue.pop_front();
+    size_t cursor = 0;
+    while (cursor < queue_.size()) {
+      auto [parentID, terminalID] = queue_[cursor++];
       extractNet(parentID, terminalID);
     }
     return root;
@@ -360,7 +379,7 @@ struct LogicConeExtractor {
         (leafEntry ? getNodeKind(terminal, not crossed.empty()) : NodeKind::Internal);
       auto childID = data_.getOrCreate({NodeKeyKind::Terminal, terminal.getID()}, kind);
       data_.addEdge(parentID, childID);
-      if (not data_.expandedTerms.insert(terminal.getID()).second or boundary) {
+      if (std::exchange(data_.nodes[childID].expanded, true) or boundary) {
         return;
       }
       if (leafEntry) {
@@ -370,7 +389,7 @@ struct LogicConeExtractor {
           if (not nextTerminal.isNull()) addTerminal(childID, nextTerminal);
         }
       } else {
-        data_.queue.emplace_back(childID, terminal.getID());
+        queue_.emplace_back(childID, terminal.getID());
       }
     }
 
@@ -383,28 +402,44 @@ struct LogicConeExtractor {
       auto net = inside ? terminal.getSnlBitTerm()->getNet() : terminal.getSnlTerm()->getNet();
       if (not net) return;
       const auto& context = inside ? terminal.getDNLInstance() : terminal.getDNLInstance().getParentInstance();
-      auto key = std::make_pair(context.getID(), net);
-      auto [it, inserted] = netTerminals_.try_emplace(key);
-      if (inserted) {
+      auto components = net->getComponents();
+      auto scan = [&](auto visit) {
         const auto pinDirection = direction_ == Direction::FanIn ?
           SNLTerm::Direction::Output : SNLTerm::Direction::Input;
         const auto portDirection = direction_ == Direction::FanIn ?
           SNLTerm::Direction::Input : SNLTerm::Direction::Output;
-        for (auto instTerm : net->getInstTerms()) {
-          if (instTerm->getDirection() != pinDirection) continue;
+        // Preserve the instance-pin-before-port order of the filtered views.
+        for (auto component : components) {
+          auto instTerm = dynamic_cast<SNLInstTerm*>(component);
+          if (not instTerm or instTerm->getDirection() != pinDirection) continue;
           const auto& child = context.getChildInstance(instTerm->getInstance());
           if (not child.isNull() and isUnderLocalTop(child)) {
             const auto& next = child.getTerminal(instTerm);
-            if (not next.isNull()) it->second.push_back(next.getID());
+            if (not next.isNull()) visit(next.getID());
           }
         }
-        for (auto bitTerm : net->getBitTerms()) {
-          if (bitTerm->getDirection() != portDirection) continue;
+        for (auto component : components) {
+          auto bitTerm = dynamic_cast<SNLBitTerm*>(component);
+          if (not bitTerm or bitTerm->getDirection() != portDirection) continue;
           const auto& next = context.getTerminalFromBitTerm(bitTerm);
-          if (not next.isNull()) it->second.push_back(next.getID());
+          if (not next.isNull()) visit(next.getID());
         }
+      };
+      // Point-to-point nets are cheaper to scan than to cache.
+      if (components.size() <= 2) {
+        scan([&](DNLID next) { addTerminal(parentID, dnl_.getDNLTerminalFromID(next)); });
+        return;
       }
-      for (auto next : it->second) addTerminal(parentID, dnl_.getDNLTerminalFromID(next));
+      auto key = std::make_pair(context.getID(), net);
+      NetTerminals::accessor it;
+      if (netTerminals_.insert(it, key)) {
+        scan([&](DNLID next) { it->second.push_back(next); });
+      }
+      // Entries are never erased, and endpoints are immutable after publication.
+      // Release the lock before traversing another net.
+      const auto* endpoints = &it->second;
+      it.release();
+      for (auto next : *endpoints) addTerminal(parentID, dnl_.getDNLTerminalFromID(next));
     }
 
     DNLFull& dnl_;
@@ -412,7 +447,8 @@ struct LogicConeExtractor {
     DNLID localTopID_;
     ConeData& data_;
     // Lookup only; endpoint order follows the net's stable SNL collections.
-    std::map<std::pair<DNLID, SNLBitNet*>, std::vector<DNLID>> netTerminals_;
+    NetTerminals& netTerminals_;
+    std::vector<std::pair<NodeID, DNLID>> queue_;
 };
 
 std::vector<SNLOccurrence> getBusBitOccurrences(
@@ -430,14 +466,15 @@ std::vector<SNLOccurrence> getBusBitOccurrences(
 void mergeConeData(
     ConeData& merged,
     const ConeData& local,
-    NodeID busRoot) {
+    NodeID busRoot,
+    std::vector<NodeID>& remap) {
   // LCOV_EXCL_START
   if (local.nodes.empty()) {
     return;
   }
   // LCOV_EXCL_STOP
 
-  std::vector<NodeID> remap(local.nodes.size());
+  remap.resize(local.nodes.size());
   for (size_t i = 0; i < local.nodes.size(); ++i) {
     remap[i] = merged.getOrCreate(
         local.nodes[i].key,
@@ -448,9 +485,7 @@ void mergeConeData(
       merged.addEdge(remap[i], remap[next]);
     }
   }
-  for (auto bitRoot : local.bitRoots) {
-    merged.addEdge(busRoot, remap[bitRoot]);
-  }
+  merged.addEdge(busRoot, remap[local.root]);
 }
 
 SNLPath getRelativePath(DNLFull& dnl, DNLID localTopID, DNLID targetID) {
@@ -540,7 +575,8 @@ ConeData extractSingleBitCone(
     DNLID localTopID,
     const SNLOccurrence& start) {
   ConeData data;
-  LogicConeExtractor extractor(dnl, direction, localTopID, data);
+  NetTerminals netTerminals;
+  LogicConeExtractor extractor(dnl, direction, localTopID, data, netTerminals);
   extractor.extract(start);
   return data;
 }
@@ -562,12 +598,15 @@ ConeData extractBusCone(
   // Keep extraction independent and merge in declaration order, regardless of
   // worker scheduling, so public node IDs and adjacency order are reproducible.
   std::vector<ConeData> bitCones(bitOccurrences.size());
+  // Share endpoint discovery across bus bits. The context ID distinguishes
+  // separate occurrences of the same hierarchical model and its nets.
+  NetTerminals netTerminals;
 
   auto extractRange = [&](size_t begin, size_t end) {
     for (size_t i = begin; i < end; ++i) {
       auto& local = bitCones[i];
-      LogicConeExtractor extractor(dnl, direction, localTopID, local);
-      local.bitRoots.push_back(extractor.extract(bitOccurrences[i]));
+      LogicConeExtractor extractor(dnl, direction, localTopID, local, netTerminals);
+      extractor.extract(bitOccurrences[i]);
     }
   };
 
@@ -588,8 +627,9 @@ ConeData extractBusCone(
   merged.root = merged.getOrCreate(
       {NodeKeyKind::BusRoot, DNLID_MAX},
       NodeKind::Root);
+  std::vector<NodeID> remap;
   for (const auto& local : bitCones) {
-    mergeConeData(merged, local, merged.root);
+    mergeConeData(merged, local, merged.root, remap);
   }
   return merged;
 }
