@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "TLoopBreaker.h"
+#include "NajaPerf.h"
 
 #include <utility>
 #include <vector>
@@ -21,6 +22,7 @@ enum class Color { White, Gray, Black };
 }  // namespace
 
 std::size_t TLoopBreaker::run(TGraph& graph) {
+  NajaPerf::Scope scope("TLoopBreaker::run");
   std::size_t disabledCount = 0;
   const std::size_t nodesCount = graph.getNodesStorage().size();
   std::vector<Color> color(nodesCount, Color::White);

@@ -81,6 +81,7 @@ cases:
       rtl_infos_as_attributes: true
     # Structural integration signatures are tied to the pinned source above.
     # Preserve the measured frontier signatures as every crossed pin is exposed.
+    # Indexed-write lowering changes internal connectivity, not the frontiers.
     # Full pin-graph node/edge/internal totals must be remeasured on this source;
     # old compact-graph totals cannot serve as full pin-graph expectations.
     logic_cones:
@@ -279,6 +280,7 @@ cases:
       commands:
         - - python3
           - "{naja}/regress/sv/cases/cva6/cva6_testharness.py"
+          - "--compare-rtl"
           - "--repo"
           - "{repo}"
           - "--artifacts"

@@ -243,6 +243,48 @@ can repeat against immutable input. Temporary files are unique to each
 invocation. File-based simulation measures userspace work, excluding kernel I/O
 time; these results do not establish disk throughput or end-to-end walltime.
 
+## TGraph regression monitoring
+
+`tgraph_bench` adds 54 synthetic C++ cases, shared by CMake and Bazel and selected
+by the CodSpeed CPU simulation job. All cases use sizes 63, 256, and 1023, with
+chain and fanout shapes. Odd and even chain lengths check both inverter results.
+
+| Benchmark | Additional arguments | Measured work |
+| --- | --- | --- |
+| `BM_TGraphConstruction` | `cold=0/1` | Fresh graph construction and destruction, from a cached DNL or including DNL rebuild and destruction |
+| `BM_TGraphConstantPropagation` | None | Recompute constants from an explicit input seed over DB0 inverter models |
+| `BM_TGraphClockPropagation` | `clocks=1/128` | Recompute waveform, launch and capture masks, including masks spanning multiple words |
+| `BM_TGraphLoopBreaking` | `cyclic=0/1` | Traverse an acyclic graph or disable one synthetic feedback edge |
+| `BM_TGraphStaticTiming` | `parallel=0/1` | Serial or TBB numerical arrival, required-time and slack propagation |
+
+SNL fixture creation, annotations, clock registration and validation are outside
+the measured loops. Construction cases include the lifetime of a fresh graph;
+other cases include pass-result allocation and destruction. Constant propagation
+checks both seed values, construction checks counts and coverage, clock cases
+check masks on every node and edge, loop cases check exactly which edge was
+disabled, and numerical timing checks every node against closed-form arrivals,
+path delays, required times and slacks. Validation throws on failure. Loop
+breaking uses `Iterations(1)` so native calibration and repetitions each measure
+one mutation on a restored fixture. Other passes recompute on every invocation.
+
+TBB is limited to one thread for stable modeled CPU cost, including the parallel
+timing policy; these cases measure algorithm and scheduling overhead, not
+multicore scaling. `cold` describes the DNL lifecycle, not CPU-cache state.
+The per-pass `NajaPerf` logger is not initialized by this standalone executable.
+
+```sh
+cmake --build build-bench --target tgraph_bench --parallel 4
+./build-bench/bench/tgraph_bench --benchmark_min_time=0.01s
+bazel run -c opt //bench:tgraph_bench -- --benchmark_min_time=0.01s
+
+cmake --build build-codspeed --target tgraph_bench --parallel 4
+./build-codspeed/bench/tgraph_bench
+```
+
+The last command checks the CodSpeed harness locally; simulation measurements
+and uploads require the CI runner. Establish a `main` baseline before interpreting
+regression comparisons for these new benchmark identities.
+
 ## Python workflows
 
 `python/test_workflows.py` supplies 12 `pytest-codspeed` cases: leaf traversal,
@@ -273,8 +315,8 @@ against a staged Bazel-built module with its matching Python interpreter.
 Local simulation-mode execution validates the benchmarks without uploading
 measurements. Omit `--codspeed` to run just the workload and correctness checks.
 
-CodSpeed CI selects all **171 cases**: 60 core C++, 60 LogicCone C++, 39 format
-C++, and 12 Python. The four commands run under one simulation action invocation, producing one
+CodSpeed CI selects all **225 cases**: 60 core C++, 60 LogicCone C++, 39 format
+C++, 54 TGraph C++, and 12 Python. The five commands run under one simulation action invocation, producing one
 combined run with distinct benchmark identities. Simulation needs no macro runners.
 
 ## CodSpeed I/O walltime

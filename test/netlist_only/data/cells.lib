@@ -1,0 +1,25 @@
+/* SPDX-FileCopyrightText: 2026 The Naja authors <https://github.com/najaeda/naja/blob/main/AUTHORS>
+   SPDX-License-Identifier: Apache-2.0 */
+
+library (netlist_only_cells) {
+  cell (INV) {
+    pin (A) { direction : input; }
+    pin (Y) { direction : output; function : "!A"; }
+  }
+  /* Six inputs: its truth table fills all 64 rows of one word. */
+  cell (AOI6) {
+    pin (A) { direction : input; }
+    pin (B) { direction : input; }
+    pin (C) { direction : input; }
+    pin (D) { direction : input; }
+    pin (E) { direction : input; }
+    pin (F) { direction : input; }
+    pin (Y) { direction : output; function : "!((A * B) + (C * D) + (E * F))"; }
+  }
+  cell (DFF) {
+    ff (IQ, IQN) { clocked_on : "CK"; next_state : "D"; }
+    pin (D) { direction : input; }
+    pin (CK) { direction : input; clock : true; }
+    pin (Q) { direction : output; function : "IQ"; }
+  }
+}

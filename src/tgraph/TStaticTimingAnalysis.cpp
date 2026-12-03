@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "TStaticTimingAnalysis.h"
+#include "NajaPerf.h"
 
 #include <algorithm>
 #include <cmath>
@@ -66,6 +67,7 @@ void visit(const std::vector<TGraph::NodeId>& level,
 
 TStaticTimingAnalysis::Result TStaticTimingAnalysis::run(
     const TGraph& graph, const Inputs& inputs, Execution execution) {
+  NajaPerf::Scope scope("TStaticTimingAnalysis::run");
   if (execution != Execution::Serial && execution != Execution::Parallel) {
     throw std::invalid_argument("TStaticTimingAnalysis: invalid execution policy");
   }

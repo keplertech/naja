@@ -1,0 +1,76 @@
+# SPDX-FileCopyrightText: 2026 The Naja authors <https://github.com/najaeda/naja/blob/main/AUTHORS>
+# SPDX-License-Identifier: Apache-2.0
+
+# The netlist core and its format readers alone (BUILD_NAJA_NETLIST_ONLY):
+# natively with neither TBB, Cap'n Proto nor Python development files
+# installed, and as WebAssembly, its tests run by node.
+name: Netlist-only and WebAssembly Build
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  native:
+    runs-on: ubuntu-24.04
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        submodules: true
+
+    - name: Install dependencies
+      # No libtbb-dev, capnproto or python3-dev: the build must not need them.
+      run: sudo apt-get update && sudo apt-get install -yq libboost-dev libfl-dev bison flex
+
+    - name: Configure
+      run: cmake -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_NAJA_NETLIST_ONLY=ON
+
+    - name: Build
+      run: cmake --build build --parallel $(nproc)
+
+    - name: Test
+      run: ctest --test-dir build --output-on-failure --no-tests=error
+
+  emscripten:
+    runs-on: ubuntu-24.04
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        submodules: true
+
+    - name: Install dependencies
+      # Host tools only: flex/bison generate the Verilog parser, and
+      # FlexLexer.h comes from libfl-dev.
+      run: sudo apt-get update && sudo apt-get install -yq libfl-dev bison flex
+
+    - name: Get Boost headers
+      # Boost's own headers, never a host include directory such as
+      # /usr/include, whose libc headers would shadow Emscripten's.
+      run: |
+        curl -sSL -o boost.tar.gz https://archives.boost.io/release/1.89.0/source/boost_1_89_0.tar.gz
+        tar -xzf boost.tar.gz boost_1_89_0/boost
+
+    - name: Set up Emscripten
+      uses: emscripten-core/setup-emsdk@v16
+      with:
+        version: 6.0.9
+
+    - name: Configure
+      # BUILD_NAJA_NETLIST_ONLY is on by default under Emscripten. Every
+      # object must use the same exception model: WebAssembly exceptions.
+      run: |
+        emcmake cmake -B build-wasm -DCMAKE_BUILD_TYPE=Release \
+          -DCMAKE_C_FLAGS=-fwasm-exceptions -DCMAKE_CXX_FLAGS=-fwasm-exceptions \
+          -DBoost_INCLUDE_DIR=$PWD/boost_1_89_0
+
+    - name: Build
+      run: cmake --build build-wasm --parallel $(nproc)
+
+    - name: Test
+      run: ctest --test-dir build-wasm --output-on-failure --no-tests=error

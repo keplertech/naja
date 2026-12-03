@@ -384,3 +384,24 @@ TEST_F(SNLBooleanTreeTest0, test7Inputs) {
   // uint64_t result = 0x111F111F111FFFFF;
   // EXPECT_TRUE(NLBitVecDynamic(result, 128) == tt.bits());
 }
+
+// Six inputs fill all 64 rows of the one-word table. Rows 32 to 63 must be
+// set with a 64-bit shift: unsigned long is 32 bits wide on some targets
+// (WebAssembly, Windows).
+TEST_F(SNLBooleanTreeTest0, testSixInputsUpperRows) {
+  auto design = SNLDesign::create(library_, SNLDesign::Type::Primitive, NLName("AOI6"));
+  SNLBooleanTree::Terms inputs;
+  for (auto name: {"A", "B", "C", "D", "E", "F"}) {
+    inputs.push_back(SNLScalarTerm::create(design, SNLTerm::Direction::Input, NLName(name)));
+  }
+  SNLScalarTerm::create(design, SNLTerm::Direction::Output, NLName("Y"));
+  auto tree = std::make_unique<SNLBooleanTree>();
+  tree->parse(design, "!((A & B) | (C & D) | (E & F))");
+  auto tt = tree->getTruthTable(inputs);
+  ASSERT_EQ(6, tt.size());
+  // A is the most significant row bit.
+  for (uint64_t row = 0; row < 64; ++row) {
+    bool a = row & 32, b = row & 16, c = row & 8, d = row & 4, e = row & 2, f = row & 1;
+    EXPECT_EQ(!((a && b) || (c && d) || (e && f)), tt.bits().bit(row)) << "row " << row;
+  }
+}

@@ -283,6 +283,24 @@ cmake --install build
 export PYTHONPATH="${PYTHONPATH:+$PYTHONPATH:}$NAJA_INSTALL/lib/python"
 ```
 
+#### Netlist core only, and WebAssembly
+
+`-DBUILD_NAJA_NETLIST_ONLY=ON` builds only the netlist core and its format
+readers (Verilog, Liberty, SystemVerilog, VHDL), as static libraries, and needs
+neither TBB, Cap'n Proto nor Python: no DNL, optimizations, NajaIF snapshots,
+Python bindings or tools. It's on by default under Emscripten, which builds it
+as WebAssembly, SystemVerilog parsing on the calling thread. Every object must
+share one exception model, and Boost must be its own headers, not a host
+include directory:
+
+```bash
+emcmake cmake -S . -B build-wasm -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_C_FLAGS=-fwasm-exceptions -DCMAKE_CXX_FLAGS=-fwasm-exceptions \
+  -DBoost_INCLUDE_DIR=/path/to/boost_1_89_0
+cmake --build build-wasm --parallel
+ctest --test-dir build-wasm --output-on-failure   # runs under node
+```
+
 ### Bazel source build
 
 The Bazel build covers the repository's build and test targets on Ubuntu and
