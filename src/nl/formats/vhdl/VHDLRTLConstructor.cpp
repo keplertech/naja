@@ -694,6 +694,7 @@ class RTLConstructor {
     const auto initializeUndriven = [&](const Object& object) {
       if (object.input || object.variable || object.constant) return;
       for (auto* bit : object.value.bits) {
+        if (memoryStorageBits_.contains(bit)) continue;
         const auto initial = initialValues_.find(bit);
         if (initial != initialValues_.end() && !drivers_.contains(bit))
           drive(bit, initial->second);
@@ -705,6 +706,7 @@ class RTLConstructor {
     for (const auto& [name, object] : objects_)
       if (!memories_.contains(name)) checkDriven(name, object);
     for (const auto& [name, object] : generatedObjects_) checkDriven(name, object);
+    NLDB0::registerMemoryReads(design_);
     if (retainingIntent()) VHDLIntent::attach(design_, libraryContext_.intentSession,
         IntentDict{{"status", "available"}, {"language", "vhdl"},
             {"entity", intentDeclaration(entity_.name, "entity")},
@@ -1000,7 +1002,7 @@ class RTLConstructor {
   void checkDriven(const std::string& name, const Object& object) {
     if (object.variable || object.input || object.constant) return;
     for (auto* bit : object.value.bits)
-      if ((object.output || reads_.contains(bit)) && !drivers_.contains(bit))
+      if (!memoryStorageBits_.contains(bit) && (object.output || reads_.contains(bit)) && !drivers_.contains(bit))
         fail("signal bit has no driver: " + name);
   }
 
@@ -1093,11 +1095,54 @@ class RTLConstructor {
     std::string initial;
   };
 
+  static std::pair<std::string, size_t> memoryTarget(const vhdl::Assignment& assignment) {
+    auto name = key(assignment.target);
+    size_t index = 0;
+    while (index < assignment.indices.size() && assignment.indices[index]->kind == Expr::Kind::Selected)
+      name += "." + key(*assignment.indices[index++]);
+    return {name, index};
+  }
+
+  static std::string memoryObjectName(const Expr& expression) {
+    if (expression.kind == Expr::Kind::Name) return key(expression);
+    if (expression.kind == Expr::Kind::Selected)
+      return memoryObjectName(*expression.left) + "." + key(expression);
+    return {};
+  }
+
   // Infer a single syntactic write site. Partial writes use canonical masks;
   // unrolled partial writes must share an address, checked during lowering.
   // Whole-word writes inside loops keep register lowering. Initial contents
   // belong to the inferred memory, without allocating per-word signal nets.
-  void inferMemories(const vhdl::GenerateStatement* scope = nullptr, const std::set<std::string>* names = nullptr) {
+  void inferMemories(const vhdl::GenerateStatement* scope = nullptr, std::set<std::string>* names = nullptr) {
+    // A record field owns storage just like an ordinary array signal. Retain
+    // the record's layout for other fields, but infer its array leaves using
+    // the same write census and bounds contract as top-level arrays.
+    std::vector<std::pair<std::string, Object>> fields;
+    const auto collect = [&](const auto& self, const std::string& name, const Object& object) -> void {
+      if (!object.value.shape.ranges.empty()) return;
+      size_t offset = 0;
+      for (const auto& [field, type] : object.value.shape.fields) {
+        Object leaf = object;
+        leaf.value.shape = *type;
+        leaf.value.bits = Bits(object.value.bits.begin()+offset, object.value.bits.begin()+offset+type->size());
+        const auto path = name + "." + field;
+        if (type->fields.empty() && !type->ranges.empty()) fields.emplace_back(path, leaf);
+        else self(self, path, leaf);
+        offset += type->size();
+      }
+    };
+    for (const auto& [name, object] : objects_)
+      if ((!names || names->contains(name)) && !object.input && !object.output && !object.variable && !object.constant)
+        collect(collect, name, object);
+    std::set<std::string> createdFields;
+    for (auto& [name, object] : fields) {
+      if (objects_.contains(name)) continue;
+      createdFields.insert(name);
+      objects_.emplace(name, std::move(object));
+      recordMemoryObjects_.insert(name);
+      if (names) names->insert(name);
+    }
     for (const auto& [name, object] : objects_) {
       if ((names && !names->contains(name)) || memories_.contains(name)) continue;
       const auto& type = object.value.shape;
@@ -1112,14 +1157,23 @@ class RTLConstructor {
       const vhdl::ClockedProcess* owner = nullptr;
       const auto assignment = [&](const vhdl::Assignment& a,
                                   const vhdl::ClockedProcess* process, bool loop) {
-        if (key(a.target) != name) return;
+        const auto [targetName, firstIndex] = memoryTarget(a);
+        if (recordMemoryObjects_.contains(name)) {
+          const auto root = name.substr(0, name.find('.'));
+          // Whole-record updates need joint signal scheduling. Leave these
+          // on the existing register path rather than inferring only a field.
+          if ((key(a.target) == root && firstIndex == 0) ||
+              (a.value && a.value->kind == Expr::Kind::Name && key(*a.value) == root))
+            supported = false;
+        }
+        if (targetName != name) return;
         ++writes;
         owner = process;
-        const bool partial = a.indices.size() > 1;
+        const bool partial = a.indices.size() > firstIndex + 1;
         masked |= partial;
         supported &= process && !process->combinational && !process->asynchronousReset && (!loop || partial) &&
-            a.kind == vhdl::AssignmentKind::Signal && !a.indices.empty() &&
-            a.indices.front()->kind != Expr::Kind::Range && !isStatic(*a.indices.front());
+            a.kind == vhdl::AssignmentKind::Signal && a.indices.size() > firstIndex &&
+            a.indices[firstIndex]->kind != Expr::Kind::Range && !isStatic(*a.indices[firstIndex]);
       };
       std::function<void(const std::vector<Statement>&, const vhdl::ClockedProcess*, bool)> scan;
       scan = [&](const auto& statements, auto* process, bool loop) {
@@ -1171,8 +1225,12 @@ class RTLConstructor {
         ++memory.signature.abits;
       memory.signature.writePorts = 1;
       memory.signature.independentWriteClocks = masked;
-      if (const auto pending = pendingSignals_.find(name); pending != pendingSignals_.end() && !pending->second.initial.empty()) {
-        const auto& data = pending->second.initial;
+      Bits initial;
+      if (const auto pending = pendingSignals_.find(name); pending != pendingSignals_.end()) initial = pending->second.initial;
+      else if (recordMemoryObjects_.contains(name) && !object.value.bits.empty() && initialValues_.contains(object.value.bits.front()))
+        for (auto* bit : object.value.bits) initial.push_back(initialValues_.at(bit));
+      if (!initial.empty()) {
+        const auto& data = initial;
         // INIT's least significant word is address zero. VHDL arrays instead
         // store values in declaration order, which may be descending/nonzero.
         memory.initial = std::to_string(data.size()) + "'b";
@@ -1189,6 +1247,16 @@ class RTLConstructor {
       }
       if (!memory.initial.empty()) memory.initial = compactMemoryInitial(memory.initial);
       memories_.emplace(name, std::move(memory));
+      if (recordMemoryObjects_.contains(name)) for (auto* bit : object.value.bits) {
+        memoryStorageBits_.insert(bit);
+        initialValues_.erase(bit); initialDeclarations_.erase(bit);
+      }
+    }
+    // Candidate field views that did not infer must not acquire independent
+    // register state: the owning record continues to manage those bits.
+    for (const auto& [name, object] : fields) if (createdFields.contains(name) && !memories_.contains(name)) {
+      objects_.erase(name); recordMemoryObjects_.erase(name);
+      if (names) names->erase(name);
     }
     std::vector<std::string> pending;
     for (const auto& [name, signal] : pendingSignals_)
@@ -1260,8 +1328,7 @@ class RTLConstructor {
       for (size_t suffix = 1; design_->getInstance(NLName(instanceName)); ++suffix)
         instanceName = objectPrefix_ + name + "_mem_" + std::to_string(suffix);
       auto* instance = origin(SNLInstance::create(design_, model, NLName(instanceName)));
-      // Export uses the shared parameterized naja_mem module, whose default
-      // dimensions differ from this width-specific canonical model.
+      // Keep resolved dimensions explicit for snapshot and API consumers.
       for (const auto& [parameter, value] : std::vector<std::pair<std::string, size_t>>{
           {"WIDTH", memory.signature.width}, {"DEPTH", memory.signature.depth},
           {"ABITS", memory.signature.abits}, {"RD_PORTS", memory.signature.readPorts},
@@ -1297,7 +1364,9 @@ class RTLConstructor {
         auto* busBit = dynamic_cast<SNLBusNetBit*>(bit);
         nets.insert(busBit ? static_cast<SNLNet*>(busBit->getBus()) : bit);
       }
-      for (auto* net : nets) net->destroy();
+      // A record field shares its bus with the record's other fields.
+      // Retain that bus so replacing the array cannot disconnect its siblings.
+      if (!recordMemoryObjects_.contains(name)) for (auto* net : nets) net->destroy();
       objects_.at(name).value.bits.clear();
       pendingSignals_.erase(name);
     }
@@ -1749,7 +1818,10 @@ class RTLConstructor {
       for (const auto& instance : branch.instantiations) lowerInstance(instance, scope);
       for (const auto& process : branch.processes) lowerProcess(process);
       finalizeMemories(&localSignals);
-      for (const auto& name : localSignals) memories_.erase(name);
+      for (const auto& name : localSignals) {
+        memories_.erase(name);
+        if (recordMemoryObjects_.erase(name)) objects_.erase(name);
+      }
       // Bindings are local to this elaborated body; hardware and driver tracking
       // remain live after the scope ends, including reads through outer signals.
       for (const auto& signal : branch.signals) for (const auto& name : signal.names) {
@@ -4271,6 +4343,19 @@ class RTLConstructor {
       return value;
     }
     Value value = object.value;
+    const auto expandFields = [&](const auto& self, const std::string& prefix, const Shape& shape, size_t offset) -> void {
+      if (memories_.contains(prefix)) {
+        const auto memoryValue = readObject(prefix, state);
+        std::copy(memoryValue.bits.begin(), memoryValue.bits.end(), value.bits.begin()+offset);
+        return;
+      }
+      if (!shape.ranges.empty()) return;
+      for (const auto& [field, type] : shape.fields) {
+        self(self, prefix + "." + field, *type, offset);
+        offset += type->size();
+      }
+    };
+    if (!object.variable && !object.value.shape.fields.empty()) expandFields(expandFields, name, value.shape, 0);
     if (object.variable) {
       value.bits = state.variables.at(name);
       for (size_t i = 0; i < value.bits.size(); ++i) if (!value.bits[i])
@@ -4436,6 +4521,20 @@ class RTLConstructor {
   }
 
   Value readSelected(const Expr& expr, const State& state) {
+    if (expr.kind == Expr::Kind::Selected) {
+      if (memories_.contains(memoryObjectName(expr))) return readObject(memoryObjectName(expr), state);
+      std::vector<std::string> fields;
+      const auto* root = &expr;
+      while (root->kind == Expr::Kind::Selected) { fields.push_back(key(*root)); root = root->left.get(); }
+      if (root->kind == Expr::Kind::Name && objects_.contains(key(*root)) && !objects_.at(key(*root)).variable) {
+        auto selected = selection(key(*root));
+        for (auto it = fields.rbegin(); it != fields.rend(); ++it) field(selected, *it);
+        if (selected.shape.fields.empty()) {
+          const auto& bits = objects_.at(selected.name).value.bits;
+          return {selected.shape, Bits(bits.begin()+selected.offset, bits.begin()+selected.offset+selected.shape.size())};
+        }
+      }
+    }
     if (expr.kind == Expr::Kind::Name) {
       if (const auto alias = aliases_.find(key(expr)); alias != aliases_.end()) {
         auto value = readObject(alias->second.name, state);
@@ -4455,9 +4554,10 @@ class RTLConstructor {
           value.bits.begin() + selected.offset + selected.shape.size())};
     }
     if (expr.kind != Expr::Kind::Indexed) fail("indexed prefix must name an object");
-    if (expr.left->kind == Expr::Kind::Name && memories_.contains(key(*expr.left)) &&
-        !sliceRange(*expr.right, objects_.at(key(*expr.left)).value.shape.ranges.front()))
-      return readMemory(key(*expr.left), *expr.right, state);
+    const auto memoryName = memoryObjectName(*expr.left);
+    if (memories_.contains(memoryName) &&
+        !sliceRange(*expr.right, objects_.at(memoryName).value.shape.ranges.front()))
+      return readMemory(memoryName, *expr.right, state);
     return readIndex(readSelected(*expr.left, state), *expr.right, state);
   }
 
@@ -5515,17 +5615,18 @@ class RTLConstructor {
   void assign(const vhdl::Assignment& assignment, State& state) {
     if (libraryContext_.progress) libraryContext_.progress->checkpoint(entity_.name.spelling);
     DiagnosticScope location(assignment.span);
-    if (memories_.contains(key(assignment.target))) {
-      const auto name = key(assignment.target);
+    const auto [memoryName, firstIndex] = memoryTarget(assignment);
+    if (memories_.contains(memoryName)) {
+      const auto& name = memoryName;
       auto& write = state.memoryWrites.at(name);
       auto element = objects_.at(name).value.shape;
       element.ranges.erase(element.ranges.begin());
       element.removeOuterType();
-      auto address = expression(*assignment.indices.front(), state);
+      auto address = expression(*assignment.indices[firstIndex], state);
       if (!address.shape.integerWidth) fail("array index must be integer");
       auto [bits, valid] = memoryAddress(name, std::move(address.bits));
       Selection target{name, element, 0};
-      for (size_t i = 1; i < assignment.indices.size(); ++i) index(target, *assignment.indices[i]);
+      for (size_t i = firstIndex + 1; i < assignment.indices.size(); ++i) index(target, *assignment.indices[i]);
       const auto data = expression(*assignment.value, state, &target.shape).bits;
       const bool masked = memories_.at(name).signature.independentWriteClocks;
       if (write.assigned && write.address != bits)
@@ -6528,6 +6629,8 @@ class RTLConstructor {
   std::string objectPrefix_;
   std::vector<std::pair<std::string, Object>> generatedObjects_;
   std::map<std::string, Memory> memories_;
+  std::set<std::string> recordMemoryObjects_;
+  std::set<SNLBitNet*> memoryStorageBits_;
   std::map<std::string, PendingSignal> pendingSignals_;
   bool initializerContext_ = false;
   std::shared_ptr<std::map<std::string, std::string>> initializationFiles_ =

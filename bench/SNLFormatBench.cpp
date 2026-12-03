@@ -409,4 +409,44 @@ static void BM_VerilogDump(benchmark::State& state) {
 }
 BENCHMARK(BM_VerilogDump)->Arg(64)->Arg(512)->Arg(4096);
 
+// Shared reset values are common even in designs with very few memories.
+// Matching unrelated registers must not rescan their entire shared fanout.
+static void BM_MemoryReadMatchingSharedFanout(benchmark::State& state) {
+  const auto count = state.range(0);
+  auto* library = createLibrary();
+  auto* top = SNLDesign::create(library);
+  auto* clock = SNLScalarNet::create(top);
+  auto* reset = SNLScalarNet::create(top);
+  auto* zero = SNLScalarNet::create(top);
+  zero->setType(SNLNet::Type::Assign0);
+  auto* memory = SNLInstance::create(top, NLDB0::getOrCreateMemory({1, 4, 2, 1, 0}));
+  memory->getInstTerm(NLDB0::getMemoryReadData(memory->getModel())->getBit(0))->setNet(
+    SNLScalarNet::create(top));
+  auto* flopModel = NLDB0::getDFF();
+  auto* muxModel = NLDB0::getMux2();
+  for (int64_t index = 0; index < count; ++index) {
+    auto* data = SNLScalarNet::create(top);
+    auto* output = SNLScalarNet::create(top);
+    auto* flop = SNLInstance::create(top, flopModel);
+    flop->getInstTerm(NLDB0::getDFFClock())->setNet(clock);
+    flop->getInstTerm(NLDB0::getDFFData())->setNet(data);
+    flop->getInstTerm(NLDB0::getDFFOutput())->setNet(output);
+    auto* mux = SNLInstance::create(top, muxModel);
+    mux->getInstTerm(NLDB0::getMux2InputA(muxModel)->getBit(0))->setNet(zero);
+    mux->getInstTerm(NLDB0::getMux2InputB(muxModel)->getBit(0))->setNet(output);
+    mux->getInstTerm(NLDB0::getMux2Select(muxModel))->setNet(reset);
+    mux->getInstTerm(NLDB0::getMux2Output(muxModel)->getBit(0))->setNet(data);
+  }
+  for (auto _ : state) {
+    NLDB0::registerMemoryReads(top);
+  }
+  if (top->getInstances().size() != static_cast<size_t>(2 * count + 1) ||
+      not NLDB0::getMemorySignature(memory).readConfigs.empty()) {
+    throw std::runtime_error("Memory read matching changed unrelated registers");
+  }
+  NLUniverse::get()->destroy();
+  state.SetItemsProcessed(state.iterations() * count);
+}
+BENCHMARK(BM_MemoryReadMatchingSharedFanout)->Arg(128)->Arg(512)->Arg(2048);
+
 BENCHMARK_MAIN();

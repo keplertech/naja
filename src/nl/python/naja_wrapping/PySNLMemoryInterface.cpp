@@ -52,19 +52,32 @@ PyObject* toTerms(const SNLDesignModeling::BitTerms& terms) {
   return toList(terms, toTerm);
 }
 
+const char* resetModeName(SNLDesignModeling::MemoryResetMode mode);
+
 PyObject* toReadPort(const SNLDesignModeling::MemoryReadPort& port) {
   PyOwned result(PyDict_New());
   if (!result ||
       !setField(result.get(), "address", toTerms(port.address)) ||
       !setField(result.get(), "data", toTerms(port.data)) ||
-      !setField(result.get(), "enables", toTerms(port.enables))) return nullptr;
+      !setField(result.get(), "enables", toTerms(port.enables)) ||
+      !setField(result.get(), "clocked", PyBool_FromLong(port.clocked)) ||
+      !setField(result.get(), "enableActiveLow", PyBool_FromLong(port.enableActiveLow)) ||
+      !setField(result.get(), "resetMode", PyUnicode_FromString(resetModeName(port.resetMode))) ||
+      !setField(result.get(), "clock", toTerm(port.clock)) ||
+      !setField(result.get(), "enable", toTerms(port.enables)) ||
+      !setField(result.get(), "reset", toTerm(port.reset)) ||
+      !setField(result.get(), "mode", PyUnicode_FromString(
+        port.mode == SNLDesignModeling::MemoryReadPort::Mode::ReadFirst ? "read_first" :
+        port.mode == SNLDesignModeling::MemoryReadPort::Mode::WriteFirst ? "write_first" : "no_change"))) return nullptr;
   return result.release();
 }
 
 PyObject* toWritePort(const SNLDesignModeling::MemoryWritePort& port) {
   PyOwned result(toReadPort({port.address, port.data, port.enables}));
-  if (!result ||
-      !setField(result.get(), "mask", toTerms(port.mask)) ||
+  if (!result) return nullptr;
+  for (const auto* key : {"clocked", "enable", "reset", "mode", "enableActiveLow", "resetMode"})
+    if (PyDict_DelItemString(result.get(), key) != 0) return nullptr;
+  if (!setField(result.get(), "mask", toTerms(port.mask)) ||
       !setField(result.get(), "extraWriteInputs", toList(port.extraWriteInputs, toTerms)) ||
       !setField(result.get(), "clock", toTerm(port.clock))) return nullptr;
   return result.release();

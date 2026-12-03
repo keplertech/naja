@@ -305,8 +305,12 @@ memory representation; whole-array consumers require a flattened view of all
 stored bits. Whole-array writes without indexed writes and fully packed arrays
 continue to use ordinary registers.
 
-Read ports are asynchronous; registered reads and read enables remain ordinary
-flops around the memory. Nonblocking reads on a write edge observe the old data.
+Clocked array reads retain their output registers inside the memory primitive,
+including recognized read enables and constant output resets. Unclocked reads
+remain asynchronous. Nonblocking reads on a write edge observe the old data;
+explicit same-clock forwarding and hold-on-write patterns preserve write-first
+and no-change behavior. The Verilog dump emits concrete Verilog-2001 memory
+modules, with an array and explicit per-port read/write processes.
 Multiple writes within one process preserve source-order priority per bit;
 untouched bits are masked, rather than written back from an earlier read.
 Simultaneous writes from different processes to the same address and overlapping
@@ -364,6 +368,21 @@ blocking write, and which is unused outside the block, is a temporary. Other
 blocking targets retain storage. A register omitted from the reset branch holds
 its value while reset is asserted; only reset-branch assignments acquire the
 asynchronous control. Existing mixed-scheduling diagnostics still apply.
+
+Constant out-of-range element writes in clocked and combinational blocks are
+ignored. Partially out-of-range constant slices update only their valid bits,
+retaining the original RHS bit positions. The warning
+``ignored_out_of_range_constant_select_write`` reports the destination, folded
+index and selected dimension's declared range. Ignored writes do not satisfy
+combinational definite-assignment checks. If dropping a write leaves a written
+combinational bit without an assignment on some path, loading fails.
+
+Input and output port connections follow assignment sizing. Inputs truncate or
+extend the actual expression; outputs truncate or extend the formal value into
+the actual storage. Signed values use sign extension, unsigned values use zero
+extension. Output formal bits beyond a narrower actual remain open. Width
+mismatches report ``port_connection_width_mismatch`` alongside Slang diagnostics.
+Inout connections still require matching widths.
 
 Continuous assignments can call combinational functions whose result is selected
 by ``case``, ``casez``, or ``casex``, including functions with escaped names
@@ -1022,9 +1041,12 @@ Dynamic reads of constant arrays lower to read-only ``naja_mem`` instances
 with ``WR_PORTS=0`` and ``INIT_ENABLE=1``. The instance ``INIT`` parameter
 stores the contents, with address zero in the least-significant word. Binary
 images use sized hexadecimal literals; images containing X/Z use sized binary
-literals. These memories have only read address/data terminals and combinational
-timing arcs; clocked read registers and enable muxes remain separate. Both HDL
-frontends use the same representation. General signal or variable arrays use
+literals. Asynchronous ROM reads have read address/data terminals and
+combinational timing arcs. Registered ROM reads additionally carry a clock and
+optional output enable/reset controls, with sequential timing arcs. Both HDL
+frontends use the same representation. The raw ``getMemoryInterface()`` query
+exposes each read port's clocked status, clock, enables, reset and collision mode;
+see :doc:`raw_api` for the dictionary fields. General signal or variable arrays use
 ``naja_table_select``, including signals whose constant drivers are encountered
 after the read is lowered. Identical
 lookups within a design share the primitive. Nonnegative ascending and descending
@@ -1034,7 +1056,9 @@ with ``numeric_std`` (up to 31 input bits). Address bits are preserved so
 out-of-range or unknown addresses produce X in exported Verilog rather than
 wrapping to a valid entry. Dynamic negative bounds and signed ``to_integer``
 remain unsupported. Inferred writable memories retain their existing memory
-primitive lowering.
+primitive lowering. Directly indexed array fields of signal records use the
+same memory inference as standalone arrays, including inside generate scopes.
+Whole-record state updates continue through the existing register lowering.
 
 The RTL path supports ``numeric_std.unsigned`` and ``numeric_std.signed`` addition, subtraction,
 multiplication, equality/inequality, ordering comparisons and concatenation. Arithmetic

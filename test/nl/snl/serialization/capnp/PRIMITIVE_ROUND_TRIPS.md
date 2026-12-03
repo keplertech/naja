@@ -29,6 +29,7 @@ files are compared, including `db0_interface.snl`.
 | DFFSR, DFFSRN, DFFSS, DFFSSN, DFFSRE, DFFSRNE, DFFSSE, DFFSSNE | Widths 1, 5, 65 | Family library and width/design ID | Inherited INIT, explicit INIT, sized initialization containing X/Z |
 | RAM | Widths 1, 5, 65; depth 3; address width 2; two read/write ports; all five reset modes | Dimensions, port counts, reset mode, independent-clock capability | INIT_ENABLE/INIT; valid reset-enable override tested separately from model defaults |
 | ROM | Widths 1, 5, 65; depth 3; address width 2; two read ports | Memory dimensions and zero write ports | Independent INIT_ENABLE/INIT per shared-model instance |
+| Registered-read RAM | Widths 1, 5, 65; mixed asynchronous/clocked reads; all output reset polarities/modes; read-first/write-first/no-change | Per-port clock selection, enable and reset configuration | Read initialization/reset-value parameters and RCLK/REN/RRST connectivity |
 | Masked multi-clock RAM | Widths 1, 5, 65; two read/write ports | Memory signature with independent write clocks | WCLK/WMASK connectivity and per-port modeling; initialization overrides |
 
 All cases check model names/IDs/sharing, parameter types/defaults and explicit

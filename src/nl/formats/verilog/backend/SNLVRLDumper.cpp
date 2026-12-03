@@ -1799,23 +1799,7 @@ void SNLVRLDumper::dumpInstanceInterface(
     o << '\n';
     dumpInsTermConnectivity(previousTerm, termNets, instTerms, o, naming);
   }
-  if (NLDB0::isMemory(instance->getModel())) {
-    const auto signature = NLDB0::getMemorySignature(instance->getModel());
-    const auto effective = NLDB0::getMemorySignature(instance);
-    const auto writeSlots = std::max(size_t{1}, effective.writePorts);
-    // The shared Verilog module retains controls absent from specialized models.
-    // Size tie-offs explicitly: unsized fill literals trigger replication-limit
-    // warnings in downstream tools for wide memories, even on unused controls.
-    if (signature.writePorts == 0) {
-      o << ",\n  .CLK(1'b0), .RST(1'b0), .WADDR(" << writeSlots * effective.abits
-        << "'b0), .WDATA(" << writeSlots * effective.width << "'b0), .WE("
-        << writeSlots << "'b0)";
-    }
-    if (!signature.independentWriteClocks) {
-      o << ",\n  .WCLK(" << writeSlots << "'b0), .WMASK("
-        << writeSlots * effective.width << "'b0)";
-    }
-  }
+
   o << '\n' << ")";
 }
 
@@ -1941,7 +1925,15 @@ bool SNLVRLDumper::dumpInstance(
       instanceName = instance->getName().getString();
     }
     dumpAttributes(instance, o, AttributeDumpSite::Instance);
-    o << "naja_mem ";
+    const auto signature = NLDB0::getMemorySignature(instance);
+    std::ostringstream name;
+    name << "naja_mem__w" << signature.width << "_d" << signature.depth
+         << "_a" << signature.abits << "_r" << signature.readPorts << "_w" << signature.writePorts
+         << "_rst" << unsigned(signature.resetMode) << "_mc" << signature.independentWriteClocks;
+    for (const auto& port : signature.readConfigs)
+      name << "_rd" << port.clocked << port.enabled << unsigned(port.resetMode) << unsigned(port.mode) << port.enableActiveLow << port.sharedWriteClock;
+    memoryModels_.emplace(name.str(), signature);
+    o << name.str() << " ";
     dumpInstParameters(instance, o);
     o << dumpName(instanceName);
     dumpInstanceInterface(instance, o, naming);
@@ -2653,9 +2645,10 @@ void SNLVRLDumper::dumpNajaTableSelectModel(std::ostream& o) {
   o << "  wire [CHECK_WIDTH-1:0] checked_addr = {{(CHECK_WIDTH-ABITS){1'b0}}, ADDR};\n";
   // Each output depends on its own data column. A single packed select makes
   // event-driven scheduling infer false dependencies between unrelated bits.
-  o << "  for (genvar bit_index = 0; bit_index < WIDTH; bit_index = bit_index + 1) begin: columns\n";
+  o << "  genvar bit_index, row;\n";
+  o << "  for (bit_index = 0; bit_index < WIDTH; bit_index = bit_index + 1) begin: columns\n";
   o << "    wire [DEPTH-1:0] data;\n";
-  o << "    for (genvar row = 0; row < DEPTH; row = row + 1) begin: rows\n";
+  o << "    for (row = 0; row < DEPTH; row = row + 1) begin: rows\n";
   o << "      assign data[row] = DATA[row*WIDTH+bit_index];\n";
   o << "    end\n";
   // The full address must pass the bounds check before narrowing its index.
@@ -2926,128 +2919,137 @@ void SNLVRLDumper::dumpNajaDivModModel(std::ostream& o) {
   o << "endmodule //naja_divmod\n";
 }
 
-void SNLVRLDumper::dumpNajaMemModel(std::ostream& o) {
-  o << "module naja_mem #(\n";
-  o << "  parameter WIDTH = 1,\n";
-  o << "  parameter DEPTH = 1,\n";
-  o << "  parameter ABITS = 1,\n";
-  o << "  parameter RD_PORTS = 1,\n";
-  o << "  parameter WR_PORTS = 1,\n";
-  o << "  parameter MULTI_CLOCK = 0,\n";
-  o << "  parameter RST_ENABLE = 0,\n";
-  o << "  parameter RST_ASYNC = 0,\n";
-  o << "  parameter RST_ACTIVE_LOW = 0,\n";
-  o << "  parameter INIT_ENABLE = 0,\n";
-  // Keep the disabled default scalar so large uninitialized memories do not
-  // force simulators to elaborate a WIDTH*DEPTH packed constant. A sized
-  // explicit override retains its own width when initialization is enabled.
-  o << "  parameter INIT = 1'b0\n";
-  o << ") (\n";
-  o << "  input CLK,\n";
-  o << "  input RST,\n";
-  o << "  input [RD_PORTS*ABITS-1:0] RADDR,\n";
-  o << "  output reg [RD_PORTS*WIDTH-1:0] RDATA,\n";
-  o << "  input [(WR_PORTS > 0 ? WR_PORTS : 1)*ABITS-1:0] WADDR,\n";
-  o << "  input [(WR_PORTS > 0 ? WR_PORTS : 1)*WIDTH-1:0] WDATA,\n";
-  o << "  input [(WR_PORTS > 0 ? WR_PORTS : 1)-1:0] WE,\n";
-  o << "  input [(WR_PORTS > 0 ? WR_PORTS : 1)-1:0] WCLK,\n";
-  o << "  input [(WR_PORTS > 0 ? WR_PORTS : 1)*WIDTH-1:0] WMASK\n";
-  o << ");\n\n";
-  o << "  reg [WIDTH-1:0] mem [0:DEPTH-1];\n";
-  o << "  integer i;\n";
-  o << "  integer rp;\n";
-  o << "  integer addr_index;\n";
-  o << "  reg [ABITS-1:0] addr_value;\n\n";
-  o << "  task automatic load_init;\n";
-  o << "    integer init_idx;\n";
-  o << "    begin\n";
-  o << "      /* verilator lint_off SELRANGE */\n";
-  o << "      for (init_idx = 0; init_idx < DEPTH; init_idx = init_idx + 1)\n";
-  o << "        if (INIT === '0) mem[init_idx] = WIDTH'(0);\n";
-  o << "        else mem[init_idx] = INIT[init_idx*WIDTH +: WIDTH];\n";
-  o << "      /* verilator lint_on SELRANGE */\n";
-  o << "    end\n";
-  o << "  endtask\n\n";
-  o << "  task automatic write_ports;\n";
-  o << "    integer wp;\n";
-  o << "    integer later;\n";
-  o << "    integer addr_index;\n";
-  o << "    reg allow_write;\n";
-  o << "    reg [ABITS-1:0] addr_value;\n";
-  o << "    begin\n";
-  o << "      for (wp = 0; wp < WR_PORTS; wp = wp + 1) begin\n";
-  o << "        allow_write = WE[wp];\n";
-  o << "        addr_value = WADDR[wp*ABITS +: ABITS];\n";
-  o << "        for (later = wp + 1; later < WR_PORTS; later = later + 1) begin\n";
-  o << "          if (WE[later] && WADDR[later*ABITS +: ABITS] == addr_value)\n";
-  o << "            allow_write = 1'b0;\n";
-  o << "        end\n";
-  o << "        addr_index = integer'(addr_value);\n";
-  o << "        if (allow_write && addr_index < DEPTH)\n";
-  o << "          mem[addr_index] <= WDATA[wp*WIDTH +: WIDTH];\n";
-  o << "      end\n";
-  o << "    end\n";
-  o << "  endtask\n\n";
-  o << "  wire reset_active = RST_ENABLE && (RST_ACTIVE_LOW ? ~RST : RST);\n\n";
-  o << "  initial begin\n";
-  o << "    if (INIT_ENABLE)\n";
-  o << "      load_init();\n";
-  o << "  end\n\n";
-  o << "  always @* begin\n";
-  o << "    for (rp = 0; rp < RD_PORTS; rp = rp + 1) begin\n";
-  o << "      addr_value = RADDR[rp*ABITS +: ABITS];\n";
-  o << "      addr_index = integer'(addr_value);\n";
-  o << "      if (addr_index < DEPTH)\n";
-  o << "        RDATA[rp*WIDTH +: WIDTH] = mem[addr_index];\n";
-  o << "      else\n";
-  o << "        RDATA[rp*WIDTH +: WIDTH] = WR_PORTS == 0 ? WIDTH'(1'sbx) : WIDTH'(0);\n";
-  o << "    end\n";
-  o << "  end\n\n";
-  o << "  generate\n";
-  o << "    if (WR_PORTS == 0) begin : read_only\n";
-  o << "    end else if (MULTI_CLOCK) begin : independent_write_clocks\n";
-  o << "      genvar port, bit_index;\n";
-  o << "      for (port = 0; port < WR_PORTS; port = port + 1) begin : write_port\n";
-  o << "        for (bit_index = 0; bit_index < WIDTH; bit_index = bit_index + 1) begin : write_bit\n";
-  o << "          always @(posedge WCLK[port]) begin\n";
-  o << "            if (WE[port] && WMASK[port*WIDTH+bit_index] &&\n";
-  o << "                WADDR[port*ABITS +: ABITS] < DEPTH)\n";
-  o << "              mem[WADDR[port*ABITS +: ABITS]][bit_index] <= WDATA[port*WIDTH+bit_index];\n";
-  o << "          end\n";
-  o << "        end\n";
-  o << "      end\n";
-  o << "    end else if (RST_ENABLE && RST_ASYNC && RST_ACTIVE_LOW) begin : async_low_reset\n";
-  o << "      always @(posedge CLK or negedge RST) begin\n";
-  o << "        if (!RST)\n";
-  o << "          load_init();\n";
-  o << "        else\n";
-  o << "          write_ports();\n";
-  o << "      end\n";
-  o << "    end else if (RST_ENABLE && RST_ASYNC) begin : async_high_reset\n";
-  o << "      always @(posedge CLK or posedge RST) begin\n";
-  o << "        if (RST)\n";
-  o << "          load_init();\n";
-  o << "        else\n";
-  o << "          write_ports();\n";
-  o << "      end\n";
-  o << "    end else if (RST_ENABLE) begin : sync_reset\n";
-  o << "      always @(posedge CLK) begin\n";
-  o << "        if (reset_active)\n";
-  o << "          load_init();\n";
-  o << "        else\n";
-  o << "          write_ports();\n";
-  o << "      end\n";
-  o << "    end else begin : no_reset\n";
-  o << "      always @(posedge CLK) begin\n";
-  o << "        write_ports();\n";
-  o << "      end\n";
-  o << "    end\n";
-  o << "  endgenerate\n";
-  o << "endmodule //naja_mem\n";
+void SNLVRLDumper::dumpSpecializedMemoryModels(std::ostream& o) {
+  using Reset = NLDB0::MemoryResetMode;
+  using Mode = NLDB0::MemoryReadMode;
+  for (const auto& [name, s] : memoryModels_) {
+    o << "module " << name << " #(\n"
+      << "  parameter WIDTH=" << s.width << ", DEPTH=" << s.depth << ", ABITS=" << s.abits
+      << ", RD_PORTS=" << s.readPorts << ", WR_PORTS=" << s.writePorts << ",\n"
+      << "  parameter MULTI_CLOCK=" << s.independentWriteClocks
+      << ", RST_ENABLE=" << (s.resetMode != Reset::None)
+      << ", RST_ASYNC=" << (s.resetMode == Reset::AsyncLow || s.resetMode == Reset::AsyncHigh)
+      << ", RST_ACTIVE_LOW=" << (s.resetMode == Reset::AsyncLow || s.resetMode == Reset::SyncLow)
+      << ",\n  parameter INIT_ENABLE=0, INIT=1'b0";
+    if (!s.readConfigs.empty()) {
+      auto* model = NLDB0::getOrCreateMemory(s);
+      o << ",\n  parameter RD_CONFIG=\"" << model->getParameter(NLName("RD_CONFIG"))->getValue()
+        << "\", RD_INIT=" << NLDB0::getUndefinedDFFInitValue(s.width * s.readPorts)
+        << ",\n  parameter [" << s.width*s.readPorts-1 << ":0] RD_RESET_VALUE=0";
+    }
+    o << "\n) (\n";
+    std::vector<std::string> ports;
+    const auto bus = [&](const char* direction, size_t width, const char* port) {
+      ports.push_back(std::string("  ") + direction + " [" + std::to_string(width - 1) + ":0] " + port);
+    };
+    if (s.writePorts) {
+      ports.push_back("  input CLK"); ports.push_back("  input RST");
+      bus("input", s.writePorts * s.abits, "WADDR");
+      bus("input", s.writePorts * s.width, "WDATA");
+      bus("input", s.writePorts, "WE");
+    }
+    if (s.independentWriteClocks) {
+      bus("input", s.writePorts, "WCLK");
+      bus("input", s.writePorts * s.width, "WMASK");
+    }
+    if (!s.readConfigs.empty()) {
+      bus("input", s.readPorts, "RCLK"); bus("input", s.readPorts, "REN");
+      bus("input", s.readPorts, "RRST");
+    }
+    bus("input", s.readPorts * s.abits, "RADDR");
+    bus("output reg", s.readPorts * s.width, "RDATA");
+    for (size_t i = 0; i < ports.size(); ++i) o << ports[i] << (i + 1 == ports.size() ? "\n" : ",\n");
+    o << ");\n  reg [" << s.width-1 << ":0] mem [0:" << s.depth-1 << "];\n"
+      << "  function [" << s.width-1 << ":0] init_word;\n"
+      << "    input integer word_index;\n    begin\n"
+      << "      // Assignment deliberately converts the shifted image to one word.\n"
+      << "      /* verilator lint_off WIDTH */\n"
+      << "      init_word = INIT >>> (word_index*" << s.width << ");\n"
+      << "      /* verilator lint_on WIDTH */\n    end\n  endfunction\n"
+      << "  integer init_index;\n  initial if (INIT_ENABLE)\n"
+      << "    for (init_index=0; init_index<" << s.depth << "; init_index=init_index+1)\n"
+      << "      mem[init_index] = init_word(init_index);\n";
+    const auto slice = [](const char* port, size_t index, size_t width) {
+      return std::string(port) + "[" + std::to_string(index*width) + " +: " + std::to_string(width) + "]";
+    };
+    const auto wa = [&](size_t p) { return slice("WADDR", p, s.abits); };
+    const auto wd = [&](size_t p) { return slice("WDATA", p, s.width); };
+    const auto we = [](size_t p) { return "WE[" + std::to_string(p) + "]"; };
+    size_t depthBits = 0;
+    for (size_t depth = s.depth; depth; depth >>= 1) ++depthBits;
+    const auto comparisonBits = std::max(s.abits, depthBits);
+    const auto inRange = [&](const std::string& address) {
+      const auto extended = comparisonBits == s.abits ? address :
+        "{" + std::to_string(comparisonBits - s.abits) + "'b0, " + address + "}";
+      return extended + " < " + std::to_string(comparisonBits) + "'d" + std::to_string(s.depth);
+    };
+    for (size_t p = 0; p < s.writePorts; ++p) {
+      o << "  always @(posedge " << (s.independentWriteClocks ? "WCLK["+std::to_string(p)+"]" : "CLK");
+      if (s.resetMode == Reset::AsyncLow) o << " or negedge RST";
+      if (s.resetMode == Reset::AsyncHigh) o << " or posedge RST";
+      o << ") begin\n";
+      if (s.resetMode != Reset::None) {
+        o << "    if (" << ((s.resetMode == Reset::AsyncLow || s.resetMode == Reset::SyncLow) ? "!RST" : "RST") << ") begin : reset_" << p << "\n"
+          << "      integer i;\n      for (i=0; i<" << s.depth << "; i=i+1)\n"
+          << "        mem[i] <= init_word(i);\n    end else\n";
+      }
+      std::string condition = we(p) + " && " + inRange(wa(p));
+      if (!s.independentWriteClocks) for (size_t later = p+1; later < s.writePorts; ++later)
+        condition += " && !(" + we(later) + " && " + wa(later) + " == " + wa(p) + ")";
+      if (s.independentWriteClocks) {
+        for (size_t bit = 0; bit < s.width; ++bit)
+          o << "    if (" << condition << " && WMASK[" << p*s.width+bit << "]) mem[" << wa(p) << "][" << bit << "] <= WDATA[" << p*s.width+bit << "];\n";
+      } else o << "    if (" << condition << ") mem[" << wa(p) << "] <= " << wd(p) << ";\n";
+      o << "  end\n";
+    }
+    if (!s.readConfigs.empty())
+      o << "  localparam [" << s.width*s.readPorts-1 << ":0] READ_INIT=RD_INIT, READ_RESET=RD_RESET_VALUE;\n";
+    for (size_t p = 0; p < s.readPorts; ++p) {
+      const auto config = s.readConfigs.empty() ? NLDB0::MemoryReadConfig{} : s.readConfigs[p];
+      const auto addr = slice("RADDR", p, s.abits);
+      const auto data = slice("RDATA", p, s.width);
+      const auto read = "(" + inRange(addr) + ") ? mem[" + addr + "] : " +
+        std::to_string(s.width) + (s.writePorts ? "'b0" : "'bx");
+      if (!config.clocked) { o << "  always @* " << data << " = " << read << ";\n"; continue; }
+      o << "  initial " << data << " = " << slice("READ_INIT", p, s.width) << ";\n"
+        << "  always @(posedge " << (config.sharedWriteClock ? "CLK" : "RCLK[" + std::to_string(p) + "]");
+      if (config.resetMode == Reset::AsyncLow) o << " or negedge RRST[" << p << "]";
+      if (config.resetMode == Reset::AsyncHigh) o << " or posedge RRST[" << p << "]";
+      o << ") begin\n";
+      if (config.resetMode != Reset::None)
+        o << "    if (" << ((config.resetMode == Reset::AsyncLow || config.resetMode == Reset::SyncLow) ? "!" : "")
+          << "RRST[" << p << "]) " << data << " <= " << slice("READ_RESET", p, s.width) << ";\n    else ";
+      else o << "    ";
+      if (config.enabled) o << "if (" << (config.enableActiveLow ? "!" : "") << "REN[" << p << "]) ";
+      o << "begin\n";
+      if (config.mode == Mode::ReadFirst) o << "      " << data << " <= " << read << ";\n";
+      else {
+        std::string collision;
+        for (size_t w = 0; w < s.writePorts; ++w) {
+          const auto match = "(" + we(w) + " && " + wa(w) + " == " + addr + ")";
+          if (!collision.empty()) collision += " || ";
+          collision += match;
+        }
+        if (collision.empty()) collision = "1'b0";
+        if (config.mode == Mode::NoChange)
+          o << "      if (!(" << collision << ")) " << data << " <= " << read << ";\n";
+        else {
+          o << "      " << data << " <= " << read << ";\n";
+          for (size_t w = 0; w < s.writePorts; ++w)
+            o << "      if (" << we(w) << " && " << wa(w) << " == " << addr << ") " << data << " <= " << wd(w) << ";\n";
+        }
+      }
+      o << "    end\n  end\n";
+    }
+    o << "endmodule\n\n";
+  }
 }
 
 void SNLVRLDumper::dumpDesign(const SNLDesign* design, std::ostream& o) {
-  if (!publicDesign_) publicDesign_ = design;
+  if (!publicDesign_) {
+    memoryModels_.clear();
+    publicDesign_ = design;
+  }
   struct PublicDesignGuard {
     const SNLDesign*& design;
     ~PublicDesignGuard() { design = nullptr; }
@@ -3083,6 +3085,7 @@ void SNLVRLDumper::dumpDesign(const SNLDesign* design, std::ostream& o) {
 }
 
 void SNLVRLDumper::dumpLibrary(const NLLibrary* library, std::ostream& o) {
+  memoryModels_.clear();
   std::string context("dumpLibrary(stream): ");
   context += library->isUnnamed() ? "anonymous_library" : library->getName().getString();
   DetailedPerfSessionGuard sessionGuard(*this, context);
@@ -3192,10 +3195,11 @@ void SNLVRLDumper::dumpNajaPrimitiveFile(const std::filesystem::path& path) {
   outFile << '\n';
   dumpNajaDivModModel(outFile);
   outFile << '\n';
-  dumpNajaMemModel(outFile);
+  dumpSpecializedMemoryModels(outFile);
 }
 
 void SNLVRLDumper::dumpDesign(const SNLDesign* design, const std::filesystem::path& path) {
+  memoryModels_.clear();
   publicDesign_ = design;
   struct PublicDesignGuard {
     const SNLDesign*& design;
@@ -3265,6 +3269,7 @@ void SNLVRLDumper::dumpDesign(const SNLDesign* design, const std::filesystem::pa
       emitNajaPrimitiveModels =
         emitNajaPrimitiveModels or streamDumper.emitNajaPrimitiveModels_;
     }
+    memoryModels_ = std::move(streamDumper.memoryModels_);
     emitNajaMemModel_ = emitNajaMemModel;
     emitNajaMux2Model_ = emitNajaMux2Model;
     emitNajaPrimitiveModels_ = emitNajaPrimitiveModels;
@@ -3275,6 +3280,7 @@ void SNLVRLDumper::dumpDesign(const SNLDesign* design, const std::filesystem::pa
 }
 
 void SNLVRLDumper::dumpLibrary(const NLLibrary* library, const std::filesystem::path& path) {
+  memoryModels_.clear();
   std::string context("dumpLibrary(path): ");
   context += library->isUnnamed() ? "anonymous_library" : library->getName().getString();
   context += " -> ";
@@ -3311,9 +3317,15 @@ void SNLVRLDumper::dumpLibrary(const NLLibrary* library, const std::filesystem::
       dumpNajaPrimitiveFile(path);
     }
   } else {
+    std::map<std::string, NLDB0::MemorySignature> memoryModels;
+    bool primitiveModels = false;
     for (auto design: library->getSNLDesigns()) {
       dumpDesign(design, path);
+      memoryModels.insert(memoryModels_.begin(), memoryModels_.end());
+      primitiveModels |= emitNajaPrimitiveModels_;
     }
+    memoryModels_ = std::move(memoryModels);
+    if (primitiveModels) dumpNajaPrimitiveFile(path);
   }
 }
 

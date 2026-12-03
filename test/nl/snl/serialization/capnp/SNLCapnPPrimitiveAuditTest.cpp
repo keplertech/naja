@@ -113,6 +113,17 @@ std::vector<PrimitiveCase> primitiveCases(bool wide = true) {
         NLDB0::MemoryResetMode::SyncHigh})
       cases.push_back({"memory" + std::to_string(width) + "r" + std::to_string(int(reset)),
           [=] { return NLDB0::getOrCreateMemory({width, 3, 2, 2, 2, reset}); }});
+    for (auto mode : {NLDB0::MemoryReadMode::ReadFirst, NLDB0::MemoryReadMode::WriteFirst,
+        NLDB0::MemoryReadMode::NoChange}) {
+      for (auto reset : {NLDB0::MemoryResetMode::None, NLDB0::MemoryResetMode::SyncHigh,
+          NLDB0::MemoryResetMode::SyncLow, NLDB0::MemoryResetMode::AsyncHigh, NLDB0::MemoryResetMode::AsyncLow})
+        cases.push_back({"registered_memory" + std::to_string(width) + "m" + std::to_string(int(mode)) +
+            "r" + std::to_string(int(reset)), [=] {
+          NLDB0::MemorySignature s {width, 3, 2, 2, 1};
+          s.readConfigs = {{true, true, reset, mode, false, true}, {}};
+          return NLDB0::getOrCreateMemory(s);
+        }});
+    }
     cases.push_back({"rom" + std::to_string(width),
         [=] { return NLDB0::getOrCreateMemory({width, 3, 2, 2, 0}); }});
     cases.push_back({"masked" + std::to_string(width),
@@ -227,7 +238,9 @@ std::string state(SNLDesign* top) {
       const auto term = [&](auto* bit) { out << (bit ? bit->getNLID().getString() : "null") << ' '; };
       term(memory.clock); term(memory.reset);
       for (const auto& port : memory.readPorts) {
-        out << "read ";
+        out << "read " << port.clocked << ' ' << port.enableActiveLow << ' '
+            << int(port.mode) << ' ' << int(port.resetMode) << ' ';
+        term(port.clock); term(port.reset);
         for (auto bits : {port.address, port.data, port.enables}) {
           for (auto* bit : bits) term(bit);
           out << '\n';
