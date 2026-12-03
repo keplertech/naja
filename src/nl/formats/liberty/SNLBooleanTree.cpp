@@ -465,7 +465,7 @@ SNLTruthTable SNLBooleanTree::getTruthTable(const Terms& terms) {
       inputs[j]->setValue((i & (1 << (n - j - 1))) != 0);
     }
     bool result = root_->getValue();
-    mask |= (result ? 1UL : 0UL) << i;
+    mask |= uint64_t{result} << i;
   }
   return SNLTruthTable(n, mask, NLBitDependencies::encodeBits(deps));
 }

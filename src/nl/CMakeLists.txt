@@ -4,6 +4,9 @@
 
 add_subdirectory(netlist)
 add_subdirectory(formats)
+if(BUILD_NAJA_NETLIST_ONLY)
+  return()
+endif()
 add_subdirectory(python)
 if(NOT BUILD_NAJA_PYTHON)
   add_subdirectory(snippets)

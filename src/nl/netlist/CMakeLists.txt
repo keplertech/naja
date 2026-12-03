@@ -2,7 +2,9 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-add_subdirectory(serialization)
+if(NOT BUILD_NAJA_NETLIST_ONLY)
+  add_subdirectory(serialization)
+endif()
 add_subdirectory(visual)
 
 set(NL_SOURCES
@@ -110,7 +112,14 @@ set(HEADERS
   decorators/NLBitDependencies.h
 )
 
-add_library(naja_nl SHARED
+# Static in a netlist-only build: under Emscripten a shared library is a
+# separate WebAssembly module, to be loaded at run time.
+if(BUILD_NAJA_NETLIST_ONLY)
+  set(NAJA_NL_LIBRARY_TYPE STATIC)
+else()
+  set(NAJA_NL_LIBRARY_TYPE SHARED)
+endif()
+add_library(naja_nl ${NAJA_NL_LIBRARY_TYPE}
   ${NL_SOURCES} ${SNL_SOURCES} ${PNL_SOURCES}
   ${DECORATOR_SOURCES}
 )

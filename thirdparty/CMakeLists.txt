@@ -13,12 +13,25 @@ endforeach()
 option(PREGENERATED_PARSER_SOURCES
   "Use bundled Verilog Flex/Bison output instead of regenerating it"
   ${naja_pregenerated_parser_default})
+if(EMSCRIPTEN AND NOT PREGENERATED_PARSER_SOURCES)
+  # The generated scanner includes flex's FlexLexer.h, a host header that
+  # Emscripten's toolchain, searching only its sysroot, does not find.
+  find_path(FLEX_INCLUDE_DIR FlexLexer.h
+    PATHS /opt/homebrew/opt/flex/include /usr/local/opt/flex/include
+          /usr/local/include /usr/include
+    NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH)
+endif()
 add_subdirectory(naja-verilog)
 # libnaja_python is dlopened by Python, so embedded static libraries must use
 # position-independent code. On musl (Alpine), slang+mimalloc can also trigger
 # "initial-exec TLS resolves to dynamic definition" relocation errors.
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 set(SLANG_USE_MIMALLOC OFF CACHE BOOL "Disable mimalloc in embedded slang" FORCE)
+if(EMSCRIPTEN)
+  # A WebAssembly build has no threads unless built for them: slang then
+  # parses on the calling thread. A cache default, so -D can still set it.
+  set(SLANG_USE_THREADS OFF CACHE BOOL "Enable use of threads")
+endif()
 add_subdirectory(slang)
 if(TARGET boost_unordered)
   # Slang's Boost fallback combines a vendored boost_unordered.hpp with a
@@ -35,7 +48,7 @@ if(TARGET boost_unordered)
     INTERFACE "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/slang-boost-shims/include>")
 endif()
 add_subdirectory(googletest EXCLUDE_FROM_ALL)
-if (NOT BUILD_EMSCRIPTEN AND NOT BUILD_NAJA_PYTHON)
+if (NOT BUILD_EMSCRIPTEN AND NOT BUILD_NAJA_PYTHON AND NOT BUILD_NAJA_NETLIST_ONLY)
   add_subdirectory(lefdef EXCLUDE_FROM_ALL)
 endif()
 #set(CPPTRACE_GET_SYMBOLS_WITH_LIBDWARF OFF CACHE BOOL "" FORCE)
