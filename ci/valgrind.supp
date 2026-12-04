@@ -1,0 +1,27 @@
+# SPDX-FileCopyrightText: 2026 The Naja authors <https://github.com/najaeda/naja/blob/main/AUTHORS>
+# SPDX-License-Identifier: Apache-2.0
+#
+# Ubuntu 22.04 / GCC 11 / Valgrind 3.18: stop_callback destruction can consume
+# a semaphore release and leave its worker-stack frame before FUTEX_WAKE runs.
+# The wake uses the address as a key without dereferencing the expired object.
+# See the semaphore lifetime discussion in WG21 P2616R3:
+# https://www9.open-std.org/JTC1/SC22/WG21/docs/papers/2023/p2616r3.html
+#
+# Match only the syscall-parameter report through libstdc++ stop-token release
+# and Slang's BS thread-pool shutdown. Keep ordinary invalid reads/writes,
+# futex waits and other thread-pool callers visible.
+{
+   slang-libstdcxx-stop-callback-futex-wake
+   Memcheck:Param
+   futex(futex)
+   fun:syscall
+   ...
+   fun:_ZNSt8__detail17__platform_notifyIiEEvPKT_b
+   ...
+   fun:_ZNSt10stop_token13_Stop_state_t15_M_request_stopEv
+   ...
+   fun:_ZNSt7jthreadD?Ev
+   ...
+   fun:_ZN2BS11thread_pool*D?Ev
+   fun:_ZN5slang10ThreadPoolD?Ev
+}
