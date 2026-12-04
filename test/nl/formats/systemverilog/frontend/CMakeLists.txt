@@ -9,6 +9,7 @@ set(snl_sv_constructor_tests
     SNLSVConstructorTestAlwaysComb.cpp
     SNLSVConstructorTestSequentialOverlap.cpp
     SNLSVConstructorTestElab.cpp
+    SNLSVConstructorTestGzip.cpp
     SNLSVIntentTest.cpp
 )
 add_executable(snlSVConstructorTests ${snl_sv_constructor_tests})
@@ -25,6 +26,7 @@ target_link_libraries(snlSVConstructorTests
   naja_snl_verilog
   naja_dnl
   naja_metrics
+  ZLIB::ZLIB
   gmock
   gtest_main)
 gtest_discover_tests(snlSVConstructorTests

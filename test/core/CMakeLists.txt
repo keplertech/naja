@@ -10,6 +10,7 @@ SET(core_tests
     NajaRelationPropertyTest.cpp
     NajaPerfTests.cpp
     NajaLogTests.cpp
+    NajaTextFileTest.cpp
 )
 
 ADD_EXECUTABLE(najaCoreTests ${core_tests})
@@ -18,6 +19,6 @@ target_compile_definitions(najaCoreTests PRIVATE
     NAJA_CORE_TESTS_PATH="${CMAKE_CURRENT_BINARY_DIR}"
 )
 
-TARGET_LINK_LIBRARIES(najaCoreTests PRIVATE naja_core gmock gtest_main)
+TARGET_LINK_LIBRARIES(najaCoreTests PRIVATE naja_core ZLIB::ZLIB gmock gtest_main)
 
 GTEST_DISCOVER_TESTS(najaCoreTests)

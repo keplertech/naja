@@ -30,8 +30,11 @@
 #include "VHDLConstructor.h"
 #include "VHDLTestUtils.h"
 
+#include <zlib.h>
+
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <locale>
 #include <cstdlib>
 #include <stdexcept>
@@ -792,6 +795,42 @@ TEST_F(VHDLConstructorTest, ConstructsFromFile) {
   EXPECT_THROW(
       VHDLConstructor(library_).constructFile("missing-vhdl-source.vhd"),
       NLException);
+}
+
+TEST_F(VHDLConstructorTest, ConstructsFromGzipFiles) {
+  std::string text;
+  {
+    std::ifstream source(SNL_VHDL_VECTORS, std::ios::binary);
+    text.assign(std::istreambuf_iterator<char>(source), std::istreambuf_iterator<char>());
+  }
+  ASSERT_FALSE(text.empty());
+  auto dir = std::filesystem::temp_directory_path() / "naja_vhdl_gzip";
+  std::filesystem::remove_all(dir);
+  std::filesystem::create_directories(dir);
+  auto path = dir / "vectors.vhd.gz";
+  {
+    gzFile file = gzopen(path.string().c_str(), "wb");
+    ASSERT_NE(nullptr, file);
+    ASSERT_EQ(static_cast<int>(text.size()),
+              gzwrite(file, text.data(), static_cast<unsigned>(text.size())));
+    ASSERT_EQ(Z_OK, gzclose(file));
+  }
+  auto* design = VHDLConstructor(library_).constructFile(path);
+  ASSERT_NE(design, nullptr);
+  EXPECT_EQ(design->getName(), NLName("vector_mux"));
+
+  // A file cut short is an error, never the text before the cut.
+  auto truncated = dir / "truncated.vhd.gz";
+  std::filesystem::copy_file(path, truncated);
+  std::filesystem::resize_file(truncated, std::filesystem::file_size(path) / 2);
+  try {
+    VHDLConstructor(library_).constructFiles({truncated});
+    FAIL() << "a truncated gzip VHDL file must not load";
+  } catch (const NLException& e) {
+    EXPECT_NE(std::string::npos,
+              std::string(e.what()).find("failed to decompress gzip input"))
+      << e.what();
+  }
 }
 
 TEST_F(VHDLConstructorTest, DiagnosticsIncludeSourceLocation) {

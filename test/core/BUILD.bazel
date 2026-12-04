@@ -21,10 +21,12 @@ cc_test(
         "NajaRelationPropertyTest.cpp",
         "NajaPerfTests.cpp",
         "NajaLogTests.cpp",
+        "NajaTextFileTest.cpp",
     ],
     defines = ['NAJA_CORE_TESTS_PATH=\\".\\"'],
     deps = [
         "//src/core:naja_core",
         "@googletest//:gtest_main",
+        "@zlib//:zlib",
     ],
 )

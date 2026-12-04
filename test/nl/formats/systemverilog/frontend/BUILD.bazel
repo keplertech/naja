@@ -19,6 +19,7 @@ cc_test(
         "SNLSVConstructorTestAlwaysComb.cpp",
         "SNLSVConstructorTestSequentialOverlap.cpp",
         "SNLSVConstructorTestElab.cpp",
+        "SNLSVConstructorTestGzip.cpp",
         "SNLSVIntentTest.cpp",
     ],
     copts = ["-std=c++20"],
@@ -34,5 +35,6 @@ cc_test(
         "//src/nl/formats/systemverilog:naja_snl_systemverilog_test",
         "//src/nl/formats/verilog:naja_snl_verilog",
         "@googletest//:gtest_main",
+        "@zlib//:zlib",
     ],
 )
