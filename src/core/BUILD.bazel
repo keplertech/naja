@@ -37,6 +37,7 @@ cc_library(
         "NajaDumpableProperty.cpp",
         "NajaPerf.cpp",
         "NajaLog.cpp",
+        "NajaTextFile.cpp",
     ],
     hdrs = [
         "NajaObject.h",
@@ -50,6 +51,7 @@ cc_library(
         "NajaProgress.h",
         "NajaPerf.h",
         "NajaLog.h",
+        "NajaTextFile.h",
         "NajaUtils.h",
         ":naja_version_h",
     ],
@@ -58,5 +60,6 @@ cc_library(
     deps = [
         "@spdlog",
         "@boost.intrusive",
+        "@zlib//:zlib",
     ],
 )

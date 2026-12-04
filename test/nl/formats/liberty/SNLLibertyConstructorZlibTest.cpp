@@ -648,6 +648,30 @@ TEST_F(SNLLibertyConstructorZlibTest, testGzipEof) {
   EXPECT_ANY_THROW(constructor.construct(gzPath));
 }
 
+TEST_F(SNLLibertyConstructorZlibTest, testTruncatedGzipIsAnError) {
+  // A file cut short must not load as the cells before the cut, whatever
+  // the zlib version (some report the truncation, others a plain end).
+  std::filesystem::path sourcePath(
+      std::filesystem::path(SNL_LIBERTY_BENCHMARKS)
+      / std::filesystem::path("benchmarks")
+      / std::filesystem::path("tests")
+      / std::filesystem::path("small.lib"));
+  auto gzPath = makeTempGzipPath();
+  TempFileGuard guard(gzPath);
+  writeGzipFile(gzPath, readFile(sourcePath));
+  std::filesystem::resize_file(gzPath, std::filesystem::file_size(gzPath) / 2);
+
+  SNLLibertyConstructor constructor(library_);
+  try {
+    constructor.construct(gzPath);
+    FAIL() << "a truncated gzip Liberty file must not load";
+  } catch (const SNLLibertyConstructorException& e) {
+    EXPECT_NE(std::string::npos,
+              std::string(e.what()).find("failed to decompress gzip input"))
+      << e.what();
+  }
+}
+
 TEST_F(SNLLibertyConstructorZlibTest, testGzipOpenFailure) {
   auto gzPath = makeTempGzipPath();
   {
