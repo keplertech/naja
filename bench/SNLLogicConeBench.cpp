@@ -39,6 +39,7 @@ using Edge = std::pair<size_t, size_t>;
 struct Vertex {
   SNLOccurrence occurrence;
   Kind kind;
+  SNLInstTerm* output;
 };
 struct Source {
   SNLScalarNet* net;
@@ -71,9 +72,13 @@ struct Circuit {
   Circuit(const Circuit&) = delete;
   Circuit& operator=(const Circuit&) = delete;
 
-  size_t add(SNLOccurrence occurrence, Kind kind) {
-    vertices.push_back({occurrence, kind});
+  size_t add(SNLOccurrence occurrence, Kind kind, SNLInstTerm* output = nullptr) {
+    vertices.push_back({occurrence, kind, output});
     return vertices.size() - 1;
+  }
+  void connect(size_t from, size_t to, SNLInstTerm* input) {
+    edges.emplace(from, to);
+    inputTerms.emplace(Edge{from, to}, input);
   }
   std::vector<Source> inputs(size_t width, bool bus) {
     std::vector<Source> sources;
@@ -103,8 +108,8 @@ struct Circuit {
     instance->getInstTerm(input)->setNet(source.net);
     auto net = SNLScalarNet::create(top);
     instance->getInstTerm(output)->setNet(net);
-    auto vertex = add(SNLOccurrence(instance), Kind::Internal);
-    edges.emplace(source.vertex, vertex);
+    auto vertex = add(SNLOccurrence(instance), Kind::Internal, instance->getInstTerm(output));
+    connect(source.vertex, vertex, instance->getInstTerm(input));
     return {net, vertex};
   }
   Source merge(Source a, Source b) {
@@ -113,9 +118,9 @@ struct Circuit {
     instance->getInstTerm(right)->setNet(b.net);
     auto net = SNLScalarNet::create(top);
     instance->getInstTerm(result)->setNet(net);
-    auto vertex = add(SNLOccurrence(instance), Kind::Internal);
-    edges.emplace(a.vertex, vertex);
-    edges.emplace(b.vertex, vertex);
+    auto vertex = add(SNLOccurrence(instance), Kind::Internal, instance->getInstTerm(result));
+    connect(a.vertex, vertex, instance->getInstTerm(left));
+    connect(b.vertex, vertex, instance->getInstTerm(right));
     return {net, vertex};
   }
 
@@ -126,6 +131,7 @@ struct Circuit {
   SNLTerm *start = nullptr, *finish = nullptr;
   std::vector<Vertex> vertices;
   std::set<Edge> edges;
+  std::map<Edge, SNLInstTerm*> inputTerms;
 };
 
 enum class Shape { Chain, Reconvergent, Fanout, HierarchyBus, SequentialBus };
@@ -172,13 +178,17 @@ void populate(Circuit& circuit, Shape shape, size_t size) {
       instance->getInstTerm(input)->setNet(source.net);
       auto result = SNLScalarNet::create(circuit.top);
       instance->getInstTerm(output)->setNet(result);
-      auto previous = source.vertex;
+      auto previous = circuit.add(SNLOccurrence(instance->getInstTerm(input)), Kind::Internal);
+      circuit.edges.emplace(source.vertex, previous);
       for (auto leaf: leaves) {
-        auto vertex = circuit.add(SNLOccurrence(SNLPath(instance), leaf), Kind::Internal);
-        circuit.edges.emplace(previous, vertex);
+        auto vertex = circuit.add(SNLOccurrence(SNLPath(instance), leaf), Kind::Internal,
+            leaf->getInstTerm(circuit.output));
+        circuit.connect(previous, vertex, leaf->getInstTerm(circuit.input));
         previous = vertex;
       }
-      outputs.push_back({result, previous});
+      auto boundary = circuit.add(SNLOccurrence(instance->getInstTerm(output)), Kind::Internal);
+      circuit.edges.emplace(previous, boundary);
+      outputs.push_back({result, boundary});
     }
     circuit.outputs(outputs, true);
   } else {
@@ -195,8 +205,8 @@ void populate(Circuit& circuit, Shape shape, size_t size) {
       instance->getInstTerm(data)->setNet(source.net);
       auto net = SNLScalarNet::create(circuit.top);
       instance->getInstTerm(output)->setNet(net);
-      auto vertex = circuit.add(SNLOccurrence(instance), Kind::Flop);
-      circuit.edges.emplace(source.vertex, vertex);
+      auto vertex = circuit.add(SNLOccurrence(instance), Kind::Flop, instance->getInstTerm(output));
+      circuit.connect(source.vertex, vertex, instance->getInstTerm(data));
       outputs.push_back({net, vertex});
     }
     circuit.outputs(outputs, true);
@@ -207,34 +217,63 @@ struct ExpectedCone {
   ExpectedCone(const Circuit& circuit, Direction direction) {
     auto term = direction == Direction::FanIn ? circuit.finish : circuit.start;
     start = SNLOccurrence(term);
-    for (size_t i = 0; i < circuit.vertices.size(); ++i) {
-      index.emplace(circuit.vertices[i].occurrence, i);
-    }
-    const bool bus = dynamic_cast<SNLBusTerm*>(term);
-    root = bus ? circuit.vertices.size() : index.at(start);
-    if (bus) index.emplace(start, root);
-    kinds.emplace(root, Kind::Root);
-    std::deque<size_t> queue;
+    auto add = [&](const SNLOccurrence& occurrence, Kind kind) {
+      auto [it, inserted] = index.emplace(occurrence, index.size());
+      kinds.emplace(it->second, kind);
+      return std::pair{it->second, inserted};
+    };
+    root = add(start, Kind::Root).first;
+    std::deque<std::pair<size_t, size_t>> queue;
     for (auto bit: term->getBits()) {
-      auto id = index.at(SNLOccurrence(bit));
-      kinds[id] = Kind::Root;
-      queue.push_back(id);
-      if (bus) edges.emplace(root, id);
+      auto occurrence = SNLOccurrence(bit);
+      auto id = add(occurrence, Kind::Root).first;
+      if (id != root) edges.emplace(root, id);
+      for (size_t i = 0; i < circuit.vertices.size(); ++i) {
+        if (circuit.vertices[i].occurrence == occurrence) queue.emplace_back(i, id);
+      }
     }
-    std::vector<std::vector<size_t>> adjacent(circuit.vertices.size());
-    for (auto [from, to]: circuit.edges) {
-      if (direction == Direction::FanIn) std::swap(from, to);
-      adjacent[from].push_back(to);
+    // Build an independent physical pin graph from the circuit recipe. Every
+    // cell dependency has its own input/output endpoints; nets retain hierarchy
+    // boundary vertices supplied by populate(). No LogicCone query builds it.
+    std::map<SNLOccurrence, Kind> pinKinds;
+    std::map<SNLOccurrence, std::vector<SNLOccurrence>> adjacent;
+    auto outputOccurrence = [&](size_t vertex) {
+      const auto& value = circuit.vertices[vertex];
+      return value.output ? SNLOccurrence(value.occurrence.getPath(), value.output) : value.occurrence;
+    };
+    auto edge = [&](const SNLOccurrence& from, const SNLOccurrence& to) {
+      if (direction == Direction::FanIn) adjacent[to].push_back(from);
+      else adjacent[from].push_back(to);
+    };
+    for (size_t i = 0; i < circuit.vertices.size(); ++i)
+      pinKinds.emplace(outputOccurrence(i), circuit.vertices[i].kind);
+    for (auto [from, to] : circuit.edges) {
+      auto source = outputOccurrence(from);
+      auto target = outputOccurrence(to);
+      auto input = circuit.inputTerms.find({from, to});
+      if (input != circuit.inputTerms.end()) {
+        auto pin = SNLOccurrence(circuit.vertices[to].occurrence.getPath(), input->second);
+        pinKinds.emplace(pin, circuit.vertices[to].kind);
+        edge(source, pin);
+        if (circuit.vertices[to].kind == Kind::Internal) edge(pin, target);
+      } else {
+        edge(source, target);
+      }
     }
+    std::deque<std::pair<SNLOccurrence, size_t>> pins;
     while (not queue.empty()) {
-      auto id = queue.front();
+      auto [logical, id] = queue.front();
       queue.pop_front();
+      pins.emplace_back(outputOccurrence(logical), id);
+    }
+    while (not pins.empty()) {
+      auto [occurrence, id] = pins.front();
+      pins.pop_front();
       if (kinds.at(id) == Kind::Ports or kinds.at(id) == Kind::Flop) continue;
-      for (auto child: adjacent[id]) {
-        edges.emplace(id, child);
-        if (kinds.emplace(child, circuit.vertices[child].kind).second) {
-          queue.push_back(child);
-        }
+      for (const auto& next : adjacent[occurrence]) {
+        auto [childID, inserted] = add(next, pinKinds.at(next));
+        edges.emplace(id, childID);
+        if (inserted) pins.emplace_back(next, childID);
       }
     }
     for (auto [id, kind]: kinds) {

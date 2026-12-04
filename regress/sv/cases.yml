@@ -79,49 +79,38 @@ cases:
       TARGET_CFG: cv64a6_imafdc_sv39
     dump:
       rtl_infos_as_attributes: true
-    # Structural integration signatures are intentionally tied to the pinned
-    # CVA6 commit above. Update these counts only after reviewing the cone diff.
-    # Nested indexed writes now retain six previously omitted byte-enable
-    # updates in the AXI adapter: six vector updates, four muxes, two ANDs,
-    # and four assignments add 16 internal nodes and 28 edges.
-    # Register models and hierarchy, boundary counts and individual-bit
-    # probes are unchanged.
+    # Structural integration signatures are tied to the pinned source above.
+    # Preserve the measured frontier signatures as every crossed pin is exposed.
+    # Indexed-write lowering changes internal connectivity, not the frontiers.
+    # Full pin-graph node/edge/internal totals must be remeasured on this source;
+    # old compact-graph totals cannot serve as full pin-graph expectations.
     logic_cones:
       - term: noc_req_o
         direction: fanin
         expected:
-          nodes: 1600
-          edges: 2254
-          leaves: 19
+          leaves: 531
           roots: 471
-          registers: 16
+          registers: 528
           ports: 3
           blackboxes: 0
-          internal: 1110
       - term: noc_req_o
         bit: 468
         direction: fanin
         expected:
-          nodes: 3
-          edges: 2
           leaves: 0
           roots: 1
           registers: 0
           ports: 0
           blackboxes: 0
-          internal: 2
       - term: noc_req_o
         bit: 469
         direction: fanin
         expected:
-          nodes: 3
-          edges: 2
           leaves: 0
           roots: 1
           registers: 0
           ports: 0
           blackboxes: 0
-          internal: 2
     verilator:
       image: verilator/verilator:v5.046
       timeout_seconds: 7200

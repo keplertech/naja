@@ -174,7 +174,7 @@ end;
 """
 
 
-def dump_state(output, timing=False, resets=False, graphs=False, partial=False):
+def dump_state(output, timing=False, resets=False, graphs=False, cones=False, partial=False):
     from najaeda import naja
 
     # Capture the live database before invoking any dumper. A dumper-only sort
@@ -251,6 +251,16 @@ def dump_state(output, timing=False, resets=False, graphs=False, partial=False):
             state.append(["timing_coverage", [
                 [occurrence_id(row["occurrence"]), row["model"], row["reason"],
                  row["treatment"], row["detail"]] for row in report]])
+        if partial:
+            result = naja.SNLOccurrence(top.getTerm("result")).getFaninStartpoints()
+            assert len(result) == 1 and result[0]["launchPin"].getObject() == top.getTerm("source")
+            stored = naja.SNLOccurrence(top.getTerm("stored")).getFaninStartpoints()
+            assert len(stored) == 1 and stored[0]["kind"] == "blackbox"
+            report = top.getTimingCoverageReport()
+            assert len(report) == 1 and report[0]["treatment"] == "partial"
+            state.append(["timing_coverage", [
+                [occurrence_id(row["occurrence"]), row["model"], row["reason"],
+                 row["treatment"], row["detail"]] for row in report]])
         if resets:
             def domains(values):
                 return sorted([d.getNLReset().getName(), [occurrence_id(o) for o in d.getSources()]] for d in values)
@@ -297,6 +307,45 @@ def dump_state(output, timing=False, resets=False, graphs=False, partial=False):
                     [[kind, graph_occurrence_id(crossing), source, target]
                      for kind, crossing, source, target in edges]])
                 graph_dumps.append((f"equipotential-{term_index}-{mode}.dot", equi))
+    if cones:
+        top = naja.NLUniverse.get().getTopDesign()
+        for term in top.getTerms():
+            for direction in (naja.LogicCone.FanIn, naja.LogicCone.FanOut):
+                cone = naja.LogicCone(naja.SNLOccurrence(term), direction)
+                state.append(["logic_cone", term.getName(), direction,
+                    [[node_id, occurrence.getPath().getInstanceIDs(),
+                      occurrence.getObject().getNLID().toTuple(), kind, next_ids, prev_ids]
+                     for node_id, occurrence, kind, next_ids, prev_ids in cone.getNodes()],
+                    [node[0] for node in cone.getLeaves()]])
+        cone = naja.LogicCone(naja.SNLOccurrence(top.getTerm("result")), naja.LogicCone.FanIn)
+        instance = top.getInstance("cell")
+        result_term = instance.getInstTerm(instance.getModel().getTerm("result"))
+        assert any(node[1].getInstTerm() == result_term and node[2] == "internal"
+                   for node in cone.getNodes())
+        assert any(node[1].getObject() == top.getTerm("source") and node[2] == "ports"
+                   for node in cone.getNodes())
+        assert not any(node[1].getObject() == top.getTerm("control") for node in cone.getNodes())
+        by_pin = {node[1].getInstTerm(): node for node in cone.getNodes()
+                  if node[1].getInstTerm() is not None}
+        source_pin = instance.getInstTerm(instance.getModel().getTerm("source"))
+        assert by_pin[source_pin][0] in by_pin[result_term][3]
+        hierarchy = naja.LogicCone(naja.SNLOccurrence(top.getTerm("hierarchy")), naja.LogicCone.FanIn)
+        inner = top.getInstance("branch0").getModel().getInstance("inner")
+        pins = [node for node in hierarchy.getNodes()
+                if node[1].getInstTerm() == inner.getInstTerm(inner.getModel().getTerm("result"))]
+        assert len(pins) == 2 and pins[0][1].getPath() != pins[1][1].getPath()
+        shared = naja.LogicCone(naja.SNLOccurrence(top.getTerm("combined")), naja.LogicCone.FanIn)
+        terms = {node[1].getInstTerm().getBitTerm().getName(): node
+                 for node in shared.getNodes() if node[1].getInstTerm() is not None}
+        assert terms["result"][2] == terms["other"][2] == "internal"
+        assert terms["stored"][2] == "flop" and not terms["stored"][3]
+        assert len(terms["result"][4]) == 2
+        for name, source in (("result", "source"), ("other", "aux")):
+            crossed_pin = instance.getInstTerm(instance.getModel().getTerm(source))
+            assert [shared.getNodes()[child][1].getObject()
+                    for child in terms[name][3]] == [crossed_pin]
+            assert [shared.getNodes()[child][1].getObject()
+                    for child in terms[source][3]] == [top.getTerm(source)]
     output.mkdir()
     for filename, equi in graph_dumps:
         equi.dumpDotFile(str(output / filename))
@@ -324,6 +373,47 @@ def worker(kind, source, output, run):
             db.loadVHDL(source, top="top", diagnostics_report_path=None)
         top = universe.getTopDesign()
         assert top.getInstance("u").getModel() == db.getLibrary("CELL_LIB").getSNLDesign("CELL_A")
+    elif kind == "liberty_cones":
+        # Alternate serial and parallel bus extraction across fresh processes;
+        # node IDs, adjacency order and artifacts must agree without sorting.
+        if int(run) % 2:
+            os.environ["NON_MT"] = "1"
+        else:
+            os.environ.pop("NON_MT", None)
+        db.loadLibertyPrimitives([source])
+        library = naja.NLLibrary.create(db, "designs")
+        top = naja.SNLDesign.create(library, "top")
+        universe.setTopDesign(top)
+        model = db.getLibrary("mixed_timing").getSNLDesign("mixed")
+        instance = naja.SNLInstance.create(top, model, "cell")
+        for name in ("source", "control", "aux", "result", "stored", "other"):
+            model_term = model.getTerm(name)
+            port = naja.SNLScalarTerm.create(top, model_term.getDirection(), name)
+            net = naja.SNLScalarNet.create(top, name)
+            port.setNet(net)
+            instance.getInstTerm(model_term).setNet(net)
+        combined = naja.SNLBusTerm.create(top, naja.SNLTerm.Direction.Output, 3, 0, "combined")
+        for bit, name in enumerate(("result", "stored", "other", "result")):
+            combined.getBusTermBit(bit).setNet(top.getTerm(name).getNet())
+        # Repeated wrapper models exercise every hierarchy pin and full path
+        # identity without relying on pointer order or flattened equipotentials.
+        wrapper = naja.SNLDesign.create(library, "wrapper")
+        wrapper_in = naja.SNLScalarTerm.create(wrapper, naja.SNLTerm.Direction.Input, "a")
+        wrapper_out = naja.SNLScalarTerm.create(wrapper, naja.SNLTerm.Direction.Output, "y")
+        inner = naja.SNLInstance.create(wrapper, model, "inner")
+        net = naja.SNLScalarNet.create(wrapper)
+        wrapper_in.setNet(net)
+        inner.getInstTerm(model.getTerm("source")).setNet(net)
+        net = naja.SNLScalarNet.create(wrapper)
+        inner.getInstTerm(model.getTerm("result")).setNet(net)
+        wrapper_out.setNet(net)
+        outputs = naja.SNLBusTerm.create(top, naja.SNLTerm.Direction.Output, 1, 0, "hierarchy")
+        for bit in (0, 1):
+            child = naja.SNLInstance.create(top, wrapper, "branch" + str(bit))
+            child.getInstTerm(wrapper_in).setNet(top.getTerm("source").getNet())
+            net = naja.SNLScalarNet.create(top)
+            child.getInstTerm(wrapper_out).setNet(net)
+            outputs.getBusTermBit(bit).setNet(net)
     elif kind == "liberty_timing":
         db.loadLibertyPrimitives([source])
         library = naja.NLLibrary.create(db, "designs")
@@ -383,17 +473,17 @@ def worker(kind, source, output, run):
     else:
         raise ValueError(kind)
     output = Path(output)
-    dump_state(output / "original", timing=kind in ("sv_timing", "sv_resets", "liberty_timing"), resets=kind == "sv_resets", graphs=kind == "v_graph", partial=kind == "liberty_timing")
+    dump_state(output / "original", timing=kind in ("sv_timing", "sv_resets", "liberty_timing"), resets=kind == "sv_resets", graphs=kind == "v_graph", cones=kind == "liberty_cones", partial=kind == "liberty_timing")
     universe.destroy()
     if kind in ("sv_liberty", "vhd_liberty"):
         universe = naja.NLUniverse.create()
         db = naja.NLDB.create(universe)
         db.loadLibertyPrimitives([str(Path(source).with_name("cells.lib"))])
-    elif kind == "liberty_timing":
+    elif kind in ("liberty_cones", "liberty_timing"):
         db = naja.NLDB.create(naja.NLUniverse.create())
         db.loadLibertyPrimitives([source])
     naja.NLDB.loadNajaIF(str(output / "original" / "snapshot"))
-    dump_state(output / "reloaded", timing=kind in ("sv_timing", "sv_resets", "liberty_timing"), resets=kind == "sv_resets", graphs=kind == "v_graph", partial=kind == "liberty_timing")
+    dump_state(output / "reloaded", timing=kind in ("sv_timing", "sv_resets", "liberty_timing"), resets=kind == "sv_resets", graphs=kind == "v_graph", cones=kind == "liberty_cones", partial=kind == "liberty_timing")
     assert allocations  # Retain heap perturbation until both dumps are complete.
 
 
@@ -479,6 +569,34 @@ class NajaEDADeterminismTest(unittest.TestCase):
                 else:
                     with self.subTest(language=kind, run=run, phase="fresh process"):
                         self.assert_artifacts_equal(baseline, original)
+
+    def test_logic_cone_mixed_timing(self):
+        self.check_determinism("liberty_cones", """
+library (mixed_timing) {
+  cell (mixed) {
+    pin (source) { direction : input; }
+    pin (control) {
+      direction : input;
+      timing () { related_pin : "source"; timing_type : setup_rising; }
+    }
+    pin (aux) { direction : input; }
+    pin (other) {
+      direction : output;
+      timing () { related_pin : "aux"; timing_type : combinational; }
+    }
+    pin (stored) {
+      direction : output;
+      timing () { related_pin : "source"; timing_type : rising_edge; }
+    }
+    pin (result) {
+      direction : output;
+      state_function : "held & source";
+      timing () { related_pin : "source"; timing_type : combinational_fall; }
+      timing () { related_pin : "source"; timing_type : combinational; }
+    }
+  }
+}
+""")
 
     def test_partial_timing_cell(self):
         self.check_determinism("liberty_timing", """
@@ -1888,14 +2006,15 @@ if __name__ == "__main__":
         if len(sys.argv) > 4 and sys.argv[4] in ("sv_liberty", "vhd_liberty"):
             db = naja.NLDB.create(naja.NLUniverse.create())
             db.loadLibertyPrimitives([str(Path(sys.argv[2]).parents[2] / "cells.lib")])
-        elif len(sys.argv) > 4 and sys.argv[4] == "liberty_timing":
+        elif len(sys.argv) > 4 and sys.argv[4] in ("liberty_cones", "liberty_timing"):
             db = naja.NLDB.create(naja.NLUniverse.create())
-            db.loadLibertyPrimitives([str(Path(sys.argv[2]).parents[2] / "source.liberty_timing")])
+            db.loadLibertyPrimitives([str(Path(sys.argv[2]).parents[2] / ("source." + sys.argv[4]))])
         naja.NLDB.loadNajaIF(sys.argv[2])
         assert not naja.intentAvailable(), "cold snapshots must not expose retained intent"
         dump_state(Path(sys.argv[3]), timing=len(sys.argv) > 4 and sys.argv[4] in ("sv_timing", "sv_resets", "liberty_timing"),
                    resets=len(sys.argv) > 4 and sys.argv[4] == "sv_resets",
                    graphs=len(sys.argv) > 4 and sys.argv[4] == "v_graph",
+                   cones=len(sys.argv) > 4 and sys.argv[4] == "liberty_cones",
                    partial=len(sys.argv) > 4 and sys.argv[4] == "liberty_timing")
     else:
         unittest.main()
