@@ -138,8 +138,8 @@ incomplete work.
 ## LogicCone stress and regression monitoring
 
 `snl_logic_cone_bench` adds 60 cases shared by CMake and Bazel. These fixtures
-work on `main` before the term-based traversal fix, so land this benchmark branch
-first to collect a comparable baseline before pushing the traversal change.
+measure every crossed pin occurrence. Both ends of cell arcs and hierarchy
+pins have distinct nodes, while sequential boundaries stop at the reached pin.
 
 | Workload | Sizes | Purpose |
 | --- | --- | --- |
@@ -179,10 +179,26 @@ it does not monitor parallel scaling or peak RSS. Native runs default to one
 worker and accept `NAJA_LOGIC_CONE_THREADS` from 1 through 64. `NON_MT` must be
 unset to exercise parallel bus extraction. Compare equivalent thread counts,
 toolchains, and benchmark arguments. Native timings are not CodSpeed simulation
-timings. The fixtures intentionally use combinational cells and pure sequential
-frontiers, whose visited topology is unchanged by the traversal fix. Comparing
-an old truncated mixed-cell cone against a corrected larger cone would measure
-different work; mixed-cell correctness is covered by the focused LogicCone tests.
+timings. The fixtures use combinational cells and pure sequential frontiers. The
+pin graph retains every input/output pin and hierarchy boundary, so it has
+more nodes and edges than the former compact graph. Node and edge
+counters make this intentional increase visible in performance comparisons;
+interpret timings alongside the amount of work. Mixed-cell correctness is
+covered by the focused LogicCone tests. Expected graphs are built from explicit
+fixture pin connectivity, without querying the cone or DNL for expectations.
+
+Bus extraction shares net endpoint discovery across bit cones within one query.
+The cache includes the hierarchy occurrence, so repeated models remain distinct;
+point-to-point nets bypass it. The wide fanout fanin cases exercise the shared
+net scan, while the sequential bus cases expose overhead when no combinational
+pins are crossed. Per-bit graphs still merge in declaration order, preserving
+node IDs and adjacency order across worker schedules.
+
+Temporary cones keep their first two nodes and traversal queue entries inline,
+and allocate a node lookup map only when they grow beyond two nodes. Per-bit
+frontiers are reconstructed during the ordered merge, and the final adjacency
+buffers are moved into the public graph. These optimizations retain the full
+pin graph and its ordering; the existing benchmark identities remain unchanged.
 
 The first upload establishes the baseline. The existing CodSpeed check remains
 advisory during calibration; this branch enables measurement and workload

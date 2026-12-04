@@ -17,6 +17,24 @@ Call :func:`najaeda.netlist.reset` at the beginning of scripts and tests when
 you need an empty universe.  Loading a design returns the top
 :class:`najaeda.netlist.Instance` wrapper.
 
+Compressed inputs
+-----------------
+
+Gate-level Verilog, Liberty, SystemVerilog and VHDL source files may be
+gzip-compressed (``netlist.v.gz``, ``cells.lib.gz``, ``top.sv.gz``,
+``pkg.vhd.gz``): a compressed file is recognized by its content, whatever its
+name, and read as the text it holds. This includes gate-level Verilog
+```include`` files and SystemVerilog files listed in a command file (``-f``).
+A file cut short or corrupt is a load error, never read as if it ended early.
+SystemVerilog ```include`` files and library directories (``-y``) must be
+plain text. Liberty files may also be a zip archive holding one entry.
+
+.. code-block:: python
+
+   netlist.load_liberty(["cells.lib.gz"])
+   netlist.load_gate_level_verilog(["netlist.v.gz"])
+   netlist.load_system_verilog(["top.sv.gz"])
+
 RTL specialization names
 ------------------------
 

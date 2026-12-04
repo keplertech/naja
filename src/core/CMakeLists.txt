@@ -42,6 +42,7 @@ set(SOURCES
   NajaDumpableProperty.cpp
   NajaPerf.cpp
   NajaLog.cpp
+  NajaTextFile.cpp
 )
 
 set(NAJA_CORE_HEADERS
@@ -53,6 +54,7 @@ set(NAJA_CORE_HEADERS
   NajaException.h
   NajaPerf.h
   NajaLog.h
+  NajaTextFile.h
 )
 
 list(APPEND NAJA_CORE_HEADERS ${CMAKE_CURRENT_BINARY_DIR}/NajaVersion.h)
@@ -61,6 +63,7 @@ add_library(naja_core ${NAJA_EMBEDDED_LIBRARY_TYPE} ${SOURCES})
 set_property(TARGET naja_core PROPERTY POSITION_INDEPENDENT_CODE ON)
 #target_link_libraries(naja_core PUBLIC cpptrace::cpptrace coverage_config sanitizers_config)
 target_link_libraries(naja_core PUBLIC coverage_config sanitizers_config naja_fmt)
+target_link_libraries(naja_core PRIVATE ZLIB::ZLIB)
 
 target_compile_options(naja_core PRIVATE ${NAJA_CXX_WARNINGS}) 
 if(MSVC)

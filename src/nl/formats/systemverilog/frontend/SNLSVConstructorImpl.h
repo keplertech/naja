@@ -184,6 +184,8 @@ std::optional<CompilationFailureDetails> getCompilationFailureDetails(
   slang::ast::Compilation& compilation,
   bool ignoreUnknownModules = false);
 
+void assignGzipSources(slang::driver::Driver& driver);
+
 std::optional<CompilationFailureDetails> getDriverFailureDetails(
   const slang::driver::Driver& driver);
 

@@ -4,6 +4,11 @@
 
 #include "SNLSVConstructorImpl.h"
 
+#include <filesystem>
+
+#include "NajaTextFile.h"
+#include "slang/util/String.h"
+
 namespace naja::NL::svconstructor {
 
 class StructuredDiagnosticClient final: public slang::DiagnosticClient {
@@ -120,6 +125,38 @@ std::optional<CompilationFailureDetails> getCompilationFailureDetails(
     failure.diagnostics = getStructuredDiagnostics(*sourceManager, errors);
   }
   return failure;
+}
+
+// slang reads every source file itself, by path. A gzip-compressed source
+// (named in the arguments or in a -f command file) is inflated here and
+// handed to slang's source manager under that same path first, so slang
+// finds its text there instead of reading the compressed bytes. The key is
+// the path slang looks the file up by: its weakly canonical form.
+// (`include files and -y library directories are found later, by slang
+// alone: they can't be compressed.)
+void assignGzipSources(slang::driver::Driver& driver) {
+  std::set<std::string> assigned;
+  for (const auto& path : driver.sourceLoader.getFilePaths()) {
+    if (not naja::isGzipFile(path)) {
+      continue;
+    }
+    std::error_code ec;
+    auto canonical = std::filesystem::weakly_canonical(path, ec);
+    if (ec) {
+      continue; // LCOV_EXCL_LINE: slang reports the unreadable path itself.
+    }
+    auto key = slang::getU8Str(canonical);
+    if (not assigned.insert(key).second) {
+      continue;
+    }
+    std::string text;
+    try {
+      text = naja::readTextFile(path);
+    } catch (const naja::NajaException& exception) {
+      throw SNLSVSyntaxError(exception.what(), {});
+    }
+    driver.sourceManager.assignText(key, text);
+  }
 }
 
 std::optional<CompilationFailureDetails> getDriverFailureDetails(

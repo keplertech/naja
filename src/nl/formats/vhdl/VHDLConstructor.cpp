@@ -12,6 +12,7 @@
 #include "NLDB.h"
 #include "NLLibrary.h"
 #include "NajaLog.h"
+#include "NajaTextFile.h"
 #include "NLName.h"
 #include "SNLBitNet.h"
 #include "SNLBusNet.h"
@@ -49,6 +50,18 @@ std::string_view nameKey(const vhdl::Name& name) {
 
 [[noreturn]] void unsupported(const std::string& message) {
   throw NLException("VHDL constructor: " + message);
+}
+
+// A VHDL source file's text, plain or gzip-compressed.
+std::string readVHDLFile(const std::filesystem::path& path) {
+  if (!std::ifstream(path, std::ios::binary)) {
+    unsupported("cannot open VHDL file '" + path.string() + "'");
+  }
+  try {
+    return naja::readTextFile(path);
+  } catch (const naja::NajaException& exception) {
+    unsupported(std::string("cannot read VHDL file '") + path.string() + "': " + exception.what());
+  }
 }
 
 std::string diagnosticMessage(
@@ -132,12 +145,7 @@ SNLDesign* VHDLConstructor::constructFile(
     const std::filesystem::path& path, std::string_view top) const {
   VHDLIntent::invalidate(library_ ? library_->getDB() : nullptr);
   if (progress_) progress_.begin("parse", path.string(), 1);
-  std::ifstream input(path, std::ios::binary);
-  if (!input) {
-    unsupported("cannot open VHDL file '" + path.string() + "'");
-  }
-  const std::string source(
-      (std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+  const std::string source = readVHDLFile(path);
   try {
     auto* design = constructSource(source, top, path.string());
     progress_.finish();
@@ -166,10 +174,7 @@ SNLDesign* VHDLConstructor::constructFiles(
   progress_.begin("parse", {}, ordered.size());
   for (const auto& path : ordered) {
     if (progress_) progress_.checkpoint(path.string());
-    std::ifstream input(path, std::ios::binary);
-    if (!input) unsupported("cannot open VHDL file '" + path.string() + "'");
-    inputs.emplace_back(path.string(), std::string(
-        std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()));
+    inputs.emplace_back(path.string(), readVHDLFile(path));
   }
   auto* design = constructInputs(inputs, top, true);
   progress_.finish();

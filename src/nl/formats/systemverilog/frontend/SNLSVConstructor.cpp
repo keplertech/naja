@@ -497,9 +497,13 @@ void SNLSVConstructorImpl::constructWithSlangDriver(const SNLSVConstructor::Path
     argv.push_back(arg.c_str());
   }
 
-  if (!driver.parseCommandLine(static_cast<int>(argv.size()), argv.data()) ||
-      !driver.processOptions() ||
-      !driver.parseAllSources()) {
+  bool parsed = driver.parseCommandLine(static_cast<int>(argv.size()), argv.data()) &&
+                driver.processOptions();
+  if (parsed) {
+    assignGzipSources(driver);
+    parsed = driver.parseAllSources();
+  }
+  if (!parsed) {
     if (auto failure = getDriverFailureDetails(driver)) {
       recordSlangDiagnostics(failure->diagnostics);
       throw SNLSVSyntaxError(failure->reason, std::move(failure->diagnostics));
