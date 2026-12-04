@@ -45873,3 +45873,23 @@ endmodule
     }
   }
 }
+
+TEST_F(SNLSVConstructorTestSimple, diagnosticRecordsEscapeQuotesSlashesAndControlCharacters) {
+  const auto path = writeSVTestFile("diagnostic_record_escaping", R"(
+module top(input [1:0] address, output [3:0] result);
+  reg [3:0] storage [0:3];
+  initial $readmemh("missing\"\\\015\011.mem", storage);
+  assign result = storage[address];
+endmodule
+)");
+  SNLSVConstructor::ConstructOptions options;
+  options.diagnosticsReportPath = path.parent_path() / "diagnostics.txt";
+  SNLSVConstructor constructor(library_);
+  ASSERT_NO_THROW(constructor.construct({path}, options));
+  const auto report = readTextFile(*options.diagnosticsReportPath);
+  EXPECT_NE(std::string::npos, report.find(R"(code="readmem_file_not_found")"));
+  EXPECT_NE(std::string::npos, report.find(
+    R"(message="cannot open readmem file 'missing\"\\\r\t.mem'; leaving memory uninitialized")"));
+  EXPECT_NE(std::string::npos, report.find("summary.status=success"));
+  EXPECT_EQ(report.find("=== Summary ==="), report.rfind("=== Summary ==="));
+}

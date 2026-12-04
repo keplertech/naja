@@ -528,7 +528,7 @@ void SNLSVConstructorImpl::emitWarningPolicyNotice() {
 
 void SNLSVConstructorImpl::finalizeDiagnosticsReport(bool success, std::string_view failureReason) {
   if (diagnosticsReportFinalized_) {
-    return;
+    return; // LCOV_EXCL_LINE: Construction finalizes once; this guard protects cleanup re-entry.
   }
   if (slangDiagnosticCount_ == 0 && elaborationWarningCount_ == 0 &&
       unsupportedWarningCount_ == 0 && unsupportedErrorCount_ == 0) {
@@ -538,7 +538,7 @@ void SNLSVConstructorImpl::finalizeDiagnosticsReport(bool success, std::string_v
   const auto severityCount = [&](std::string_view severity) {
     const auto it = slangSeverityCounts_.find(std::string(severity));
     return it == slangSeverityCounts_.end() ? size_t {0} : it->second;
-  };
+  }; // LCOV_EXCL_LINE: Compiler-generated lambda epilogue; the lookup and return are covered above.
   std::ostringstream summary;
   summary << "\n=== Summary ===\n"
           << "summary.status=" << (success ? "success" : "failed") << "\n"
@@ -1195,6 +1195,9 @@ SNLRTLInfos* SNLSVConstructorImpl::getOrCreateRTLInfos(SNLDesignObject* designOb
   return rtlInfos;
 }
 
+// Retained metadata helper; current annotation paths set RTL info directly
+// and no current caller invokes this overload.
+// LCOV_EXCL_START
 void SNLSVConstructorImpl::addRTLInfo(
   SNLRTLInfos* rtlInfos,
   const char* name,
@@ -1208,6 +1211,7 @@ void SNLSVConstructorImpl::addRTLInfo(
   noteSVPerfProgress();
 #endif
 }
+// LCOV_EXCL_STOP
 
 void SNLSVConstructorImpl::cloneRTLInfos(
   const SNLDesignObject* from,
