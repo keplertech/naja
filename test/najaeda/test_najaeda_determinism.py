@@ -868,6 +868,27 @@ module top(input clk, reset, choose, we, input [1:0] address,
 endmodule
 """, {"image.mem": "// sparse four-state table\n@1 05 @3 xz\n"})
 
+    def test_systemverilog_output_function_selector_widths(self):
+        self.check_determinism("sv", """
+module top(input [2:0] a, output logic [3:0] y, z,
+           output logic [-1:2] signed_y, wide_y, unsigned_y);
+  wire signed [1:0] small_index = a[1:0];
+  wire signed [32:0] wide_index = $signed(a[1:0]);
+  wire [32:0] unsigned_index = {33{a[0]}};
+  function automatic void copy(input logic value, output logic result);
+    result = value;
+  endfunction
+  always_comb begin
+    y = '0; z = '0; signed_y = '0; wide_y = '0; unsigned_y = '0;
+    copy(a[1], y[a[0]]);
+    copy(~a[1], z[a[0]]);
+    copy(a[2], signed_y[small_index]);
+    copy(a[2], wide_y[wide_index]);
+    copy(a[2], unsigned_y[unsigned_index]);
+  end
+endmodule
+""")
+
     def test_systemverilog_initialized_reset_arrays(self):
         self.check_determinism("sv", """
 module top(input clk, reset, we, input [1:0] address, input [4:0] data,

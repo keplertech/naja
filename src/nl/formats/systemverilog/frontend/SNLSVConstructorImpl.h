@@ -2743,7 +2743,8 @@ class SNLSVConstructorImpl {
       SNLDesign* design,
       const std::vector<SNLBitNet*>& selectorBits,
       int32_t index,
-      const std::optional<slang::SourceRange>& sourceRange);
+      const std::optional<slang::SourceRange>& sourceRange,
+      bool signExtendIndex = false);
 
     SNLBitNet* buildBitVectorEqualityBit(
       SNLDesign* design,

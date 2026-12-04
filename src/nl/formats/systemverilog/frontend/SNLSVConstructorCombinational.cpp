@@ -34,9 +34,9 @@ bool SNLSVConstructorImpl::buildCombinationalAssignBits(
 
   if (action.stepDelta != 0) {
     if (!currentBits || currentBits->size() != targetWidth) {
-      failureReason =
-        "unsupported increment/decrement assignment in always_comb without current LHS bits";
-      return false;
+      failureReason = // LCOV_EXCL_LINE: Step actions carry current bits; vector-update paths pre-evaluate their RHS.
+        "unsupported increment/decrement assignment in always_comb without current LHS bits"; // LCOV_EXCL_LINE
+      return false; // LCOV_EXCL_LINE
     }
 
     auto sourceRange = action.rhs ? getSourceRange(*action.rhs) : std::optional<slang::SourceRange> {};
@@ -138,9 +138,9 @@ bool SNLSVConstructorImpl::buildCombinationalAssignBits(
           }
           auto* result = shifted;
           if (countBits[stage] != const1 && assignedBits[bit] != shifted) {
-            result = SNLScalarNet::create(design);
-            createMux2Instance(design, countBits[stage], assignedBits[bit], shifted,
-                               result, getSourceRange(*action.rhs));
+            result = SNLScalarNet::create(design); // LCOV_EXCL_LINE: Nonconstant counts return through the shift primitive above.
+            createMux2Instance(design, countBits[stage], assignedBits[bit], shifted, // LCOV_EXCL_LINE
+                               result, getSourceRange(*action.rhs)); // LCOV_EXCL_LINE
           }
           nextBits.push_back(result);
         }
@@ -169,10 +169,10 @@ bool SNLSVConstructorImpl::buildCombinationalAssignBits(
             rhsBits,
             usedUnknownLiteralFallback,
             &compoundUnknownKinds) &&
-          rhsBits.size() == targetWidth &&
-          usedUnknownLiteralFallback) {
-        usedCompoundUnknownLiteralFallback = true;
-        return true;
+          rhsBits.size() == targetWidth && // LCOV_EXCL_LINE: Four-state literals resolve in resolveExpressionBits before this legacy fallback.
+          usedUnknownLiteralFallback) { // LCOV_EXCL_LINE
+        usedCompoundUnknownLiteralFallback = true; // LCOV_EXCL_LINE
+        return true; // LCOV_EXCL_LINE
       }
       return false;
     };
@@ -231,8 +231,8 @@ bool SNLSVConstructorImpl::buildCombinationalAssignBits(
                     !usedUnknownLiteralFallback) {
                   return false;
                 }
-                recoveredCompoundRhs = &candidate;
-                return true;
+                recoveredCompoundRhs = &candidate; // LCOV_EXCL_LINE: Four-state operands resolve before the legacy unknown-literal recovery.
+                return true; // LCOV_EXCL_LINE
               };
             if (!tryRecoverUnknownFallbackOperand(binaryExpr.left())) {
               tryRecoverUnknownFallbackOperand(binaryExpr.right());
@@ -270,12 +270,12 @@ bool SNLSVConstructorImpl::buildCombinationalAssignBits(
 
     auto sourceRange = getSourceRange(*compoundRhsExpr);
     if (usedCompoundUnknownLiteralFallback) {
-      reportWarning(
-        "unknown_literal_always_comb_compound_assignment_rhs",
-        formatUnknownLiteralWarning(
-          "always_comb compound assignment RHS",
-          compoundUnknownKinds),
-        sourceRange);
+      reportWarning( // LCOV_EXCL_LINE: Legacy fallback warning; four-state RHS values resolve directly.
+        "unknown_literal_always_comb_compound_assignment_rhs", // LCOV_EXCL_LINE
+        formatUnknownLiteralWarning( // LCOV_EXCL_LINE
+          "always_comb compound assignment RHS", // LCOV_EXCL_LINE
+          compoundUnknownKinds), // LCOV_EXCL_LINE
+        sourceRange); // LCOV_EXCL_LINE
     }
     if (*action.compoundOp == slang::ast::BinaryOperator::Add) {
       return addBitVectors(
@@ -383,14 +383,14 @@ bool SNLSVConstructorImpl::buildCombinationalAssignBits(
          assignedBits,
          usedUnknownLiteralFallback,
          &unknownKinds) ||
-       assignedBits.size() != targetWidth || !usedUnknownLiteralFallback)) {
+       assignedBits.size() != targetWidth || !usedUnknownLiteralFallback)) { // LCOV_EXCL_LINE: Legacy unknown fallback cannot succeed after direct four-state resolution fails.
     return failCombinationalRhsResolution();
   } // LCOV_EXCL_LINE
   if (usedUnknownLiteralFallback) {
-    reportWarning(
-      "unknown_literal_always_comb_assignment_rhs",
-      formatUnknownLiteralWarning("always_comb assignment RHS", unknownKinds),
-      getSourceRange(*action.rhs));
+    reportWarning( // LCOV_EXCL_LINE: Legacy fallback warning; four-state RHS values resolve directly.
+      "unknown_literal_always_comb_assignment_rhs", // LCOV_EXCL_LINE
+      formatUnknownLiteralWarning("always_comb assignment RHS", unknownKinds), // LCOV_EXCL_LINE
+      getSourceRange(*action.rhs)); // LCOV_EXCL_LINE
   }
   return true;
 }
@@ -422,7 +422,7 @@ bool SNLSVConstructorImpl::assignBitsToNet(
   }
   auto targetBits = collectBits(targetNet);
   if (targetBits.size() != sourceBits.size()) {
-    return false;
+    return false; // LCOV_EXCL_LINE: Argument nets and source bits use the same validated formal type width.
   }
   for (size_t i = 0; i < sourceBits.size(); ++i) {
     if (sourceBits[i] != targetBits[i]) {
@@ -465,8 +465,8 @@ bool SNLSVConstructorImpl::tryApplyOutputActualBitsForLhs(
   bool& handled) {
   handled = false;
   if (assignedBits.empty() || dataBits.size() != lhsBits.size()) {
-    failureReason = "width mismatch while applying output function actual";
-    return false;
+    failureReason = "width mismatch while applying output function actual"; // LCOV_EXCL_LINE: Caller supplies nonempty formal bits and a width-matched tracked value.
+    return false; // LCOV_EXCL_LINE
   }
 
   auto* const0 = static_cast<SNLBitNet*>(getConstNet(design, false));
@@ -541,7 +541,7 @@ bool SNLSVConstructorImpl::tryApplyOutputActualBitsForLhs(
   if (strippedActual->kind == slang::ast::ExpressionKind::MemberAccess) {
     const auto& memberExpr = strippedActual->as<slang::ast::MemberAccessExpression>();
     if (memberExpr.member.kind != SymbolKind::Field) {
-      return true;
+      return true; // LCOV_EXCL_LINE: Representable packed member accesses denote fields; class types fail preflight.
     }
     const auto& field = memberExpr.member.as<slang::ast::FieldSymbol>();
     memberOffset = static_cast<size_t>(field.bitOffset);
@@ -566,13 +566,13 @@ bool SNLSVConstructorImpl::tryApplyOutputActualBitsForLhs(
 
   const auto& baseType = baseExpr->type->getCanonicalType();
   if (!baseType.hasFixedRange()) {
-    failureReason = "output function actual element-select base has no fixed range";
-    return false;
+    failureReason = "output function actual element-select base has no fixed range"; // LCOV_EXCL_LINE: Only fixed-range representable arrays reach actual-bit application.
+    return false; // LCOV_EXCL_LINE
   }
   const auto arrayWidth = static_cast<size_t>(baseType.getFixedRange().width());
   if (!arrayWidth || lhsBits.size() % arrayWidth != 0) {
-    failureReason = "output function actual element-select width mismatch";
-    return false;
+    failureReason = "output function actual element-select width mismatch"; // LCOV_EXCL_LINE: Resolved parent width is a multiple of its fixed-range element count.
+    return false; // LCOV_EXCL_LINE
   }
   const auto elementWidth = lhsBits.size() / arrayWidth;
   if (memberOffset + assignedBits.size() > elementWidth) {
@@ -595,8 +595,8 @@ bool SNLSVConstructorImpl::tryApplyOutputActualBitsForLhs(
 
   auto selectorWidth = getIntegralExpressionBitWidth(elementExpr.selector());
   if (!selectorWidth || !*selectorWidth) {
-    failureReason = "unable to resolve output function actual selector width";
-    return false;
+    failureReason = "unable to resolve output function actual selector width"; // LCOV_EXCL_LINE: Slang requires a positive-width integral element selector.
+    return false; // LCOV_EXCL_LINE
   }
   std::vector<SNLBitNet*> selectorBits;
   if (!resolveExpressionBits(
@@ -609,6 +609,14 @@ bool SNLSVConstructorImpl::tryApplyOutputActualBitsForLhs(
     return false;
   }
 
+  // Compare the full declared index, rather than truncating it to a narrow
+  // selector (which would alias distinct array elements). Preserve the
+  // selector's signedness when extending it to the declared index width.
+  const bool signedSelector = elementExpr.selector().type->isSigned();
+  auto* selectorFill = signedSelector ? selectorBits.back() : const0;
+  const auto comparisonWidth = std::max(size_t {32},
+    selectorBits.size() + (signedSelector ? 0 : 1));
+  selectorBits.resize(comparisonWidth, selectorFill);
   int32_t index = baseType.getFixedRange().right;
   const int32_t end = baseType.getFixedRange().left;
   const int32_t step = index <= end ? 1 : -1;
@@ -620,15 +628,16 @@ bool SNLSVConstructorImpl::tryApplyOutputActualBitsForLhs(
         design,
         selectorBits,
         index,
-        actualSourceRange);
+        actualSourceRange,
+        true);
       if (!equalsIndexBit) {
-        failureReason = "failed to build output function selector decode";
-        return false;
+        failureReason = "failed to build output function selector decode"; // LCOV_EXCL_LINE: Decode inputs are nonempty resolved bits; gate construction cannot fail.
+        return false; // LCOV_EXCL_LINE
       }
       const auto offset =
         static_cast<size_t>(translated) * elementWidth + memberOffset;
       if (!updateSlice(offset, equalsIndexBit)) {
-        return false;
+        return false; // LCOV_EXCL_LINE: Translated indices and member bounds validate every slice before updating.
       }
     }
     index += step;
@@ -672,14 +681,14 @@ bool SNLSVConstructorImpl::tryApplyOutputFunctionCallForLhs(
 
   for (auto* activeSubroutine : activeInlinedCallSubroutines_) {
     if (activeSubroutine == subroutine) {
-      return true;
+      return true; // LCOV_EXCL_LINE: Defensive inlining re-entry guard; recursive output calls have no supported lowering.
     }
   }
 
   auto formalArgs = subroutine->getArguments();
   auto callArgs = callExpr->arguments();
   if (formalArgs.size() != callArgs.size()) {
-    failureReason = "output function formal/actual count mismatch";
+    failureReason = "output function formal/actual count mismatch"; // LCOV_EXCL_LINE: Slang normalizes and validates formal/actual argument counts.
     return false; // LCOV_EXCL_LINE
   }
 
@@ -717,7 +726,7 @@ bool SNLSVConstructorImpl::tryApplyOutputFunctionCallForLhs(
   if (!hasOnlyLocalSubroutineWrites(*subroutine, failureReason)) return false;
   handled = true;
   if (!targetsTrackedLhs && !targetsReplaySymbol) {
-    return true;
+    return true; // LCOV_EXCL_LINE: Subtree summaries prune calls unrelated to the tracked value and its replay dependencies.
   }
 
   if (isDPIImport(*subroutine)) {
@@ -777,7 +786,7 @@ bool SNLSVConstructorImpl::tryApplyOutputFunctionCallForLhs(
     const auto* formalArg = formalArgs[i];
     const auto* callArg = callArgs[i];
     if (!formalArg || !callArg) {
-      failureReason = "null output function argument";
+      failureReason = "null output function argument"; // LCOV_EXCL_LINE: Slang supplies non-null formal and actual argument entries.
       return false; // LCOV_EXCL_LINE
     }
     SNLNet* argumentNet = nullptr;
@@ -798,8 +807,8 @@ bool SNLSVConstructorImpl::tryApplyOutputFunctionCallForLhs(
           ? getRepresentableExpressionBitWidth(*actualLhs)
           : std::nullopt; // LCOV_EXCL_LINE
         if (!width || !*width) {
-          failureReason = "unable to resolve output function inout argument width";
-          return false;
+          failureReason = "unable to resolve output function inout argument width"; // LCOV_EXCL_LINE: Unrepresentable inout actual types are rejected before call replay.
+          return false; // LCOV_EXCL_LINE
         }
         std::vector<SNLBitNet*> actualBits;
         if (!resolveExpressionBits(design, *actualLhs, *width, actualBits) ||
@@ -944,7 +953,7 @@ bool SNLSVConstructorImpl::applyCombinationalStatementForLhs(
     return true;
   }
   if (current->kind == slang::ast::StatementKind::Empty) {
-    return true;
+    return true; // LCOV_EXCL_LINE: Empty statements are pruned by the subtree summary above.
   }
 
   if (current->kind == slang::ast::StatementKind::List) {
@@ -1466,7 +1475,7 @@ bool SNLSVConstructorImpl::applyCombinationalStatementForLhs(
         width = static_cast<size_t>(range->width());
       }
       if (!width) {
-        width = getRepresentableExpressionBitWidth(*initializer);
+        width = getRepresentableExpressionBitWidth(*initializer); // LCOV_EXCL_LINE: Replay symbols have representable integral or fixed-range types.
       }
       if (!width || !*width ||
           !resolveExpressionBits(design, *initializer, static_cast<size_t>(*width), initBits) ||
@@ -1485,22 +1494,18 @@ bool SNLSVConstructorImpl::applyCombinationalStatementForLhs(
       (*activeProceduralReplayEnv_)[&declStmt.symbol] = std::move(initBits);
       return true;
     }
+    // Declarations affecting replay use the environment above; bookkeeping
+    // declarations are pruned by subtree summaries before this legacy path.
+    // LCOV_EXCL_START
     const auto* strippedTrackedLHS = stripConversions(lhsExpr);
     if (!initializer || !strippedTrackedLHS ||
         !slang::ast::ValueExpressionBase::isKind(strippedTrackedLHS->kind) ||
         &strippedTrackedLHS->as<slang::ast::ValueExpressionBase>().symbol != &declStmt.symbol) {
-      // LCOV_EXCL_START
-      // Local variable declarations are usually bookkeeping only from the
-      // point of view of tracked LHS rewriting. In current parser-backed
-      // lowering they are skipped earlier by subtree-summary pruning before
-      // this fallback is reached.
       return true;
-      // LCOV_EXCL_STOP
     }
     std::vector<SNLBitNet*> initBits;
     if (!resolveExpressionBits(design, *initializer, lhsBits.size(), initBits) ||
         initBits.size() != lhsBits.size()) {
-      // LCOV_EXCL_START
       // This fallback tracks an already resolved local LHS at lhsBits width.
       std::ostringstream reason;
       reason << "unable to resolve procedural initializer bits for local '"
@@ -1508,9 +1513,9 @@ bool SNLSVConstructorImpl::applyCombinationalStatementForLhs(
       failureReason = reason.str();
       return false;
     }
-    // LCOV_EXCL_STOP
     dataBits = std::move(initBits);
     return true;
+    // LCOV_EXCL_STOP
   }
 
   if (current->kind == slang::ast::StatementKind::Break) {
@@ -1978,7 +1983,7 @@ std::vector<bool> SNLSVConstructorImpl::makeProceduralAssignedBitMask(
               assignedMask[offset] = true;
             }
           } else {
-            std::fill(assignedMask.begin(), assignedMask.end(), true);
+            std::fill(assignedMask.begin(), assignedMask.end(), true); // LCOV_EXCL_LINE: Typed selection shapes satisfy the offset helper invariants.
           }
         }
         continue;

@@ -45371,3 +45371,388 @@ endmodule
       {fatal ? "statically reachable $fatal" : "initialization condition is not statically decidable"});
   }
 }
+
+TEST_F(SNLSVConstructorTestSimple, scalarCompoundShiftUsesFullDynamicCount) {
+  const auto path = writeSVTestFile("scalar_compound_shift", R"(
+module top(input [2:0] a, output logic y);
+  always_comb begin
+    y = a[0];
+    y >>= a[2:1];
+  end
+endmodule
+)");
+  SNLSVConstructor constructor(library_);
+  ASSERT_NO_THROW(constructor.construct(path));
+  auto* top = library_->getSNLDesign(NLName("top"));
+  ASSERT_NE(nullptr, top);
+  for (unsigned value = 0; value < 8; ++value) {
+    EXPECT_EQ(bool((value & 1) && (value >> 1) == 0),
+      evaluateFunctionResultBit(top, top->getScalarTerm(NLName("y"))->getNet(), value));
+  }
+}
+
+TEST_F(SNLSVConstructorTestSimple, outputFunctionRejectsNonlocalWrites) {
+  const auto path = writeSVTestFile("output_call_nonlocal_write", R"(
+module top(input a, output logic y, side);
+  function automatic void copy(input logic value, output logic result);
+    side = value;
+    result = value;
+  endfunction
+  always_comb copy(a, y);
+endmodule
+)");
+  SNLSVConstructor constructor(library_);
+  expectUnsupportedConstruct(constructor, path,
+    {"output subroutine writes outside its local scope"});
+}
+
+TEST_F(SNLSVConstructorTestSimple, outputFunctionRejectsUnsupportedBodyOperator) {
+  const auto path = writeSVTestFile("output_call_operator", R"(
+module top(input a, output logic y);
+  function automatic void copy(input logic value, output logic result);
+    result = 1'b1;
+    result /= value;
+  endfunction
+  always_comb copy(a, y);
+endmodule
+)");
+  SNLSVConstructor constructor(library_);
+  expectUnsupportedConstruct(constructor, path,
+    {"unsupported compound assignment operator in always_comb: /"});
+}
+
+TEST_F(SNLSVConstructorTestSimple, outputFunctionRejectsOutOfRangeActual) {
+  const auto path = writeSVTestFile("output_call_invalid_index", R"(
+module top(input a, output logic [1:0] y);
+  function automatic void copy(input logic value, output logic result);
+    result = value;
+  endfunction
+  always_comb begin
+    y = '0;
+    copy(a, y[3]);
+  end
+endmodule
+)");
+  SNLSVConstructor constructor(library_);
+  expectUnsupportedConstruct(constructor, path,
+    {"output function actual constant element index out of range"});
+}
+
+TEST_F(SNLSVConstructorTestSimple, unreadLocalFunctionPurityChecksPreserveOutputs) {
+  const std::vector<std::pair<std::string, std::string>> variants {
+    {"function [3:0] compute(input [3:0] value); return value ^ 4'd3; endfunction", "compute(a)"},
+    {R"(function automatic [3:0] compute(input [3:0] value);
+          logic [3:0] result;
+          result = value;
+          for (int i = 0; i < 2; i++) result = result ^ 4'd3;
+          return result;
+        endfunction)", "compute(a)"},
+    {R"(function automatic [3:0] compute(input [3:0] value);
+          value++;
+          value--;
+          --value;
+          return value;
+        endfunction)", "compute(a)"}
+  };
+  unsigned index = 0;
+  for (const auto& [function, expression] : variants) {
+    SCOPED_TRACE(expression);
+    auto* testLibrary = NLLibrary::create(library_->getDB(),
+      NLName("PURITY_" + std::to_string(index++)));
+    const auto path = writeSVTestFile("unread_local_purity", std::string(R"(
+module top(input [3:0] a, output logic [3:0] y);
+)") + function + R"(
+  always_comb begin
+    logic [3:0] temporary;
+    temporary = )" + expression + R"(;
+    y = a;
+  end
+endmodule
+)");
+    SNLSVConstructor constructor(testLibrary);
+    ASSERT_NO_THROW(constructor.construct(path));
+    auto* top = testLibrary->getSNLDesign(NLName("top"));
+    ASSERT_NE(nullptr, top);
+    for (unsigned value = 0; value < 16; ++value) {
+      for (auto* bit : top->getTerm(NLName("y"))->getBits()) {
+        EXPECT_EQ(bool((value >> bit->getBit()) & 1),
+          evaluateFunctionResultBit(top, bit->getNet(), value));
+      }
+    }
+  }
+}
+
+TEST_F(SNLSVConstructorTestSimple, outputFunctionRejectsUnrepresentableArguments) {
+  const std::vector<std::pair<std::string, std::string>> variants {
+    {R"(function automatic void copy(input logic value, output logic result);
+          result = value;
+        endfunction
+        always_comb copy($sin(real'(a)), y);)",
+      "unable to materialize output function input argument"},
+    {R"(real temporary;
+        function automatic void copy(input logic value, inout real state,
+                                     output logic result);
+          state = 0.0;
+          result = value;
+        endfunction
+        always_comb copy(a, temporary, y);)",
+      "Unsupported SystemVerilog floating-point type"}
+  };
+  unsigned index = 0;
+  for (const auto& [body, reason] : variants) {
+    auto* testLibrary = NLLibrary::create(library_->getDB(),
+      NLName("ARGUMENT_" + std::to_string(index++)));
+    const auto path = writeSVTestFile("output_call_argument", std::string(
+      "module top(input a, output logic y);\n") + body + "\nendmodule\n");
+    SNLSVConstructor constructor(testLibrary);
+    expectUnsupportedConstruct(constructor, path, {reason.c_str()});
+  }
+}
+
+TEST_F(SNLSVConstructorTestSimple, dynamicIncrementPreservesOtherBits) {
+  const auto path = writeSVTestFile("dynamic_increment", R"(
+module top(input [2:0] a, output logic [3:0] y);
+  always_comb begin
+    y = 4'd3;
+    y[a]++;
+  end
+endmodule
+)");
+  SNLSVConstructor constructor(library_);
+  ASSERT_NO_THROW(constructor.construct(path));
+  auto* top = library_->getSNLDesign(NLName("top"));
+  ASSERT_NE(nullptr, top);
+  for (unsigned index = 0; index < 8; ++index) {
+    const unsigned expected = index < 4 ? (3u ^ (1u << index)) : 3u;
+    for (auto* bit : top->getTerm(NLName("y"))->getBits()) {
+      EXPECT_EQ(bool((expected >> bit->getBit()) & 1),
+        evaluateFunctionResultBit(top, bit->getNet(), index));
+    }
+  }
+}
+
+TEST_F(SNLSVConstructorTestSimple, unreadLocalDoesNotHideUnsupportedSystemCall) {
+  const auto path = writeSVTestFile("unread_system_call", R"(
+module top(input [3:0] a, output logic [3:0] y);
+  always_comb begin
+    logic [3:0] temporary;
+    temporary = $clog2(a);
+    y = a;
+  end
+endmodule
+)");
+  SNLSVConstructor constructor(library_);
+  expectUnsupportedConstruct(constructor, path, {"unable to resolve always_comb RHS bits"});
+}
+
+TEST_F(SNLSVConstructorTestSimple, outputFunctionRejectsUnresolvedSelector) {
+  const auto path = writeSVTestFile("output_call_selector", R"(
+module top(input [3:0] a, output logic [3:0] y);
+  function automatic void copy(input logic value, output logic result);
+    result = value;
+  endfunction
+  always_comb begin
+    y = '0;
+    copy(a[0], y[$clog2(a)]);
+  end
+endmodule
+)");
+  SNLSVConstructor constructor(library_);
+  expectUnsupportedConstruct(constructor, path,
+    {"unable to resolve output function actual selector bits"});
+}
+
+TEST_F(SNLSVConstructorTestSimple, dpiMultipleOutputsAreAbstractedIndependently) {
+  const auto path = writeSVTestFile("dpi_multiple_outputs", R"(
+module top(input a, output logic y, z);
+  import "DPI-C" function void external_value(input bit value,
+                                             output bit first, second);
+  always_comb external_value(a, y, z);
+endmodule
+)");
+  SNLSVConstructor constructor(library_);
+  ASSERT_NO_THROW(constructor.construct(path));
+  auto* top = library_->getSNLDesign(NLName("top"));
+  ASSERT_NE(nullptr, top);
+  auto* y = top->getScalarTerm(NLName("y"))->getNet();
+  auto* z = top->getScalarTerm(NLName("z"))->getNet();
+  ASSERT_NE(nullptr, y);
+  ASSERT_NE(nullptr, z);
+  EXPECT_FALSE(netDependsOn(y, z));
+  EXPECT_FALSE(netDependsOn(z, y));
+  EXPECT_FALSE(y->getInstTerms().empty());
+  EXPECT_FALSE(z->getInstTerms().empty());
+}
+
+TEST_F(SNLSVConstructorTestSimple, outputFunctionSeparatesSelectedActualsAndUnreachableIndices) {
+  const auto path = writeSVTestFile("output_call_selected_actuals", R"(
+module top(input [1:0] a, output logic [3:0] y, z);
+  function automatic void copy(input logic value, output logic first, second);
+    first = value;
+    second = ~value;
+  endfunction
+  always_comb begin
+    y = '0;
+    z = '0;
+    copy(a[1], y[a[0]], z[a[0]]);
+  end
+endmodule
+)");
+  SNLSVConstructor constructor(library_);
+  ASSERT_NO_THROW(constructor.construct(path));
+  auto* top = library_->getSNLDesign(NLName("top"));
+  ASSERT_NE(nullptr, top);
+  for (unsigned value = 0; value < 4; ++value) {
+    for (const auto* name : {"y", "z"}) {
+      const bool data = name[0] == 'y' ? bool(value & 2) : !bool(value & 2);
+      const unsigned expected = unsigned(data) << (value & 1);
+      for (auto* bit : top->getTerm(NLName(name))->getBits()) {
+        EXPECT_EQ(bool((expected >> bit->getBit()) & 1),
+          evaluateFunctionResultBit(top, bit->getNet(), value));
+      }
+    }
+  }
+}
+
+TEST_F(SNLSVConstructorTestSimple, outputFunctionRejectsUnresolvedInoutValue) {
+  const auto path = writeSVTestFile("output_call_inout_selector", R"(
+module top(input [3:0] a, output logic [3:0] y);
+  function automatic void copy(input logic value, inout logic state);
+    state = value;
+  endfunction
+  always_comb begin
+    y = '0;
+    copy(a[0], y[$clog2(a)]);
+  end
+endmodule
+)");
+  SNLSVConstructor constructor(library_);
+  expectUnsupportedConstruct(constructor, path,
+    {"unable to initialize output function inout argument"});
+}
+
+TEST_F(SNLSVConstructorTestSimple, outputFunctionRejectsUnsupportedActualResizing) {
+  const std::vector<std::pair<std::string, std::string>> variants {
+    {R"(module top(input [3:0] a, output logic [2:0] y);
+          typedef struct packed {logic flag; logic [1:0] payload;} record_t;
+          record_t record_value;
+          function automatic void copy(input [3:0] value, output logic [3:0] result);
+            result = value;
+          endfunction
+          always_comb begin
+            record_value = '0;
+            copy(a, record_value.payload);
+            y = record_value;
+          end
+        endmodule)", "output function actual slice out of range"},
+    {R"(module top(input [3:0] a, output logic [1:0] y);
+          function automatic void copy(input [3:0] value, output logic [3:0] result);
+            result = value;
+          endfunction
+          always_comb copy(a, y);
+        endmodule)", "output function whole-LHS width mismatch"},
+    {R"(module top(input [3:0] a, output logic [1:0] y);
+          function automatic void copy(input [3:0] value, output logic [3:0] result);
+            result = value;
+          endfunction
+          always_comb begin y = '0; copy(a, y[0]); end
+        endmodule)", "output function actual member slice out of element range"},
+    {R"(module top(input [3:0] a, output logic [3:0][1:0] y);
+          function automatic void copy(input [3:0] value, output logic [3:0] result);
+            result = value;
+          endfunction
+          always_comb begin y = '0; copy(a, y[a[1:0]]); end
+        endmodule)", "output function actual member slice out of element range"}
+  };
+  unsigned index = 0;
+  for (const auto& [source, reason] : variants) {
+    SCOPED_TRACE(source);
+    auto* testLibrary = NLLibrary::create(library_->getDB(),
+      NLName("ACTUAL_WIDTH_" + std::to_string(index++)));
+    const auto path = writeSVTestFile("output_call_actual_width", source);
+    SNLSVConstructor constructor(testLibrary);
+    expectUnsupportedConstruct(constructor, path, {reason.c_str()});
+  }
+}
+
+TEST_F(SNLSVConstructorTestSimple, outputFunctionSignedSelectorsPreserveNegativeIndices) {
+  unsigned caseIndex = 0;
+  for (const unsigned width : {2u, 33u}) {
+    auto* testLibrary = NLLibrary::create(library_->getDB(),
+      NLName("SIGNED_ACTUAL_" + std::to_string(caseIndex++)));
+    const auto path = writeSVTestFile("output_call_signed_index", std::string(R"(
+module top(input [2:0] a, output logic [-1:2] y);
+  wire signed [)") + std::to_string(width - 1) + R"(:0] index_value = $signed(a[1:0]);
+  function automatic void copy(input logic value, output logic result);
+    result = value;
+  endfunction
+  always_comb begin
+    y = '0;
+    copy(a[2], y[index_value]);
+  end
+endmodule
+)");
+    SNLSVConstructor constructor(testLibrary);
+    ASSERT_NO_THROW(constructor.construct(path));
+    auto* top = testLibrary->getSNLDesign(NLName("top"));
+    ASSERT_NE(nullptr, top);
+    for (unsigned value = 0; value < 8; ++value) {
+      const int index = (value & 2) ? int(value & 3) - 4 : int(value & 3);
+      for (auto* bit : top->getTerm(NLName("y"))->getBits()) {
+        EXPECT_EQ(bool((value & 4) && bit->getBit() == index),
+          evaluateFunctionResultBit(top, bit->getNet(), value));
+      }
+    }
+  }
+}
+
+TEST_F(SNLSVConstructorTestSimple, outputFunctionUnsignedSelectorsDoNotAliasNegativeIndices) {
+  unsigned caseIndex = 0;
+  for (const unsigned width : {32u, 33u}) {
+    auto* testLibrary = NLLibrary::create(library_->getDB(),
+      NLName("UNSIGNED_ACTUAL_" + std::to_string(caseIndex++)));
+    const auto path = writeSVTestFile("output_call_unsigned_index", std::string(R"(
+module top(input [1:0] a, output logic [-1:2] y);
+  wire [)") + std::to_string(width - 1) + ":0] index_value = {" +
+      std::to_string(width) + R"({a[0]}};
+  function automatic void copy(input logic value, output logic result);
+    result = value;
+  endfunction
+  always_comb begin
+    y = '0;
+    copy(a[1], y[index_value]);
+  end
+endmodule
+)");
+    SNLSVConstructor constructor(testLibrary);
+    ASSERT_NO_THROW(constructor.construct(path));
+    auto* top = testLibrary->getSNLDesign(NLName("top"));
+    ASSERT_NE(nullptr, top);
+    for (unsigned value = 0; value < 4; ++value) {
+      for (auto* bit : top->getTerm(NLName("y"))->getBits()) {
+        EXPECT_EQ(bool((value & 2) && !(value & 1) && bit->getBit() == 0),
+          evaluateFunctionResultBit(top, bit->getNet(), value));
+      }
+    }
+  }
+}
+
+TEST_F(SNLSVConstructorTestSimple, unreadLocalDoesNotHideNonterminatingFunctionLoop) {
+  const auto path = writeSVTestFile("unread_nonterminating_function_loop", R"(
+module top(input [3:0] a, output logic [3:0] y);
+  function automatic [3:0] compute(input [3:0] value);
+    logic [3:0] result;
+    result = '0;
+    for (int i = 0; i < 2; i += 0) result = result ^ value;
+    return result;
+  endfunction
+  always_comb begin
+    logic [3:0] temporary;
+    temporary = compute(a);
+    y = a;
+  end
+endmodule
+)");
+  SNLSVConstructor constructor(library_);
+  expectUnsupportedConstruct(constructor, path, {"Unsupported combinational block"});
+}

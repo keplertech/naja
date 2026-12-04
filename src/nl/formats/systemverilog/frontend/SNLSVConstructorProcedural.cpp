@@ -3031,7 +3031,8 @@ SNLBitNet* SNLSVConstructorImpl::buildSelectorEqualsIndexBit(
   SNLDesign* design,
   const std::vector<SNLBitNet*>& selectorBits,
   int32_t index,
-  const std::optional<slang::SourceRange>& sourceRange) {
+  const std::optional<slang::SourceRange>& sourceRange,
+  bool signExtendIndex) {
   auto* const0 = static_cast<SNLBitNet*>(getConstNet(design, false));
   auto* const1 = static_cast<SNLBitNet*>(getConstNet(design, true));
 
@@ -3041,7 +3042,8 @@ SNLBitNet* SNLSVConstructorImpl::buildSelectorEqualsIndexBit(
   for (size_t remaining = selectorBits.size(); remaining > 0; --remaining) {
     const auto bitIndex = remaining - 1;
     const bool indexOne =
-      bitIndex < 32 && ((static_cast<uint32_t>(index) >> bitIndex) & 1U) != 0U;
+      bitIndex < 32 ? ((static_cast<uint32_t>(index) >> bitIndex) & 1U) != 0U
+                    : signExtendIndex && index < 0;
     auto* selectorBit = selectorBits[bitIndex];
     auto* expectedBit = indexOne ? const1 : const0;
 
