@@ -9,6 +9,8 @@ on:
 env:
   # Customize the CMake build type here (Release, Debug, RelWithDebInfo, etc.)
   BUILD_TYPE: Debug
+  # Keep enough frames to scope the stop-callback wake report to Slang shutdown.
+  VALGRIND_OPTS: --num-callers=24 --suppressions=${{ github.workspace }}/ci/valgrind.supp
 
 jobs:
   build:

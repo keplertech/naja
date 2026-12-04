@@ -827,6 +827,88 @@ module top(input logic clk, reset, we, input logic [1:0] addr,
 endmodule
 """)
 
+    def test_systemverilog_readmem_and_procedural_policies(self):
+        self.check_determinism("sv", """
+module top(input clk, reset, choose, we, input [1:0] address,
+           input [4:0] data, output logic [4:0] result, stored, selected);
+  logic [4:0] table_data [0:3];
+  localparam string IMAGE="__DATA_DIRECTORY__/image.mem";
+  initial begin
+    if (IMAGE != "") begin
+      $display("loading image");
+      $readmemh(IMAGE, table_data);
+    end else $fatal(1,"unreachable");
+    if (0) $readmemh("missing-image.mem", table_data);
+  end
+  always @(posedge clk) if (we) table_data[address] <= data;
+  function automatic [4:0] adjust(input [4:0] value);
+    reg [4:0] local_value;
+    local_value = value ^ 5'd13;
+    casex (local_value)
+      5'b1????: adjust = 5'd7;
+      5'b0????: adjust = local_value;
+    endcase
+  endfunction
+  always @(posedge clk) begin
+    #1 result <= choose ? table_data[address] : adjust(data);
+    stored <= #1 result;
+  end
+  always @(*) begin
+    selected = data;
+    if (choose) selected <= ~data;
+  end
+  always @(*) begin
+    logic [4:0] temporary;
+    temporary[1:0] = data[1:0]; temporary[4:2] = data[4:2];
+  end
+  always @(*) begin
+    logic [4:0] temporary;
+    temporary = ~data;
+  end
+endmodule
+""", {"image.mem": "// sparse four-state table\n@1 05 @3 xz\n"})
+
+    def test_systemverilog_output_function_selector_widths(self):
+        self.check_determinism("sv", """
+module top(input [2:0] a, output logic [3:0] y, z,
+           output logic [-1:2] signed_y, wide_y, unsigned_y);
+  wire signed [1:0] small_index = a[1:0];
+  wire signed [32:0] wide_index = $signed(a[1:0]);
+  wire [32:0] unsigned_index = {33{a[0]}};
+  function automatic void copy(input logic value, output logic result);
+    result = value;
+  endfunction
+  always_comb begin
+    y = '0; z = '0; signed_y = '0; wide_y = '0; unsigned_y = '0;
+    copy(a[1], y[a[0]]);
+    copy(~a[1], z[a[0]]);
+    copy(a[2], signed_y[small_index]);
+    copy(a[2], wide_y[wide_index]);
+    copy(a[2], unsigned_y[unsigned_index]);
+  end
+endmodule
+""")
+
+    def test_systemverilog_initialized_reset_arrays(self):
+        self.check_determinism("sv", """
+module top(input clk, reset, we, input [1:0] address, input [4:0] data,
+           output [4:0] asynchronous, synchronous, regular);
+  reg [4:0] first [0:3], second [3:0], ordinary [0:3];
+  initial $readmemh("__DATA_DIRECTORY__/image.mem", first);
+  initial begin second[0]=5'b1zx01; second[2]=5'd9; end
+  always @(posedge clk or negedge reset)
+    if (!reset) for(integer k=0;k<4;k++) first[k]<=5'h12;
+    else if(we) first[address]<=data;
+  always @(posedge clk)
+    if (reset) for(integer k=0;k<4;k++) second[k]<=5'h07;
+    else if(we) second[address]<=data;
+  always @(posedge clk) if(we) ordinary[address]<=data;
+  assign regular=ordinary[address];
+  assign asynchronous=first[address];
+  assign synchronous=second[address];
+endmodule
+""", {"image.mem": "@1 05 @3 1x\n"})
+
     def test_systemverilog_signed_memory_read_sizing(self):
         self.check_determinism("sv", """
 module leaf(input signed [4:0] a, output [7:0] q); assign q=a; endmodule

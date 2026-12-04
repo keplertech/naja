@@ -11,7 +11,10 @@
 #include <zlib.h>
 
 #include "NLUniverse.h"
+#include "NLDB0.h"
 #include "SNLDesign.h"
+#include "SNLInstance.h"
+#include "SNLInstParameter.h"
 #include "SNLScalarTerm.h"
 
 #include "SNLSVConstructor.h"
@@ -99,6 +102,34 @@ TEST_F(SNLSVConstructorTestGzip, gzipSourcesInCommandFile) {
   constructor.construct(SNLSVConstructor::Paths{"-f", dir / "sources.f"}, options());
   EXPECT_NE(nullptr, library_->getSNLDesign(NLName("top")));
   EXPECT_NE(nullptr, library_->getSNLDesign(NLName("leaf")));
+}
+
+TEST_F(SNLSVConstructorTestGzip, gzipSourceWithGuardedReadMemoryInitialization) {
+  auto dir = scratchDir("readmem");
+  writeGzip(dir / "top.sv.gz", R"(
+module top(input clk, we, input [1:0] address, input [4:0] data, output [4:0] q);
+  reg [4:0] storage [0:3];
+  localparam string IMAGE="image.mem";
+  initial if (IMAGE != "") $readmemh(IMAGE, storage);
+  always @(posedge clk) if (we) storage[address] <= data;
+  assign q=storage[address];
+endmodule
+)");
+  std::ofstream(dir / "image.mem") << "01 07 0a 1c\n";
+  SNLSVConstructor constructor(library_);
+  constructor.construct(dir / "top.sv.gz", options());
+  auto* top = library_->getSNLDesign(NLName("top"));
+  ASSERT_NE(nullptr, top);
+  SNLInstance* memory = nullptr;
+  for (auto* instance : top->getInstances()) {
+    if (NLDB0::isMemory(instance->getModel())) {
+      EXPECT_EQ(nullptr, memory);
+      memory = instance;
+    }
+  }
+  ASSERT_NE(nullptr, memory);
+  ASSERT_NE(nullptr, memory->getInstParameter(NLName("INIT")));
+  EXPECT_EQ("20'b11100010100011100001", memory->getInstParameter(NLName("INIT"))->getValue());
 }
 
 TEST_F(SNLSVConstructorTestGzip, truncatedGzipSourceIsAnError) {

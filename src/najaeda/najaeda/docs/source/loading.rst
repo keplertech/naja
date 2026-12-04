@@ -380,16 +380,54 @@ with uncovered bits or paths, mixed drivers and observable nonconstant
 initializers remain unsupported.
 Initializers consumed by registers retain the existing DFF initialization policy.
 
-Timing-free ``initial`` blocks support constant assignments to several scalar
+``initial`` blocks support constant assignments to several scalar
 and unpacked-array targets, including statically bounded fill loops and
-nonblocking assignments. Inferred memories retain initialization images;
+nonblocking assignments. Constant conditional guards select only the executed
+branch, including parameter-controlled file loading and conditions inside static
+loops. Reporting tasks retain their configuration-check warning behavior when
+mixed with initialization; reachable fatal/termination tasks and runtime guards
+are rejected. Inferred memories retain initialization images;
 arrays lowered to registers carry per-register ``INIT`` metadata. Arrays written
 only by these initial assignments become constant tables using the existing
 mux lowering for dynamic reads. Unwritten table entries retain ``X``. Signed element reads retain their assignment
 sizing conversions: widening a signed word sign-extends it, while unsigned
-casts, part-selects and concatenations remain zero-extended. Delays,
-event controls, nonconstant values and conflicting initial assignments remain
-unsupported.
+casts, part-selects and concatenations remain zero-extended. Event controls,
+nonconstant values and conflicting initial assignments remain unsupported.
+
+``$readmemh`` and ``$readmemb`` in initial blocks support one-dimensional fixed
+arrays of integral words, with constant filenames and
+optional constant start/end addresses. Files support whitespace, line and block
+comments, hexadecimal ``@address`` records, underscores, and ``X``/``Z`` digits.
+Unspecified four-state words remain unknown; two-state words retain their zero
+default and convert file ``X``/``Z`` digits to zero. Relative paths are searched from the working
+directory first, then the directory containing the call, then the frontend's
+include directories (including ``-I`` paths from file lists). Missing files emit
+``readmem_file_not_found`` and leave the memory at its language-defined default. Invalid digits,
+out-of-range addresses and excess words are errors identifying the file and line.
+Initialized ROMs, inferred RAMs without reset, and arrays lowered to registers
+preserve their initialization values. Arrays with both explicit initialization
+and whole-array reset lower to registers, preserving independent initial and
+reset values and the reset timing. Unspecified four-state locations remain
+unknown before reset; no initial reset is assumed. This representation can
+produce larger netlists than an inferred RAM.
+
+Time-delay statement prefixes (``#delay statement``) and intra-assignment delays
+(``q <= #delay value``) are ignored during synthesis and emit
+``ignored_delay_control``. This policy also applies in initial blocks and in
+inlined task bodies. Body event controls (``@``), ``wait`` and cycle delays
+remain unsupported. A delay alone does not provide a clock event.
+
+Combinational blocks can mix blocking and nonblocking assignments provided no
+blocking write follows an NBA to overlapping bits on any control-flow path.
+They emit ``nonblocking_assignment_in_combinational_block`` and lower writes in
+program order. Scheduling-sensitive reads after an NBA and NBA loops retain
+their existing rejection policy. Clocked mixed-scheduling restrictions remain
+unchanged.
+
+Anonymous procedural blocks retain separate storage for same-spelled locals.
+Disjoint constant slices compose without reading other bits of their destination.
+Unread block-local values whose evaluation has no side effects produce no logic;
+real combinational feedback remains an error.
 
 Clocked and combinational assignments can combine an unpacked-array element
 selection with an indexed packed slice, such as ``words[index][offset +: 3]``
@@ -419,12 +457,15 @@ extension. Output formal bits beyond a narrower actual remain open. Width
 mismatches report ``port_connection_width_mismatch`` alongside Slang diagnostics.
 Inout connections still require matching widths.
 
-Continuous assignments can call combinational functions whose result is selected
+Continuous and sequential expressions can call combinational functions, including
+calls nested in ternaries, binary operators, concatenations and conditions.
+Functions can have a local register, nested calls, and results selected
 by ``case``, ``casez``, or ``casex``, including functions with escaped names
 and concatenated arguments. Wildcard patterns use
 the frontend's two-state matching behavior; overlapping items retain source-order
 priority. A result must be defined for every selector value; functions with an
-uncovered path are rejected.
+uncovered path are rejected. Calls whose return values cannot be lowered,
+including DPI imports used as values, are rejected rather than replaced by zero.
 
 Wildcard equality (``==?``) and inequality (``!=?``) ignore ``X``, ``Z``, and
 ``?`` bits in constant right-hand patterns after operand sizing and extension.

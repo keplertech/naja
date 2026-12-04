@@ -233,7 +233,7 @@ endmodule
 }
 
 TEST_F(SNLSVConstructorTestAlwaysComb,
-       parseAlwaysCombMixedBlockingNonBlockingSameTargetUnsupported) {
+       parseAlwaysCombBlockingBeforeNonBlockingSupported) {
   SNLSVConstructor constructor(library_);
   auto outPath = createTestDirectory(
     "always_comb_mixed_blocking_nonblocking_same_target_unsupported");
@@ -253,10 +253,7 @@ TEST_F(SNLSVConstructorTestAlwaysComb,
 endmodule
 )";
   svFile.close();
-  expectUnsupportedConstruct(
-    constructor,
-    svPath,
-    {"mixed blocking and non-blocking assignments", "same control-flow path"});
+  EXPECT_NO_THROW(constructor.construct(svPath));
 }
 
 TEST_F(SNLSVConstructorTestAlwaysComb,

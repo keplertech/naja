@@ -22,6 +22,7 @@
 #include "NLException.h"
 #include <algorithm>
 #include <limits>
+#include <set>
 using namespace naja::NL;
 
 TEST(NLDB0FormalPropertyTest, ContractAndValidation) {
@@ -2967,4 +2968,26 @@ TEST_F(NLDB0Test, RegisterMemoryReadsWithSharedResetFanout) {
     EXPECT_EQ(outputs[index], memory->getInstTerm(NLDB0::getMemoryReadData(registeredModel)->getBit(0))->getNet());
     EXPECT_EQ(reset, memory->getInstTerm(registeredModel->getBusTerm(NLName("RRST"))->getBit(0))->getNet());
   }
+}
+
+TEST_F(NLDB0Test, VectorUpdateSharedControlArcsPreserveLaneDependencies) {
+  NLUniverse::create();
+  auto* model = NLDB0::getOrCreateVectorUpdate({256, 40, 32, false});
+  auto* base = NLDB0::getVectorUpdateBase(model);
+  auto* output = NLDB0::getVectorUpdateOutput(model);
+  for (auto* term : output->getBusBits()) {
+    std::set<SNLBitTerm*> expected {base->getBit(term->getBit())};
+    for (auto* port : {NLDB0::getVectorUpdateData(model), NLDB0::getVectorUpdateOffset(model)}) {
+      for (auto* bit : port->getBits()) expected.insert(bit);
+    }
+    expected.insert(NLDB0::getVectorUpdateEnable(model));
+    const auto inputs = SNLDesignModeling::getCombinatorialInputs(term);
+    EXPECT_EQ(expected.size(), inputs.size());
+    for (auto* input : inputs) EXPECT_EQ(1u, expected.erase(input));
+    EXPECT_TRUE(expected.empty());
+    const auto consumers = SNLDesignModeling::getCombinatorialOutputs(base->getBit(term->getBit()));
+    ASSERT_EQ(1u, consumers.size());
+    EXPECT_EQ(term, *consumers.begin());
+  }
+  EXPECT_EQ(256u, SNLDesignModeling::getCombinatorialOutputs(NLDB0::getVectorUpdateEnable(model)).size());
 }
