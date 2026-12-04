@@ -714,7 +714,14 @@ endmodule
 module top(input clk, reset, choose, we, input [1:0] address,
            input [4:0] data, output logic [4:0] result, stored, selected);
   logic [4:0] table_data [0:3];
-  initial $readmemh("__DATA_DIRECTORY__/image.mem", table_data);
+  localparam string IMAGE="__DATA_DIRECTORY__/image.mem";
+  initial begin
+    if (IMAGE != "") begin
+      $display("loading image");
+      $readmemh(IMAGE, table_data);
+    end else $fatal(1,"unreachable");
+    if (0) $readmemh("missing-image.mem", table_data);
+  end
   always @(posedge clk) if (we) table_data[address] <= data;
   function automatic [4:0] adjust(input [4:0] value);
     reg [4:0] local_value;

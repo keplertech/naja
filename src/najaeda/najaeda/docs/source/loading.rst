@@ -364,7 +364,11 @@ Initializers consumed by registers retain the existing DFF initialization policy
 
 ``initial`` blocks support constant assignments to several scalar
 and unpacked-array targets, including statically bounded fill loops and
-nonblocking assignments. Inferred memories retain initialization images;
+nonblocking assignments. Constant conditional guards select only the executed
+branch, including parameter-controlled file loading and conditions inside static
+loops. Reporting tasks retain their configuration-check warning behavior when
+mixed with initialization; reachable fatal/termination tasks and runtime guards
+are rejected. Inferred memories retain initialization images;
 arrays lowered to registers carry per-register ``INIT`` metadata. Arrays written
 only by these initial assignments become constant tables using the existing
 mux lowering for dynamic reads. Unwritten table entries retain ``X``. Signed element reads retain their assignment

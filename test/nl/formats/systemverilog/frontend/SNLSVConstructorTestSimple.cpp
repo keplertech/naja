@@ -41079,7 +41079,7 @@ endmodule
   }
 }
 
-TEST_F(SNLSVConstructorTestSimple, parseMixedInitialRegisterBlockUnsupported) {
+TEST_F(SNLSVConstructorTestSimple, parseMixedInitialRegisterDisplayBlockSupported) {
   SNLSVConstructor constructor(library_);
   const auto svPath = writeSVTestFile(
     "mixed_initial_register_block",
@@ -41091,8 +41091,13 @@ TEST_F(SNLSVConstructorTestSimple, parseMixedInitialRegisterBlockUnsupported) {
   always_ff @(posedge clk) q <= d;
 endmodule
 )");
-  expectUnsupportedConstruct(constructor, svPath,
-    {"initial block must contain only constant assignments without timing controls"});
+  ASSERT_NO_THROW(constructor.construct(svPath));
+  auto* top = library_->getSNLDesign(NLName("mixed_initial_register_block"));
+  ASSERT_NE(nullptr, top);
+  const auto* dff = findOnlyPrimitiveInstance(top, NLDB0::isDFF);
+  ASSERT_NE(nullptr, dff);
+  ASSERT_NE(nullptr, dff->getInstParameter(NLName("INIT")));
+  EXPECT_EQ("1'b0", dff->getInstParameter(NLName("INIT"))->getValue());
 }
 
 TEST_F(SNLSVConstructorTestSimple, parseDelayedInitialRegisterBlockSupported) {
@@ -45250,5 +45255,119 @@ endmodule
         EXPECT_EQ(0, std::system(("cd " + quote(directory) + " && vvp simulation.vvp").c_str()));
       }
     }
+  }
+}
+
+
+TEST_F(SNLSVConstructorTestSimple, readMemoryConstantConditionalWrappers) {
+  unsigned caseIndex = 0;
+  for (const bool inferred : {false, true}) {
+    for (const unsigned mode : {0u, 1u, 2u, 3u}) {
+      SCOPED_TRACE(caseIndex);
+      auto* testLibrary = NLLibrary::create(library_->getDB(),
+        NLName("GUARDED_INIT_" + std::to_string(caseIndex++)));
+      const auto path = writeSVTestFile("guarded_memory_init", std::string(R"(
+module top #(parameter string IMAGE=")") + (mode == 0 ? "" : "image.mem") + R"(")
+  (input clk, we, input [1:0] address, input [4:0] data, output [4:0] result);
+  reg [4:0] storage [0:3];
+  initial begin
+)" + (mode == 0 ? R"(
+    if (IMAGE != "") begin
+      $display("loading image");
+      $readmemh(IMAGE, storage);
+    end
+)" : mode == 1 ? R"(
+    if (IMAGE != "") begin
+      $display("loading image");
+      $readmemh(IMAGE, storage);
+    end else $fatal(1,"unreachable");
+)" : mode == 2 ? R"(
+    if (IMAGE == "") $fatal(1,"unreachable");
+    else if (1) $readmemh(IMAGE, storage);
+)" : R"(
+    for (integer k=0;k<4;k=k+1) begin
+      if (k == 1) storage[k]=5'd5;
+      else storage[k]=5'd9;
+    end
+)") + "end\n" +
+        (inferred ? "always @(posedge clk) if(we) storage[address]<=data;\n" :
+          "reg marker; always @(posedge clk) if(we) begin {marker,storage[0]}<={1\'b0,data}; storage[1]<=data; storage[2]<=data; storage[3]<=data; end\n") +
+        "assign result=storage[address];\nendmodule\n");
+      const auto directory = path.parent_path();
+      std::ofstream(directory / "image.mem") << "09 05 09 09\n";
+      SNLSVConstructor constructor(testLibrary);
+      const auto reportPath = directory / "diagnostics.txt";
+      SNLSVConstructor::ConstructOptions options;
+      options.diagnosticsReportPath = reportPath;
+      ASSERT_NO_THROW(constructor.construct(path, options));
+      const auto report = readTextFile(reportPath);
+      EXPECT_EQ(std::string::npos, report.find("readmem_file_not_found"));
+      auto* top = testLibrary->getSNLDesign(NLName("top"));
+      ASSERT_NE(nullptr, top);
+      bool sawInit = false;
+      unsigned memories = 0;
+      for (auto* instance : top->getInstances()) {
+        if (NLDB0::isMemory(instance->getModel())) {
+          ++memories;
+          auto* enabled = instance->getInstParameter(NLName("INIT_ENABLE"));
+          sawInit |= enabled && enabled->getValue() == "1";
+        } else {
+          sawInit |= instance->getInstParameter(NLName("INIT")) != nullptr;
+        }
+      }
+      EXPECT_EQ(inferred ? 1u : 0u, memories);
+      EXPECT_EQ(mode != 0, sawInit);
+      SNLVRLDumper dumper;
+      dumper.setTopFileName("netlist.v");
+      dumper.dumpDesign(top, directory);
+      auto reference = readTextFile(path);
+      reference.replace(reference.find("module top"), std::string("module top").size(), "module reference_array");
+      reference.replace(reference.find("parameter string"), std::string("parameter string").size(), "parameter");
+      std::ofstream(directory / "reference.sv") << reference;
+      std::ofstream(directory / "tb.sv") << R"(module tb;
+  reg clk=0,we=0; reg [1:0] address=0; reg [4:0] data=0;
+  wire [4:0] result,expected;
+  top dut(.*);
+  reference_array ref_dut(.clk(clk),.we(we),.address(address),.data(data),.result(expected));
+  initial begin
+    for(integer k=0;k<4;k++) begin
+      address=k; #1;
+      if(result !== expected) $fatal(1,"conditional initializer mismatch");
+    end
+    we=1; address=2; data=13; #1 clk=1; #1;
+    if(result !== expected) $fatal(1,"write mismatch");
+    $finish;
+  end
+endmodule
+)";
+      const auto quote = [](const std::filesystem::path& file) { return "\"" + file.string() + "\""; };
+      const auto executable = directory / "simulation.vvp";
+      const auto compile = "iverilog -g2012 -s tb -o " + quote(executable) + " " +
+        quote(directory / "tb.sv") + " " + quote(directory / "reference.sv") + " " +
+        quote(directory / "netlist.v") + " " + quote(directory / "naja_primitives.v");
+      ASSERT_EQ(0, std::system(compile.c_str()));
+      EXPECT_EQ(0, std::system(("cd " + quote(directory) + " && vvp simulation.vvp").c_str()));
+    }
+  }
+}
+
+TEST_F(SNLSVConstructorTestSimple, readMemoryRuntimeGuardAndReachableFatalRemainRejected) {
+  for (const bool fatal : {false,true}) {
+    const auto path = writeSVTestFile("invalid_guarded_init", std::string(R"(
+module top(input clk, choose, we, input [1:0] address, input [4:0] data, output [4:0] result);
+  reg [4:0] storage [0:3];
+  initial begin
+)") + (fatal ? "$fatal(1,\"invalid configuration\"); $readmemh(\"image.mem\",storage);\n" :
+      "if(choose) $readmemh(\"image.mem\",storage);\n") + R"(
+  end
+  always @(posedge clk) if(we) storage[address]<=data;
+  assign result=storage[address];
+endmodule
+)");
+    std::ofstream(path.parent_path() / "image.mem") << "09 05 09 09\n";
+    auto* testLibrary = NLLibrary::create(library_->getDB(), NLName(fatal ? "FATAL_INIT" : "RUNTIME_INIT"));
+    SNLSVConstructor constructor(testLibrary);
+    expectUnsupportedConstruct(constructor,path,
+      {fatal ? "statically reachable $fatal" : "initialization condition is not statically decidable"});
   }
 }

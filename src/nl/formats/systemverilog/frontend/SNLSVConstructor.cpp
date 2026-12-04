@@ -5578,6 +5578,18 @@ endmodule
       if (current->kind == slang::ast::StatementKind::Empty ||
           (current->kind == slang::ast::StatementKind::VariableDeclaration &&
            !current->as<slang::ast::VariableDeclStatement>().symbol.getInitializer())) return true;
+      if (current->kind == slang::ast::StatementKind::Conditional) {
+        const auto& conditional = current->as<slang::ast::ConditionalStatement>();
+        int64_t value = 0;
+        if (conditional.conditions.size() != 1 || !conditional.conditions[0].expr ||
+            !evaluateConfigurationConstant(*conditional.conditions[0].expr, value)) {
+          failureReason = "initialization condition is not statically decidable";
+          return false;
+        }
+        const auto* selected = value ? &conditional.ifTrue : conditional.ifFalse;
+        return !selected || visitConstantInitialAssignments(
+          *selected, assignment, failureReason, skipInferredMemories, readMemory);
+      }
       if (current->kind == slang::ast::StatementKind::ForLoop) {
         const auto& loop = current->as<slang::ast::ForLoopStatement>();
         if (skipInferredMemories) {
@@ -5603,6 +5615,10 @@ endmodule
         if (!image) return false;
         if (skipInferredMemories && inferredMemoryByStateSymbol_.contains(image->symbol)) return true;
         return readMemory && readMemory(*image);
+      }
+      if (isNonStructuralConfigurationAssertionAction(*current)) {
+        size_t evaluatedIterations = 0;
+        return analyzeConfigurationInitialStatement(*current, evaluatedIterations, failureReason);
       }
       const Expression* lhs = nullptr;
       AssignAction action;
@@ -8129,6 +8145,13 @@ endmodule
       }
       if (current->kind == slang::ast::StatementKind::Conditional) {
         const auto& conditional = current->as<slang::ast::ConditionalStatement>();
+        int64_t value = 0;
+        if (conditional.conditions.size() == 1 && conditional.conditions[0].expr &&
+            evaluateConfigurationConstant(*conditional.conditions[0].expr, value)) {
+          const auto* selected = value ? &conditional.ifTrue : conditional.ifFalse;
+          if (selected) collectInitialAssignmentRoots(*selected, roots);
+          return;
+        }
         collectInitialAssignmentRoots(conditional.ifTrue, roots);
         if (conditional.ifFalse) collectInitialAssignmentRoots(*conditional.ifFalse, roots);
         return;
