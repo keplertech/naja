@@ -396,12 +396,18 @@ struct LogicConeExtractor {
       const bool boundary = localPort and isBoundaryPortForDirection(terminal);
       const bool leafEntry = not localPort and
         terminal.getDNLInstance().getSNLModel()->isLeaf() and entersInstance(terminal);
-      auto crossed = leafEntry and
-        SNLDesignModeling::hasModeling(terminal.getSnlTerm()->getInstance()->getModel()) ?
-          (direction_ == Direction::FanIn ?
-            SNLDesignModeling::getCombinatorialInputs(terminal.getSnlTerm()) :
-            SNLDesignModeling::getCombinatorialOutputs(terminal.getSnlTerm())) :
-          naja::NajaCollection<SNLInstTerm*>();
+      // Return prvalues directly: NajaCollection is non-movable, and MSVC
+      // attempts a move when these alternatives use nested conditionals.
+      auto crossed = [&]() -> naja::NajaCollection<SNLInstTerm*> {
+        if (leafEntry and
+            SNLDesignModeling::hasModeling(terminal.getSnlTerm()->getInstance()->getModel())) {
+          if (direction_ == Direction::FanIn) {
+            return SNLDesignModeling::getCombinatorialInputs(terminal.getSnlTerm());
+          }
+          return SNLDesignModeling::getCombinatorialOutputs(terminal.getSnlTerm());
+        }
+        return {};
+      }();
       auto kind = boundary ? NodeKind::Ports :
         (leafEntry ? getNodeKind(terminal, not crossed.empty()) : NodeKind::Internal);
       auto childID = data_.getOrCreate({NodeKeyKind::Terminal, terminal.getID()}, kind);
