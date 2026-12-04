@@ -4,6 +4,19 @@
 
 set(SOURCES
   frontend/SNLSVConstructor.cpp
+  frontend/SNLSVConstructorCombinational.cpp
+  frontend/SNLSVConstructorDiagnostics.cpp
+  frontend/SNLSVConstructorExpression.cpp
+  frontend/SNLSVConstructorExpressionLowering.cpp
+  frontend/SNLSVConstructorMemory.cpp
+  frontend/SNLSVConstructorMemoryLowering.cpp
+  frontend/SNLSVConstructorNets.cpp
+  frontend/SNLSVConstructorProcedural.cpp
+  frontend/SNLSVConstructorProcesses.cpp
+  frontend/SNLSVConstructorSelections.cpp
+  frontend/SNLSVConstructorSequential.cpp
+  frontend/SNLSVConstructorTestDetail.cpp
+  frontend/SNLSVConstructorUtils.cpp
   frontend/SNLSVIntent.cpp
 )
 
