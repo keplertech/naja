@@ -18,8 +18,9 @@ import argparse
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
+import shlex
 import signal
 import subprocess
 import sys
@@ -91,18 +92,46 @@ def _context(datapoint):
     return datapoint.get("context") or {}
 
 
-def _harness_top(datapoint):
+def _harness_texts(datapoint):
     files = (datapoint.get("harness") or {}).get("files") or {}
-    ordered = [files.get("src/.env", "")] + [text for name, text in files.items() if name != "src/.env"]
-    for text in ordered:
+    return [files.get("src/.env", "")] + [text for name, text in files.items() if name != "src/.env"]
+
+
+def _harness_top(datapoint):
+    for text in _harness_texts(datapoint):
         match = re.search(r"^\s*-?\s*TOPLEVEL\s*[=:]\s*\"?(\w+)", text or "", re.MULTILINE)
         if match:
             return match.group(1)
     return None
 
 
+def _harness_sources(datapoint, files):
+    """Keep explicitly listed RTL inputs, including headers, in harness order."""
+    sources = []
+    seen = set()
+    for text in _harness_texts(datapoint):
+        text = re.sub(r"\\\r?\n\s*", " ", text or "")
+        for match in re.finditer(r"^\s*(?:-\s*)?(?:export\s+)?VERILOG_SOURCES\s*[=:]\s*(.*)$",
+                                 text, re.MULTILINE):
+            try:
+                tokens = shlex.split(match.group(1), comments=True)
+                if len(tokens) == 1:
+                    tokens = shlex.split(tokens[0])
+            except ValueError:
+                continue
+            for token in tokens:
+                parts = PurePosixPath(token).parts
+                if "rtl" not in parts:
+                    continue
+                path = PurePosixPath(*parts[parts.index("rtl"):]).as_posix()
+                if path in files and path not in seen:
+                    sources.append(path)
+                    seen.add(path)
+    return sources + sorted(path for path in files if path.endswith(SOURCE_SUFFIXES) and path not in seen)
+
+
 def datapoints(cache):
-    """Yield (id, category, files, top) for every datapoint carrying complete RTL."""
+    """Yield (id, category, files, top, sources) for each datapoint carrying RTL."""
     for name in FILES:
         with open(Path(cache) / name, encoding="utf-8") as source:
             for line in source:
@@ -119,19 +148,21 @@ def datapoints(cache):
                 defined = set()
                 for text in files.values():
                     defined.update(re.findall(r"^\s*module\s+(?:automatic\s+|static\s+)?(\w+)", text, re.MULTILINE))
-                yield datapoint["id"], category, files, (top if top in defined else None)
+                yield (datapoint["id"], category, files, (top if top in defined else None),
+                       _harness_sources(datapoint, files))
 
 
-def write_case(directory, files):
+def write_case(directory, files, source_paths=None):
     directory.mkdir(parents=True, exist_ok=True)
-    sources, include_dirs = [], set()
+    include_dirs = set()
     for path, text in sorted(files.items()):
         destination = directory / path
         destination.parent.mkdir(parents=True, exist_ok=True)
         destination.write_text(text, encoding="utf-8")
-        if path.endswith(SOURCE_SUFFIXES):
-            sources.append(destination)
         include_dirs.add(destination.parent)
+    if source_paths is None:
+        source_paths = sorted(path for path in files if path.endswith(SOURCE_SUFFIXES))
+    sources = [directory / path for path in source_paths]
     lines = [f"-I {include}" for include in sorted(include_dirs)] + [str(source) for source in sources]
     (directory / "filelist.f").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
@@ -186,9 +217,9 @@ def worker(case_directory, top_name):
     (case_directory / "result.json").write_text(json.dumps(result) + "\n", encoding="utf-8")
 
 
-def run_case(work, identifier, category, files, top, timeout):
+def run_case(work, identifier, category, files, top, sources, timeout):
     directory = work / identifier
-    write_case(directory, files)
+    write_case(directory, files, sources)
     command = [sys.executable, __file__, "--worker", str(directory)] + (["--top", top] if top else [])
     start = time.monotonic()
     with subprocess.Popen(command, start_new_session=True, cwd=directory,

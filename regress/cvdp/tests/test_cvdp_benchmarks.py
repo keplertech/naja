@@ -41,7 +41,7 @@ class CvdpBenchmarksTest(unittest.TestCase):
             cache, files = self.make_cache(directory, rows)
             with mock.patch.object(cvdp, "FILES", files):
                 selected = {identifier: (category, sorted(rtl), top)
-                            for identifier, category, rtl, top in cvdp.datapoints(cache)}
+                            for identifier, category, rtl, top, sources in cvdp.datapoints(cache)}
         self.assertEqual({
             "keep": ("cid007", ["rtl/a.sv", "rtl/inc.svh"], "a"),
             "agentic": ("cid004", ["rtl/b.sv"], "b"),
@@ -54,6 +54,56 @@ class CvdpBenchmarksTest(unittest.TestCase):
             cvdp.write_case(case, {"rtl/a.sv": "module a; endmodule\n", "rtl/inc.vh": "\n"})
             lines = (case / "filelist.f").read_text().splitlines()
         self.assertEqual([f"-I {case / 'rtl'}", str(case / "rtl/a.sv")], lines)
+
+    def test_explicit_header_sources_reach_case_filelist_in_harness_order(self):
+        files = {"rtl/z.sv": "module top; endmodule\n",
+                 "rtl/helper.vh": "function automatic logic invert(input logic a); return ~a; endfunction\n",
+                 "rtl/unused.svh": "`define UNUSED 1\n",
+                 "rtl/a.v": "module leaf; endmodule\n",
+                 "verif/tb.sv": "module tb; endmodule\n"}
+        row = datapoint("header_input", "cid007", files,
+                        'VERILOG_SOURCES="/code/rtl/z.sv /code/rtl/helper.vh '
+                        '/code/rtl/z.sv /code/verif/tb.sv /code/rtl/missing.sv"\n'
+                        'TOPLEVEL=top\n')
+        with tempfile.TemporaryDirectory() as directory:
+            cache, names = self.make_cache(directory, [row])
+            with mock.patch.object(cvdp, "FILES", names):
+                identifier, category, selected, top, sources = next(cvdp.datapoints(cache))
+            self.assertEqual(["rtl/z.sv", "rtl/helper.vh", "rtl/a.v"], sources)
+            case = Path(directory) / "case"
+            cvdp.write_case(case, selected, sources)
+            self.assertEqual([f"-I {case / 'rtl'}"] + [str(case / path) for path in sources],
+                             (case / "filelist.f").read_text().splitlines())
+            self.assertTrue((case / "rtl/unused.svh").is_file())
+            self.assertFalse((case / "verif/tb.sv").exists())
+            self.assertEqual(("header_input", "cid007", "top"), (identifier, category, top))
+
+    def test_harness_source_list_forms_and_no_shell_execution(self):
+        files = {"rtl/top.sv": "", "rtl/first.vh": "", "rtl/second.svh": ""}
+        for assignment in (
+            "VERILOG_SOURCES=./rtl/first.vh rtl/second.svh rtl/top.sv",
+            "export VERILOG_SOURCES='/code/rtl/first.vh /code/rtl/second.svh /code/rtl/top.sv'",
+            '- VERILOG_SOURCES: "/code/rtl/first.vh /code/rtl/second.svh /code/rtl/top.sv"',
+            "VERILOG_SOURCES=/code/rtl/first.vh \\\n  /code/rtl/second.svh /code/rtl/top.sv # comment",
+        ):
+            with self.subTest(assignment=assignment):
+                row = datapoint("source_forms", "cid007", files, assignment)
+                self.assertEqual(["rtl/first.vh", "rtl/second.svh", "rtl/top.sv"],
+                                 cvdp._harness_sources(row, files))
+        row = datapoint("literal_only", "cid007", files,
+                        "VERILOG_SOURCES=$(echo /code/rtl/first.vh) $SOURCE_FILE\n")
+        self.assertEqual(["rtl/top.sv"], cvdp._harness_sources(row, files))
+        row = datapoint("malformed", "cid007", files, 'VERILOG_SOURCES="unterminated\n')
+        self.assertEqual(["rtl/top.sv"], cvdp._harness_sources(row, files))
+
+    def test_harness_sources_prioritize_env_and_preserve_unlisted_sources(self):
+        files = {"rtl/top.sv": "", "rtl/helper.vh": "", "rtl/other.v": ""}
+        row = datapoint("ordered_sources", "cid007", files,
+                        "VERILOG_SOURCES=/code/rtl/top.sv\n")
+        row["harness"]["files"]["docker-compose.yml"] = (
+            "- VERILOG_SOURCES=/code/rtl/helper.vh /code/rtl/top.sv\n")
+        self.assertEqual(["rtl/top.sv", "rtl/helper.vh", "rtl/other.v"],
+                         cvdp._harness_sources(row, files))
 
     def test_reasons_are_normalized_across_designs(self):
         first = cvdp.normalize_reason(
