@@ -45756,3 +45756,120 @@ endmodule
   SNLSVConstructor constructor(library_);
   expectUnsupportedConstruct(constructor, path, {"Unsupported combinational block"});
 }
+
+TEST_F(SNLSVConstructorTestSimple, repeatedContinuousConnectionReusesAssign) {
+  const auto path = writeSVTestFile("repeated_connection", R"(
+module top(input a, output wire y);
+  assign y = a;
+  assign y = a;
+endmodule
+)");
+  SNLSVConstructor constructor(library_);
+  ASSERT_NO_THROW(constructor.construct(path));
+  auto* top = library_->getSNLDesign(NLName("top"));
+  ASSERT_NE(nullptr, top);
+  EXPECT_EQ(1u, top->getInstances().size());
+  for (unsigned value = 0; value < 2; ++value) {
+    EXPECT_EQ(bool(value), evaluateFunctionResultBit(
+      top, top->getScalarTerm(NLName("y"))->getNet(), value));
+  }
+}
+
+TEST_F(SNLSVConstructorTestSimple, packedPortConnectionsPreserveRepeatedAndSingleBits) {
+  const auto path = writeSVTestFile("packed_connection_order", R"(
+module leaf(input [2:0] data, input [0:0] single, output [3:0] result);
+  assign result = {single, data};
+endmodule
+module top(input [1:0] a, output [3:0] y);
+  leaf instance_value(.data({a[0], a[1], a[0]}), .single(a[1]), .result(y));
+endmodule
+)");
+  SNLSVConstructor constructor(library_);
+  ASSERT_NO_THROW(constructor.construct(path));
+  auto* top = library_->getSNLDesign(NLName("top"));
+  ASSERT_NE(nullptr, top);
+  auto* instance = top->getInstance(NLName("instance_value"));
+  ASSERT_NE(nullptr, instance);
+  auto* input = top->getBusTerm(NLName("a"));
+  ASSERT_NE(nullptr, input);
+  auto* data = instance->getModel()->getBusTerm(NLName("data"));
+  ASSERT_NE(nullptr, data);
+  for (unsigned bit = 0; bit < 3; ++bit) {
+    EXPECT_EQ(input->getBit(bit == 1 ? 1 : 0)->getNet(),
+      instance->getInstTerm(data->getBit(bit))->getNet());
+  }
+  auto* single = instance->getModel()->getTerm(NLName("single"));
+  ASSERT_NE(nullptr, single);
+  EXPECT_EQ(input->getBit(1)->getNet(),
+    instance->getInstTerm(*single->getBits().begin())->getNet());
+}
+
+TEST_F(SNLSVConstructorTestSimple, powerOverflowReductionHandlesConstantsAndRepeatedBits) {
+  const auto path = writeSVTestFile("power_overflow_reduction", R"(
+module top(input [2:0] a, output [7:0] y, z, w);
+  assign y = 2 ** {1'b1, a[0], a};
+  assign z = 2 ** {1'b0, a[0], a};
+  assign w = 2 ** {a[0], a[0], a};
+endmodule
+)");
+  SNLSVConstructor constructor(library_);
+  ASSERT_NO_THROW(constructor.construct(path));
+  auto* top = library_->getSNLDesign(NLName("top"));
+  ASSERT_NE(nullptr, top);
+  for (unsigned value = 0; value < 8; ++value) {
+    for (const auto* name : {"y", "z", "w"}) {
+      const unsigned expected = name[0] == 'y' || (value & 1) ? 0u : (1u << value);
+      for (auto* bit : top->getTerm(NLName(name))->getBits()) {
+        EXPECT_EQ(bool((expected >> bit->getBit()) & 1),
+          evaluateFunctionResultBit(top, bit->getNet(), value));
+      }
+    }
+  }
+}
+
+TEST_F(SNLSVConstructorTestSimple, sequentialConditionsRejectNonIntegralValues) {
+  const std::vector<std::string> conditions {
+    "compute(a)", "a && compute(a)", "(compute(a) + 1.5)"
+  };
+  unsigned index = 0;
+  for (const auto& condition : conditions) {
+    auto* testLibrary = NLLibrary::create(library_->getDB(),
+      NLName("NONINTEGRAL_CONDITION_" + std::to_string(index++)));
+    const auto path = writeSVTestFile("nonintegral_condition", std::string(R"(
+module top(input clk, a, output logic y);
+  function automatic real compute(input logic value);
+    return value ? 1.5 : 0.0;
+  endfunction
+  always @(posedge clk) if ()") + condition + ") y <= a;\nendmodule\n");
+    SNLSVConstructor constructor(testLibrary);
+    expectUnsupportedConstruct(constructor, path, {"Unsupported"});
+  }
+}
+
+TEST_F(SNLSVConstructorTestSimple, replicatedPatternDiagnosticRetainsExpressionKind) {
+  const auto path = writeSVTestFile("replicated_pattern_diagnostic", R"(
+module top(input a, output wire [3:0] y);
+  assign y = '{4{bit'($sin(real'(a)))}};
+endmodule
+)");
+  SNLSVConstructor constructor(library_);
+  expectUnsupportedConstruct(constructor, path, {"ReplicatedAssignmentPattern"});
+}
+
+TEST_F(SNLSVConstructorTestSimple, directBusAssignmentFromScalarPreservesExtension) {
+  const auto path = writeSVTestFile("scalar_bus_assignment", R"(
+module top(input a, output wire [3:0] y);
+  assign y = a;
+endmodule
+)");
+  SNLSVConstructor constructor(library_);
+  ASSERT_NO_THROW(constructor.construct(path));
+  auto* top = library_->getSNLDesign(NLName("top"));
+  ASSERT_NE(nullptr, top);
+  for (unsigned value = 0; value < 2; ++value) {
+    for (auto* bit : top->getTerm(NLName("y"))->getBits()) {
+      EXPECT_EQ(bool(value && bit->getBit() == 0),
+        evaluateFunctionResultBit(top, bit->getNet(), value));
+    }
+  }
+}

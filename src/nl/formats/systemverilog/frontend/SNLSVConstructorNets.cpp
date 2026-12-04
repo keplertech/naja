@@ -314,7 +314,7 @@ SNLInstance* SNLSVConstructorImpl::createAssignInstance(
   SNLNet* outNet,
   const std::optional<slang::SourceRange>& sourceRange) {
   if (!inNet || !outNet || outNet->isAssignConstant()) {
-    return nullptr;
+    return nullptr; // LCOV_EXCL_LINE: Callers resolve non-null sources and writable, nonconstant destinations.
   }
   auto assignGate = NLDB0::getAssign();
   auto assignInput = NLDB0::getAssignInput();
@@ -374,7 +374,7 @@ bool SNLSVConstructorImpl::createDirectAssign(
   auto lhsBus = dynamic_cast<SNLBusNet*>(lhsNet);
   auto rhsBus = dynamic_cast<SNLBusNet*>(rhsNet);
   if (!lhsBus || !rhsBus) {
-    return false;
+    return false; // LCOV_EXCL_LINE: Context sizing materializes scalar-to-bus conversions before direct net assignment.
   }
   if (lhsBus->getWidth() != rhsBus->getWidth()) {
     return false;
@@ -483,8 +483,8 @@ bool SNLSVConstructorImpl::tryGetPackedNetRef(const std::vector<SNLBitNet*>& bit
     return false; // LCOV_EXCL_LINE
   }
   if (bits.size() == 1) {
-    ref = PackedNetRef{bits.front(), 0, 0};
-    return true;
+    ref = PackedNetRef{bits.front(), 0, 0}; // LCOV_EXCL_LINE: Width-one ports and state use scalar paths before packed-range optimization.
+    return true; // LCOV_EXCL_LINE
   }
 
   auto* firstBusBit = dynamic_cast<SNLBusNetBit*>(bits.front());
@@ -517,6 +517,9 @@ bool SNLSVConstructorImpl::tryGetPackedNetRef(const std::vector<SNLBitNet*>& bit
   return true;
 }
 
+// Current callers connect PackedNetRef ranges directly; this inverse helper
+// is retained for future callers and has no current execution path.
+// LCOV_EXCL_START
 std::vector<SNLBitNet*> SNLSVConstructorImpl::collectBits(const PackedNetRef& ref) {
   if (!ref.net) {
     return {}; // LCOV_EXCL_LINE
@@ -534,13 +537,14 @@ std::vector<SNLBitNet*> SNLSVConstructorImpl::collectBits(const PackedNetRef& re
   }
   return bits;
 }
+// LCOV_EXCL_STOP
 
 void SNLSVConstructorImpl::connectInstanceTermBits(
   SNLInstance* instance,
   SNLTerm* term,
   const std::vector<SNLBitNet*>& bits) {
   if (!instance || !term || bits.size() != static_cast<size_t>(term->getWidth())) {
-    throw SNLSVInternalError("Internal error: primitive terminal width mismatch");
+    throw SNLSVInternalError("Internal error: primitive terminal width mismatch"); // LCOV_EXCL_LINE: Primitive terminals and bit vectors are constructed from the same validated width.
   }
   SNLInstance::Terms orderedTerms;
   orderedTerms.reserve(bits.size());
@@ -729,7 +733,7 @@ SNLBitNet* SNLSVConstructorImpl::resolveConditionNet(
       }
       if (conditionalExpr.conditions.size() != 1 ||
           !conditionalExpr.conditions.front().expr) {
-        return nullptr;
+        return nullptr; // LCOV_EXCL_LINE: Slang ternaries have exactly one condition with a non-null expression.
       }
 
       auto conditionalSourceRange =
@@ -1158,15 +1162,15 @@ std::string SNLSVConstructorImpl::describeRangeSelectionKind(slang::ast::RangeSe
     case slang::ast::RangeSelectionKind::IndexedDown:
       return "IndexedDown";
   }
-  std::ostringstream fallback;
-  fallback << "kind#" << static_cast<int>(kind);
-  return fallback.str();
+  std::ostringstream fallback; // LCOV_EXCL_LINE: All Slang RangeSelectionKind values are handled above.
+  fallback << "kind#" << static_cast<int>(kind); // LCOV_EXCL_LINE
+  return fallback.str(); // LCOV_EXCL_LINE
 }
 
 std::string SNLSVConstructorImpl::describeExpression(const Expression& expr) const {
   const auto* stripped = stripConversions(expr);
   if (!stripped) {
-    return "expr=<null>";
+    return "expr=<null>"; // LCOV_EXCL_LINE: stripConversions on a bound expression reference retains a non-null expression.
   }
   std::ostringstream description;
   description << describeExpressionKind(stripped->kind);
@@ -1265,7 +1269,7 @@ std::string SNLSVConstructorImpl::describeLHSForDiagnostics(const Expression& ex
 
 std::string SNLSVConstructorImpl::joinName(const std::string& prefix, const std::string& base) const {
   if (prefix.empty()) {
-    return base;
+    return base; // LCOV_EXCL_LINE: All current callers provide a nonempty naming prefix.
   }
   if (base.empty()) {
     return prefix;
@@ -1517,7 +1521,7 @@ std::vector<SNLBitNet*> SNLSVConstructorImpl::emitPendingMuxSelection(SNLDesign*
     const std::vector<SNLBitNet*>& yes, const PendingMuxSelection::Sources& sources) {
   std::vector<SNLBitNet*> result;
   if (!createMux2Instance(design, condition, no, yes, result, sources.back()))
-    throw SNLSVInternalError("Internal error: pending mux width mismatch");
+    throw SNLSVInternalError("Internal error: pending mux width mismatch"); // LCOV_EXCL_LINE: Pending mux branches are built and merged at the tracked value width.
   if (sources.size() > 1) for (size_t i = 0; i < result.size(); ++i)
     if (result[i] != no[i] && result[i] != yes[i])
       annotateMuxSelectionSources(result[i], sources);
