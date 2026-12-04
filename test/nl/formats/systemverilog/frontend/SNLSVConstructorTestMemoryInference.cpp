@@ -12902,7 +12902,7 @@ endmodule
   }
 }
 
-TEST_F(SNLSVConstructorTestMemoryInference, initialArrayTimingStillRejected) {
+TEST_F(SNLSVConstructorTestMemoryInference, initialArrayDelaysIgnoredAndEventsRejected) {
   const auto directory = std::filesystem::path(SNL_SV_DUMPER_TEST_PATH) / "initial_timing";
   std::filesystem::create_directories(directory);
   for (const std::string& assignment : {"#1 mem[i]=0;", "mem[i]<=#1 0;", "@(posedge clk) mem[i]=0;"}) {
@@ -12913,7 +12913,8 @@ TEST_F(SNLSVConstructorTestMemoryInference, initialArrayTimingStillRejected) {
       "output logic [7:0] q); logic [7:0] mem[0:3]; initial for(int i=0;i<4;i++) " << assignment <<
       " always_ff @(posedge clk) if(we) mem[addr]<=d; assign q=mem[addr]; endmodule\n";
     SNLSVConstructor constructor(library);
-    expectUnsupportedConstruct(constructor, source, {"initial", "timing"});
+    if (assignment.starts_with("@")) expectUnsupportedConstruct(constructor, source, {"initial", "timing"});
+    else EXPECT_NO_THROW(constructor.construct(source));
   }
 }
 

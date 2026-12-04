@@ -1015,7 +1015,10 @@ naja::NajaDumpableProperty* getTruthTableProperty(
 }
 
 size_t getDependencyChunkCount(const naja::NL::SNLDesign* design) {
-  return TT_NCHUNKS_FROM_BITS(design->getBitTerms().size()); }
+  size_t bits = 0;
+  for (auto* term : design->getTerms()) bits += term->getWidth();
+  return TT_NCHUNKS_FROM_BITS(bits);
+}
 
 std::vector<size_t> getInputFlatPositions(const naja::NL::SNLDesign* design) {
   std::vector<size_t> inputFlatPositions;
@@ -1031,8 +1034,9 @@ std::vector<size_t> getInputFlatPositions(const naja::NL::SNLDesign* design) {
 
 std::vector<uint64_t> validateAndPadDependenciesForDesign(
     const naja::NL::SNLDesign* design,
-    const naja::NL::SNLTruthTable& truthTable) {
-  const auto depChunkCount = getDependencyChunkCount(design);
+    const naja::NL::SNLTruthTable& truthTable,
+    size_t depChunkCount,
+    const std::vector<size_t>& inputFlatPositions) {
   if (truthTable.size() == 0) {
     return std::vector<uint64_t>(depChunkCount, 0);
   }
@@ -1053,15 +1057,13 @@ std::vector<uint64_t> validateAndPadDependenciesForDesign(
   }
   // LCOV_EXCL_STOP
 
-  const auto inputFlatPositions = getInputFlatPositions(design);
   if (inputFlatPositions.empty()) {
     std::vector<uint64_t> paddedDeps(depChunkCount, 0);
     std::copy(deps.begin(), deps.end(), paddedDeps.begin());
     return paddedDeps;
   }
   for (size_t dep : decodedDeps) {
-    if (std::find(inputFlatPositions.begin(), inputFlatPositions.end(), dep) ==
-        inputFlatPositions.end()) {
+    if (!std::binary_search(inputFlatPositions.begin(), inputFlatPositions.end(), dep)) {
       std::ostringstream reason;
       reason << "Truth table dependency " << dep
              << " is not an input flat-term position in design <"
@@ -1080,6 +1082,13 @@ std::vector<uint64_t> validateAndPadDependenciesForDesign(
   std::vector<uint64_t> paddedDeps(depChunkCount, 0);
   std::copy(deps.begin(), deps.end(), paddedDeps.begin());
   return paddedDeps;
+}
+
+std::vector<uint64_t> validateAndPadDependenciesForDesign(
+    const naja::NL::SNLDesign* design,
+    const naja::NL::SNLTruthTable& truthTable) {
+  return validateAndPadDependenciesForDesign(design, truthTable,
+      getDependencyChunkCount(design), getInputFlatPositions(design));
 }
 
 void advanceTruthTableValueIndex(const naja::NL::SNLDesign* design,
@@ -1121,11 +1130,15 @@ void createTruthTableProperty(
     throw naja::NL::NLException("Design already has a Truth Table");
   }
   // LCOV_EXCL_STOP
+  // The design layout is shared by every output table. Walking all bit
+  // terminals for each lane makes construction of wide muxes quadratic.
+  const auto dependencyChunks = getDependencyChunkCount(design);
+  const auto inputs = getInputFlatPositions(design);
   std::vector<std::vector<uint64_t>> depsPerTable;
   depsPerTable.reserve(truthTables.size());
   for (const auto& truthTable : truthTables) {
     depsPerTable.push_back(
-        validateAndPadDependenciesForDesign(design, truthTable));
+        validateAndPadDependenciesForDesign(design, truthTable, dependencyChunks, inputs));
   }
   auto property = naja::NajaDumpableProperty::create(
       design, SNLDesignTruthTablePropertyName);

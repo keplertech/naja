@@ -22,6 +22,7 @@
 #include <memory>
 #include <limits>
 #include <map>
+#include <numeric>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -1480,6 +1481,8 @@ class SNLSVConstructorImpl {
       diagnosticsReportFinalized_ = false;
       warnedUninferredMemorySymbols_.clear();
       handledInitialBlocks_.clear();
+      readMemoryImages_.clear();
+      readValueSymbols_.reset();
       loweredNetInitializers_.clear();
       loweredVariableInitializers_.clear();
       inlinedCallNets_.clear();
@@ -4028,6 +4031,7 @@ endmodule
       std::unordered_map<int32_t, size_t> readPortByConstantSelectorIndex {};
       std::optional<slang::SourceRange> sourceRange {};
       bool hasInitialValue {false};
+      std::optional<std::string> initialDigits {};
       bool lowered {false};
     };
 
@@ -5367,12 +5371,192 @@ endmodule
       SNLInstParameter::create(inst, initParam, *initValue);
     }
 
+    struct ReadMemoryImage {
+      const slang::ast::ValueSymbol* symbol {nullptr};
+      std::vector<std::pair<int32_t, std::string>> words {};
+      bool valid {false};
+    };
+
+    const slang::ast::CallExpression* getReadMemoryCall(const Statement& stmt) const {
+      const auto* current = unwrapStatement(stmt);
+      if (!current || current->kind != slang::ast::StatementKind::ExpressionStatement) return nullptr;
+      const auto* expr = stripConversions(current->as<slang::ast::ExpressionStatement>().expr);
+      if (!expr || expr->kind != slang::ast::ExpressionKind::Call) return nullptr;
+      const auto& call = expr->as<slang::ast::CallExpression>();
+      return call.isSystemCall() &&
+        (call.getSubroutineName() == "$readmemh" || call.getSubroutineName() == "$readmemb") ? &call : nullptr;
+    }
+
+    const ReadMemoryImage* readMemoryFile(const slang::ast::CallExpression& call, std::string& reason) {
+      auto [it, inserted] = readMemoryImages_.try_emplace(&call);
+      auto& image = it->second;
+      if (!inserted) return image.valid ? &image : nullptr;
+      const auto fail = [&](const std::string& message) -> const ReadMemoryImage* {
+        reason = message;
+        reportUnsupportedError(message, getSourceRange(call));
+        return nullptr;
+      };
+      const auto args = call.arguments();
+      const auto* target = args.size() < 2 ? nullptr : stripConnectionLValueArgConversions(*args[1], true);
+      if (!target || !tryGetValueSymbolReference(*target, image.symbol) || !image.symbol) {
+        return fail("readmem requires a fixed unpacked array target");
+      }
+      const auto& type = image.symbol->getType().getCanonicalType();
+      if (!type.isUnpackedArray() || !type.hasFixedRange() ||
+          !type.getArrayElementType()->isIntegral()) {
+        return fail("readmem requires a one-dimensional array of integral words");
+      }
+      const auto width = static_cast<size_t>(type.getArrayElementType()->getBitWidth());
+      const auto range = type.getFixedRange();
+      const bool fourState = type.getArrayElementType()->isFourState();
+      if (!fourState) {
+        // Two-state variables begin at zero, including words omitted from a
+        // file or left untouched when the file cannot be opened.
+        for (int64_t index = std::min(range.left, range.right);
+             index <= std::max(range.left, range.right); ++index) {
+          image.words.emplace_back(static_cast<int32_t>(index), std::string(width, '0'));
+        }
+      }
+      int32_t start = std::min(range.left, range.right);
+      int32_t end = std::max(range.left, range.right);
+      if ((args.size() > 2 && !getConstantInt32(*args[2], start)) ||
+          (args.size() > 3 && !getConstantInt32(*args[3], end)) ||
+          !range.containsPoint(start) || !range.containsPoint(end)) {
+        return fail("readmem address bounds must be constant addresses within the array");
+      }
+      const auto* filenameExpr = stripConversions(*args[0]);
+      std::string filename;
+      if (filenameExpr->kind == slang::ast::ExpressionKind::StringLiteral) {
+        filename = filenameExpr->as<slang::ast::StringLiteral>().getValue();
+      } else {
+        if (expressionReferencesRuntimeValueSymbol(*args[0])) {
+          return fail("readmem filename must be a constant string");
+        }
+        const auto* symbol = getConstantEvalSymbol(*args[0]);
+        slang::ast::EvalContext context(symbol ? *symbol : *image.symbol);
+        auto value = args[0]->eval(context).convertToStr();
+        if (!value || !value.isString()) return fail("readmem filename must be a constant string");
+        filename = value.str();
+      }
+      if (filename.find('\0') != std::string::npos) return fail("readmem filename contains a NUL byte");
+      std::vector<std::filesystem::path> candidates {filename};
+      if (auto info = getSourceInfo(getSourceRange(call))) {
+        candidates.push_back(std::filesystem::path(info->file).parent_path() / filename);
+      }
+      std::ifstream input;
+      std::filesystem::path path;
+      for (const auto& candidate : candidates) {
+        std::error_code error;
+        if (!std::filesystem::is_regular_file(candidate, error)) continue;
+        input.open(candidate);
+        if (input) { path = candidate; break; }
+        input.clear();
+      }
+      if (path.empty() && driver_ && !filename.empty()) {
+        // Use the driver's resolved include search paths, including -I and
+        // +incdir arguments supplied through nested file lists.
+        auto& manager = driver_->sourceManager;
+        if (auto buffer = manager.readHeader(filename, call.sourceRange.start(), nullptr, false, {})) {
+          const auto candidate = std::filesystem::path(manager.getRawFileName(buffer->id));
+          input.open(candidate);
+          if (input) path = candidate;
+        }
+      }
+      if (path.empty()) {
+        reportWarning("readmem_file_not_found", "cannot open readmem file '" + filename + "'; leaving memory uninitialized",
+          getSourceRange(call));
+        image.valid = true;
+        return &image;
+      }
+      const std::string contents((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+      size_t position = 0, line = 1;
+      std::unordered_map<int32_t, size_t> wordPositions;
+      for (size_t word = 0; word < image.words.size(); ++word) wordPositions.emplace(image.words[word].first, word);
+      int64_t address = start;
+      const int step = start <= end ? 1 : -1;
+      const auto inRange = [&](int64_t index) {
+        return index >= std::min(start, end) && index <= std::max(start, end);
+      };
+      const auto fileError = [&](size_t atLine, const std::string& message) {
+        return fail(path.string() + ":" + std::to_string(atLine) + ": " + message);
+      };
+      while (position < contents.size()) {
+        const char c = contents[position];
+        if (std::isspace(static_cast<unsigned char>(c))) {
+          line += c == '\n'; ++position; continue;
+        }
+        if (contents.compare(position, 2, "//") == 0) {
+          while (position < contents.size() && contents[position] != '\n') ++position;
+          continue;
+        }
+        if (contents.compare(position, 2, "/*") == 0) {
+          const auto commentLine = line;
+          position += 2;
+          while (position < contents.size() && contents.compare(position, 2, "*/") != 0) {
+            line += contents[position++] == '\n';
+          }
+          if (position == contents.size()) return fileError(commentLine, "unterminated readmem comment");
+          position += 2; continue;
+        }
+        const auto tokenLine = line;
+        const bool addressRecord = c == '@';
+        if (addressRecord) ++position;
+        const auto begin = position;
+        while (position < contents.size() &&
+               !std::isspace(static_cast<unsigned char>(contents[position])) &&
+               contents.compare(position, 2, "//") != 0 && contents.compare(position, 2, "/*") != 0) ++position;
+        std::string token;
+        for (size_t i = begin; i < position; ++i) if (contents[i] != '_') token.push_back(contents[i]);
+        if (token.empty()) return fileError(tokenLine, "empty readmem address or word");
+        const unsigned radix = addressRecord || call.getSubroutineName() == "$readmemh" ? 16 : 2;
+        if (addressRecord) {
+          uint64_t value = 0;
+          for (char digit : token) {
+            const auto lower = static_cast<char>(std::tolower(static_cast<unsigned char>(digit)));
+            const unsigned number = lower >= '0' && lower <= '9' ? lower - '0' :
+              lower >= 'a' && lower <= 'f' ? lower - 'a' + 10 : 16;
+            if (number >= 16 || value > (std::numeric_limits<uint32_t>::max() - number) / 16) {
+              return fileError(tokenLine, "invalid readmem address");
+            }
+            value = value * 16 + number;
+          }
+          address = static_cast<int64_t>(value);
+          if (!inRange(address)) return fileError(tokenLine, "readmem address out of range");
+          continue;
+        }
+        if (!inRange(address)) return fileError(tokenLine, "too many readmem words for the address range");
+        std::string digits;
+        for (auto digit = token.rbegin(); digit != token.rend(); ++digit) {
+          const char lower = static_cast<char>(std::tolower(static_cast<unsigned char>(*digit)));
+          const unsigned number = lower >= '0' && lower <= '9' ? lower - '0' :
+            lower >= 'a' && lower <= 'f' ? lower - 'a' + 10 : 16;
+          if (lower != 'x' && lower != 'z' && number >= radix) return fileError(tokenLine, "invalid readmem digit");
+          for (unsigned bit = 0; bit < (radix == 16 ? 4u : 1u); ++bit) {
+            digits.push_back(lower == 'x' || lower == 'z' ? lower : ((number >> bit) & 1u) ? '1' : '0');
+          }
+        }
+        // File words are zero-padded, even when their first digit is X/Z;
+        // they do not use the extension rules for based source literals.
+        digits.resize(width, '0');
+        if (!fourState) {
+          for (auto& digit : digits) if (digit == 'x' || digit == 'z') digit = '0';
+        }
+        auto [word, newAddress] = wordPositions.emplace(static_cast<int32_t>(address), image.words.size());
+        if (newAddress) image.words.emplace_back(static_cast<int32_t>(address), std::move(digits));
+        else image.words[word->second].second = std::move(digits);
+        address += step;
+      }
+      image.valid = true;
+      return &image;
+    }
+
     template<typename Callback>
     bool visitConstantInitialAssignments(
       const Statement& stmt,
       const Callback& assignment,
       std::string& failureReason,
-      bool skipInferredMemories = false) {
+      bool skipInferredMemories = false,
+      const std::function<bool(const ReadMemoryImage&)>& readMemory = {}) {
       const auto* current = unwrapStatement(stmt);
       if (!current) return false;
       if (current->kind == slang::ast::StatementKind::List) {
@@ -5387,7 +5571,7 @@ endmodule
           const auto* child = item ? unwrapStatement(*item) : nullptr;
           if (child && child->kind == slang::ast::StatementKind::VariableDeclaration &&
               loopVariables.contains(&child->as<slang::ast::VariableDeclStatement>().symbol)) continue;
-          if (item && !visitConstantInitialAssignments(*item, assignment, failureReason, skipInferredMemories)) return false;
+          if (item && !visitConstantInitialAssignments(*item, assignment, failureReason, skipInferredMemories, readMemory)) return false;
         }
         return true;
       }
@@ -5411,8 +5595,14 @@ endmodule
         if (!extractForLoopControl(loop, symbol, value, failureReason) || !loop.stopExpr ||
             !evaluateForLoopStopCondition(*loop.stopExpr, *symbol, value, stop, failureReason)) return false;
         return unrollForLoopStatement(loop, [&]() {
-          return visitConstantInitialAssignments(loop.body, assignment, failureReason, skipInferredMemories);
+          return visitConstantInitialAssignments(loop.body, assignment, failureReason, skipInferredMemories, readMemory);
         }, failureReason);
+      }
+      if (const auto* call = getReadMemoryCall(*current)) {
+        const auto* image = readMemoryFile(*call, failureReason);
+        if (!image) return false;
+        if (skipInferredMemories && inferredMemoryByStateSymbol_.contains(image->symbol)) return true;
+        return readMemory && readMemory(*image);
       }
       const Expression* lhs = nullptr;
       AssignAction action;
@@ -5422,8 +5612,9 @@ endmodule
         return false;
       }
       const auto& expr = current->as<slang::ast::ExpressionStatement>().expr;
-      if (expr.as<slang::ast::AssignmentExpression>().timingControl) {
-        failureReason = "initial assignment has a timing control";
+      const auto* timing = expr.as<slang::ast::AssignmentExpression>().timingControl;
+      if (timing && timing->kind != slang::ast::TimingControlKind::Delay) {
+        failureReason = "initial assignment has an event control";
         return false;
       }
       return assignment(*lhs, action);
@@ -5476,10 +5667,30 @@ endmodule
         }
         return true;
       };
-      if (!visitConstantInitialAssignments(block.getBody(), analyzeAssignment, failureReason, true)) {
+      bool sawReadMemory = false;
+      const auto analyzeReadMemory = [&](const ReadMemoryImage& image) {
+        sawReadMemory = true;
+        auto* net = getLoweredValueSymbolNet(design, *image.symbol);
+        if (!net) return false;
+        const auto bits = collectBits(net);
+        const auto range = image.symbol->getType().getCanonicalType().getFixedRange();
+        for (const auto& [index, digits] : image.words) {
+          const auto offset = static_cast<size_t>(range.translateIndex(index)) * digits.size();
+          for (size_t bit = 0; bit < digits.size(); ++bit) {
+            auto* target = bits[offset + bit];
+            if (!seenLHSBits.insert(target).second || dffInitDigitByOutputBit_.contains(target)) {
+              failureReason = "multiple initial register assignments target the same bit";
+              return false;
+            }
+            pendingInitBits.emplace_back(target, DFFInitBit{digits[bit], &block, nullptr, false});
+          }
+        }
+        return true;
+      };
+      if (!visitConstantInitialAssignments(block.getBody(), analyzeAssignment, failureReason, true, analyzeReadMemory)) {
         return false;
       }
-      if (pendingInitBits.empty()) {
+      if (pendingInitBits.empty() && !sawReadMemory) {
         failureReason = "initial block has no constant register assignments";
         return false;
       }
@@ -7922,6 +8133,13 @@ endmodule
         if (conditional.ifFalse) collectInitialAssignmentRoots(*conditional.ifFalse, roots);
         return;
       }
+      if (const auto* call = getReadMemoryCall(*current)) {
+        const auto arguments = call->arguments();
+        const slang::ast::ValueSymbol* root = nullptr;
+        const auto* target = arguments.size() < 2 ? nullptr : stripConnectionLValueArgConversions(*arguments[1], true);
+        if (target && tryGetValueSymbolReference(*target, root) && root) roots.insert(root);
+        return;
+      }
       const Expression* lhs = nullptr;
       AssignAction action;
       const slang::ast::ValueSymbol* root = nullptr;
@@ -8188,10 +8406,30 @@ endmodule
           auto& memory = inferredMemories_[found->second];
           std::vector<bool> initBits;
           std::string failureReason;
+          bool hasInitWrites = true;
           bool valid = analyzeUniformInitialMemoryFill(block->getBody(), memory, initBits, failureReason);
           if (!valid) {
             initBits.assign(memory.signature.width * memory.signature.depth, false);
             std::vector<bool> assigned(initBits.size(), false);
+            std::string digits(initBits.size(), 'x');
+            bool sawReadMemory = false;
+            const auto readMemory = [&](const ReadMemoryImage& image) {
+              if (image.symbol != stateSymbol) return true;
+              sawReadMemory = true;
+              for (const auto& [index, word] : image.words) {
+                const auto range = stateSymbol->getType().getCanonicalType().getFixedRange();
+                const auto base = static_cast<size_t>(index - std::min(range.left, range.right)) * memory.signature.width;
+                for (size_t bit = 0; bit < word.size(); ++bit) {
+                  if (assigned[base + bit]) {
+                    failureReason = "multiple initial memory assignments target the same bit";
+                    return false;
+                  }
+                  assigned[base + bit] = true;
+                  digits[base + bit] = word[bit];
+                }
+              }
+              return true;
+            };
             valid = visitConstantInitialAssignments(block->getBody(),
               [&](const Expression& lhs, const AssignAction& action) {
                 const slang::ast::ValueSymbol* root = nullptr;
@@ -8217,26 +8455,38 @@ endmodule
                     return false;
                   }
                   initBits[base + bit] = (*bits)[bit];
+                  digits[base + bit] = (*bits)[bit] ? '1' : '0';
                   assigned[base + bit] = true;
                 }
                 return true;
-              }, failureReason);
+              }, failureReason, false, readMemory);
+            hasInitWrites = !sawReadMemory ||
+              std::any_of(assigned.begin(), assigned.end(), [](bool bit) { return bit; });
+            if (valid && sawReadMemory && hasInitWrites) {
+              memory.initialDigits = std::move(digits);
+            }
             // The memory image currently stores two-state values. Keep requiring
             // a complete fill rather than inventing values for missing entries.
-            if (valid && !std::all_of(assigned.begin(), assigned.end(), [](bool bit) { return bit; })) {
+            if (valid && !sawReadMemory && !std::all_of(assigned.begin(), assigned.end(), [](bool bit) { return bit; })) {
               failureReason = "initial assignments do not fully cover memory '" +
                 std::string(stateSymbol->name) + "'";
               valid = false;
             }
+          }
+          if (valid && hasInitWrites && memory.hasInitialValue) {
+            failureReason = "multiple initial blocks initialize the same inferred memory";
+            valid = false;
           }
           if (!valid) {
             reportUnsupportedError("unsupported initial memory initialization for memory '" +
               std::string(stateSymbol->name) + "': " + failureReason, getSourceRange(*block));
             continue;
           }
-          memory.initBits = std::move(initBits);
-          memory.hasInitialValue = true;
-          memory.sourceRange = getSourceRange(*block);
+          if (hasInitWrites) {
+            memory.initBits = std::move(initBits);
+            memory.hasInitialValue = true;
+            memory.sourceRange = getSourceRange(*block);
+          }
         }
         if (allInferred) handledInitialBlocks_.insert(block);
       }
@@ -8507,7 +8757,31 @@ endmodule
         }
       }
 
+      // The memory primitive shares its reset image with INIT. Use ordinary
+      // registers when an explicit initializer must be preserved independently
+      // of a whole-array reset, including sparse and four-state file images.
+      std::unordered_set<const slang::ast::ValueSymbol*> initializedSymbols;
+      for (const auto* block : initialBlocks) {
+        collectInitialAssignmentRoots(block->getBody(), initializedSymbols);
+      }
+      std::erase_if(inferredMemories_, [&](const InferredMemory& memory) {
+        const auto* symbol = memory.stateSymbol;
+        const bool hasInitializer = initializedSymbols.contains(symbol) ||
+          (symbol->kind == SymbolKind::Variable &&
+           symbol->as<slang::ast::VariableSymbol>().getInitializer());
+        if (memory.signature.resetMode == NLDB0::MemoryResetMode::None || !hasInitializer) {
+          return false;
+        }
+        warnedUninferredMemorySymbols_.insert(symbol);
+        reportWarning("uninferred_memory_generic_sequential_lowering",
+          "Memory '" + std::string(symbol->name) +
+            "' has initialization and whole-array reset; using registers to preserve independent values",
+          getSourceRange(*symbol));
+        return true;
+      });
+      inferredMemoryByStateSymbol_.clear();
       for (size_t i = 0; i < inferredMemories_.size(); ++i) {
+        inferredMemoryByStateSymbol_[inferredMemories_[i].stateSymbol] = i;
         if (inferredMemories_[i].combBlock) {
           inferredMemoryCombBlocks_[inferredMemories_[i].combBlock] = i;
         }
@@ -10063,7 +10337,10 @@ endmodule
           addInstParam("INIT_ENABLE", "1");
         }
         if (signature.resetMode != NLDB0::MemoryResetMode::None || memory.hasInitialValue) {
-          addInstParam("INIT", encodeInitBits(memory.initBits));
+          addInstParam("INIT", memory.initialDigits
+            ? std::to_string(memory.initialDigits->size()) + "'b" +
+              std::string(memory.initialDigits->rbegin(), memory.initialDigits->rend())
+            : encodeInitBits(memory.initBits));
         }
 
         auto* clkTerm = model->getScalarTerm(NLName("CLK"));
@@ -13794,7 +14071,7 @@ endmodule
             std::vector<std::pair<SNLBitNet*, const Statement*>> branches;
             const Statement* fallback = caseStmt.defaultCase;
             const Statement* exhaustiveFallback = !fallback && pending.empty() &&
-              isExhaustiveConstantNormalCase(caseStmt) && !caseStmt.items.empty() ?
+              isExhaustiveConstantCase(caseStmt) && !caseStmt.items.empty() ?
               caseStmt.items.back().stmt.get() : nullptr;
             if (exhaustiveFallback) fallback = exhaustiveFallback;
             for (const auto& item : caseStmt.items) {
@@ -19628,7 +19905,18 @@ endmodule
       if (hierarchicalPath.empty()) {
         return sanitizeName(std::string(symbol.name)); // LCOV_EXCL_LINE
       }
-      return sanitizeName(hierarchicalPath);
+      auto name = sanitizeName(hierarchicalPath);
+      // Slang omits anonymous lexical blocks from hierarchical paths. Their
+      // declaration indices distinguish same-spelled locals deterministically;
+      // otherwise separate processes can accidentally share physical storage.
+      for (auto* scope = parentScope; scope; scope = scope->asSymbol().getParentScope()) {
+        const auto& owner = scope->asSymbol();
+        if (owner.kind == SymbolKind::StatementBlock && owner.name.empty()) {
+          name += "__block_" + std::to_string(static_cast<uint32_t>(owner.getIndex()));
+        }
+        if (owner.kind == SymbolKind::InstanceBody) break;
+      }
+      return name;
     }
 
     std::string getInferredMemoryBaseName(const Symbol& symbol) const {
@@ -20407,6 +20695,13 @@ endmodule
           const auto* child = current->as<slang::ast::InvalidStatement>().child;
           if (child) {
             current = child;
+            continue;
+          }
+        }
+        if (current->kind == slang::ast::StatementKind::Timed) {
+          const auto& timed = current->as<slang::ast::TimedStatement>();
+          if (timed.timing.kind == slang::ast::TimingControlKind::Delay) {
+            current = &timed.stmt;
             continue;
           }
         }
@@ -24076,7 +24371,8 @@ endmodule
       ProceduralAssignmentSchedulingSummary& summary,
       ProceduralSchedulingPathState& pathState,
       std::string& failureReason,
-      const std::unordered_set<const slang::ast::ValueSymbol*>* ignoredSymbols = nullptr) const {
+      const std::unordered_set<const slang::ast::ValueSymbol*>* ignoredSymbols = nullptr,
+      bool combinational = false) const {
       const Statement* current = unwrapStatement(stmt);
       if (!current ||
           isIgnorableSequentialTimingStatement(*current) ||
@@ -24147,7 +24443,7 @@ endmodule
                 summary,
                 pathState,
                 failureReason,
-                effectiveIgnoredSymbolsPtr)) {
+                effectiveIgnoredSymbolsPtr, combinational)) {
             return false;
           }
         }
@@ -24175,12 +24471,12 @@ endmodule
         const auto& conditional = current->as<slang::ast::ConditionalStatement>();
         auto trueState = pathState;
         if (!analyzeProceduralAssignmentScheduling(
-              conditional.ifTrue, summary, trueState, failureReason, ignoredSymbols)) {
+              conditional.ifTrue, summary, trueState, failureReason, ignoredSymbols, combinational)) {
           return false; // LCOV_EXCL_LINE: recursive scheduling-analysis failure propagation.
         }
         auto falseState = pathState;
         if (conditional.ifFalse && !analyzeProceduralAssignmentScheduling(
-              *conditional.ifFalse, summary, falseState, failureReason, ignoredSymbols)) {
+              *conditional.ifFalse, summary, falseState, failureReason, ignoredSymbols, combinational)) {
           return false; // LCOV_EXCL_LINE: recursive scheduling-analysis failure propagation.
         }
         mergeBranchStates(trueState, falseState, pathState);
@@ -24194,7 +24490,7 @@ endmodule
         const auto analyzeBranch = [&](const Statement& branch) {
           auto branchState = pathState;
           if (!analyzeProceduralAssignmentScheduling(
-                branch, summary, branchState, failureReason, ignoredSymbols)) {
+                branch, summary, branchState, failureReason, ignoredSymbols, combinational)) {
             return false; // LCOV_EXCL_LINE: recursive scheduling-analysis failure propagation.
           }
           if (!sawBranch) {
@@ -24231,7 +24527,7 @@ endmodule
           current->kind == slang::ast::StatementKind::ForeachLoop) {
         return analyzeProceduralAssignmentScheduling(
           getStaticLoopBody(*current),
-          summary, pathState, failureReason, ignoredSymbols);
+          summary, pathState, failureReason, ignoredSymbols, combinational);
       }
 
       const Expression* lhs = nullptr;
@@ -24264,7 +24560,7 @@ endmodule
             continue;
           }
           const auto nextMask = static_cast<uint8_t>(mask | schedulingBit);
-          if (nextMask == 3u) {
+          if (nextMask == 3u && !combinational) {
             failureReason =
               "mixed blocking and non-blocking assignments to procedural target '" +
               std::string(symbol->name) +
@@ -24279,10 +24575,20 @@ endmodule
       return true;
     }
 
+    static void mergePendingWrites(
+      std::unordered_map<const slang::ast::ValueSymbol*, std::vector<bool>>& destination,
+      const std::unordered_map<const slang::ast::ValueSymbol*, std::vector<bool>>& source) {
+      for (const auto& [symbol, bits] : source) {
+        auto& merged = destination[symbol];
+        merged.resize(bits.size(), false);
+        for (size_t bit = 0; bit < bits.size(); ++bit) merged[bit] = merged[bit] || bits[bit];
+      }
+    }
+
     bool analyzeCombinationalNonBlockingSafety(
       const Statement& stmt,
-      std::unordered_set<const slang::ast::ValueSymbol*>& pendingNonBlocking,
-      std::string& failureReason) const {
+      std::unordered_map<const slang::ast::ValueSymbol*, std::vector<bool>>& pendingNonBlocking,
+      std::string& failureReason) {
       const auto rejectPendingRead = [this, &pendingNonBlocking, &failureReason](
         const Expression& expr) {
         std::unordered_set<const slang::ast::ValueSymbol*> reads;
@@ -24329,14 +24635,14 @@ endmodule
               *conditional.ifFalse, falsePending, failureReason)) {
           return false;
         }
-        truePending.insert(falsePending.begin(), falsePending.end());
+        mergePendingWrites(truePending, falsePending);
         pendingNonBlocking = std::move(truePending);
         return true;
       }
       if (current->kind == slang::ast::StatementKind::Case) {
         const auto& caseStmt = current->as<slang::ast::CaseStatement>();
         if (!rejectPendingRead(caseStmt.expr)) return false;
-        std::unordered_set<const slang::ast::ValueSymbol*> merged = pendingNonBlocking;
+        auto merged = pendingNonBlocking;
         for (const auto& item : caseStmt.items) {
           for (const auto* expr : item.expressions) {
             if (expr && !rejectPendingRead(*expr)) return false;
@@ -24346,7 +24652,7 @@ endmodule
                 *item.stmt, branchPending, failureReason)) {
             return false;
           }
-          merged.insert(branchPending.begin(), branchPending.end());
+          mergePendingWrites(merged, branchPending);
         }
         if (caseStmt.defaultCase) {
           auto branchPending = pendingNonBlocking;
@@ -24354,7 +24660,7 @@ endmodule
                 *caseStmt.defaultCase, branchPending, failureReason)) {
             return false;
           }
-          merged.insert(branchPending.begin(), branchPending.end());
+          mergePendingWrites(merged, branchPending);
         }
         pendingNonBlocking = std::move(merged);
         return true;
@@ -24408,13 +24714,42 @@ endmodule
           }
         }
       }
+      for (const auto* leaf : leaves) {
+        const slang::ast::ValueSymbol* symbol = nullptr;
+        if (!tryGetRootValueSymbolReference(*leaf, symbol) || !symbol) continue;
+        const auto width = getRepresentableTypeBitWidth(symbol->getType());
+        if (!width) {
+          failureReason = "unable to resolve combinational assignment target width";
+          return false;
+        }
+        std::vector<size_t> offsets;
+        const auto* root = getTrackedAlwaysCombLHS(leaf);
+        if (!root || !collectProceduralAssignmentOffsets(*leaf, *root, *width, offsets)) {
+          offsets.resize(*width);
+          std::iota(offsets.begin(), offsets.end(), 0);
+        }
+        if (action.scheduling == ProceduralAssignmentScheduling::Blocking) {
+          if (auto found = pendingNonBlocking.find(symbol); found != pendingNonBlocking.end()) {
+            for (auto bit : offsets) {
+              if (found->second[bit]) {
+                failureReason = "blocking assignment follows a non-blocking assignment to overlapping bits of '" +
+                  std::string(symbol->name) + "' on the same control-flow path";
+                return false;
+              }
+            }
+          }
+        } else {
+          auto& pending = pendingNonBlocking[symbol];
+          pending.resize(*width, false);
+          for (auto bit : offsets) pending[bit] = true;
+        }
+      }
       if (action.scheduling == ProceduralAssignmentScheduling::NonBlocking) {
         if (targets.empty()) {
           failureReason =
             "scheduling-sensitive combinational non-blocking assignment has an ambiguous target";
           return false;
         }
-        pendingNonBlocking.insert(targets.begin(), targets.end());
       }
       return true;
     }
@@ -24984,10 +25319,12 @@ endmodule
       return false;
     }
 
-    bool isExhaustiveConstantNormalCase(
+    bool isExhaustiveConstantCase(
       const slang::ast::CaseStatement& caseStmt) const {
+      const bool wildcard =
+        caseStmt.condition == slang::ast::CaseStatementCondition::WildcardXOrZ;
       if (caseStmt.defaultCase ||
-          caseStmt.condition != slang::ast::CaseStatementCondition::Normal) {
+          (!wildcard && caseStmt.condition != slang::ast::CaseStatementCondition::Normal)) {
         return false; // LCOV_EXCL_LINE
       }
 
@@ -25005,6 +25342,30 @@ endmodule
         for (const auto* itemExpr : item.expressions) {
           if (!itemExpr) {
             return false; // LCOV_EXCL_LINE
+          }
+          if (wildcard) {
+            const auto itemWidth = getIntegralExpressionBitWidth(*itemExpr);
+            if (!itemWidth) return false;
+            const bool bothSigned = caseStmt.expr.type->isSigned() && itemExpr->type->isSigned();
+            const auto compareWidth = std::max(*selectorWidth, *itemWidth);
+            std::vector<slang::logic_t> pattern;
+            if (!resolveWildcardCaseItemPattern(*itemExpr, compareWidth, bothSigned, pattern)) {
+              return false;
+            }
+            for (size_t value = 0; value < valueCount; ++value) {
+              bool matches = true;
+              const bool fill = bothSigned && bool((value >> (*selectorWidth - 1)) & 1u);
+              for (size_t bit = 0; bit < pattern.size(); ++bit) {
+                const bool selectorBit = bit < *selectorWidth ? bool((value >> bit) & 1u) : fill;
+                if (!pattern[bit].isUnknown() &&
+                    static_cast<bool>(pattern[bit]) != selectorBit) {
+                  matches = false;
+                  break;
+                }
+              }
+              covered[value] = covered[value] || matches;
+            }
+            continue;
           }
           uint64_t itemValue = 0;
           if (!getConstantUnsigned(*itemExpr, itemValue) ||
@@ -25285,7 +25646,7 @@ endmodule
             return false; // LCOV_EXCL_LINE
           }
           mergedBits = std::move(defaultBits);
-        } else if (isExhaustiveConstantNormalCase(caseStmt) &&
+        } else if (isExhaustiveConstantCase(caseStmt) &&
                    !caseStmt.items.empty()) {
           const auto lastItem = caseStmt.items.rbegin();
           std::vector<SNLBitNet*> lastItemBits = dataBits;
@@ -30579,7 +30940,7 @@ endmodule
             mergedReplayEnv = std::move(defaultReplayEnv);
           }
           mergedBits = std::move(defaultBits);
-        } else if (isExhaustiveConstantNormalCase(caseStmt) &&
+        } else if (isExhaustiveConstantCase(caseStmt) &&
                    !caseStmt.items.empty()) {
           const auto lastItem = caseStmt.items.rbegin();
           std::vector<SNLBitNet*> lastItemBits = dataBits;
@@ -31180,7 +31541,7 @@ endmodule
         const auto& caseStmt = current->as<slang::ast::CaseStatement>();
         if (requireDefiniteAssignment) {
           const Statement* fallback = caseStmt.defaultCase;
-          if (!fallback && isExhaustiveConstantNormalCase(caseStmt) && !caseStmt.items.empty()) {
+          if (!fallback && isExhaustiveConstantCase(caseStmt) && !caseStmt.items.empty()) {
             fallback = caseStmt.items.back().stmt;
           }
           if (!fallback) return assignedMask;
@@ -31363,6 +31724,135 @@ endmodule
       return false;
     }
 
+    bool isPureProceduralValue(const Expression& expression) {
+      std::unordered_set<const slang::ast::SubroutineSymbol*> active;
+      bool pure = true;
+      std::function<void(const Expression&)> inspect;
+      inspect = [&](const Expression& value) {
+        auto visitor = slang::ast::makeVisitor(
+          [&](auto&, const slang::ast::AssignmentExpression&) { pure = false; },
+          [&](auto& visitor, const slang::ast::UnaryExpression& unary) {
+            if (unary.op == slang::ast::UnaryOperator::Preincrement ||
+                unary.op == slang::ast::UnaryOperator::Postincrement ||
+                unary.op == slang::ast::UnaryOperator::Predecrement ||
+                unary.op == slang::ast::UnaryOperator::Postdecrement) pure = false;
+            visitor.visitDefault(unary);
+          },
+          [&](auto& visitor, const slang::ast::CallExpression& call) {
+            if (call.isSystemCall() || !canEvaluateConstantFunctionCall(call)) {
+              pure = false;
+              return;
+            }
+            const auto* subroutine = std::get<0>(call.subroutine);
+            if (subroutine->defaultLifetime != slang::ast::VariableLifetime::Automatic) {
+              pure = false;
+              return;
+            }
+            if (!active.insert(subroutine).second) { pure = false; return; }
+            // Prove loop termination using the same static-loop evaluator as
+            // lowering, with constant actuals bound before visiting the body.
+            std::vector<std::pair<const Symbol*, int64_t>> constants;
+            const auto formals = subroutine->getArguments();
+            const auto actuals = call.arguments();
+            for (size_t argument = 0; argument < formals.size(); ++argument) {
+              int64_t value = 0;
+              if (getConstantInt64(*actuals[argument], value)) constants.emplace_back(formals[argument], value);
+            }
+            const auto savedConstants = activeForLoopConstants_.size();
+            activeForLoopConstants_.insert(activeForLoopConstants_.end(), constants.begin(), constants.end());
+            const auto constantsGuard = slang::ScopeGuard([&]() { activeForLoopConstants_.resize(savedConstants); });
+            auto body = slang::ast::makeVisitor(
+              [&](auto& visitor, const std::derived_from<Statement> auto& statement) {
+                if (statement.kind == slang::ast::StatementKind::ForLoop ||
+                    statement.kind == slang::ast::StatementKind::ForeachLoop) {
+                  std::string reason;
+                  if (!unrollStaticLoopStatement(statement, [&]() {
+                        getStaticLoopBody(statement).visit(visitor);
+                        return pure;
+                      }, reason)) pure = false;
+                  return;
+                }
+                switch (statement.kind) {
+                  case slang::ast::StatementKind::Empty:
+                  case slang::ast::StatementKind::Block:
+                  case slang::ast::StatementKind::List:
+                  case slang::ast::StatementKind::Conditional:
+                  case slang::ast::StatementKind::Case:
+                  case slang::ast::StatementKind::ExpressionStatement:
+                  case slang::ast::StatementKind::Return:
+                  case slang::ast::StatementKind::Break:
+                    visitor.visitDefault(statement);
+                    break;
+                  default: pure = false; break;
+                }
+              },
+              [&](auto&, const slang::ast::VariableDeclStatement& declaration) {
+                if (declaration.symbol.lifetime != slang::ast::VariableLifetime::Automatic) pure = false;
+                if (const auto* initializer = declaration.symbol.getInitializer()) inspect(*initializer);
+              },
+              [&](auto& visitor, const slang::ast::UnaryExpression& unary) {
+                if (unary.op == slang::ast::UnaryOperator::Preincrement ||
+                    unary.op == slang::ast::UnaryOperator::Postincrement ||
+                    unary.op == slang::ast::UnaryOperator::Predecrement ||
+                    unary.op == slang::ast::UnaryOperator::Postdecrement) {
+                  const slang::ast::ValueSymbol* root = nullptr;
+                  if (!tryGetRootValueSymbolReference(unary.operand(), root) ||
+                      !root || !isSymbolInSubroutineScope(*root, *subroutine) ||
+                      std::any_of(activeForLoopConstants_.begin(), activeForLoopConstants_.end(),
+                        [&](const auto& entry) { return entry.first == root; })) pure = false;
+                }
+                visitor.visitDefault(unary);
+              },
+              [&](auto& visitor, const slang::ast::AssignmentExpression& assignment) {
+                const slang::ast::ValueSymbol* root = nullptr;
+                if (!tryGetRootValueSymbolReference(assignment.left(), root) ||
+                    !root || !isSymbolInSubroutineScope(*root, *subroutine) ||
+                    std::any_of(activeForLoopConstants_.begin(), activeForLoopConstants_.end(),
+                      [&](const auto& entry) { return entry.first == root; })) pure = false;
+                assignment.left().visit(visitor);
+                inspect(assignment.right());
+              },
+              [&](auto&, const slang::ast::CallExpression& nested) { inspect(nested); });
+            subroutine->getBody().visit(body);
+            active.erase(subroutine);
+            visitor.visitDefault(call);
+          });
+        value.visit(visitor);
+      };
+      inspect(expression);
+      return pure;
+    }
+
+    const std::unordered_set<const slang::ast::ValueSymbol*>& getReadValueSymbols() {
+      if (!readValueSymbols_) {
+        readValueSymbols_.emplace();
+        auto visitor = slang::ast::makeVisitor(
+          [&](auto& visitor, const slang::ast::CallExpression& call) {
+            // Output / inout actuals can be wrapped in an implicit assignment.
+            // Conservatively keep their incoming storage values: a callee can
+            // consume an inout or ref argument without a direct caller read.
+            for (const auto* argument : call.arguments()) {
+              const auto* actual = stripConnectionLValueArgConversions(*argument, true);
+              const slang::ast::ValueSymbol* symbol = nullptr;
+              if (actual && tryGetRootValueSymbolReference(*actual, symbol) && symbol) {
+                readValueSymbols_->insert(symbol);
+              }
+            }
+            visitor.visitDefault(call);
+          },
+          [&](auto&, const slang::ast::ValueExpressionBase& value) {
+            readValueSymbols_->insert(&value.symbol);
+          },
+          [&](auto& visitor, const slang::ast::AssignmentExpression& assignment) {
+            assignment.right().visit(visitor);
+            if (assignment.op) assignment.left().visit(visitor);
+            else collectProceduralLHSIndexSymbols(assignment.left(), *readValueSymbols_);
+          });
+        compilation_->getRoot().visit(visitor);
+      }
+      return *readValueSymbols_;
+    }
+
     bool lowerCombinationalProceduralBlock(
       SNLDesign* design,
       const Statement& stmt,
@@ -31377,15 +31867,18 @@ endmodule
       ProceduralAssignmentSchedulingSummary schedulingSummary;
       ProceduralSchedulingPathState schedulingPathState;
       if (!analyzeProceduralAssignmentScheduling(
-            stmt, schedulingSummary, schedulingPathState, failureReason, ignoredSymbols)) {
+            stmt, schedulingSummary, schedulingPathState, failureReason, ignoredSymbols,
+            !allowNonBlockingAssignments)) {
         return false; // LCOV_EXCL_LINE: scheduling-analysis failure propagation.
       }
       if (schedulingSummary.hasNonBlocking && !allowNonBlockingAssignments) {
-        std::unordered_set<const slang::ast::ValueSymbol*> pendingNonBlocking;
+        std::unordered_map<const slang::ast::ValueSymbol*, std::vector<bool>> pendingNonBlocking;
         if (!analyzeCombinationalNonBlockingSafety(
               stmt, pendingNonBlocking, failureReason)) {
           return false;
         }
+        reportWarning("nonblocking_assignment_in_combinational_block",
+          "lowering non-blocking assignments in combinational logic in program order", sourceRange);
         allowNonBlockingAssignments = true;
       }
 #ifdef NAJA_ENABLE_SV_CONSTRUCTOR_PERF_REPORT
@@ -31453,6 +31946,27 @@ endmodule
         }
       }
 
+      std::unordered_set<const slang::ast::ValueSymbol*> unreadLocals;
+      const auto& reads = getReadValueSymbols();
+      for (const auto* lhs : lhsExpressions) {
+        const slang::ast::ValueSymbol* symbol = nullptr;
+        if (lhs && tryGetRootValueSymbolReference(*lhs, symbol) && symbol &&
+            symbol->getParentScope() &&
+            symbol->getParentScope()->asSymbol().kind == SymbolKind::StatementBlock &&
+            !reads.contains(symbol)) unreadLocals.insert(symbol);
+      }
+      auto effects = slang::ast::makeVisitor(
+        [&](auto&, const slang::ast::AssignmentExpression& assignment) {
+          const slang::ast::ValueSymbol* symbol = nullptr;
+          if (tryGetRootValueSymbolReference(assignment.left(), symbol) && unreadLocals.contains(symbol) &&
+              !isPureProceduralValue(assignment.right())) unreadLocals.erase(symbol);
+        });
+      stmt.visit(effects);
+      auto effectiveIgnored = ignoredSymbols ? *ignoredSymbols :
+        std::unordered_set<const slang::ast::ValueSymbol*>{};
+      effectiveIgnored.insert(unreadLocals.begin(), unreadLocals.end());
+      if (!effectiveIgnored.empty()) ignoredSymbols = &effectiveIgnored;
+
       ProceduralReplayDependencyMap replayDependencyMap;
       {
         std::unordered_set<const slang::ast::ValueSymbol*> conditionSymbols;
@@ -31467,8 +31981,8 @@ endmodule
 #ifdef NAJA_ENABLE_SV_CONSTRUCTOR_PERF_REPORT
         maybeWriteSVPerfReportSnapshot();
 #endif
-        if (!rawLhsExpr) {
-          continue; // LCOV_EXCL_LINE
+        if (!rawLhsExpr || shouldIgnoreTrackedLHS(rawLhsExpr, ignoredSymbols)) {
+          continue;
         }
         const auto* lhsExpr = getTrackedAlwaysCombLHS(rawLhsExpr);
         if (!lhsExpr) {
@@ -31769,7 +32283,7 @@ endmodule
           const auto& cases = current->as<slang::ast::CaseStatement>();
           read(cases.expr, defined);
           const Statement* fallback = cases.defaultCase;
-          if (!fallback && isExhaustiveConstantNormalCase(cases) && !cases.items.empty()) {
+          if (!fallback && isExhaustiveConstantCase(cases) && !cases.items.empty()) {
             fallback = cases.items.back().stmt;
           }
           bool result = fallback ? walk(*fallback, defined) : defined;
@@ -34411,14 +34925,6 @@ endmodule
       }
 
       if (!rhsNet) {
-        // Call expressions (DPI imports, user functions that cannot be
-        // reduced to a net or constant) are non-synthesizable.  For
-        // structural netlist construction treat their result as constant-zero
-        // so that sequential blocks containing them can still be lowered.
-        if (rhsExpr && rhsExpr->kind == slang::ast::ExpressionKind::Call) {
-          auto* constZero = static_cast<SNLBitNet*>(getConstNet(design, false));
-          return std::vector<SNLBitNet*>(lhsBits.size(), constZero);
-        }
         reportUnsupportedError("Unsupported RHS in sequential assignment", sourceRange);
         return {};
       }
@@ -35397,6 +35903,40 @@ endmodule
         }
       };
       visitElaboratedNonGenerateMembers(body, collectProceduralBlock);
+      // Report source delays once, independently of speculative lowering and
+      // loop replay. Only time delays are erased; event controls remain effects.
+      std::unordered_set<const slang::ast::SubroutineSymbol*> visitedTimingSubroutines;
+      for (const auto* block : proceduralBlocks) {
+        auto visitor = slang::ast::makeVisitor(
+          [&](auto& visitor, const slang::ast::CallExpression& call) {
+            if (!call.isSystemCall() && call.subroutine.index() == 0) {
+              const auto* subroutine = std::get<0>(call.subroutine);
+              if (subroutine && visitedTimingSubroutines.insert(subroutine).second) {
+                subroutine->getBody().visit(visitor);
+              }
+            }
+            visitor.visitDefault(call);
+          },
+          [&](auto& visitor, const slang::ast::TimedStatement& statement) {
+            if (statement.timing.kind == slang::ast::TimingControlKind::Delay) {
+              reportWarning("ignored_delay_control", "ignoring delay control during synthesis",
+                statement.timing.sourceRange);
+            }
+            visitor.visitDefault(statement);
+          },
+          [&](auto& visitor, const slang::ast::AssignmentExpression& assignment) {
+            if (const auto* timing = assignment.timingControl) {
+              if (timing->kind == slang::ast::TimingControlKind::Delay) {
+                reportWarning("ignored_delay_control", "ignoring intra-assignment delay during synthesis",
+                  timing->sourceRange);
+              } else {
+                reportUnsupportedError("unsupported intra-assignment event control", timing->sourceRange);
+              }
+            }
+            visitor.visitDefault(assignment);
+          });
+        block->getBody().visit(visitor);
+      }
       for (const auto* blockPtr : proceduralBlocks) {
         if (!blockPtr ||
             blockPtr->procedureKind != slang::ast::ProceduralBlockKind::Initial ||
@@ -38505,6 +39045,8 @@ endmodule
       inferredMemorySequentialBlocks_ {};
     std::unordered_set<const slang::ast::ValueSymbol*> warnedUninferredMemorySymbols_ {};
     std::unordered_set<const slang::ast::ProceduralBlockSymbol*> handledInitialBlocks_ {};
+    std::unordered_map<const slang::ast::CallExpression*, ReadMemoryImage> readMemoryImages_ {};
+    std::optional<std::unordered_set<const slang::ast::ValueSymbol*>> readValueSymbols_ {};
     std::unordered_map<SNLBitNet*, DFFInitBit> dffInitDigitByOutputBit_ {};
     std::unordered_set<const slang::ast::NetSymbol*> loweredNetInitializers_ {};
     std::unordered_set<const slang::ast::VariableSymbol*> loweredVariableInitializers_ {};
