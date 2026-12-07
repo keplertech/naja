@@ -14,6 +14,7 @@ Write-Host "PowerShell test command started"
 $env:PYTHONPATH = ""
 
 python "$PSScriptRoot\check_wheel_import.py"
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 $env:VERILOG_BENCHMARKS_PATH = "$PSScriptRoot\..\test\nl\formats\verilog\benchmarks"
 $env:SYSTEMVERILOG_BENCHMARKS_PATH = "$PSScriptRoot\..\test\nl\formats\systemverilog\benchmarks"
@@ -30,6 +31,8 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 Set-Location "$PSScriptRoot\..\src\najaeda\examples"
 python run_regress.py
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 Set-Location "$PSScriptRoot\..\src\najaeda\native_examples"
 python run_regress.py
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
