@@ -17,6 +17,24 @@ Call :func:`najaeda.netlist.reset` at the beginning of scripts and tests when
 you need an empty universe.  Loading a design returns the top
 :class:`najaeda.netlist.Instance` wrapper.
 
+Compressed inputs
+-----------------
+
+Gate-level Verilog, Liberty, SystemVerilog and VHDL source files may be
+gzip-compressed (``netlist.v.gz``, ``cells.lib.gz``, ``top.sv.gz``,
+``pkg.vhd.gz``): a compressed file is recognized by its content, whatever its
+name, and read as the text it holds. This includes gate-level Verilog
+```include`` files and SystemVerilog files listed in a command file (``-f``).
+A file cut short or corrupt is a load error, never read as if it ended early.
+SystemVerilog ```include`` files and library directories (``-y``) must be
+plain text. Liberty files may also be a zip archive holding one entry.
+
+.. code-block:: python
+
+   netlist.load_liberty(["cells.lib.gz"])
+   netlist.load_gate_level_verilog(["netlist.v.gz"])
+   netlist.load_system_verilog(["top.sv.gz"])
+
 RTL specialization names
 ------------------------
 
@@ -362,6 +380,61 @@ with uncovered bits or paths, mixed drivers and observable nonconstant
 initializers remain unsupported.
 Initializers consumed by registers retain the existing DFF initialization policy.
 
+``initial`` blocks support constant assignments to several scalar
+and unpacked-array targets, including statically bounded fill loops and
+nonblocking assignments. Constant conditional guards select only the executed
+branch, including parameter-controlled file loading and conditions inside static
+loops. Reporting tasks retain their configuration-check warning behavior when
+mixed with initialization; reachable fatal/termination tasks and runtime guards
+are rejected. Inferred memories retain initialization images;
+arrays lowered to registers carry per-register ``INIT`` metadata. Arrays written
+only by these initial assignments become constant tables using the existing
+mux lowering for dynamic reads. Unwritten table entries retain ``X``. Signed element reads retain their assignment
+sizing conversions: widening a signed word sign-extends it, while unsigned
+casts, part-selects and concatenations remain zero-extended. Event controls,
+nonconstant values and conflicting initial assignments remain unsupported.
+
+``$readmemh`` and ``$readmemb`` in initial blocks support one-dimensional fixed
+arrays of integral words, with constant filenames and
+optional constant start/end addresses. Files support whitespace, line and block
+comments, hexadecimal ``@address`` records, underscores, and ``X``/``Z`` digits.
+Unspecified four-state words remain unknown; two-state words retain their zero
+default and convert file ``X``/``Z`` digits to zero. Relative paths are searched from the working
+directory first, then the directory containing the call, then the frontend's
+include directories (including ``-I`` paths from file lists). Missing files emit
+``readmem_file_not_found`` and leave the memory at its language-defined default. Invalid digits,
+out-of-range addresses and excess words are errors identifying the file and line.
+Initialized ROMs, inferred RAMs without reset, and arrays lowered to registers
+preserve their initialization values. Arrays with both explicit initialization
+and whole-array reset lower to registers, preserving independent initial and
+reset values and the reset timing. Unspecified four-state locations remain
+unknown before reset; no initial reset is assumed. This representation can
+produce larger netlists than an inferred RAM.
+
+Time-delay statement prefixes (``#delay statement``) and intra-assignment delays
+(``q <= #delay value``) are ignored during synthesis and emit
+``ignored_delay_control``. This policy also applies in initial blocks and in
+inlined task bodies. Body event controls (``@``), ``wait`` and cycle delays
+remain unsupported. A delay alone does not provide a clock event.
+
+Combinational blocks can mix blocking and nonblocking assignments provided no
+blocking write follows an NBA to overlapping bits on any control-flow path.
+They emit ``nonblocking_assignment_in_combinational_block`` and lower writes in
+program order. Scheduling-sensitive reads after an NBA and NBA loops retain
+their existing rejection policy. Clocked mixed-scheduling restrictions remain
+unchanged.
+
+Anonymous procedural blocks retain separate storage for same-spelled locals.
+Disjoint constant slices compose without reading other bits of their destination.
+Unread block-local values whose evaluation has no side effects produce no logic;
+real combinational feedback remains an error.
+
+Clocked and combinational assignments can combine an unpacked-array element
+selection with an indexed packed slice, such as ``words[index][offset +: 3]``
+or ``words[index][offset -: 3]``. Each update preserves the other words and bits;
+overlapping writes combine in procedural order. Dynamic slice updates clip to
+the selected word, so an out-of-range slice cannot modify a neighboring word.
+
 Clocked blocks with one asynchronous reset event support ordered blocking and
 nonblocking replay. A blocking variable whose reads are all preceded by a whole
 blocking write, and which is unused outside the block, is a temporary. Other
@@ -369,12 +442,30 @@ blocking targets retain storage. A register omitted from the reset branch holds
 its value while reset is asserted; only reset-branch assignments acquire the
 asynchronous control. Existing mixed-scheduling diagnostics still apply.
 
-Continuous assignments can call combinational functions whose result is selected
+Constant out-of-range element writes in clocked and combinational blocks are
+ignored. Partially out-of-range constant slices update only their valid bits,
+retaining the original RHS bit positions. The warning
+``ignored_out_of_range_constant_select_write`` reports the destination, folded
+index and selected dimension's declared range. Ignored writes do not satisfy
+combinational definite-assignment checks. If dropping a write leaves a written
+combinational bit without an assignment on some path, loading fails.
+
+Input and output port connections follow assignment sizing. Inputs truncate or
+extend the actual expression; outputs truncate or extend the formal value into
+the actual storage. Signed values use sign extension, unsigned values use zero
+extension. Output formal bits beyond a narrower actual remain open. Width
+mismatches report ``port_connection_width_mismatch`` alongside Slang diagnostics.
+Inout connections still require matching widths.
+
+Continuous and sequential expressions can call combinational functions, including
+calls nested in ternaries, binary operators, concatenations and conditions.
+Functions can have a local register, nested calls, and results selected
 by ``case``, ``casez``, or ``casex``, including functions with escaped names
 and concatenated arguments. Wildcard patterns use
 the frontend's two-state matching behavior; overlapping items retain source-order
 priority. A result must be defined for every selector value; functions with an
-uncovered path are rejected.
+uncovered path are rejected. Calls whose return values cannot be lowered,
+including DPI imports used as values, are rejected rather than replaced by zero.
 
 Wildcard equality (``==?``) and inequality (``!=?``) ignore ``X``, ``Z``, and
 ``?`` bits in constant right-hand patterns after operand sizing and extension.

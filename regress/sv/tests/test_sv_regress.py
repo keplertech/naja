@@ -635,6 +635,7 @@ endmodule
         self.assertIn("corev_pmp_granularity", local_command)
         self.assertIn("corev_pmp_lsu_tor", local_command)
         full_command = cva6["cva6_full_sim"]["commands"][0]
+        self.assertIn("--compare-rtl", full_command)
         for program in (
             "hello_world",
             "corev_dhrystone",
@@ -669,28 +670,22 @@ endmodule
         )
         self.assertEqual(
             {
-                "nodes": 1584,
-                "edges": 2226,
-                "leaves": 19,
+                "leaves": 531,
                 "roots": 471,
-                "registers": 16,
+                "registers": 528,
                 "ports": 3,
                 "blackboxes": 0,
-                "internal": 1094,
             },
             cva6["logic_cones"][0]["expected"],
         )
         for probe in cva6["logic_cones"][1:]:
             self.assertEqual(
                 {
-                    "nodes": 3,
-                    "edges": 2,
                     "leaves": 0,
                     "roots": 1,
                     "registers": 0,
                     "ports": 0,
                     "blackboxes": 0,
-                    "internal": 2,
                 },
                 probe["expected"],
             )

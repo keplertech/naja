@@ -24,23 +24,27 @@ print("Basic wheel import check: OK")
 # Inspect the runtime selected by this interpreter after loading the wheel. DLL
 # discovery during wheel repair does not prove which copies Windows loads.
 if sys.platform == "win32":
+    import json
     import os
+    from pathlib import Path
     import subprocess
+
+    from windows_wheel_runtime import MANIFEST, validate_loaded_runtime
 
     command = (
         f"(Get-Process -Id {os.getpid()}).Modules | "
-        "Where-Object { $_.ModuleName -match '^(msvcp|vcruntime|ucrtbase|naja)' } | "
+        "Where-Object { $_.ModuleName -match '^(msvcp|vcruntime|ucrtbase|concrt|naja)' } | "
         "ForEach-Object { [PSCustomObject]@{ "
-        "Name=$_.ModuleName; Path=$_.FileName; Version=$_.FileVersionInfo.FileVersion } } | "
-        "ConvertTo-Json"
+        "Name=$_.ModuleName; Path=$_.FileName; Version=@("
+        "$_.FileVersionInfo.FileMajorPart, $_.FileVersionInfo.FileMinorPart, "
+        "$_.FileVersionInfo.FileBuildPart, $_.FileVersionInfo.FilePrivatePart) } } | "
+        "ConvertTo-Json -AsArray"
     )
     print("Python runtime:", sys.version, flush=True)
-    try:
-        result = subprocess.run(
-            ["pwsh", "-NoProfile", "-NonInteractive", "-Command", command],
-            capture_output=True, text=True, timeout=30)
-        print("Loaded Windows runtime DLLs:", result.stdout, flush=True)
-        if result.returncode:
-            print("Runtime inspection failed:", result.stderr, flush=True)
-    except (OSError, subprocess.TimeoutExpired) as error:
-        print("Runtime inspection unavailable:", error, flush=True)
+    result = subprocess.run(
+        ["pwsh", "-NoProfile", "-NonInteractive", "-Command", command],
+        capture_output=True, text=True, timeout=30, check=True)
+    print("Loaded Windows runtime DLLs:", result.stdout, flush=True)
+    manifest = json.loads((Path(p).parent / MANIFEST).read_text(encoding="utf-8"))
+    validate_loaded_runtime(manifest, json.loads(result.stdout), Path(p).parent)
+    print("Windows wheel runtime compatibility check: OK", flush=True)

@@ -185,3 +185,18 @@ Decisions required before numerical implementation
 
 These are open implementation decisions. The structural API and its tests
 remain useful deliverables while those decisions are resolved.
+
+Terminal-level graph construction
+---------------------------------
+
+The SNL timing graph retains independently declared terminal-to-terminal
+combinational arcs even when a cell also has sequential timing relationships or
+an incomplete state model. A timing-only cell with a clock-to-output
+combinational arc therefore remains traversable on that arc. Unrelated enable
+checks do not turn it into a storage boundary. An explicit supported state model
+is still required to derive state and capture relationships; missing behavior
+is never inferred from the cell name or its global sequential classification.
+
+Coverage is reported by instance. The ``partial`` treatment means some terminal
+relationships are available while other pins or relationships remain opaque.
+A report entry does not suppress valid arcs elsewhere in that instance.

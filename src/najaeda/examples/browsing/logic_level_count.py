@@ -50,7 +50,9 @@ if __name__ == '__main__':
                     continue
                 instance = driver.get_instance()
                 key = driver.key()
-                if key in path2ll and path2ll[key] > len(path):
+                # Equal-depth reconvergent paths cannot increase the maximum.
+                # Expand a driver again only when a longer path reaches it.
+                if key in path2ll and path2ll[key] >= len(path):
                     continue
                 if path is not None:
                     path2ll[key] = len(path)

@@ -30,6 +30,7 @@ cc_test(
         "SNLVRLConstructorTestImplicitNets.cpp",
         "SNLVRLConstructorTestConflictingNameModules.cpp",
         "SNLVRLConstructorTestPreprocess.cpp",
+        "SNLVRLConstructorTestGzip.cpp",
     ],
     data = ["//test/nl/formats/verilog:benchmarks"],
     defines = [
@@ -39,5 +40,6 @@ cc_test(
     deps = [
         "//src/nl/formats/verilog:naja_snl_verilog",
         "@googletest//:gtest_main",
+        "@zlib//:zlib",
     ],
 )

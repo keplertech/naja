@@ -188,7 +188,9 @@ jobs:
             eval "$(brew shellenv)"
             brew install -q boost
       - name: Install cibuildwheel (and delvewheel for Windows)
-        run: python -m pip install cibuildwheel==4.3.5 delvewheel
+        run: python -m pip install cibuildwheel==4.3.5 delvewheel==1.13.4 wheel==0.45.1
+      - name: Test Windows runtime validation
+        run: python -m unittest discover -s ci -p test_windows_wheel_runtime.py
       - name: Configure Windows dependency cache
         if: runner.os == 'Windows'
         shell: pwsh
@@ -229,7 +231,9 @@ jobs:
           CIBW_MANYLINUX_X86_64_IMAGE: ${{ matrix.manylinux_image }}
           CIBW_MANYLINUX_AARCH64_IMAGE: ${{ matrix.manylinux_image }}
           CIBW_MANYLINUX_I686_IMAGE: ${{ matrix.manylinux_image }}
-          CIBW_BEFORE_BUILD_WINDOWS: "pwsh -Command \"foreach($d in 'build','dist'){ if(Test-Path $d){ Remove-Item -Recurse -Force $d -ErrorAction SilentlyContinue } }\""
+          CIBW_BEFORE_BUILD_WINDOWS: >-
+            python -m pip install delvewheel==1.13.4 wheel==0.45.1 &&
+            pwsh -Command "foreach($d in 'build','dist'){ if(Test-Path $d){ Remove-Item -Recurse -Force $d -ErrorAction SilentlyContinue } }"
           # Keep the native audit executable available to the installed-wheel tests.
           CIBW_CONFIG_SETTINGS: >-
             build-dir=build/wheel
@@ -240,12 +244,9 @@ jobs:
             cmake.define.gtest_force_shared_crt=ON
             cmake.args=-DCMAKE_TOOLCHAIN_FILE=C:/Users/runneradmin/vcpkg/scripts/buildsystems/vcpkg.cmake
           CIBW_REPAIR_WHEEL_COMMAND_WINDOWS: >-
-            delvewheel repair -v
-            --ignore-existing
-            --analyze-existing
-            --include-imports
-            --add-path "C:\Users\runneradmin\vcpkg\installed\x64-windows\bin"
-            -w {dest_dir} {wheel}
+            python "{project}/ci/windows_wheel_runtime.py" {wheel} {dest_dir}
+            --build "{project}/build/wheel"
+            --dependencies "C:/Users/runneradmin/vcpkg/installed/x64-windows/bin"
           CIBW_TEST_REQUIRES: "pytest"
           CIBW_TEST_COMMAND: >
             bash -c '

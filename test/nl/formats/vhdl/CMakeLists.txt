@@ -28,6 +28,7 @@ target_link_libraries(snlVHDLConstructorTests
   naja_snl_vhdl
   naja_snl_systemverilog
   naja_snl_verilog
+  ZLIB::ZLIB
   gtest_main)
 gtest_discover_tests(snlVHDLConstructorTests)
 

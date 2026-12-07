@@ -359,6 +359,16 @@ clock cycles, and rejects unknown UART or GPIO outputs.
 The `logic_cones` stage builds manifest-selected cones while the pinned external
 design is loaded, before dumping Verilog. It checks stable structural counts:
 nodes, edges, leaves, roots, registers, ports, blackboxes, and internal nodes.
+Nodes identify encountered term occurrences. In particular, ``registers`` counts
+sequential term boundaries and ``internal`` counts crossed terms, rather than
+unique cell instances. All crossed cell input/output and hierarchy pins are
+retained. Distinct outputs of one cell remain separate paths.
+
+The pinned CVA6 probes currently enforce their measured root/frontier counts.
+Their former compact-graph node, edge and internal counts are not full pin-graph
+baselines. Those three totals require a fresh pinned-design measurement before
+being constrained again; the report continues to include their raw values.
+The synthetic stress benchmarks validate exact full pin topology independently.
 
 ```sh
 python3 regress/sv/sv_regress.py run \
@@ -520,6 +530,47 @@ testbench environments:
   the CVA6 repository, wraps the generated elaborated `cva6` netlist with a
   small `ariane` compatibility module, runs upstream `hello_world.c`, and
   expects `CVA6_HELLOWORLD_SIM_PASS`.
+
+CVA6's `cva6_full_sim` stage runs all eleven configured firmware programs with
+`--compare-rtl`. It builds the original RTL and generated netlist separately,
+then runs the same ELF on both using the same firmware testharness. Their traces
+must match exactly in retirement cycle, commit port, instruction, register
+result, trap, memory operation and final memory-completion cycle. Inactive
+register-zero and memory payload fields are zeroed in this architectural
+comparison; cycle counters and active values are never normalized.
+
+The generated design retains `tc_sram_wrapper` as an external macro because
+its upstream behavioral implementation is inside `synthesis translate_off`.
+Simulation binds the pinned 256x64, byte-enabled, one-cycle bank to the upstream
+SRAM model. Unknown interfaces fail rather than leaving memory outputs
+undriven, and implemented memory modules are not replaced. This binding changes
+the simulation environment, not Naja's synthesis-oriented netlist semantics.
+
+Completion requires an accepted memory-port write to the aligned 64-bit
+`tohost` word, initialized to zero by the firmware image. Partial writes update
+only enabled byte lanes of that word.
+RVFI retirement alone cannot signal success. A zero exit code is accepted only
+after that completion; nonzero codes, cycle-limit exhaustion and termination
+without completion fail. Nonzero codes always produce a nonzero process status,
+including codes that are multiples of 256.
+
+Four upstream assembly tests assume RV32. Their simulation copies adapt the
+sequence-hazard pointer spill to `sd`/`ld`, pack PMP entries 4–7 into the upper
+half of RV64 `pmpcfg0`, check the 54-bit PMP address mask of the pinned PLEN=56
+target, and use unsigned word loads when comparing 32-bit test data. The
+original sources and attribution are retained; changed upstream instructions
+require review. The pass/fail branches and tested operations are preserved.
+Per-program RVFI traces, including the failing program's trace, are retained in
+`<artifacts>/program-traces/<program>/`. Comparison mode keeps `generated/` and
+`rtl/` subdirectories containing the RVFI and `cycle-trace.csv` files. The
+optional passive ITI packet-export chain is excluded from both firmware
+testharnesses; it is not checked by this stage and can overflow without
+backpressure. RVFI tracing and core assertions remain available.
+
+These are firmware integration tests, not an equivalence proof. Cone signatures
+check structural changes and cannot establish functional correctness. A green
+comparison establishes matching architectural cycle traces for the selected
+programs under this testharness; it does not prove all CVA6 behavior equivalent.
 
 Case-specific stages must be launched per case:
 

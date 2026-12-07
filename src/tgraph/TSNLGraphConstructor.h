@@ -64,7 +64,7 @@ class TSNLEdgeProxy final: public TEdgeProxy {
 /// Recognizes scalar canonical DB0 latch-plus-AND gates whose latch enable
 /// is the inverse of the AND's clock input, through wires and DB0 buffers or
 /// inverters. Physical nodes and edges are retained. Unsupported elements are
-/// reported and left opaque. Hierarchy expansion/validation belongs to DNL.
+/// reported; independently modeled terminal arcs remain traversable. Hierarchy expansion/validation belongs to DNL.
 /// Imports NLClock declarations per hierarchy occurrence, with one clock
 /// identity for all sources of a declaration. Declarations must outlive the graph.
 class TSNLGraphConstructor {
@@ -82,7 +82,7 @@ class TSNLGraphConstructor {
       Memory, InOut, Blackbox, UnsupportedLatch, MultipleDrivers,
       IncompleteModeling, AmbiguousClockGate
     };
-    enum class Treatment { Opaque, Approximated, Bidirectional, AllDrivers };
+    enum class Treatment { Opaque, Partial, Approximated, Bidirectional, AllDrivers };
     struct CoverageEntry {
       naja::NL::SNLOccurrence occurrence;
       std::string modelName;
@@ -101,7 +101,9 @@ class TSNLGraphConstructor {
     /// Published atomically with the graph; entries retain netlist occurrences.
     /// Throws before the first successful construct(). An empty report means
     /// every element was modeled. Fully modeled DB0 memories are not reported.
-    /// Opaque entries describe whole cells; inout entries describe boundary pins.
+    /// Opaque/Partial entries describe cells with wholly/partly unsupported models.
+    /// Per-node classification identifies unsupported pins; reports do not gate traversal.
+    /// Inout entries describe boundary pins.
     /// MultipleDrivers entries describe bit-net occurrences.
     const std::vector<CoverageEntry>& getCoverageReport() const;
     const CoverageCounts& getCoverageCounts() const;

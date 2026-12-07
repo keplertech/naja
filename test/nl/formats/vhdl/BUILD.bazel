@@ -43,5 +43,6 @@ cc_test(
         "//src/nl/formats/verilog:naja_snl_verilog",
         "//src/nl/netlist:naja_nl",
         "@googletest//:gtest_main",
+        "@zlib//:zlib",
     ],
 )

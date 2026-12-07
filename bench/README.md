@@ -138,8 +138,8 @@ incomplete work.
 ## LogicCone stress and regression monitoring
 
 `snl_logic_cone_bench` adds 60 cases shared by CMake and Bazel. These fixtures
-work on `main` before the term-based traversal fix, so land this benchmark branch
-first to collect a comparable baseline before pushing the traversal change.
+measure every crossed pin occurrence. Both ends of cell arcs and hierarchy
+pins have distinct nodes, while sequential boundaries stop at the reached pin.
 
 | Workload | Sizes | Purpose |
 | --- | --- | --- |
@@ -179,10 +179,26 @@ it does not monitor parallel scaling or peak RSS. Native runs default to one
 worker and accept `NAJA_LOGIC_CONE_THREADS` from 1 through 64. `NON_MT` must be
 unset to exercise parallel bus extraction. Compare equivalent thread counts,
 toolchains, and benchmark arguments. Native timings are not CodSpeed simulation
-timings. The fixtures intentionally use combinational cells and pure sequential
-frontiers, whose visited topology is unchanged by the traversal fix. Comparing
-an old truncated mixed-cell cone against a corrected larger cone would measure
-different work; mixed-cell correctness is covered by the focused LogicCone tests.
+timings. The fixtures use combinational cells and pure sequential frontiers. The
+pin graph retains every input/output pin and hierarchy boundary, so it has
+more nodes and edges than the former compact graph. Node and edge
+counters make this intentional increase visible in performance comparisons;
+interpret timings alongside the amount of work. Mixed-cell correctness is
+covered by the focused LogicCone tests. Expected graphs are built from explicit
+fixture pin connectivity, without querying the cone or DNL for expectations.
+
+Bus extraction shares net endpoint discovery across bit cones within one query.
+The cache includes the hierarchy occurrence, so repeated models remain distinct;
+point-to-point nets bypass it. The wide fanout fanin cases exercise the shared
+net scan, while the sequential bus cases expose overhead when no combinational
+pins are crossed. Per-bit graphs still merge in declaration order, preserving
+node IDs and adjacency order across worker schedules.
+
+Temporary cones keep their first two nodes and traversal queue entries inline,
+and allocate a node lookup map only when they grow beyond two nodes. Per-bit
+frontiers are reconstructed during the ordered merge, and the final adjacency
+buffers are moved into the public graph. These optimizations retain the full
+pin graph and its ordering; the existing benchmark identities remain unchanged.
 
 The first upload establishes the baseline. The existing CodSpeed check remains
 advisory during calibration; this branch enables measurement and workload
@@ -227,6 +243,48 @@ can repeat against immutable input. Temporary files are unique to each
 invocation. File-based simulation measures userspace work, excluding kernel I/O
 time; these results do not establish disk throughput or end-to-end walltime.
 
+## TGraph regression monitoring
+
+`tgraph_bench` adds 54 synthetic C++ cases, shared by CMake and Bazel and selected
+by the CodSpeed CPU simulation job. All cases use sizes 63, 256, and 1023, with
+chain and fanout shapes. Odd and even chain lengths check both inverter results.
+
+| Benchmark | Additional arguments | Measured work |
+| --- | --- | --- |
+| `BM_TGraphConstruction` | `cold=0/1` | Fresh graph construction and destruction, from a cached DNL or including DNL rebuild and destruction |
+| `BM_TGraphConstantPropagation` | None | Recompute constants from an explicit input seed over DB0 inverter models |
+| `BM_TGraphClockPropagation` | `clocks=1/128` | Recompute waveform, launch and capture masks, including masks spanning multiple words |
+| `BM_TGraphLoopBreaking` | `cyclic=0/1` | Traverse an acyclic graph or disable one synthetic feedback edge |
+| `BM_TGraphStaticTiming` | `parallel=0/1` | Serial or TBB numerical arrival, required-time and slack propagation |
+
+SNL fixture creation, annotations, clock registration and validation are outside
+the measured loops. Construction cases include the lifetime of a fresh graph;
+other cases include pass-result allocation and destruction. Constant propagation
+checks both seed values, construction checks counts and coverage, clock cases
+check masks on every node and edge, loop cases check exactly which edge was
+disabled, and numerical timing checks every node against closed-form arrivals,
+path delays, required times and slacks. Validation throws on failure. Loop
+breaking uses `Iterations(1)` so native calibration and repetitions each measure
+one mutation on a restored fixture. Other passes recompute on every invocation.
+
+TBB is limited to one thread for stable modeled CPU cost, including the parallel
+timing policy; these cases measure algorithm and scheduling overhead, not
+multicore scaling. `cold` describes the DNL lifecycle, not CPU-cache state.
+The per-pass `NajaPerf` logger is not initialized by this standalone executable.
+
+```sh
+cmake --build build-bench --target tgraph_bench --parallel 4
+./build-bench/bench/tgraph_bench --benchmark_min_time=0.01s
+bazel run -c opt //bench:tgraph_bench -- --benchmark_min_time=0.01s
+
+cmake --build build-codspeed --target tgraph_bench --parallel 4
+./build-codspeed/bench/tgraph_bench
+```
+
+The last command checks the CodSpeed harness locally; simulation measurements
+and uploads require the CI runner. Establish a `main` baseline before interpreting
+regression comparisons for these new benchmark identities.
+
 ## Python workflows
 
 `python/test_workflows.py` supplies 12 `pytest-codspeed` cases: leaf traversal,
@@ -257,8 +315,8 @@ against a staged Bazel-built module with its matching Python interpreter.
 Local simulation-mode execution validates the benchmarks without uploading
 measurements. Omit `--codspeed` to run just the workload and correctness checks.
 
-CodSpeed CI selects all **171 cases**: 60 core C++, 60 LogicCone C++, 39 format
-C++, and 12 Python. The four commands run under one simulation action invocation, producing one
+CodSpeed CI selects all **225 cases**: 60 core C++, 60 LogicCone C++, 39 format
+C++, 54 TGraph C++, and 12 Python. The five commands run under one simulation action invocation, producing one
 combined run with distinct benchmark identities. Simulation needs no macro runners.
 
 ## CodSpeed I/O walltime

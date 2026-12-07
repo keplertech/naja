@@ -20,6 +20,9 @@ class LogicCone { // LCOV_EXCL_LINE declaration attributed by gcov
     enum class NodeKind { Root, Internal, Flop, Ports, Blackbox };
 
     struct Node { // LCOV_EXCL_LINE declaration attributed by gcov
+      // Internal/Flop/Blackbox nodes identify the encountered SNLInstTerm,
+      // including hierarchy boundaries and both ends of each crossed cell arc.
+      // Its parent hierarchy path distinguishes shared-model occurrences.
       naja::NL::SNLOccurrence occurrence {};
       NodeKind kind {NodeKind::Internal};
       std::vector<NodeID> next {};

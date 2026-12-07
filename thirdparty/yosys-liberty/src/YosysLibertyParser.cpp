@@ -505,12 +505,25 @@ LibertyAst *LibertyParser::parse()
 		}
 
 		if (tok == '{') {
+			// An error thrown below leaves this group unreturned: free it
+			// (with the children read so far) before passing the error on.
 			if (shouldSkipStructuralChildren(ast)) {
-				skipGroupBody();
+				try {
+					skipGroupBody();
+				} catch (...) {
+					delete ast;
+					throw;
+				}
 				break;
 			}
 			while (1) {
-				LibertyAst *child = parse();
+				LibertyAst *child = nullptr;
+				try {
+					child = parse();
+				} catch (...) {
+					delete ast;
+					throw;
+				}
 				if (child == NULL)
 					break;
 				if (!shouldKeepStructuralChild(ast, child)) {

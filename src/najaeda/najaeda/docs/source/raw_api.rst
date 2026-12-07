@@ -137,6 +137,15 @@ path to select another destination. An unset or empty value disables the
 performance report, which is appropriate when embedding Naja in a host Python
 process.
 
+Timing analysis also writes native TGraph pass measurements to this report:
+graph construction (with DNL acquisition shown separately), constant propagation
+when reset constraints are present, and clock propagation. C++ loop breaking and
+numerical timing analysis use the same logger when invoked. Each scope reports
+elapsed wall time and process memory, including memory deltas; these are not
+hardware timing values or graph-specific allocation counts. Scopes close even
+when a pass raises an exception. Enable the report before importing the native
+module, for example ``NAJA_PERF=/tmp/timing_perf.log python analysis.py``.
+
 Content hashes
 --------------
 
@@ -1381,6 +1390,16 @@ The C++ SNL API remains the semantic source of truth.
       :meth:`isTerm <najaeda.naja.NLID.isTerm>`.
 
 :class:`~najaeda.naja.LogicCone`
+    Traverses combinational dependencies per term, including combinational
+    paths within cells that also have sequential timing. See :doc:`logicalcone`
+    for term-occurrence node and frontier semantics. Internal and boundary
+    nodes expose ``SNLInstTerm`` occurrences; obtain their owning instance using
+    ``node[1].getInstTerm().getInstance()``. Node counts count encountered terms,
+    including both ends of each crossed combinational arc and hierarchy pins.
+    Connections retain adjacent pins, allowing reconstruction of each crossed
+    pin path. Separate combinational and sequential pins on one cell retain
+    their individual nodes and kinds.
+
     * :attr:`FanIn <najaeda.naja.LogicCone.FanIn>`,
       :attr:`FanOut <najaeda.naja.LogicCone.FanOut>`,
       :meth:`getDirection <najaeda.naja.LogicCone.getDirection>`,
@@ -2101,10 +2120,12 @@ After :meth:`analyzeTiming() <najaeda.naja.SNLDesign.analyzeTiming>`, the analyz
 * :meth:`getTimingCoverageReport() <najaeda.naja.SNLDesign.getTimingCoverageReport>`: dictionaries containing ``occurrence``, ``model``
   (model name), ``reason``, ``treatment`` and ``detail``. Reasons are ``memory``,
   ``inout``, ``blackbox``, ``unsupported_latch``, ``multiple_drivers``,
-  ``incomplete_modeling`` and ``ambiguous_clock_gate``. Treatments are ``opaque``,
+  ``incomplete_modeling`` and ``ambiguous_clock_gate``. Treatments are ``opaque``, ``partial``,
   ``approximated``, ``bidirectional`` and ``all_drivers``. Fully modeled memories
   have no entry; ordinary latches report the existing approximation without
-  time borrowing.
+  time borrowing. ``partial`` means independently supported terminal arcs remain
+  available while unsupported relationships stay opaque. Coverage describes the
+  instance; it does not prevent traversal through its modeled terminals.
 * :meth:`getTimingCoverageCounts() <najaeda.naja.SNLDesign.getTimingCoverageCounts>`: entry counts by reason, including zeros.
 * :meth:`getTimingDiagnostics() <najaeda.naja.SNLDesign.getTimingDiagnostics>`: ``noClock`` (flop clock-pin occurrences),
   ``generatedClocks`` and ``clockControls`` (lists of dictionaries with
@@ -2271,8 +2292,9 @@ returned: sources use drive roles and destinations use load roles.
 
 Both walks follow net connectivity, assign glue, hierarchy ports and explicit
 combinational dependencies. They never cross storage. Combinational arcs of
-state cells, currently asynchronous memory read address/enable dependencies,
-are followed. Latch D-to-Q transparency is not introduced. The walks mirror the launch view: live enabled ``Combinational``,
+state cells, including independently declared combinational outputs and
+asynchronous memory read address/enable dependencies, are followed even when
+another part of the cell has incomplete modeling. Latch D-to-Q transparency is not introduced. The walks mirror the launch view: live enabled ``Combinational``,
 ``ClockPass`` and ``DataOnly`` edges are traversed, including clock buffers,
 clock-gate dependencies and hierarchy connectivity. ``State`` edges are
 boundaries; generated-clock clock-to-Q arcs are never traversed mid-walk.

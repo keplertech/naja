@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "TSNLGraphConstructor.h"
+#include "NajaPerf.h"
 
 #include <algorithm>
 #include <set>
@@ -119,9 +120,9 @@ struct Candidates {
   std::vector<Transparent> transparent;
 };
 
-// Stage one cell's arcs until its complete model is validated. Discarding an
-// unsupported wide cell is linear in its pins/arcs, without repeatedly erasing
-// adjacency lists or leaving holes in the published graph.
+// Stage related arcs before publication and drive/load splitting. State and
+// combinational dependencies are built separately, so unsupported state behavior
+// cannot discard independently modeled combinational paths.
 class LeafArcsBuilder {
   public:
     struct Arc {
@@ -464,160 +465,210 @@ void buildMemory(LeafArcsBuilder& graph, const LeafNodes& nodes, const SNLPath& 
   }
 }
 
-void buildLeaf(LeafArcsBuilder& graph, const LeafNodes& nodes, const SNLPath& path, SNLInstance* instance, Candidates& candidates, Coverage& coverage) {
+void buildStateRelationships(LeafArcsBuilder& graph, const LeafNodes& nodes, const SNLPath& path, SNLInstance* instance, Candidates& candidates, Coverage& coverage) {
   auto* model = instance->getModel();
   const SNLOccurrence occurrence(path, instance);
   if (Model::hasMemoryInterface(model)) {
     buildMemory(graph, nodes, path, instance);
     return;
   }
-  const bool sequential = Model::isSequential(model);
+  if (!Model::hasSequentialModel(model)) {
+    // Cell-wide classification is used only to report missing state semantics.
+    // Independently declared terminal arcs are constructed separately.
+    if (Model::isSequential(model))
+      fail(occurrence, "sequential cell has no explicit flip-flop/latch model");
+    if (!Model::hasModeling(model) && Model::getTruthTableCount(model) == 0)
+      fail(occurrence, "leaf cell has no combinational modeling");
+    return;
+  }
   SNLInstTerm* clock = nullptr;
   std::set<SNLBitTerm*> stateOutputs;
-  if (sequential) {
-    if (!Model::hasSequentialModel(model)) {
-      fail(occurrence, "sequential cell has no explicit flip-flop/latch model");
-    }
-    const auto& seq = Model::getSequentialModel(instance);
-    if (std::any_of(seq.states.begin(), seq.states.end(),
-          [](const auto& state) { return bool(state.asyncLoad); })) {
-      fail(occurrence, "sampled asynchronous-load timing analysis is unsupported");
-    }
-    if (seq.kind == Model::SequentialModel::Kind::Latch) {
-      if (NLDB0::isDLatch(model) && instance->getInstTerms().size() == 3) {
-        try {
-          // All recognition validation precedes graph mutation in buildLatch.
-          buildLatch(graph, nodes, path, instance, seq, candidates);
-          return;
-        } catch (const NLException&) {
-          // A valid latch can still be unsuitable for clock-gate recognition.
-        }
+  const auto& seq = Model::getSequentialModel(instance);
+  if (std::any_of(seq.states.begin(), seq.states.end(),
+        [](const auto& state) { return bool(state.asyncLoad); })) {
+    fail(occurrence, "sampled asynchronous-load timing analysis is unsupported");
+  }
+  if (seq.kind == Model::SequentialModel::Kind::Latch) {
+    if (NLDB0::isDLatch(model) && instance->getInstTerms().size() == 3) {
+      try {
+        // All recognition validation precedes graph mutation in buildLatch.
+        buildLatch(graph, nodes, path, instance, seq, candidates);
+        return;
+      } catch (const NLException&) {
+        // A valid latch can still be unsuitable for clock-gate recognition.
       }
-      buildPlainLatch(graph, nodes, path, instance, seq);
-      coverage.record(occurrence, model, Reason::UnsupportedLatch, Treatment::Approximated,
-        "latch modeled as level-sensitive state without time borrowing");
-      return;
     }
-    //A single term, optionally inverted, is supported. Composite clock
-    //expressions cannot be faithfully represented as a single C -> Q arc.
-    const auto& expression = seq.clockedOn;
-    auto root = expression.root;
-    std::set<size_t> visited;
-    while (root < expression.nodes.size() && visited.insert(root).second) {
-      const auto& node = expression.nodes[root];
-      if (node.operation == Model::BooleanExpression::Operator::Term && node.term) {
-        clock = instance->getInstTerm(node.term);
+    buildPlainLatch(graph, nodes, path, instance, seq);
+    coverage.record(occurrence, model, Reason::UnsupportedLatch, Treatment::Approximated,
+      "latch modeled as level-sensitive state without time borrowing");
+    return;
+  }
+  //A single term, optionally inverted, is supported. Composite clock
+  //expressions cannot be faithfully represented as a single C -> Q arc.
+  const auto& expression = seq.clockedOn;
+  auto root = expression.root;
+  std::set<size_t> visited;
+  while (root < expression.nodes.size() && visited.insert(root).second) {
+    const auto& node = expression.nodes[root];
+    if (node.operation == Model::BooleanExpression::Operator::Term && node.term) {
+      clock = instance->getInstTerm(node.term);
+      break;
+    }
+    if (node.operation != Model::BooleanExpression::Operator::Not || node.operands.size() != 1) {
+      break;
+    }
+    root = node.operands.front();
+  }
+  if (!clock || pinRole(clock, true) != PinRole::Clock) {
+    fail(occurrence, "unsupported clock expression or missing clock role");
+  }
+  for (const auto& output : seq.outputs) {
+    auto index = output.function.root;
+    std::set<size_t> seen;
+    bool stateOutput = false;
+    while (index < output.function.nodes.size() && seen.insert(index).second) {
+      const auto& node = output.function.nodes[index];
+      if (node.operation == Model::BooleanExpression::Operator::State) {
+        stateOutput = node.state < seq.states.size();
         break;
       }
       if (node.operation != Model::BooleanExpression::Operator::Not || node.operands.size() != 1) {
         break;
       }
-      root = node.operands.front();
+      index = node.operands.front();
     }
-    if (!clock || pinRole(clock, true) != PinRole::Clock) {
-      fail(occurrence, "unsupported clock expression or missing clock role");
+    if (stateOutput) stateOutputs.insert(output.term);
+    else if (Model::getCombinatorialInputs(instance->getInstTerm(output.term)).empty()) {
+      coverage.record(occurrence, model, Reason::IncompleteModeling, Treatment::Partial,
+        "mixed combinational/sequential output is unsupported");
     }
-    for (const auto& output : seq.outputs) {
-      auto index = output.function.root;
-      std::set<size_t> seen;
-      bool stateOutput = false;
-      while (index < output.function.nodes.size() && seen.insert(index).second) {
-        const auto& node = output.function.nodes[index];
-        if (node.operation == Model::BooleanExpression::Operator::State) {
-          stateOutput = node.state < seq.states.size();
-          break;
-        }
-        if (node.operation != Model::BooleanExpression::Operator::Not || node.operands.size() != 1) {
-          break;
-        }
-        index = node.operands.front();
-      }
-      if (!stateOutput) {
-        fail(occurrence, "mixed combinational/sequential output is unsupported");
-      }
-      stateOutputs.insert(output.term);
-    }
-  } else if (!Model::hasModeling(model) && Model::getTruthTableCount(model) == 0) {
-    fail(occurrence, "leaf cell has no combinational modeling");
   }
 
   auto nodeId = [&](SNLInstTerm* term) { return nodes.at(term); };
+  auto report = [&](SNLInstTerm* term, const std::string& detail) {
+    coverage.record(occurrence, model, Reason::IncompleteModeling, Treatment::Partial,
+      detail + " at " + SNLOccurrence(path, term).getDescription());
+  };
   std::set<SNLInstTerm*> outputs;
   std::set<SNLInstTerm*> captures;
   for (auto* term : instance->getInstTerms()) {
     auto* node = graph.getNode(nodeId(term));
-    node->setCellKind(sequential ? CellKind::FlipFlop : CellKind::Combinational);
-    auto role = pinRole(term, sequential);
+    auto role = pinRole(term, true);
     if (role == PinRole::Unknown ||
         (term->getDirection() != SNLTerm::Direction::InOut &&
           (term->getDirection() == SNLTerm::Direction::Output) != (role == PinRole::DataOutput)) ||
         (role == PinRole::Clock && term != clock)) {
-      fail(SNLOccurrence(path, term), "unsupported or inconsistent pin role");
+      if (Model::getCombinatorialInputs(term).empty() && Model::getCombinatorialOutputs(term).empty())
+        report(term, "unsupported or inconsistent pin role");
+      continue;
     }
     node->setPinRole(role);
   }
 
-  if (sequential) {
-    for (auto* output : Model::getClockRelatedOutputs(clock)) {
-      if (pinRole(output, true) != PinRole::DataOutput) {
-        fail(occurrence, "clock-to-output arc targets a non-output role");
-      }
-      if (!stateOutputs.count(output->getBitTerm())) {
-        fail(occurrence, "clock-to-output arc has no sequential state output");
-      }
-      auto stateEdge = graph.createEdge(nodeId(clock), nodeId(output),
-        new TSNLEdgeProxy(TSNLEdgeProxy::Kind::ClockToOutput, occurrence));
-      graph.getEdge(stateEdge)->setKind(TEdge::Kind::State);
-      outputs.insert(output);
+  for (auto* output : Model::getClockRelatedOutputs(clock)) {
+    if (graph.getNode(nodeId(output))->getPinRole() != PinRole::DataOutput) {
+      report(output, "clock-to-output arc targets a non-output role");
+      continue;
     }
-    for (auto* input : Model::getClockRelatedInputs(clock)) {
-      if (isCaptureRole(pinRole(input, true))) {
-        graph.createCaptureEdge(nodeId(clock), nodeId(input));
-        captures.insert(input);
-      }
+    if (!stateOutputs.count(output->getBitTerm())) {
+      report(output, "clock-to-output arc has no sequential state output");
+      continue;
     }
-    for (auto* term : instance->getInstTerms()) {
-      const auto role = pinRole(term, true);
-      if ((role == PinRole::DataOutput && !outputs.count(term)) ||
-          (isCaptureRole(role) && !captures.count(term))) {
-        fail(SNLOccurrence(path, term), "missing sequential timing relationship");
-      }
+    graph.getNode(nodeId(clock))->setCellKind(CellKind::FlipFlop);
+    graph.getNode(nodeId(output))->setCellKind(CellKind::FlipFlop);
+    auto stateEdge = graph.createEdge(nodeId(clock), nodeId(output),
+      new TSNLEdgeProxy(TSNLEdgeProxy::Kind::ClockToOutput, occurrence));
+    graph.getEdge(stateEdge)->setKind(TEdge::Kind::State);
+    outputs.insert(output);
+  }
+  for (auto* input : Model::getClockRelatedInputs(clock)) {
+    if (isCaptureRole(graph.getNode(nodeId(input))->getPinRole())) {
+      graph.getNode(nodeId(clock))->setCellKind(CellKind::FlipFlop);
+      graph.getNode(nodeId(input))->setCellKind(CellKind::FlipFlop);
+      graph.createCaptureEdge(nodeId(clock), nodeId(input));
+      captures.insert(input);
     }
-  } else {
-    for (auto* output : instance->getInstTerms()) {
-      if (output->getDirection() == SNLTerm::Direction::Input) {
+  }
+  for (auto* term : instance->getInstTerms()) {
+    const auto role = pinRole(term, true);
+    if ((stateOutputs.count(term->getBitTerm()) && !outputs.count(term)) ||
+        (isCaptureRole(role) && !captures.count(term) && Model::getCombinatorialOutputs(term).empty())) {
+      report(term, "missing sequential timing relationship");
+    }
+    if ((role == PinRole::AsyncReset || role == PinRole::AsyncSet) && !outputs.empty())
+      graph.getNode(nodeId(term))->setCellKind(CellKind::FlipFlop);
+  }
+}
+
+// Publish dependencies independently of cell-wide sequential completeness.
+// An unknown output never removes a known relationship on another terminal.
+void buildCombinational(LeafArcsBuilder& graph, const LeafNodes& nodes,
+    const SNLPath& path, SNLInstance* instance, Candidates& candidates,
+    Coverage& coverage, bool reportMissing) {
+  auto* model = instance->getModel();
+  // Without a decoration the query's conservative all-inputs fallback is not
+  // an explicit dependency model.
+  if (!Model::hasModeling(model) && Model::getTruthTableCount(model) == 0) return;
+  const SNLOccurrence occurrence(path, instance);
+  auto nodeId = [&](SNLInstTerm* term) { return nodes.at(term); };
+  auto report = [&](SNLInstTerm* term, const std::string& detail) {
+    coverage.record(occurrence, model, Reason::IncompleteModeling, Treatment::Partial,
+      detail + " at " + SNLOccurrence(path, term).getDescription());
+  };
+  for (auto* output : instance->getInstTerms()) {
+    if (output->getDirection() == SNLTerm::Direction::Input) {
+      continue;
+    }
+    // State outputs have no combinational truth table (some DB0 families
+    // deliberately reject that query). Their declared arcs remain independent.
+    SNLTruthTable table;
+    if (!Model::hasSequentialModel(model))
+      table = Model::getTruthTable(instance, output->getBitTerm()->getOrderID());
+    if (table.isInitialized() && table.size() == 0) {
+      auto* node = graph.getNode(nodeId(output));
+      if (node->getCellKind() == CellKind::Unknown) {
+        node->setCellKind(CellKind::Combinational);
+        node->setPinRole(PinRole::DataOutput);
+      }
+      continue;
+    }
+    auto inputs = Model::getCombinatorialInputs(output);
+    if (inputs.empty() && output->getDirection() == SNLTerm::Direction::InOut) continue;
+    if (inputs.empty()) {
+      if (graph.getNode(nodeId(output))->getCellKind() == CellKind::Unknown &&
+          !Model::hasMemoryInterface(model) && reportMissing) {
+        report(output, "output has no dependency model");
+      }
+      continue;
+    }
+    std::vector<TGraph::NodeId> inputIds;
+    std::vector<TGraph::EdgeId> arcs;
+    for (auto* input : inputs) {
+      if (input->getDirection() == SNLTerm::Direction::Output) {
+        report(output, "combinational arc source is not an input");
         continue;
       }
-      const auto table = Model::getTruthTable(instance, output->getBitTerm()->getOrderID());
-      if (table.isInitialized() && table.size() == 0) {
-        continue;
-      }
-      auto inputs = Model::getCombinatorialInputs(output);
-      if (inputs.empty() && output->getDirection() == SNLTerm::Direction::InOut) continue;
-      if (inputs.empty()) {
-        fail(SNLOccurrence(path, output), "output has no dependency model");
-      }
-      std::vector<TGraph::NodeId> inputIds;
-      std::vector<TGraph::EdgeId> arcs;
-      for (auto* input : inputs) {
-        if (input->getDirection() == SNLTerm::Direction::Output) {
-          fail(occurrence, "combinational arc source is not an input");
-        }
-        inputIds.push_back(nodeId(input));
-        arcs.push_back(graph.createEdge(nodeId(input), nodeId(output),
-          new TSNLEdgeProxy(TSNLEdgeProxy::Kind::Combinational, occurrence)));
-        if (NLDB0::isMux2(model)) {
-          graph.getEdge(arcs.back())->setKind(input->getBitTerm() == NLDB0::getMux2Select(model) ?
-            TEdge::Kind::DataOnly : TEdge::Kind::ClockPass);
+      for (auto* pin : {input, output}) {
+        auto* node = graph.getNode(nodeId(pin));
+        if (node->getCellKind() == CellKind::Unknown) {
+          node->setCellKind(CellKind::Combinational);
+          node->setPinRole(pinRole(pin, false));
         }
       }
-      if (NLDB0::isDB0Primitive(model)) {
-        if (NLDB0::isGate(model) && table.isAnd() && table.size() == 2 && inputs.size() == 2) {
-          candidates.conjunctions.push_back({{inputIds[0], inputIds[1]}, nodeId(output), {arcs[0], arcs[1]}});
-        } else if (inputs.size() == 1 && table.size() == 1 &&
-            (table.bits() == SNLTruthTable::Buf().bits() || table.bits() == SNLTruthTable::Inv().bits())) {
-          candidates.transparent.push_back({inputIds[0], nodeId(output), table.bits() == SNLTruthTable::Inv().bits()});
-        }
+      inputIds.push_back(nodeId(input));
+      arcs.push_back(graph.createEdge(nodeId(input), nodeId(output),
+        new TSNLEdgeProxy(TSNLEdgeProxy::Kind::Combinational, occurrence)));
+      if (NLDB0::isMux2(model)) {
+        graph.getEdge(arcs.back())->setKind(input->getBitTerm() == NLDB0::getMux2Select(model) ?
+          TEdge::Kind::DataOnly : TEdge::Kind::ClockPass);
+      }
+    }
+    if (NLDB0::isDB0Primitive(model) && arcs.size() == inputs.size()) {
+      if (NLDB0::isGate(model) && table.isAnd() && table.size() == 2 && inputs.size() == 2) {
+        candidates.conjunctions.push_back({{inputIds[0], inputIds[1]}, nodeId(output), {arcs[0], arcs[1]}});
+      } else if (inputs.size() == 1 && table.size() == 1 &&
+          (table.bits() == SNLTruthTable::Buf().bits() || table.bits() == SNLTruthTable::Inv().bits())) {
+        candidates.transparent.push_back({inputIds[0], nodeId(output), table.bits() == SNLTruthTable::Inv().bits()});
       }
     }
   }
@@ -784,6 +835,7 @@ size_t TSNLGraphConstructor::OccurrenceHash::operator()(const naja::NL::SNLOccur
 }
 
 void TSNLGraphConstructor::construct() {
+  NajaPerf::Scope scope("TSNLGraphConstructor::construct");
   auto* universe = NLUniverse::get();
   auto* top = universe ? universe->getTopDesign() : nullptr;
   if (!top || top->isLeaf()) {
@@ -797,6 +849,7 @@ void TSNLGraphConstructor::construct() {
 }
 
 void TSNLGraphConstructor::construct(const naja::DNL::DNLFull& dnl) {
+  NajaPerf::Scope scope("TSNLGraphConstructor::construct(DNL)");
   const auto* top = dnl.getTopDesign();
   if (!top || top->isLeaf()) {
     throw NLException("TSNLGraphConstructor: expected a structural top design");
@@ -856,14 +909,19 @@ void TSNLGraphConstructor::construct(const naja::DNL::DNLFull& dnl) {
     if (!model->isLeaf()) continue;
     const auto& path = paths[instance.getParentID()];
     const LeafNodes leafNodes(instance.getTermIndexes().first, terminalNodes);
+    const auto coverageStart = coverage.entries.size();
+    bool builtMemory = false;
+    bool validationFailed = false;
     auto leaf = std::make_unique<LeafArcsBuilder>(*graph);
     Candidates localCandidates;
     try {
-      buildLeaf(*leaf, leafNodes, path, snl, localCandidates, coverage);
+      buildStateRelationships(*leaf, leafNodes, path, snl, localCandidates, coverage);
+      builtMemory = Model::hasMemoryInterface(model);
       for (auto* term : snl->getInstTerms()) checkDirection(SNLOccurrence(path, term), term->getDirection(), model, coverage);
-      leaves.push_back(std::move(leaf));
-      leafCandidates.push_back(std::move(localCandidates));
     } catch (const NLException& error) {
+      validationFailed = true;
+      leaf = std::make_unique<LeafArcsBuilder>(*graph);
+      localCandidates = Candidates{};
       size_t inouts = 0;
       for (auto* term : snl->getInstTerms()) {
         auto id = leafNodes.at(term);
@@ -883,6 +941,30 @@ void TSNLGraphConstructor::construct(const naja::DNL::DNLFull& dnl) {
         detail += "; " + std::to_string(inouts) + " inout pins (load/drive roles)";
       coverage.record(SNLOccurrence(path, snl), model, reason, Treatment::Opaque, detail);
     }
+    // MemoryInterface has already derived its read arcs, including DB0 models
+    // without an explicit combinational decoration.
+    if (!builtMemory)
+      buildCombinational(*leaf, leafNodes, path, snl, localCandidates, coverage, !validationFailed);
+    bool partial = false;
+    for (auto* term : snl->getInstTerms()) {
+      auto id = leafNodes.at(term);
+      if (!builtMemory) opaque[id] = graph->getNode(id)->getCellKind() == CellKind::Unknown;
+      if (opaque[id]) {
+        graph->getNode(id)->setPinRole(pinRole(term, false));
+        if (term->getDirection() == SNLTerm::Direction::InOut) split[id] = true;
+      }
+      partial = partial || !opaque[id];
+    }
+    // Coverage describes the instance; graph node roles describe which pins
+    // remain opaque. Consumers must never treat the report as a traversal gate.
+    for (size_t i = coverageStart; i < coverage.entries.size(); ++i) {
+      auto& entry = coverage.entries[i];
+      if (entry.occurrence == SNLOccurrence(path, snl) &&
+          (entry.treatment == Treatment::Opaque || entry.treatment == Treatment::Partial))
+        entry.treatment = partial ? Treatment::Partial : Treatment::Opaque;
+    }
+    leaves.push_back(std::move(leaf));
+    leafCandidates.push_back(std::move(localCandidates));
   }
   ConstructionStats stats;
   // One decision per physical pin, shared by its external/internal aliases.

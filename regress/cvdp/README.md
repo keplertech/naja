@@ -18,6 +18,12 @@ mixed licenses, so only summaries (`summary.json`, `summary.md`) are published b
   ignored). cid002 (RTL completion) is skipped: its modules are incomplete on purpose.
 - The top is the harness `TOPLEVEL`. When it is not defined in the provided RTL (spec-to-RTL tasks
   where the module is to be written), the datapoint is reported as `no_top` and excluded from the rate.
+- Explicit `VERILOG_SOURCES` entries for the selected `rtl/` files compile in harness order,
+  including `.vh` and `.svh` files used as standalone compilation inputs. Project-root prefixes
+  such as `/code/` are mapped to the supplied context files. Remaining `.v` and `.sv` files
+  follow in sorted order. Unlisted headers remain include-only; files outside the selected
+  RTL and unavailable files are not added. The runner parses source lists without executing
+  shell commands or expanding environment variables.
 
 ## Gating
 

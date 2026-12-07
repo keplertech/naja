@@ -1971,10 +1971,12 @@ SNLDesign* NLDB0::getOrCreateVectorUpdate(const VectorUpdateSignature& signature
   const auto addressBits = collectBitTerms(*offset);
   controls.insert(controls.end(), addressBits.begin(), addressBits.end());
   controls.push_back(enable);
+  // All output lanes share the controls. Declare that Cartesian group once:
+  // declaring a group per output repeatedly checks every preceding group for
+  // overlaps, making wide array updates quadratic in the flattened width.
+  SNLDesignModeling::addCombinatorialArcs(controls, collectBitTerms(*output));
   for (auto* term : output->getBits()) {
-    SNLDesignModeling::BitTerms inputs{base->getBit(term->getBit())};
-    inputs.insert(inputs.end(), controls.begin(), controls.end());
-    SNLDesignModeling::addCombinatorialArcs(inputs, {term});
+    SNLDesignModeling::addCombinatorialArcs({base->getBit(term->getBit())}, {term});
   }
   return model;
 }
