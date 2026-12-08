@@ -114,6 +114,83 @@ library (statetable_latch_test) {
     pin (S) { direction : input; }
     pin (R) { direction : input; }
   }
+  /* Data latch with active-low clear and preset; clear wins when both are
+   * active. */
+  cell (LATCH_CLEAR_PRESET) {
+    statetable ("G D CD SD", "IQ") {
+      table : "- - L - : - : L,\
+               - - H L : - : H,\
+               H L/H H H : - : L/H,\
+               L - H H : - : N";
+    }
+    pin (Q) {
+      direction : output;
+      internal_node : "IQ";
+      inverted_output : false;
+    }
+    pin (G) { direction : input; }
+    pin (D) { direction : input; }
+    pin (CD) { direction : input; }
+    pin (SD) { direction : input; }
+  }
+  /* The same latch with preset winning. */
+  cell (LATCH_PRESET_CLEAR) {
+    statetable ("G D CD SD", "IQ") {
+      table : "- - - L : - : H,\
+               - - L H : - : L,\
+               H L/H H H : - : L/H,\
+               L - H H : - : N";
+    }
+    pin (Q) {
+      direction : output;
+      internal_node : "IQ";
+      inverted_output : false;
+    }
+    pin (G) { direction : input; }
+    pin (D) { direction : input; }
+    pin (CD) { direction : input; }
+    pin (SD) { direction : input; }
+  }
+  /* A clear over a preset over a second clear. */
+  cell (CLEAR_PRESET_CLEAR) {
+    statetable ("G D R1 S R2", "IQ") {
+      table : "- - H - - : - : L,\
+               - - L H - : - : H,\
+               - - L L H : - : L,\
+               H L/H L L L : - : L/H,\
+               L - L L L : - : N";
+    }
+    pin (Q) {
+      direction : output;
+      internal_node : "IQ";
+      inverted_output : false;
+    }
+    pin (G) { direction : input; }
+    pin (D) { direction : input; }
+    pin (R1) { direction : input; }
+    pin (S) { direction : input; }
+    pin (R2) { direction : input; }
+  }
+  /* The output pin has the name of the node it reads inverted. */
+  cell (COLLISION) {
+    statetable ("G D", "Q") {
+      table : "H L/H : - : L/H, L - : - : N";
+    }
+    pin (Q) { direction : output; internal_node : "Q"; inverted_output : true; }
+    pin (G) { direction : input; }
+    pin (D) { direction : input; }
+  }
+  /* An input pin has the name of the node; F reads the pin. */
+  cell (INPUT_COLLISION) {
+    statetable ("G D", "A") {
+      table : "H L/H : - : L/H, L - : - : N";
+    }
+    pin (Q) { direction : output; internal_node : "A"; inverted_output : false; }
+    pin (F) { direction : output; state_function : "A"; }
+    pin (A) { direction : input; }
+    pin (G) { direction : input; }
+    pin (D) { direction : input; }
+  }
   /* Edge-sensitive D flip-flop table: not modeled. */
   cell (EDGE_TABLE) {
     statetable ("C D", "IQ") {

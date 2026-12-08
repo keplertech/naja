@@ -83,11 +83,24 @@ void forAllAssignments(const std::vector<std::string>& names,
   }
 }
 
-// The next state of a latch model: data when enabled, otherwise held.
+// The next state of a latch model: clear and preset first, then data when
+// enabled, otherwise held.
 bool latchNext(const SNLDesignModeling::SequentialModel& model,
                const Values& inputs, bool state) {
+  using Value = SNLDesignModeling::SequentialState::ClearPresetValue;
+  const auto& latch = model.states.at(0);
+  const bool clear = latch.clear && evaluate(*latch.clear, inputs, state);
+  const bool preset = latch.preset && evaluate(*latch.preset, inputs, state);
+  if (clear && preset) {
+    EXPECT_TRUE(latch.clearPresetValue == Value::Zero ||
+                latch.clearPresetValue == Value::One);
+    return latch.clearPresetValue == Value::One;
+  }
+  if (clear || preset) {
+    return preset;
+  }
   return evaluate(model.clockedOn, inputs, state)
-      ? evaluate(model.states.at(0).nextState, inputs, state)
+      ? evaluate(latch.nextState, inputs, state)
       : state;
 }
 
@@ -208,6 +221,11 @@ TEST_F(SNLLibertyConstructorStatetableTest, testLatchWithClear) {
         EXPECT_EQ(expected, latchNext(*latch, in, state)) << cell;
         EXPECT_EQ(state, evaluate(*q, in, state));
       }
+      // CD is the clear of the state; the enable and data do not read it.
+      EXPECT_EQ(in.at("G"), evaluate(latch->clockedOn, in)) << cell;
+      ASSERT_TRUE(latch->states[0].clear.has_value()) << cell;
+      EXPECT_EQ(!in.at("CD"), evaluate(*latch->states[0].clear, in)) << cell;
+      EXPECT_FALSE(latch->states[0].preset.has_value()) << cell;
     });
   }
   const auto* latch = model("LATCH_CLEAR");
@@ -220,9 +238,68 @@ TEST_F(SNLLibertyConstructorStatetableTest, testLatchWithClear) {
   }
 }
 
+TEST_F(SNLLibertyConstructorStatetableTest, testLatchWithClearAndPreset) {
+  using Value = SNLDesignModeling::SequentialState::ClearPresetValue;
+  // Active-low clear and preset; the first cell clears and the second presets
+  // when both are active.
+  for (const std::string cell : {"LATCH_CLEAR_PRESET", "LATCH_PRESET_CLEAR"}) {
+    const bool clearWins = cell == "LATCH_CLEAR_PRESET";
+    const auto* latch = model(cell);
+    ASSERT_NE(nullptr, latch) << cell;
+    const auto& state = latch->states.at(0);
+    ASSERT_TRUE(state.clear.has_value()) << cell;
+    ASSERT_TRUE(state.preset.has_value()) << cell;
+    EXPECT_EQ(clearWins ? Value::Zero : Value::One, state.clearPresetValue) << cell;
+    forAllAssignments({"G", "D", "CD", "SD"}, [&](const Values& in) {
+      EXPECT_EQ(in.at("G"), evaluate(latch->clockedOn, in)) << cell;
+      EXPECT_EQ(!in.at("CD"), evaluate(*state.clear, in)) << cell;
+      EXPECT_EQ(!in.at("SD"), evaluate(*state.preset, in)) << cell;
+      for (bool current : {false, true}) {
+        const bool expected =
+            !in.at("CD") && !in.at("SD") ? !clearWins
+            : !in.at("CD") ? false
+            : !in.at("SD") ? true
+            : in.at("G") ? in.at("D")
+            : current;
+        EXPECT_EQ(expected, latchNext(*latch, in, current)) << cell;
+      }
+    });
+    auto* design = library_->getSNLDesign(NLName(cell));
+    EXPECT_TRUE(SNLDesignModeling::isClock(design->getScalarTerm(NLName("G"))));
+    EXPECT_FALSE(SNLDesignModeling::isClock(design->getScalarTerm(NLName("CD"))));
+    EXPECT_FALSE(SNLDesignModeling::isClock(design->getScalarTerm(NLName("SD"))));
+  }
+}
+
+TEST_F(SNLLibertyConstructorStatetableTest, testInterleavedClearsAndPreset) {
+  // R1 clears over S, which presets over R2. One clear, one preset and one
+  // value for both cannot say that, so R2 stays in the enable and data.
+  const auto* latch = model("CLEAR_PRESET_CLEAR");
+  ASSERT_NE(nullptr, latch);
+  const auto& state = latch->states.at(0);
+  ASSERT_TRUE(state.clear.has_value());
+  ASSERT_TRUE(state.preset.has_value());
+  forAllAssignments({"G", "D", "R1", "S", "R2"}, [&](const Values& in) {
+    EXPECT_EQ(in.at("R1"), evaluate(*state.clear, in));
+    EXPECT_EQ(in.at("S"), evaluate(*state.preset, in));
+    for (bool current : {false, true}) {
+      const bool expected = in.at("R1") ? false
+          : in.at("S") ? true
+          : in.at("R2") ? false
+          : in.at("G") ? in.at("D")
+          : current;
+      EXPECT_EQ(expected, latchNext(*latch, in, current));
+    }
+  });
+}
+
 TEST_F(SNLLibertyConstructorStatetableTest, testRowPriority) {
   const auto* latch = model("SET_RESET_PRIORITY");
   ASSERT_NE(nullptr, latch);
+  // Nothing but the set and the reset enables this latch: both stay in the
+  // enable and the state has no clear or preset.
+  EXPECT_FALSE(latch->states.at(0).clear.has_value());
+  EXPECT_FALSE(latch->states.at(0).preset.has_value());
   forAllAssignments({"S", "R"}, [&](const Values& in) {
     for (bool state : {false, true}) {
       // Set wins over reset; S=R=L holds.
@@ -243,4 +320,48 @@ TEST_F(SNLLibertyConstructorStatetableTest, testUnmodeledTables) {
   auto* edge = library_->getSNLDesign(NLName("EDGE_TABLE"));
   ASSERT_NE(nullptr, edge);
   EXPECT_EQ(3u, edge->getScalarTerms().size());
+}
+
+TEST_F(SNLLibertyConstructorStatetableTest, testStatetablePinNamespace) {
+  // The node and output pin share a name; the pin must retain its inversion.
+  const auto* inverted = model("COLLISION");
+  ASSERT_NE(nullptr, inverted);
+  const auto* q = outputFunction(*inverted, "Q");
+  ASSERT_NE(nullptr, q);
+  forAllAssignments({"G", "D"}, [&](const Values& in) {
+    for (bool state : {false, true}) {
+      EXPECT_EQ(!state, evaluate(*q, in, state));
+    }
+  });
+
+  // A state_function refers to real pins. The primary input A must not be
+  // shadowed by the unrelated statetable node with the same name.
+  const auto* feedthrough = model("INPUT_COLLISION");
+  ASSERT_NE(nullptr, feedthrough);
+  const auto* f = outputFunction(*feedthrough, "F");
+  ASSERT_NE(nullptr, f);
+  forAllAssignments({"G", "D", "A"}, [&](const Values& in) {
+    for (bool state : {false, true}) {
+      EXPECT_EQ(in.at("A"), evaluate(*f, in, state));
+    }
+  });
+}
+
+TEST_F(SNLLibertyConstructorStatetableTest, testStatetableClearIsNotClock) {
+  // Reuse the active-low clear latch already in statetable_latch.lib.
+  auto* design = library_->getSNLDesign(NLName("LATCH_CLEAR"));
+  ASSERT_NE(nullptr, design);
+  auto* gate = design->getScalarTerm(NLName("G"));
+  auto* clear = design->getScalarTerm(NLName("CD"));
+  auto* q = design->getScalarTerm(NLName("Q"));
+  ASSERT_NE(nullptr, gate);
+  ASSERT_NE(nullptr, clear);
+  ASSERT_NE(nullptr, q);
+  ASSERT_NE(nullptr, model("LATCH_CLEAR"));
+
+  EXPECT_TRUE(SNLDesignModeling::isClock(gate));
+  EXPECT_FALSE(SNLDesignModeling::isClock(clear));
+  for (auto* clock : SNLDesignModeling::getOutputRelatedClocks(q)) {
+    EXPECT_NE(clear, clock);
+  }
 }

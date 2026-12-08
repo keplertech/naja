@@ -1172,6 +1172,11 @@ void populateSequentialModel(
 // its current value, which gives the latch enable and data. A table that
 // leaves some combination undefined, uses X, or makes the node depend on its
 // own current value in any other way is left unmodeled.
+//
+// An input that drives the node low or high at one of its levels, whatever the
+// other inputs are, is the asynchronous clear or preset of the latch, as CD is
+// in the User Guide's latch with active-low clear. It becomes the clear or
+// preset of the state and is not part of the enable.
 class StatetableUnsupported : public std::exception {
   public:
     explicit StatetableUnsupported(std::string reason): reason_(std::move(reason)) {}
@@ -1412,6 +1417,92 @@ bool isTrueValue(const std::string& value) {
   return lower == "true";
 }
 
+// A statetable latch as truth tables over the statetable inputs.
+struct StatetableLatch {
+  std::vector<int8_t> enable;
+  std::vector<int8_t> data;
+  std::vector<int8_t> clear {};   // empty without a clear
+  std::vector<int8_t> preset {};  // empty without a preset
+  bool clearDominates {false};    // when both are active
+};
+
+// Moves the asynchronous clears and presets out of the enable and data tables.
+// The dominant control is found first and the next one is looked for with it
+// inactive. SequentialState has one clear, one preset and one value for both
+// active, so inputs are taken as long as all clears dominate all presets or
+// the reverse; any other control stays in the enable and data. The tables are
+// left alone when nothing would remain to enable the latch, as in a set/reset
+// latch.
+void splitStatetableAsynchronousControls(size_t inputCount, StatetableLatch& latch) {
+  const size_t assignments = latch.enable.size();
+  std::vector<bool> live(assignments, true);  // no control taken so far is active
+  std::vector<bool> taken(inputCount, false);
+  std::vector<int8_t> clear(assignments, 0);
+  std::vector<int8_t> preset(assignments, 0);
+  std::vector<bool> kinds;  // true for a preset, the dominant control first
+  bool found = true;
+  while (found) {
+    found = false;
+    for (size_t input = 0; input < inputCount && !found; ++input) {
+      if (taken[input]) {
+        continue;
+      }
+      const size_t bit = size_t{1} << (inputCount - 1 - input);
+      for (bool level : {false, true}) {
+        int8_t value = DontCare;
+        bool constant = true;
+        for (size_t a = 0; a < assignments && constant; ++a) {
+          if (!live[a] || ((a & bit) != 0) != level) {
+            continue;
+          }
+          constant = latch.enable[a] == 1 &&
+              (value == DontCare || value == latch.data[a]);
+          value = latch.data[a];
+        }
+        if (!constant || value == DontCare) {
+          continue;
+        }
+        const bool isPreset = value == 1;
+        if (!kinds.empty() && kinds.front() != kinds.back() &&
+            kinds.back() != isPreset) {
+          continue;
+        }
+        auto& table = isPreset ? preset : clear;
+        for (size_t a = 0; a < assignments; ++a) {
+          if (((a & bit) != 0) == level) {
+            table[a] = 1;
+            live[a] = false;
+          }
+        }
+        kinds.push_back(isPreset);
+        taken[input] = true;
+        found = true;
+        break;
+      }
+    }
+  }
+  bool enabled = false;
+  for (size_t a = 0; a < assignments; ++a) {
+    enabled = enabled || (live[a] && latch.enable[a] == 1);
+  }
+  if (kinds.empty() || !enabled) {
+    return;
+  }
+  for (size_t a = 0; a < assignments; ++a) {
+    if (!live[a]) {
+      latch.enable[a] = DontCare;
+      latch.data[a] = DontCare;
+    }
+  }
+  if (std::find(kinds.begin(), kinds.end(), false) != kinds.end()) {
+    latch.clear = std::move(clear);
+  }
+  if (std::find(kinds.begin(), kinds.end(), true) != kinds.end()) {
+    latch.preset = std::move(preset);
+  }
+  latch.clearDominates = !kinds.front();
+}
+
 // Attaches a latch SequentialModel built from the cell's statetable. Throws
 // StatetableUnsupported when the cell is outside the modeled subset; nothing
 // is attached then.
@@ -1452,8 +1543,11 @@ void populateStatetableModel(
   const auto rows = parseStatetableRows(table->value, inputs.size());
 
   const size_t assignments = size_t{1} << inputs.size();
-  std::vector<int8_t> enable(assignments);
-  std::vector<int8_t> data(assignments);
+  StatetableLatch latch;
+  auto& enable = latch.enable;
+  auto& data = latch.data;
+  enable.resize(assignments);
+  data.resize(assignments);
   for (size_t assignment = 0; assignment < assignments; ++assignment) {
     const bool fromLow = statetableNextValue(rows, inputs.size(), assignment, false);
     const bool fromHigh = statetableNextValue(rows, inputs.size(), assignment, true);
@@ -1471,11 +1565,14 @@ void populateStatetableModel(
   if (std::find(enable.begin(), enable.end(), 1) == enable.end()) {
     throw StatetableUnsupported("the statetable never updates its internal node");
   }
+  splitStatetableAsynchronousControls(inputs.size(), latch);
 
-  // Ports with an internal_node attribute name the node in state_function
-  // expressions, as does the node itself.
+  // state_function names ports, which are a different namespace from the
+  // statetable nodes: an input reads the pin, and a pin with an internal_node
+  // attribute reads the node, inverted when its inverted_output is true. The
+  // node name itself reads the node only when no such port carries it.
   SNLBooleanTree::StateIdentifiers identifiers;
-  identifiers.emplace(nodeName, SNLBooleanTree::StateIdentifier{0, false});
+  bool nodeNameIsInput = false;
   std::vector<const Yosys::LibertyAst*> outputPins;
   for (auto* child : cell->children) {
     if (child->id == "bus" || child->id == "bundle") {
@@ -1483,6 +1580,8 @@ void populateStatetableModel(
       if (direction == nullptr || direction->value != "input") {
         throw StatetableUnsupported("non-input buses and bundles are not modeled");
       }
+      nodeNameIsInput = nodeNameIsInput ||
+          (!child->args.empty() && child->args[0] == nodeName);
       continue;
     }
     if (child->id != "pin" || child->args.empty()) {
@@ -1513,10 +1612,15 @@ void populateStatetableModel(
     }
     if (value == "output") {
       outputPins.push_back(child);
+    } else if (value == "input" && child->args[0] == nodeName) {
+      nodeNameIsInput = true;
     }
   }
   if (outputPins.empty()) {
     throw StatetableUnsupported("the cell has no output pin");
+  }
+  if (!nodeNameIsInput) {
+    identifiers.emplace(nodeName, SNLBooleanTree::StateIdentifier{0, false});
   }
 
   SNLDesignModeling::SequentialModel model;
@@ -1524,6 +1628,16 @@ void populateStatetableModel(
   model.clockedOn = buildStatetableFunction(inputs, enable);
   SNLDesignModeling::SequentialState state;
   state.nextState = buildStatetableFunction(inputs, data);
+  if (!latch.clear.empty()) {
+    state.clear = buildStatetableFunction(inputs, latch.clear);
+  }
+  if (!latch.preset.empty()) {
+    state.preset = buildStatetableFunction(inputs, latch.preset);
+  }
+  if (state.clear.has_value() && state.preset.has_value()) {
+    using Value = SNLDesignModeling::SequentialState::ClearPresetValue;
+    state.clearPresetValue = latch.clearDominates ? Value::Zero : Value::One;
+  }
   model.states.push_back(std::move(state));
   for (auto* pin : outputPins) {
     const auto& pinName = pin->args[0];
