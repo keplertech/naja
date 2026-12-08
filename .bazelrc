@@ -13,10 +13,10 @@ common:registered --override_module=naja-verilog=
 # Modules not yet on the Bazel Central Registry come from their open
 # bazel-central-registry pull requests, each pinned to a commit; drop a
 # line once its PR has merged. Everything else comes from BCR.
-#   sv-lang 12.0.0                         bazelbuild/bazel-central-registry#10977
+#   sv-lang 12.2.0                         bazelbuild/bazel-central-registry#12257
 #   naja-if 0.0.0-20260723-099677d9        bazelbuild/bazel-central-registry#10881
 #   naja-verilog 0.0.0-20260909-be6544b1   bazelbuild/bazel-central-registry#10885
-common --registry=https://raw.githubusercontent.com/oharboe/bazel-central-registry/d5ac67298f4508dde3d9c860131c02821f187a0c/
+common --registry=https://raw.githubusercontent.com/povik/bazel-central-registry/a25330eee4ddf7744b49dfc8f45891136caa5210/
 common --registry=https://raw.githubusercontent.com/oharboe/bazel-central-registry/377d10e631e9461794687b9ff1d4bbbde0c9ad1d/
 common --registry=https://raw.githubusercontent.com/oharboe/bazel-central-registry/649d563703219943c013c9e5af8884ea81b2ab19/
 common --registry=https://bcr.bazel.build/

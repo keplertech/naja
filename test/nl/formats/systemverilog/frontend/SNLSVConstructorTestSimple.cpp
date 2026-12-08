@@ -12837,7 +12837,7 @@ endmodule
 
 TEST_F(
   SNLSVConstructorTestSimple,
-  resolveWildcardCaseItemPatternZeroRepeatNonIntegralOperandIgnored) {
+  resolveWildcardCaseItemPatternRejectsStringConcatAssignedToIntegral) {
   const auto bits = detail::testSVConstructorResolveWildcardCaseItemPatternFromAssignRhs(
     R"(module detail_test(output logic y);
   localparam string P = "z";
@@ -12846,8 +12846,9 @@ endmodule
 )",
     1,
     false);
-  ASSERT_TRUE(bits.has_value());
-  EXPECT_EQ("1", *bits);
+  // Zero copies of a string still make this a string concatenation; assigning
+  // it to an integral output requires an explicit cast (Slang 12.2 and later).
+  EXPECT_FALSE(bits.has_value());
 }
 
 TEST_F(
@@ -12948,7 +12949,7 @@ endmodule
 
 TEST_F(
   SNLSVConstructorTestSimple,
-  resolveUnknownLiteralBitsAsZeroSkipsZeroRepeatNonIntegralOperand) {
+  resolveUnknownLiteralBitsAsZeroRejectsStringConcatAssignedToIntegral) {
   const auto bits = detail::testSVConstructorResolveUnknownLiteralBitsAsZeroFromAssignRhs(
     R"(module detail_test(output logic y);
   localparam string P = "z";
@@ -12956,8 +12957,9 @@ TEST_F(
 endmodule
 )",
     1);
-  ASSERT_TRUE(bits.has_value());
-  EXPECT_EQ("x", *bits);
+  // Zero copies of a string still make this a string concatenation; assigning
+  // it to an integral output requires an explicit cast (Slang 12.2 and later).
+  EXPECT_FALSE(bits.has_value());
 }
 
 TEST_F(
