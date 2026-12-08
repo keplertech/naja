@@ -1156,6 +1156,521 @@ void populateSequentialModel(
   addSequentialModelArcs(model);
 }
 
+// Liberty `statetable` modeling, following the "Describing Sequential Cells
+// With the Statetable Format" section of the Liberty User Guide.
+//
+// A statetable row is "input values : current internal values : next internal
+// values". Input and current values are L, H or - (don't care); L/H and H/L
+// expand a row into two rows, the first taking the first value of every such
+// token and the second the second value. Next values are L, H, N (no event:
+// hold the current value) or - (the row does not define the node). The first
+// row that covers a combination has priority over later rows.
+//
+// Only level-sensitive tables (no R, F, ~R or ~F input value) with a single
+// internal node are modeled. Such a table is a latch: for each input
+// assignment the node either holds or takes a value that does not depend on
+// its current value, which gives the latch enable and data. A table that
+// leaves some combination undefined, uses X, or makes the node depend on its
+// own current value in any other way is left unmodeled.
+//
+// An input that drives the node low or high at one of its levels, whatever the
+// other inputs are, is the asynchronous clear or preset of the latch, as CD is
+// in the User Guide's latch with active-low clear. It becomes the clear or
+// preset of the state and is not part of the enable.
+class StatetableUnsupported : public std::exception {
+  public:
+    explicit StatetableUnsupported(std::string reason): reason_(std::move(reason)) {}
+    const char* what() const noexcept override { return reason_.c_str(); }
+  private:
+    std::string reason_;
+};
+
+struct StatetableRow {
+  std::vector<char> inputs;  // 'L', 'H' or '-'
+  char current {'-'};        // 'L', 'H' or '-'
+  char next {'-'};           // 'L', 'H', 'N' or '-'
+};
+
+constexpr size_t MaxStatetableInputs = 12;
+
+std::vector<std::string> splitWhitespace(const std::string& text) {
+  std::vector<std::string> tokens;
+  std::istringstream stream(text);
+  std::string token;
+  while (stream >> token) {
+    tokens.push_back(token);
+  }
+  return tokens;
+}
+
+std::vector<std::string> splitOn(const std::string& text, char separator) {
+  std::vector<std::string> parts;
+  std::string part;
+  std::istringstream stream(text);
+  while (std::getline(stream, part, separator)) {
+    parts.push_back(part);
+  }
+  if (!text.empty() && text.back() == separator) {
+    parts.emplace_back();
+  }
+  return parts;
+}
+
+bool isPairToken(const std::string& token) {
+  return token == "L/H" || token == "H/L";
+}
+
+// The value a token takes in the first (`second == false`) or second row of
+// its L/H or H/L expansion.
+char expandedValue(const std::string& token, bool second) {
+  if (isPairToken(token)) {
+    return second ? token[2] : token[0];
+  }
+  return token[0];
+}
+
+char checkInputValue(const std::string& token) {
+  if (token == "L" || token == "H" || token == "-") {
+    return token[0];
+  }
+  if (token == "R" || token == "F" || token == "~R" || token == "~F") {
+    throw StatetableUnsupported(
+        "edge-sensitive statetables (input value `" + token + "`) are not modeled");
+  }
+  throw StatetableUnsupported("unrecognized statetable input value `" + token + "`");
+}
+
+char checkCurrentValue(const std::string& token) {
+  if (token == "L" || token == "H" || token == "-") {
+    return token[0];
+  }
+  throw StatetableUnsupported(
+      "unrecognized statetable current internal value `" + token + "`");
+}
+
+char checkNextValue(const std::string& token) {
+  if (token == "L" || token == "H" || token == "N" || token == "-") {
+    return token[0];
+  }
+  if (token == "X") {
+    throw StatetableUnsupported("unknown (X) next internal values are not modeled");
+  }
+  throw StatetableUnsupported(
+      "unrecognized statetable next internal value `" + token + "`");
+}
+
+std::vector<StatetableRow> parseStatetableRows(
+    const std::string& table, size_t inputCount) {
+  std::string text = table;
+  std::replace(text.begin(), text.end(), '\\', ' ');
+  std::vector<StatetableRow> rows;
+  for (const auto& rowText : splitOn(text, ',')) {
+    if (splitWhitespace(rowText).empty()) {
+      continue;
+    }
+    const auto groups = splitOn(rowText, ':');
+    if (groups.size() != 3) {
+      throw StatetableUnsupported(
+          "statetable row `" + rowText + "` does not have three groups");
+    }
+    const auto inputs = splitWhitespace(groups[0]);
+    const auto current = splitWhitespace(groups[1]);
+    const auto next = splitWhitespace(groups[2]);
+    if (inputs.size() != inputCount || current.size() != 1 || next.size() != 1) {
+      throw StatetableUnsupported(
+          "statetable row `" + rowText + "` does not match the node names");
+    }
+    const bool expands =
+        std::any_of(inputs.begin(), inputs.end(), isPairToken) ||
+        isPairToken(current[0]) || isPairToken(next[0]);
+    for (bool second : expands ? std::vector<bool>{false, true}
+                               : std::vector<bool>{false}) {
+      StatetableRow row;
+      for (const auto& token : inputs) {
+        row.inputs.push_back(isPairToken(token)
+            ? expandedValue(token, second)
+            : checkInputValue(token));
+      }
+      row.current = isPairToken(current[0])
+          ? expandedValue(current[0], second)
+          : checkCurrentValue(current[0]);
+      row.next = isPairToken(next[0])
+          ? expandedValue(next[0], second)
+          : checkNextValue(next[0]);
+      rows.push_back(std::move(row));
+    }
+  }
+  if (rows.empty()) {
+    throw StatetableUnsupported("the statetable has no rows");
+  }
+  return rows;
+}
+
+// Next value of the node for an input assignment (bit i of `assignment` is the
+// value of input i, the first input being the most significant bit) and the
+// current value `current`. Rows are searched in order and the first one that
+// defines the node wins.
+bool statetableNextValue(
+    const std::vector<StatetableRow>& rows,
+    size_t inputCount,
+    size_t assignment,
+    bool current) {
+  for (const auto& row : rows) {
+    if (row.next == '-') {
+      continue;
+    }
+    bool matches =
+        row.current == '-' || (row.current == 'H') == current;
+    for (size_t i = 0; matches && i < inputCount; ++i) {
+      const char value = row.inputs[i];
+      const bool bit = (assignment >> (inputCount - 1 - i)) & 1;
+      matches = value == '-' || (value == 'H') == bit;
+    }
+    if (matches) {
+      return row.next == 'N' ? current : row.next == 'H';
+    }
+  }
+  throw StatetableUnsupported(
+      "the statetable does not define the next value for every input and "
+      "current value combination");
+}
+
+// Truth table values: 0, 1, or DontCare where the value is not used.
+constexpr int8_t DontCare = -1;
+
+struct BuiltNode {
+  SNLDesignModeling::BooleanExpression::NodeID id;
+  int8_t constant;  // 0 or 1 for a constant node, DontCare otherwise
+};
+
+// Builds an expression for `table` over `inputs[first..]` by Shannon
+// expansion in input order, dropping an input when its two cofactors agree
+// wherever both are used.
+BuiltNode buildStatetableExpression(
+    SNLDesignModeling::BooleanExpression& expression,
+    const std::vector<SNLBitTerm*>& inputs,
+    size_t first,
+    const std::vector<int8_t>& table) {
+  using Operator = SNLDesignModeling::BooleanExpression::Operator;
+  const bool hasOne = std::find(table.begin(), table.end(), 1) != table.end();
+  const bool hasZero = std::find(table.begin(), table.end(), 0) != table.end();
+  if (!hasOne || !hasZero) {
+    return {expression.addConstant(hasOne), static_cast<int8_t>(hasOne)};
+  }
+  const size_t half = table.size() / 2;
+  const std::vector<int8_t> low(table.begin(), table.begin() + half);
+  const std::vector<int8_t> high(table.begin() + half, table.end());
+  bool compatible = true;
+  std::vector<int8_t> merged(half);
+  for (size_t i = 0; i < half; ++i) {
+    if (low[i] != DontCare && high[i] != DontCare && low[i] != high[i]) {
+      compatible = false;
+      break;
+    }
+    merged[i] = low[i] != DontCare ? low[i] : high[i];
+  }
+  if (compatible) {
+    return buildStatetableExpression(expression, inputs, first + 1, merged);
+  }
+  auto* input = inputs[first];
+  const auto lowNode = buildStatetableExpression(expression, inputs, first + 1, low);
+  const auto highNode = buildStatetableExpression(expression, inputs, first + 1, high);
+  auto term = [&]() { return expression.addTerm(input); };
+  auto notTerm = [&]() {
+    return expression.addOperation(Operator::Not, {expression.addTerm(input)});
+  };
+  if (lowNode.constant == 0 && highNode.constant == 1) {
+    return {term(), DontCare};
+  }
+  if (lowNode.constant == 1 && highNode.constant == 0) {
+    return {notTerm(), DontCare};
+  }
+  if (lowNode.constant == 0) {
+    return {expression.addOperation(Operator::And, {term(), highNode.id}), DontCare};
+  }
+  if (highNode.constant == 0) {
+    return {expression.addOperation(Operator::And, {notTerm(), lowNode.id}), DontCare};
+  }
+  if (highNode.constant == 1) {
+    return {expression.addOperation(Operator::Or, {term(), lowNode.id}), DontCare};
+  }
+  if (lowNode.constant == 1) {
+    return {expression.addOperation(Operator::Or, {notTerm(), highNode.id}), DontCare};
+  }
+  const auto whenHigh = expression.addOperation(Operator::And, {term(), highNode.id});
+  const auto whenLow = expression.addOperation(Operator::And, {notTerm(), lowNode.id});
+  return {expression.addOperation(Operator::Or, {whenHigh, whenLow}), DontCare};
+}
+
+SNLDesignModeling::BooleanExpression buildStatetableFunction(
+    const std::vector<SNLBitTerm*>& inputs,
+    const std::vector<int8_t>& table) {
+  SNLDesignModeling::BooleanExpression expression;
+  expression.root = buildStatetableExpression(expression, inputs, 0, table).id;
+  return expression;
+}
+
+bool isTrueValue(const std::string& value) {
+  std::string lower = value;
+  std::transform(lower.begin(), lower.end(), lower.begin(),
+      [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  return lower == "true";
+}
+
+// A statetable latch as truth tables over the statetable inputs.
+struct StatetableLatch {
+  std::vector<int8_t> enable;
+  std::vector<int8_t> data;
+  std::vector<int8_t> clear {};   // empty without a clear
+  std::vector<int8_t> preset {};  // empty without a preset
+  bool clearDominates {false};    // when both are active
+};
+
+// Moves the asynchronous clears and presets out of the enable and data tables.
+// The dominant control is found first and the next one is looked for with it
+// inactive. SequentialState has one clear, one preset and one value for both
+// active, so inputs are taken as long as all clears dominate all presets or
+// the reverse; any other control stays in the enable and data. The tables are
+// left alone when nothing would remain to enable the latch, as in a set/reset
+// latch.
+void splitStatetableAsynchronousControls(size_t inputCount, StatetableLatch& latch) {
+  const size_t assignments = latch.enable.size();
+  std::vector<bool> live(assignments, true);  // no control taken so far is active
+  std::vector<bool> taken(inputCount, false);
+  std::vector<int8_t> clear(assignments, 0);
+  std::vector<int8_t> preset(assignments, 0);
+  std::vector<bool> kinds;  // true for a preset, the dominant control first
+  bool found = true;
+  while (found) {
+    found = false;
+    for (size_t input = 0; input < inputCount && !found; ++input) {
+      if (taken[input]) {
+        continue;
+      }
+      const size_t bit = size_t{1} << (inputCount - 1 - input);
+      for (bool level : {false, true}) {
+        int8_t value = DontCare;
+        bool constant = true;
+        for (size_t a = 0; a < assignments && constant; ++a) {
+          if (!live[a] || ((a & bit) != 0) != level) {
+            continue;
+          }
+          constant = latch.enable[a] == 1 &&
+              (value == DontCare || value == latch.data[a]);
+          value = latch.data[a];
+        }
+        if (!constant || value == DontCare) {
+          continue;
+        }
+        const bool isPreset = value == 1;
+        if (!kinds.empty() && kinds.front() != kinds.back() &&
+            kinds.back() != isPreset) {
+          continue;
+        }
+        auto& table = isPreset ? preset : clear;
+        for (size_t a = 0; a < assignments; ++a) {
+          if (((a & bit) != 0) == level) {
+            table[a] = 1;
+            live[a] = false;
+          }
+        }
+        kinds.push_back(isPreset);
+        taken[input] = true;
+        found = true;
+        break;
+      }
+    }
+  }
+  bool enabled = false;
+  for (size_t a = 0; a < assignments; ++a) {
+    enabled = enabled || (live[a] && latch.enable[a] == 1);
+  }
+  if (kinds.empty() || !enabled) {
+    return;
+  }
+  for (size_t a = 0; a < assignments; ++a) {
+    if (!live[a]) {
+      latch.enable[a] = DontCare;
+      latch.data[a] = DontCare;
+    }
+  }
+  if (std::find(kinds.begin(), kinds.end(), false) != kinds.end()) {
+    latch.clear = std::move(clear);
+  }
+  if (std::find(kinds.begin(), kinds.end(), true) != kinds.end()) {
+    latch.preset = std::move(preset);
+  }
+  latch.clearDominates = !kinds.front();
+}
+
+// Attaches a latch SequentialModel built from the cell's statetable. Throws
+// StatetableUnsupported when the cell is outside the modeled subset; nothing
+// is attached then.
+void populateStatetableModel(
+    SNLDesign* primitive,
+    const Yosys::LibertyAst* cell,
+    const Yosys::LibertyAst* statetable) {
+  if (statetable->args.size() != 2) {
+    throw StatetableUnsupported("the statetable group needs input and internal node names");
+  }
+  const auto inputNames = splitWhitespace(statetable->args[0]);
+  const auto nodeNames = splitWhitespace(statetable->args[1]);
+  if (nodeNames.size() != 1) {
+    throw StatetableUnsupported("statetables with more than one internal node are not modeled");
+  }
+  const auto& nodeName = nodeNames.front();
+  if (inputNames.empty() || inputNames.size() > MaxStatetableInputs) {
+    throw StatetableUnsupported(
+        "statetables need between 1 and " + std::to_string(MaxStatetableInputs) +
+        " input nodes to be modeled");
+  }
+  std::vector<SNLBitTerm*> inputs;
+  for (const auto& name : inputNames) {
+    auto* term = primitive->getScalarTerm(NLName(name));
+    if (term == nullptr || term->getDirection() != SNLTerm::Direction::Input) {
+      throw StatetableUnsupported(
+          "statetable input node `" + name + "` is not a scalar input pin");
+    }
+    if (std::find(inputs.begin(), inputs.end(), term) != inputs.end()) {
+      throw StatetableUnsupported("statetable input node `" + name + "` is repeated");
+    }
+    inputs.push_back(term);
+  }
+  auto* table = findDirectChild(statetable, "table");
+  if (table == nullptr) {
+    throw StatetableUnsupported("the statetable has no table");
+  }
+  const auto rows = parseStatetableRows(table->value, inputs.size());
+
+  const size_t assignments = size_t{1} << inputs.size();
+  StatetableLatch latch;
+  auto& enable = latch.enable;
+  auto& data = latch.data;
+  enable.resize(assignments);
+  data.resize(assignments);
+  for (size_t assignment = 0; assignment < assignments; ++assignment) {
+    const bool fromLow = statetableNextValue(rows, inputs.size(), assignment, false);
+    const bool fromHigh = statetableNextValue(rows, inputs.size(), assignment, true);
+    if (!fromLow && fromHigh) {
+      enable[assignment] = 0;
+      data[assignment] = DontCare;
+    } else if (fromLow == fromHigh) {
+      enable[assignment] = 1;
+      data[assignment] = fromLow;
+    } else {
+      throw StatetableUnsupported(
+          "the statetable inverts its internal node, which a latch cannot do");
+    }
+  }
+  if (std::find(enable.begin(), enable.end(), 1) == enable.end()) {
+    throw StatetableUnsupported("the statetable never updates its internal node");
+  }
+  splitStatetableAsynchronousControls(inputs.size(), latch);
+
+  // state_function names ports, which are a different namespace from the
+  // statetable nodes: an input reads the pin, and a pin with an internal_node
+  // attribute reads the node, inverted when its inverted_output is true. The
+  // node name itself reads the node only when no such port carries it.
+  SNLBooleanTree::StateIdentifiers identifiers;
+  bool nodeNameIsInput = false;
+  std::vector<const Yosys::LibertyAst*> outputPins;
+  for (auto* child : cell->children) {
+    if (child->id == "bus" || child->id == "bundle") {
+      auto* direction = findDirectionNode(child);
+      if (direction == nullptr || direction->value != "input") {
+        throw StatetableUnsupported("non-input buses and bundles are not modeled");
+      }
+      nodeNameIsInput = nodeNameIsInput ||
+          (!child->args.empty() && child->args[0] == nodeName);
+      continue;
+    }
+    if (child->id != "pin" || child->args.empty()) {
+      continue;
+    }
+    auto* direction = findDirectionNode(child);
+    const std::string value = direction != nullptr ? direction->value : "";
+    if (value == "inout") {
+      throw StatetableUnsupported("inout pins are not modeled");
+    }
+    if (findDirectChild(child, "three_state") != nullptr) {
+      throw StatetableUnsupported("three-state outputs are not modeled");
+    }
+    if (findDirectChild(child, "input_map") != nullptr) {
+      throw StatetableUnsupported("input_map is not modeled");
+    }
+    if (auto* internalNode = findDirectChild(child, "internal_node")) {
+      if (internalNode->value != nodeName) {
+        throw StatetableUnsupported(
+            "internal_node `" + internalNode->value + "` of pin `" +
+            child->args[0] + "` is not the statetable internal node");
+      }
+      auto* inverted = findDirectChild(child, "inverted_output");
+      identifiers.emplace(
+          child->args[0],
+          SNLBooleanTree::StateIdentifier{
+              0, inverted != nullptr && isTrueValue(inverted->value)});
+    }
+    if (value == "output") {
+      outputPins.push_back(child);
+    } else if (value == "input" && child->args[0] == nodeName) {
+      nodeNameIsInput = true;
+    }
+  }
+  if (outputPins.empty()) {
+    throw StatetableUnsupported("the cell has no output pin");
+  }
+  if (!nodeNameIsInput) {
+    identifiers.emplace(nodeName, SNLBooleanTree::StateIdentifier{0, false});
+  }
+
+  SNLDesignModeling::SequentialModel model;
+  model.kind = SNLDesignModeling::SequentialModel::Kind::Latch;
+  model.clockedOn = buildStatetableFunction(inputs, enable);
+  SNLDesignModeling::SequentialState state;
+  state.nextState = buildStatetableFunction(inputs, data);
+  if (!latch.clear.empty()) {
+    state.clear = buildStatetableFunction(inputs, latch.clear);
+  }
+  if (!latch.preset.empty()) {
+    state.preset = buildStatetableFunction(inputs, latch.preset);
+  }
+  if (state.clear.has_value() && state.preset.has_value()) {
+    using Value = SNLDesignModeling::SequentialState::ClearPresetValue;
+    state.clearPresetValue = latch.clearDominates ? Value::Zero : Value::One;
+  }
+  model.states.push_back(std::move(state));
+  for (auto* pin : outputPins) {
+    const auto& pinName = pin->args[0];
+    auto* term = primitive->getScalarTerm(NLName(pinName));
+    if (term == nullptr) {
+      throw StatetableUnsupported("output pin `" + pinName + "` is not a scalar term");
+    }
+    std::string function;
+    int line = 0;
+    if (auto* stateFunction = findDirectChild(pin, "state_function")) {
+      function = stateFunction->value;
+      line = stateFunction->line;
+    } else if (auto* internalNode = findDirectChild(pin, "internal_node")) {
+      function = pinName;  // resolves to the node through `identifiers`
+      line = internalNode->line;
+    } else {
+      throw StatetableUnsupported(
+          "output pin `" + pinName + "` has neither state_function nor internal_node");
+    }
+    try {
+      model.outputs.push_back({
+          term,
+          parseSequentialExpression(
+              primitive, function, identifiers, {},
+              "`state_function` expression for pin `" + pinName + "`", line)});
+    } catch (const SNLLibertyConstructorException& e) {
+      throw StatetableUnsupported(e.getReason());
+    }
+  }
+  SNLDesignModeling::setSequentialModel(primitive, model);
+  addSequentialModelArcs(model);
+}
+
 void parseTerms(
   SNLDesign* primitive,
   const Yosys::LibertyAst* top,
@@ -1511,15 +2026,6 @@ void parseCell(
     const bool hasUnsupportedStateModel =
         containsLibertyNode(cell, "statetable") ||
         containsLibertyNode(cell, "state_function");
-    if (hasUnsupportedStateModel) {
-      NAJA_LOG_WARN(
-        "In SNLLibertyConstructor, cell {} from {} uses unsupported Liberty "
-        "statetable/state_function behavioral modeling; leaving its truth "
-        "table uninitialized while preserving independently supported "
-        "timing/modeling.",
-        cellName,
-        sourcePath.string());
-    }
     FunctionParsingType type = FunctionParsingType::Combinational;
     if (cell->find("ff") || cell->find("ff_bank") || cell->find("memory") ||
         cell->find("latch")) {
@@ -1530,6 +2036,34 @@ void parseCell(
       type = FunctionParsingType::TimingOnly;
     }
     parseTerms(primitive, top, cell, type);
+    if (hasUnsupportedStateModel) {
+      // A cell described only by a statetable keeps the arcs its timing
+      // declares and, when the table is in the modeled subset, also gets a
+      // latch SequentialModel.
+      std::string reason;
+      const auto* statetable = findDirectChild(cell, "statetable");
+      if (type != FunctionParsingType::TimingOnly) {
+        reason = "state_function is only modeled for cells described by a statetable alone";
+      } else if (statetable == nullptr) {
+        reason = "state_function is only modeled together with a statetable";
+      } else {
+        try {
+          populateStatetableModel(primitive, cell, statetable);
+        } catch (const StatetableUnsupported& e) {
+          reason = e.what();
+        }
+      }
+      if (!reason.empty()) {
+        NAJA_LOG_WARN(
+          "In SNLLibertyConstructor, cell {} from {} uses unsupported Liberty "
+          "statetable/state_function behavioral modeling; leaving its truth "
+          "table uninitialized while preserving independently supported "
+          "timing/modeling ({}).",
+          cellName,
+          sourcePath.string(),
+          reason);
+      }
+    }
   } catch (const SNLLibertyConstructorException& e) {
     throw SNLLibertyConstructorException(
         buildCellErrorReason(cell, sourcePath, e.getReason()));

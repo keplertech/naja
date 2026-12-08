@@ -189,6 +189,7 @@ bool LibertyParser::shouldSkipStructuralChildren(const LibertyAst *ast) const
 		"memory",
 		"memory_read",
 		"memory_write",
+		"statetable",
 		"timing",
 
 		// "lu_table_template",
@@ -236,9 +237,14 @@ bool LibertyParser::shouldKeepStructuralChild(const LibertyAst *parent, const Li
 	if (parentId == "pg_pin")
 		return childId == "pg_type";
 
+	if (parentId == "statetable")
+		return childId == "table";
+
 	if (parentId == "pin")
 		return childId == "direction" || childId == "function" ||
 				childId == "state_function" || childId == "nextstate_type" ||
+				childId == "internal_node" || childId == "inverted_output" ||
+				childId == "three_state" || childId == "input_map" ||
 				childId == "signal_type" ||
 				childId == "memory_read" || childId == "memory_write" ||
 				childId == "timing";
