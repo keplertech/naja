@@ -273,6 +273,10 @@ struct NLID final {
   /// Hash all fields participating in equality.
   std::size_t hash() const noexcept {
     std::size_t seed = 0;
+    // Mix fields in order using a golden-ratio-derived constant and the prior
+    // seed. Unsigned size_t arithmetic wraps on both 32- and 64-bit platforms;
+    // the constant widens on 64-bit platforms without truncating the hash.
+    // Hashes are for in-memory lookup, not persistent or cross-platform IDs.
     auto combine = [&seed](std::size_t value) {
       seed ^= value + 0x9e3779b9U + (seed << 6) + (seed >> 2);
     };
