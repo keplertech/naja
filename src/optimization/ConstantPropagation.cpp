@@ -48,7 +48,7 @@ void ConstantPropagation::initializeTypesID() {
       printf("%s -> NAND\n", name.c_str());
 // LCOV_EXCL_STOP
 #endif
-      designObjectID2Type_[instance.getSNLInstance()->getModel()->getID()] =
+      designNLID2Type_[instance.getSNLInstance()->getModel()->getNLID()] =
           Type::NAND;
     } else if (name.find("XNOR") != std::string::npos) {
 #ifdef DEBUG_PRINTS
@@ -56,7 +56,7 @@ void ConstantPropagation::initializeTypesID() {
       printf("%s -> XNOR\n", name.c_str());
 // LCOV_EXCL_STOP
 #endif
-      designObjectID2Type_[instance.getSNLInstance()->getModel()->getID()] =
+      designNLID2Type_[instance.getSNLInstance()->getModel()->getNLID()] =
           Type::XNOR;
     } else if (name.find("NOR") != std::string::npos) {
 #ifdef DEBUG_PRINTS
@@ -64,7 +64,7 @@ void ConstantPropagation::initializeTypesID() {
       printf("%s -> NOR\n", name.c_str());
 // LCOV_EXCL_STOP
 #endif
-      designObjectID2Type_[instance.getSNLInstance()->getModel()->getID()] =
+      designNLID2Type_[instance.getSNLInstance()->getModel()->getNLID()] =
           Type::NOR;
     } else if (name.find("XOR") != std::string::npos) {
 #ifdef DEBUG_PRINTS
@@ -72,7 +72,7 @@ void ConstantPropagation::initializeTypesID() {
       printf("%s -> XOR\n", name.c_str());
 // LCOV_EXCL_STOP
 #endif
-      designObjectID2Type_[instance.getSNLInstance()->getModel()->getID()] =
+      designNLID2Type_[instance.getSNLInstance()->getModel()->getNLID()] =
           Type::XOR;
     } else if (name.find("AND") != std::string::npos) {
 #ifdef DEBUG_PRINTS
@@ -80,7 +80,7 @@ void ConstantPropagation::initializeTypesID() {
       printf("%s -> AND\n", name.c_str());
 // LCOV_EXCL_STOP
 #endif
-      designObjectID2Type_[instance.getSNLInstance()->getModel()->getID()] =
+      designNLID2Type_[instance.getSNLInstance()->getModel()->getNLID()] =
           Type::AND;
     } else if (name.find("OR") != std::string::npos) {
 #ifdef DEBUG_PRINTS
@@ -88,7 +88,7 @@ void ConstantPropagation::initializeTypesID() {
       printf("%s -> OR\n", name.c_str());
 // LCOV_EXCL_STOP
 #endif
-      designObjectID2Type_[instance.getSNLInstance()->getModel()->getID()] =
+      designNLID2Type_[instance.getSNLInstance()->getModel()->getNLID()] =
           Type::OR;
     } else if (name.find("INV") != std::string::npos) {
 #ifdef DEBUG_PRINTS
@@ -96,7 +96,7 @@ void ConstantPropagation::initializeTypesID() {
       printf("%s -> INV\n", name.c_str());
 // LCOV_EXCL_STOP
 #endif
-      designObjectID2Type_[instance.getSNLInstance()->getModel()->getID()] =
+      designNLID2Type_[instance.getSNLInstance()->getModel()->getNLID()] =
           Type::INV;
     } else if (name.find("BUF") != std::string::npos) {
 #ifdef DEBUG_PRINTS
@@ -104,7 +104,7 @@ void ConstantPropagation::initializeTypesID() {
       printf("%s -> BUF\n", name.c_str());
 // LCOV_EXCL_STOP
 #endif
-      designObjectID2Type_[instance.getSNLInstance()->getModel()->getID()] =
+      designNLID2Type_[instance.getSNLInstance()->getModel()->getNLID()] =
           Type::BUF;
     } else if (name.find("HA") != std::string::npos) {
 #ifdef DEBUG_PRINTS
@@ -112,7 +112,7 @@ void ConstantPropagation::initializeTypesID() {
       printf("%s -> HA\n", name.c_str());
 // LCOV_EXCL_STOP
 #endif
-      designObjectID2Type_[instance.getSNLInstance()->getModel()->getID()] =
+      designNLID2Type_[instance.getSNLInstance()->getModel()->getNLID()] =
           Type::HA;
     } else if (name.find("DFF") != std::string::npos) {
 #ifdef DEBUG_PRINTS
@@ -120,7 +120,7 @@ void ConstantPropagation::initializeTypesID() {
       printf("%s -> DFF\n", name.c_str());
 // LCOV_EXCL_STOP
 #endif
-      designObjectID2Type_[instance.getSNLInstance()->getModel()->getID()] =
+      designNLID2Type_[instance.getSNLInstance()->getModel()->getNLID()] =
           Type::DFF;
     } else if (name.find("MUX") != std::string::npos) {
 #ifdef DEBUG_PRINTS
@@ -128,7 +128,7 @@ void ConstantPropagation::initializeTypesID() {
       printf("%s -> MUX\n", name.c_str());
 // LCOV_EXCL_STOP
 #endif
-      designObjectID2Type_[instance.getSNLInstance()->getModel()->getID()] =
+      designNLID2Type_[instance.getSNLInstance()->getModel()->getNLID()] =
           Type::MUX;
     } else if (name.find("OAI") != std::string::npos) {
 #ifdef DEBUG_PRINTS
@@ -136,7 +136,7 @@ void ConstantPropagation::initializeTypesID() {
       printf("%s -> OAI\n", name.c_str());
 // LCOV_EXCL_STOP
 #endif
-      designObjectID2Type_[instance.getSNLInstance()->getModel()->getID()] =
+      designNLID2Type_[instance.getSNLInstance()->getModel()->getNLID()] =
           Type::OAI;
     }
   }
@@ -415,8 +415,11 @@ unsigned ConstantPropagation::computeOutputValueForConstantInstance(
          instance.getSNLInstance()->getName().getString().c_str());
 // LCOV_EXCL_STOP
 #endif
-  switch (
-      designObjectID2Type_[instance.getSNLInstance()->getModel()->getID()]) {
+  auto type = designNLID2Type_.find(instance.getSNLModel()->getNLID());
+  if (type == designNLID2Type_.end()) {
+    return (unsigned)-1;
+  }
+  switch (type->second) {
     case Type::AND: {
       for (DNLID termId = instance.getTermIndexes().first;
            termId != DNLID_MAX and termId <= instance.getTermIndexes().second;
@@ -735,8 +738,11 @@ unsigned ConstantPropagation::computeOutputValueForPartiallyConstantInstance(
          instance.getSNLInstance()->getName().getString().c_str());
 // LCOV_EXCL_STOP
 #endif
-  switch (
-      designObjectID2Type_[instance.getSNLInstance()->getModel()->getID()]) {
+  auto type = designNLID2Type_.find(instance.getSNLModel()->getNLID());
+  if (type == designNLID2Type_.end()) {
+    return (unsigned)-1;
+  }
+  switch (type->second) {
     case Type::AND: {
       for (DNLID termId = instance.getTermIndexes().first;
            termId != DNLID_MAX and termId <= instance.getTermIndexes().second;
