@@ -7,6 +7,7 @@
 #include <string>
 #include <tuple>
 #include <cstdint>
+#include <functional>
 
 namespace naja::NL {
 
@@ -269,6 +270,26 @@ struct NLID final {
             == std::tie(rid.type_, rid.dbID_, rid.libraryID_, rid.designID_, rid.designObjectID_, rid.instanceID_, rid.bit_);
   }
 
+  /// Hash all fields participating in equality.
+  std::size_t hash() const noexcept {
+    std::size_t seed = 0;
+    // Mix fields in order using a golden-ratio-derived constant and the prior
+    // seed. Unsigned size_t arithmetic wraps on both 32- and 64-bit platforms;
+    // the constant widens on 64-bit platforms without truncating the hash.
+    // Hashes are for in-memory lookup, not persistent or cross-platform IDs.
+    auto combine = [&seed](std::size_t value) {
+      seed ^= value + 0x9e3779b9U + (seed << 6) + (seed >> 2);
+    };
+    combine(static_cast<std::size_t>(type_));
+    combine(dbID_);
+    combine(libraryID_);
+    combine(designID_);
+    combine(designObjectID_);
+    combine(instanceID_);
+    combine(std::hash<Bit>{}(bit_));
+    return seed;
+  }
+
   friend bool operator!=(const NLID& lid, const NLID& rid) {
     return std::tie(lid.type_, lid.dbID_, lid.libraryID_, lid.designID_, lid.designObjectID_, lid.instanceID_, lid.bit_)
             != std::tie(rid.type_, rid.dbID_, rid.libraryID_, rid.designID_, rid.designObjectID_, rid.instanceID_, rid.bit_);
@@ -322,3 +343,14 @@ struct NLIDComp {
 };
 
 }  // namespace naja::NL
+
+namespace std {
+
+template<>
+struct hash<naja::NL::NLID> {
+  size_t operator()(const naja::NL::NLID& id) const noexcept {
+    return id.hash();
+  }
+};
+
+}  // namespace std
