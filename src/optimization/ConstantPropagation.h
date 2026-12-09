@@ -43,6 +43,8 @@ class ConstantPropagation {
   unsigned computeOutputValueForConstantInstance(DNLID instanceID);
   unsigned computeOutputValueForPartiallyConstantInstance(DNLID instanceID);
   unsigned computeOutputValue(DNLID instanceID);
+  unsigned computeOutputBitValue(const DNLInstanceFull& instance,
+                                 const SNLTruthTable& table);
   //void computOuputValuesforHalfAdder(DNLID instanceID);
   void performConstantPropagationAnalysis();
   void propagateConstants();

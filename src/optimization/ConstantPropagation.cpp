@@ -261,6 +261,70 @@ unsigned ConstantPropagation::computeOutputValue(DNLID instanceID) {
   return (unsigned)-1;
 }
 
+unsigned ConstantPropagation::computeOutputBitValue(
+    const DNLInstanceFull& instance, const SNLTruthTable& table) {
+  const auto dependencies = NLBitDependencies::decodeBits(table.getDependencies());
+  if (dependencies.size() != table.size()) return (unsigned)-1;
+  SNLTruthTable::ConstantInputs constants;
+  std::vector<bool> inputs(table.size());
+  for (size_t index = 0; index < dependencies.size(); ++index) {
+    if (dependencies[index] >
+        instance.getTermIndexes().second - instance.getTermIndexes().first)
+      return (unsigned)-1;
+    const auto& term = dnl_->getDNLTerminalFromID(
+        instance.getTermIndexes().first + dependencies[index]);
+    if (term.getSnlBitTerm()->getDirection() != SNLTerm::Direction::Input)
+      return (unsigned)-1;
+    if (constants0_.contains(term.getIsoID())) {
+      constants.emplace_back(index, false);
+    } else if (constants1_.contains(term.getIsoID())) {
+      constants.emplace_back(index, true);
+      inputs[index] = true;
+    }
+  }
+
+  using Generic = SNLTruthTable::GenericType;
+  if (table.getGenericType() == Generic::VECTOR_SELECT) {
+    if (constants.size() != table.size()) return (unsigned)-1;
+    const auto value = table.evaluateVectorSelect(inputs);
+    return value ? unsigned(*value) : (unsigned)-1;
+  }
+  if (table.getGenericType() == Generic::VECTOR_UPDATE) {
+    if (constants.size() != table.size()) return (unsigned)-1;
+    return unsigned(table.evaluateVectorUpdate(inputs));
+  }
+
+  // Reduce in table-local variable order, not model input or bus-term ID order.
+  // Metadata-only families without a reduction evaluator must stay dynamic.
+  const auto localDeps = SNLTruthTable::fullDependencies(table.size());
+  SNLTruthTable local;
+  switch (table.getGenericType()) {
+    case Generic::NONE:
+      if (table.size() <= 6) {
+        local = SNLTruthTable(table.size(), uint64_t(table.bits()), localDeps);
+      } else {
+        std::vector<bool> bits(table.bits().size());
+        for (size_t i = 0; i < bits.size(); ++i) bits[i] = table.bits().bit(i);
+        local = SNLTruthTable(table.size(), bits, localDeps);
+      }
+      break;
+    case Generic::AND:
+    case Generic::NAND:
+    case Generic::OR:
+    case Generic::NOR:
+    case Generic::XOR:
+    case Generic::XNOR:
+      local = SNLTruthTable(table.size(), table.getGenericType(), localDeps);
+      break;
+    default:
+      return (unsigned)-1;
+  }
+  const auto reduced = local.getReducedWithConstants(constants);
+  if (reduced.all0()) return 0;
+  if (reduced.all1()) return 1;
+  return (unsigned)-1;
+}
+
 void ConstantPropagation::performConstantPropagationAnalysis() {
   std::set<DNLID> constants;
   constants.insert(initialConstants0_.begin(), initialConstants0_.end());
@@ -384,11 +448,33 @@ void ConstantPropagation::performConstantPropagationAnalysis() {
               partialConstantInstances_.erase(reader.getDNLInstance().getID());
 
             } else {
-              if (!reader.getDNLInstance().isTop()) {
+              if (!reader.getDNLInstance().isTop() && output.size() == 1) {
                 partialConstantInstances_.insert(
                     reader.getDNLInstance().getID());
               }
             }
+          }
+        } else if (truthTableEngine_ && output.size() > 1) {
+          const auto instance = reader.getDNLInstance();
+          const auto* model = instance.getSNLModel();
+          if (SNLDesignModeling::isSequential(model) || NLDB0::isMemory(model) ||
+              SNLDesignModeling::hasMemoryInterface(model)) continue;
+          std::vector<SNLTruthTable> tables;
+          for (const auto& term : output) {
+            tables.push_back(SNLDesignModeling::getTruthTable(
+                instance.getSNLInstance(), term.getSnlBitTerm()->getOrderID()));
+          }
+          if (std::any_of(tables.begin(), tables.end(),
+              [](const auto& table) { return !table.isInitialized(); })) continue;
+          // Reduction replaces a single output. Multi-output instances never
+          // enter its candidate list, even if only one output remains dynamic.
+          for (size_t i = 0; i < output.size(); ++i) {
+            const auto value = computeOutputBitValue(instance, tables[i]);
+            const auto isoID = output[i].getIsoID();
+            if (value == 0 && constants0_.insert(isoID).second)
+              constantsNew.insert(isoID);
+            else if (value == 1 && constants1_.insert(isoID).second)
+              constantsNew.insert(isoID);
           }
         }
       }

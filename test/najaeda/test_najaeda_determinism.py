@@ -373,6 +373,28 @@ def worker(kind, source, output, run):
             db.loadVHDL(source, top="top", diagnostics_report_path=None)
         top = universe.getTopDesign()
         assert top.getInstance("u").getModel() == db.getLibrary("CELL_LIB").getSNLDesign("CELL_A")
+    elif kind == "liberty_cp":
+        db.loadLibertyPrimitives([source])
+        top = naja.SNLDesign.create(naja.NLLibrary.create(db, "designs"), "top")
+        universe.setTopDesign(top)
+        model = db.getLibrary("binary").getSNLDesign("pair")
+        zero = naja.SNLScalarNet.create(top, "zero")
+        zero.setType(naja.SNLNet.Type.Assign0)
+        runtime = naja.SNLScalarNet.create(top, "runtime")
+        naja.SNLScalarTerm.create(top, naja.SNLTerm.Direction.Input, "a").setNet(runtime)
+        for index in range(4):
+            instance = naja.SNLInstance.create(top, model, "cell" + str(index))
+            instance.getInstTerm(model.getTerm("A")).setNet(zero)
+            instance.getInstTerm(model.getTerm("B")).setNet(runtime if index % 2 else zero)
+            for name in ("S", "C"):
+                net = naja.SNLScalarNet.create(top, name + str(index))
+                instance.getInstTerm(model.getTerm(name)).setNet(net)
+                naja.SNLScalarTerm.create(top, naja.SNLTerm.Direction.Output,
+                                         name + str(index)).setNet(net)
+        universe.applyConstantPropagation()
+        assert top.getTerm("C1").getNet().isConstant0()
+        assert not top.getTerm("S1").getNet().isConstant()
+        universe.applyDLE()
     elif kind == "liberty_cones":
         # Alternate serial and parallel bus extraction across fresh processes;
         # node IDs, adjacency order and artifacts must agree without sorting.
@@ -479,7 +501,7 @@ def worker(kind, source, output, run):
         universe = naja.NLUniverse.create()
         db = naja.NLDB.create(universe)
         db.loadLibertyPrimitives([str(Path(source).with_name("cells.lib"))])
-    elif kind in ("liberty_cones", "liberty_timing"):
+    elif kind in ("liberty_cones", "liberty_timing", "liberty_cp"):
         db = naja.NLDB.create(naja.NLUniverse.create())
         db.loadLibertyPrimitives([source])
     naja.NLDB.loadNajaIF(str(output / "original" / "snapshot"))
@@ -569,6 +591,20 @@ class NajaEDADeterminismTest(unittest.TestCase):
                 else:
                     with self.subTest(language=kind, run=run, phase="fresh process"):
                         self.assert_artifacts_equal(baseline, original)
+
+    def test_multi_output_constant_propagation(self):
+        self.check_determinism("liberty_cp", """
+library (binary) {
+  cell (low) { pin(Z) { direction : output; function : "0"; } }
+  cell (high) { pin(Z) { direction : output; function : "1"; } }
+  cell (pair) {
+    pin(A) { direction : input; }
+    pin(B) { direction : input; }
+    pin(S) { direction : output; function : "A ^ B"; }
+    pin(C) { direction : output; function : "A * B"; }
+  }
+}
+""")
 
     def test_logic_cone_mixed_timing(self):
         self.check_determinism("liberty_cones", """
@@ -2088,7 +2124,7 @@ if __name__ == "__main__":
         if len(sys.argv) > 4 and sys.argv[4] in ("sv_liberty", "vhd_liberty"):
             db = naja.NLDB.create(naja.NLUniverse.create())
             db.loadLibertyPrimitives([str(Path(sys.argv[2]).parents[2] / "cells.lib")])
-        elif len(sys.argv) > 4 and sys.argv[4] in ("liberty_cones", "liberty_timing"):
+        elif len(sys.argv) > 4 and sys.argv[4] in ("liberty_cones", "liberty_timing", "liberty_cp"):
             db = naja.NLDB.create(naja.NLUniverse.create())
             db.loadLibertyPrimitives([str(Path(sys.argv[2]).parents[2] / ("source." + sys.argv[4]))])
         naja.NLDB.loadNajaIF(sys.argv[2])

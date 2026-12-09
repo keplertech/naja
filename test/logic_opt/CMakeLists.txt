@@ -22,6 +22,7 @@ GTEST_DISCOVER_TESTS(loadlessLogicRemoverTests)
 SET(constantPropagationSources
   ConstantPropagationTests.cpp
   ConstantPropagationLibertyTests.cpp
+  ConstantPropagationMultiOutputTests.cpp
 )
 
 ADD_EXECUTABLE(constantPropagationTests ${constantPropagationSources})

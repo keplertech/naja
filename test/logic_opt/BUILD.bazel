@@ -24,6 +24,8 @@ cc_test(
     srcs = [
         "ConstantPropagationTests.cpp",
         "ConstantPropagationLibertyTests.cpp",
+        "ConstantPropagationMultiOutputTests.cpp",
+        "//test/nl/formats/vhdl:VHDLTestUtils.h",
     ],
     deps = [
         "//src/nl/formats/liberty:naja_snl_liberty",
