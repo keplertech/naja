@@ -7,7 +7,7 @@
 #include <cstddef>
 
 #include "DNL.h"
-#include <map>
+#include <unordered_map>
 #include "SNLTruthTable.h"
 
 using namespace naja::NL;
@@ -50,7 +50,7 @@ class ConstantPropagation {
   void changeDriverToLocal1(SNLInstTerm* term, DNLID id);
   DNLFull* dnl_ = nullptr;
   // A design ID is only unique within its library; keep the full identity.
-  std::map<NLID, Type> designNLID2Type_;
+  std::unordered_map<NLID, Type> designNLID2Type_;
   std::set<DNLID> initialConstants0_;
   std::set<DNLID> initialConstants1_;
   std::set<DNLID> constants0_;

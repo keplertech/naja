@@ -4,6 +4,10 @@
 
 #include "gtest/gtest.h"
 
+#include <array>
+#include <limits>
+#include <unordered_map>
+
 #include "NLID.h"
 using namespace naja::NL;
 
@@ -24,6 +28,50 @@ TEST(NLIDTest, testComparisons) {
   EXPECT_EQ(NLID(0), NLID(NLID::Type::DB, 0, 0, 0, 0, 0, 0));
   EXPECT_GT(NLID(1), NLID(NLID::Type::DB, 0, 0, 0, 0, 0, 0));
   EXPECT_GE(NLID(1), NLID(NLID::Type::DB, 0, 0, 0, 0, 0, 0));
+}
+
+TEST(NLIDTest, testHashEquality) {
+  const std::hash<NLID> hash;
+  const NLID design(1, 2, 3);
+  const NLID explicitDesign(NLID::Type::Design, 1, 2, 3, 0, 0, 0);
+  ASSERT_EQ(design, explicitDesign);
+  EXPECT_EQ(hash(design), hash(explicitDesign));
+  EXPECT_EQ(design.hash(), hash(design));
+  static_assert(noexcept(hash(design)));
+
+  std::unordered_map<NLID, int> values;
+  values.emplace(design, 42);
+  EXPECT_FALSE(values.emplace(explicitDesign, 99).second);
+  EXPECT_EQ(1, values.size());
+  EXPECT_EQ(42, values.at(explicitDesign));
+}
+
+TEST(NLIDTest, testHashUsesEveryIdentityField) {
+  const NLID base(NLID::Type::TermBit, 1, 2, 3, 4, 5, -6);
+  const std::array<NLID, 9> variants {{
+    {NLID::Type::NetBit, 1, 2, 3, 4, 5, -6},
+    {NLID::Type::TermBit, 2, 2, 3, 4, 5, -6},
+    {NLID::Type::TermBit, 1, 3, 3, 4, 5, -6},
+    {NLID::Type::TermBit, 1, 2, 4, 4, 5, -6},
+    {NLID::Type::TermBit, 1, 2, 3, 5, 5, -6},
+    {NLID::Type::TermBit, 1, 2, 3, 4, 6, -6},
+    {NLID::Type::TermBit, 1, 2, 3, 4, 5, 6},
+    {NLID::Type::TermBit, 1, 2, 3, 4, 5, std::numeric_limits<NLID::Bit>::min()},
+    {NLID::Type::TermBit, 1, 2, 3, 4, 5, std::numeric_limits<NLID::Bit>::max()},
+  }};
+  std::unordered_map<NLID, int> values {{base, 0}};
+  int value = 1;
+  for (const auto& id : variants) {
+    EXPECT_NE(base, id);
+    EXPECT_NE(std::hash<NLID>{}(base), std::hash<NLID>{}(id));
+    EXPECT_TRUE(values.emplace(id, value++).second);
+  }
+  EXPECT_EQ(variants.size() + 1, values.size());
+  value = 1;
+  for (const auto& id : variants) {
+    EXPECT_EQ(value++, values.at(id));
+  }
+  EXPECT_EQ(0, values.at(base));
 }
 
 TEST(NLIDTest, testDesignReference) {
