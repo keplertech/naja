@@ -146,6 +146,23 @@ hardware timing values or graph-specific allocation counts. Scopes close even
 when a pass raises an exception. Enable the report before importing the native
 module, for example ``NAJA_PERF=/tmp/timing_perf.log python analysis.py``.
 
+Constant propagation
+--------------------
+
+``NLUniverse.applyConstantPropagation()`` evaluates combinational cells per
+output bit when every output has a truth table. This includes word muxes, full
+adders, and multi-output Liberty cells. Each proven constant output is rewired
+independently; dynamic outputs retain their drivers. Vector select/update
+evaluators require all inputs in the output's dependency set to be constant.
+Metadata-only arithmetic, divmod and table-select tables currently remain
+dynamic because they have no constant-reduction evaluator. Sequential models
+and memories are excluded from this per-output path. Cells with a ``Q`` output
+retain the legacy dispatch.
+
+Multi-output cells are excluded from single-output cell reduction. Constant
+propagation retains the instance; ``NLUniverse.applyDLE()`` can remove it once
+all of its outputs are unused.
+
 Content hashes
 --------------
 

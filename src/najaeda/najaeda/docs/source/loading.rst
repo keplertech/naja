@@ -541,8 +541,10 @@ save/load. The VHDL loader uses the shared family for nonconstant vector bit
 reads whose index domain is provably in bounds. Formal consumers need a
 ``VECTOR_SELECT`` encoder that handles invalid selections explicitly; its
 binary evaluator returns no value for an out-of-range bit rather than inventing
-a Boolean value. Scalar constant propagation folds fully known, valid reads;
-other cases remain conservative.
+a Boolean value. Constant propagation folds fully known, valid reads per output
+bit, including windows wider than one bit; invalid bits remain dynamic.
+Vector updates likewise fold each output whose dependent inputs are fully known.
+Partially known vector operations remain conservative.
 
 VHDL arithmetic currently retains its scalar full-adder lowering; the compact
 add/subtract lowering described here applies to SystemVerilog.

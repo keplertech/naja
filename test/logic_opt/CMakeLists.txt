@@ -20,8 +20,10 @@ TARGET_LINK_LIBRARIES(loadlessLogicRemoverTests naja_dnl naja_opt gmock gtest_ma
 GTEST_DISCOVER_TESTS(loadlessLogicRemoverTests)
 
 SET(constantPropagationSources
+  ConstantPropagationTestMain.cpp
   ConstantPropagationTests.cpp
   ConstantPropagationLibertyTests.cpp
+  ConstantPropagationMultiOutputTests.cpp
 )
 
 ADD_EXECUTABLE(constantPropagationTests ${constantPropagationSources})
@@ -31,7 +33,7 @@ if(ENABLE_TEST_DOT)
     NAJA_ENABLE_TEST_DOT)
 endif()
 
-TARGET_LINK_LIBRARIES(constantPropagationTests naja_opt naja_snl_visual naja_snl_liberty gmock gtest_main)
+TARGET_LINK_LIBRARIES(constantPropagationTests naja_opt naja_snl_visual naja_snl_liberty TBB::tbb gmock gtest)
 
 GTEST_DISCOVER_TESTS(constantPropagationTests)
 

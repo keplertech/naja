@@ -3148,7 +3148,13 @@ SNLTruthTable SNLDesignModeling::getTruthTable(const SNLDesign* design,
                << design->getName().getString() << ">";
         throw NLException(reason.str());
       }
-      return NLDB0::getPrimitiveTruthTable(design);
+      const auto bit = static_cast<NLID::Bit>(outputCount - 1 - outputID);
+      const auto table = NLDB0::getPrimitiveTruthTable(design);
+      return SNLTruthTable(table.size(), static_cast<uint64_t>(table.bits()),
+          NLBitDependencies::encodeBits({
+              NLDB0::getMux2InputA(design)->getBit(bit)->getOrderID(),
+              NLDB0::getMux2InputB(design)->getBit(bit)->getOrderID(),
+              NLDB0::getMux2Select(design)->getOrderID()}));
     } else if (NLDB0::isVectorSelect(design)) {
       return NLDB0::getVectorSelectTruthTable(design, flatTermID);
     } else if (NLDB0::isVectorUpdate(design)) {

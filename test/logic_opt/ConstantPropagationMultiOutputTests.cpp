@@ -1,0 +1,307 @@
+// SPDX-FileCopyrightText: 2026 The Naja authors <https://github.com/najaeda/naja/blob/main/AUTHORS>
+// SPDX-License-Identifier: Apache-2.0
+
+#include "gtest/gtest.h"
+
+#include "../nl/formats/vhdl/VHDLTestUtils.h"
+
+#include "ConstantPropagation.h"
+#include "NLLibraryTruthTables.h"
+#include "NLDB0.h"
+#include "Reduction.h"
+#include "RemoveLoadlessLogic.h"
+#include "SNLBusTerm.h"
+#include "SNLBusTermBit.h"
+#include "SNLDesignModeling.h"
+#include "SNLScalarNet.h"
+#include "SNLScalarTerm.h"
+
+using namespace naja::NL;
+using namespace naja::NAJA_OPT;
+
+namespace {
+
+class MultiOutputConstantPropagationTests : public ::testing::TestWithParam<bool> {
+ protected:
+  void SetUp() override {
+    auto* universe = NLUniverse::create();
+    auto* db = NLDB::create(universe);
+    primitives = NLLibrary::create(db, NLLibrary::Type::Primitives);
+    for (bool value : {false, true}) {
+      auto* model = SNLDesign::create(primitives, SNLDesign::Type::Primitive);
+      SNLScalarTerm::create(model, SNLTerm::Direction::Output);
+      SNLDesignModeling::setTruthTable(model,
+          value ? SNLTruthTable::Logic1() : SNLTruthTable::Logic0());
+    }
+    NLLibraryTruthTables::construct(primitives);
+    top = SNLDesign::create(NLLibrary::create(db));
+    universe->setTopDesign(top);
+  }
+  void TearDown() override {
+    naja::DNL::destroy();
+    NLUniverse::get()->destroy();
+  }
+  SNLInstance* cell(SNLDesign* model, const std::vector<int>& inputs) {
+    auto* instance = SNLInstance::create(top, model);
+    size_t index = 0;
+    for (auto* term : model->getBitTerms()) {
+      auto* net = SNLScalarNet::create(top);
+      instance->setTermNet(term, net);
+      if (term->getDirection() == SNLTerm::Direction::Input) {
+        const auto value = inputs.at(index++);
+        if (value >= 0) net->setType(value ? SNLNet::Type::Assign1 : SNLNet::Type::Assign0);
+        else {
+          SNLScalarTerm::create(top, SNLTerm::Direction::Input)->setNet(net);
+          freeInputs.push_back(net);
+        }
+      } else {
+        auto* output = SNLScalarTerm::create(top, SNLTerm::Direction::Output);
+        output->setNet(net);
+        outputs.push_back(output);
+      }
+    }
+    return instance;
+  }
+  void optimize(bool engine = true, bool removeLoadless = true) {
+    ConstantPropagation propagation;
+    propagation.setTruthTableEngine(engine);
+    propagation.setNormalizedUniquification(GetParam());
+    propagation.run();
+    // All cells in these designs have several outputs. None may reach Reduction.
+    EXPECT_TRUE(propagation.getPartialConstantReaders().empty());
+    ReductionOptimization reduction(propagation.getPartialConstantReaders());
+    reduction.setNormalizedUniquification(GetParam());
+    reduction.run();
+    if (removeLoadless) {
+      LoadlessLogicRemover remover;
+      remover.setNormalizedUniquification(GetParam());
+      remover.process();
+    }
+  }
+  void expectOutputs(const std::vector<int>& expected) {
+    ASSERT_EQ(expected.size(), outputs.size());
+    for (size_t i = 0; i < expected.size(); ++i) {
+      ASSERT_NE(nullptr, outputs[i]->getNet());
+      EXPECT_EQ(expected[i] >= 0, outputs[i]->getNet()->isConstant()) << i;
+      if (expected[i] >= 0)
+        EXPECT_EQ(bool(expected[i]), outputs[i]->getNet()->isConstant1()) << i;
+    }
+  }
+  std::vector<std::vector<bool>> sample() {
+    std::vector<std::vector<bool>> result;
+    for (unsigned row = 0; row < (1u << freeInputs.size()); ++row) {
+      std::unordered_map<SNLBitNet*, bool> values;
+      std::unordered_set<SNLBitNet*> visiting;
+      for (size_t i = 0; i < freeInputs.size(); ++i) values[freeInputs[i]] = (row >> i) & 1;
+      std::vector<bool> outputValues;
+      for (auto* output : outputs) outputValues.push_back(test::evaluateRTL(output->getNet(), values, visiting));
+      result.push_back(outputValues);
+    }
+    return result;
+  }
+  NLLibrary* primitives = nullptr;
+  SNLDesign* top = nullptr;
+  std::vector<SNLScalarTerm*> outputs;
+  std::vector<SNLBitNet*> freeInputs;
+};
+
+TEST_P(MultiOutputConstantPropagationTests, MuxConstantsAndLoadlessRemoval) {
+  auto* model = NLDB0::getOrCreateMux2(4);
+  // Bus inputs and outputs are enumerated most significant bit first.
+  auto* first = cell(model, {1, 0, 1, 0, 0, 1, 0, 1, 0});
+  auto* second = cell(model, {1, 0, 1, 0, 0, 1, 0, 1, 1});
+  const auto firstID = first->getID();
+  const auto secondID = second->getID();
+  const auto before = sample();
+  ASSERT_EQ((std::vector<bool>{1, 0, 1, 0, 0, 1, 0, 1}), before.front());
+  optimize(true, false);
+  expectOutputs({1, 0, 1, 0, 0, 1, 0, 1});
+  EXPECT_NE(nullptr, top->getInstance(firstID));
+  EXPECT_NE(nullptr, top->getInstance(secondID));
+  LoadlessLogicRemover remover;
+  remover.setNormalizedUniquification(GetParam());
+  remover.process();
+  EXPECT_EQ(nullptr, top->getInstance(firstID));
+  EXPECT_EQ(nullptr, top->getInstance(secondID));
+  EXPECT_EQ(before, sample());
+}
+
+TEST_P(MultiOutputConstantPropagationTests, MuxPartialBitsSurviveFullPipeline) {
+  auto* model = NLDB0::getOrCreateMux2(4);
+  auto* instance = cell(model, {1, -1, 0, -1, -1, -1, -1, -1, 0});
+  const auto id = instance->getID();
+  const auto before = sample();
+  std::vector<SNLBitNet*> originalOutputs;
+  for (auto* output : outputs) originalOutputs.push_back(output->getNet());
+  optimize();
+  expectOutputs({1, -1, 0, -1});
+  ASSERT_EQ(instance, top->getInstance(id));
+  EXPECT_EQ(model, instance->getModel());
+  // Dynamic outputs retain their original driver and net.
+  for (size_t i : {1u, 3u}) EXPECT_EQ(originalOutputs[i], outputs[i]->getNet());
+  EXPECT_EQ(before, sample());
+}
+
+TEST_P(MultiOutputConstantPropagationTests, MuxSelectedConstantWordOnly) {
+  auto* model = NLDB0::getOrCreateMux2(4);
+  cell(model, {1, 0, 0, 1, -1, -1, -1, -1, 0});
+  cell(model, {1, 0, 0, 1, -1, -1, -1, -1, 1});
+  const auto before = sample();
+  optimize();
+  expectOutputs({1, 0, 0, 1, -1, -1, -1, -1});
+  EXPECT_EQ(before, sample());
+}
+
+TEST_P(MultiOutputConstantPropagationTests, FullAdderPartialAndCompleteConstants) {
+  auto* model = NLDB0::getFA();
+  auto* partial = cell(model, {0, 0, -1});
+  const auto id = partial->getID();
+  cell(model, {1, 1, 0});
+  cell(model, {0, 1, 0});
+  const auto before = sample();
+  ASSERT_EQ((std::vector<std::vector<bool>>{{0, 0, 0, 1, 1, 0}, {1, 0, 0, 1, 1, 0}}), before);
+  optimize();
+  expectOutputs({-1, 0, 0, 1, 1, 0});
+  ASSERT_EQ(partial, top->getInstance(id));
+  EXPECT_EQ(model, partial->getModel());
+  EXPECT_EQ(before, sample());
+}
+
+TEST_P(MultiOutputConstantPropagationTests, VectorSelectAndUpdateKnownInputs) {
+  cell(NLDB0::getOrCreateVectorSelect({4, 2, 3, false}),
+      {1, 0, 1, 0, 0, 0, 1});
+  cell(NLDB0::getOrCreateVectorUpdate({3, 2, 2, false}),
+      {1, 0, 1, 1, 0, 0, 1, 1});
+  optimize();
+  expectOutputs({0, 1, 1, 0, 1});
+}
+
+TEST_P(MultiOutputConstantPropagationTests, VectorPartialAndInvalidReadStayDynamic) {
+  cell(NLDB0::getOrCreateVectorSelect({3, 2, 2, false}),
+      {1, 0, 1, 1, 1});
+  cell(NLDB0::getOrCreateVectorUpdate({2, 1, 1, false}),
+      {0, 1, -1, 0, 1});
+  optimize();
+  expectOutputs({-1, -1, -1, -1});
+}
+
+TEST_P(MultiOutputConstantPropagationTests, MetadataOnlyArithmeticStaysDynamic) {
+  // Word arithmetic, divmod and table-select currently have metadata-only
+  // tables with no constant-reduction evaluator, even for fully known inputs.
+  for (auto* model : {NLDB0::getOrCreateAddSub(3, false),
+                     NLDB0::getOrCreateMultiply(3),
+                     NLDB0::getOrCreateShift({3, 2, false, false}),
+                     NLDB0::getOrCreateDivMod({3, false}),
+                     NLDB0::getOrCreateTableSelect({2, 2, 1})}) {
+    size_t inputs = 0;
+    for (auto* term : model->getBitTerms())
+      inputs += term->getDirection() == SNLTerm::Direction::Input;
+    cell(model, std::vector<int>(inputs, 0));
+  }
+  optimize();
+  expectOutputs(std::vector<int>(outputs.size(), -1));
+}
+
+TEST_P(MultiOutputConstantPropagationTests, NoConstantInputsStayDynamic) {
+  cell(NLDB0::getFA(), {-1, -1, -1});
+  cell(NLDB0::getOrCreateMux2(2), {-1, -1, -1, -1, -1});
+  optimize();
+  expectOutputs(std::vector<int>(outputs.size(), -1));
+}
+
+TEST_P(MultiOutputConstantPropagationTests, DisabledEngineDoesNotUsePerOutputTables) {
+  cell(NLDB0::getFA(), {0, 0, 0});
+  cell(NLDB0::getOrCreateMux2(2), {0, 0, 0, 0, 0});
+  optimize(false);
+  expectOutputs(std::vector<int>(outputs.size(), -1));
+}
+
+TEST_P(MultiOutputConstantPropagationTests, WordFlopRemainsSequential) {
+  auto* flop = NLDB0::getOrCreateDFF(3);
+  size_t inputs = 0;
+  for (auto* term : flop->getBitTerms())
+    inputs += term->getDirection() == SNLTerm::Direction::Input;
+  auto* instance = cell(flop, std::vector<int>(inputs, 0));
+  const auto id = instance->getID();
+  optimize();
+  expectOutputs({-1, -1, -1});
+  ASSERT_EQ(instance, top->getInstance(id));
+  EXPECT_EQ(flop, instance->getModel());
+}
+
+TEST_P(MultiOutputConstantPropagationTests, LegacyQDispatchPreservesResults) {
+  auto* model = SNLDesign::create(primitives, SNLDesign::Type::Primitive, NLName("AND"));
+  SNLScalarTerm::create(model, SNLTerm::Direction::Input, NLName("A"));
+  SNLScalarTerm::create(model, SNLTerm::Direction::Input, NLName("B"));
+  SNLScalarTerm::create(model, SNLTerm::Direction::Output, NLName("Q"));
+  SNLScalarTerm::create(model, SNLTerm::Direction::Output, NLName("other"));
+  // Deliberately different from the legacy classifier: Q must still use that
+  // evaluator. A partially constant multi-output Q cell must also avoid Reduction.
+  SNLDesignModeling::setTruthTables(model, {SNLTruthTable::Logic1(), SNLTruthTable::Logic1()});
+  cell(model, {0, -1});
+  cell(model, {1, -1});
+  optimize();
+  expectOutputs({0, -1, -1, -1});
+}
+
+TEST_P(MultiOutputConstantPropagationTests, MissingTablesStayDynamic) {
+  auto* model = SNLDesign::create(primitives, SNLDesign::Type::Primitive);
+  SNLScalarTerm::create(model, SNLTerm::Direction::Input);
+  SNLScalarTerm::create(model, SNLTerm::Direction::Output);
+  SNLScalarTerm::create(model, SNLTerm::Direction::Output);
+  cell(model, {0});
+  optimize();
+  expectOutputs({-1, -1});
+}
+
+TEST_P(MultiOutputConstantPropagationTests, SequentialModelWithoutQStaysDynamic) {
+  auto* model = SNLDesign::create(primitives, SNLDesign::Type::Primitive);
+  auto* clock = SNLScalarTerm::create(model, SNLTerm::Direction::Input);
+  auto* data = SNLScalarTerm::create(model, SNLTerm::Direction::Input);
+  auto* first = SNLScalarTerm::create(model, SNLTerm::Direction::Output);
+  auto* second = SNLScalarTerm::create(model, SNLTerm::Direction::Output);
+  SNLDesignModeling::setTruthTables(model, {SNLTruthTable::Logic1(), SNLTruthTable::Logic1()});
+  SNLDesignModeling::addClockToOutputsArcs(clock, {first, second});
+  SNLDesignModeling::addInputsToClockArcs({data}, clock);
+  ASSERT_TRUE(SNLDesignModeling::isSequential(model));
+  cell(model, {0, 0});
+  optimize();
+  expectOutputs({-1, -1});
+}
+
+TEST_P(MultiOutputConstantPropagationTests, ReadOnlyMemoryStaysDynamic) {
+  cell(NLDB0::getOrCreateMemory({2, 2, 1, 1, 0}), {0});
+  optimize();
+  expectOutputs({-1, -1});
+}
+
+TEST_P(MultiOutputConstantPropagationTests, PropagatesIntoAnotherMultiOutputCell) {
+  auto* consumer = cell(NLDB0::getFA(), {-1, -1, -1});
+  auto* producer = cell(NLDB0::getFA(), {0, 0, -1});
+  auto* carry = producer->getInstTerm(NLDB0::getFAOutputCO())->getNet();
+  consumer->setTermNet(NLDB0::getFAInputA(), carry);
+  consumer->setTermNet(NLDB0::getFAInputB(), carry);
+  optimize();
+  expectOutputs({-1, 0, -1, 0});
+}
+
+TEST_P(MultiOutputConstantPropagationTests, MultiChunkTablesReducePerOutput) {
+  auto* model = SNLDesign::create(primitives, SNLDesign::Type::Primitive);
+  for (unsigned i = 0; i < 7; ++i)
+    SNLScalarTerm::create(model, SNLTerm::Direction::Input);
+  SNLScalarTerm::create(model, SNLTerm::Direction::Output);
+  SNLScalarTerm::create(model, SNLTerm::Direction::Output);
+  std::vector<bool> conjunction(128, false), disjunction(128, true);
+  conjunction.back() = true;
+  disjunction.front() = false;
+  const auto deps = SNLTruthTable::fullDependencies(7);
+  SNLDesignModeling::setTruthTables(model,
+      {SNLTruthTable(7, conjunction, deps), SNLTruthTable(7, disjunction, deps)});
+  cell(model, {0, -1, -1, -1, -1, -1, -1});
+  optimize();
+  expectOutputs({0, -1});
+}
+
+INSTANTIATE_TEST_SUITE_P(Uniquification, MultiOutputConstantPropagationTests, ::testing::Bool());
+
+}  // namespace

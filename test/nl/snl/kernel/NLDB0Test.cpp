@@ -683,16 +683,21 @@ TEST_F(NLDB0Test, testMux2TruthTable) {
   for (auto* bitTerm: mux232Y->getBits()) {
     auto bitTT = SNLDesignModeling::getTruthTable(mux232, bitTerm->getFlatID());
     EXPECT_TRUE(bitTT.isInitialized());
-    EXPECT_EQ(tt, bitTT);
+    EXPECT_EQ(tt.size(), bitTT.size());
+    EXPECT_EQ(tt.bits(), bitTT.bits());
     EXPECT_EQ(
-      std::vector<size_t>({0, 1, 2}),
+      std::vector<size_t>({mux232A->getBit(bitTerm->getBit())->getOrderID(),
+                          mux232B->getBit(bitTerm->getBit())->getOrderID(),
+                          mux232S->getOrderID()}),
       NLBitDependencies::decodeBits(bitTT.getDependencies()));
   }
 
   auto truthTables = NLLibraryTruthTables::construct(NLDB0::getDB0RootLibrary());
   auto it = truthTables.find(tt);
   ASSERT_NE(truthTables.end(), it);
-  EXPECT_NE(it->second.end(), std::find(it->second.begin(), it->second.end(), mux232));
+  EXPECT_NE(it->second.end(), std::find(it->second.begin(), it->second.end(), mux2));
+  // Distinct per-bit dependencies cannot describe a single-output replacement.
+  EXPECT_EQ(it->second.end(), std::find(it->second.begin(), it->second.end(), mux232));
 }
 
 TEST_F(NLDB0Test, testWideMux2ModelingArcs) {

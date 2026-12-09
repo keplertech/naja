@@ -135,3 +135,56 @@ library (logic01_buf) {
 
   std::filesystem::remove_all(tempDir);
 }
+
+TEST_F(ConstantPropagationLibertyTests, MultiOutputCellPropagatesOnlyConstantOutputs) {
+  auto* db = NLDB::create(NLUniverse::get());
+  auto* primitives = NLLibrary::create(db, NLLibrary::Type::Primitives);
+  const auto directory = makeTemporaryDirectory();
+  const auto path = directory / "two_outputs.lib";
+  writeFile(path, R"lib(
+library (binary) {
+  cell (low) { pin(Z) { direction : output; function : "0"; } }
+  cell (high) { pin(Z) { direction : output; function : "1"; } }
+  cell (pair) {
+    pin(A) { direction : input; }
+    pin(S) { direction : output; function : "A ^ B"; }
+    pin(B) { direction : input; }
+    pin(C) { direction : output; function : "A * B"; }
+  }
+}
+)lib");
+  SNLLibertyConstructor constructor(primitives);
+  constructor.construct(path);
+  std::filesystem::remove_all(directory);
+  auto* model = primitives->getSNLDesign(NLName("pair"));
+  ASSERT_NE(nullptr, model);
+  auto* s = model->getScalarTerm(NLName("S"));
+  auto* c = model->getScalarTerm(NLName("C"));
+  ASSERT_TRUE(SNLDesignModeling::getTruthTable(model, s->getOrderID()).isInitialized());
+  ASSERT_TRUE(SNLDesignModeling::getTruthTable(model, c->getOrderID()).isInitialized());
+  auto* top = SNLDesign::create(NLLibrary::create(db));
+  NLUniverse::get()->setTopDesign(top);
+  auto* zero = SNLScalarNet::create(top);
+  zero->setType(SNLNet::Type::Assign0);
+  auto* runtime = SNLScalarNet::create(top);
+  SNLScalarTerm::create(top, SNLTerm::Direction::Input)->setNet(runtime);
+  auto* instance = SNLInstance::create(top, model);
+  instance->setTermNet(model->getScalarTerm(NLName("A")), zero);
+  instance->setTermNet(model->getScalarTerm(NLName("B")), runtime);
+  auto* sum = SNLScalarNet::create(top);
+  auto* carry = SNLScalarNet::create(top);
+  instance->setTermNet(s, sum);
+  instance->setTermNet(c, carry);
+  auto* sumOutput = SNLScalarTerm::create(top, SNLTerm::Direction::Output);
+  auto* carryOutput = SNLScalarTerm::create(top, SNLTerm::Direction::Output);
+  sumOutput->setNet(sum);
+  carryOutput->setNet(carry);
+  ConstantPropagation propagation;
+  propagation.setTruthTableEngine(true);
+  propagation.run();
+  EXPECT_TRUE(propagation.getPartialConstantReaders().empty());
+  EXPECT_EQ(sum, sumOutput->getNet());
+  EXPECT_FALSE(sumOutput->getNet()->isConstant());
+  EXPECT_TRUE(carryOutput->getNet()->isConstant0());
+  EXPECT_EQ(sum, instance->getInstTerm(s)->getNet());
+}
