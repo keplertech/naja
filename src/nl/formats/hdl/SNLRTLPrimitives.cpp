@@ -250,6 +250,27 @@ SNLInstance* SNLRTLPrimitives::createGate(
   return instance;
 }
 
+SNLInstance* SNLRTLPrimitives::createBitwiseGate(
+  SNLDesign* design, GateKind kind,
+  const std::vector<SNLNet*>& operands, SNLNet* output) {
+  const auto width = output ? size_t(output->getWidth()) : 0;
+  if (!width || !validNet(design, output, width) ||
+      std::any_of(operands.begin(), operands.end(), [design, width](auto* net) {
+        return !validNet(design, net, width);
+      }))
+    throw NLException("SNLRTLPrimitives::createBitwiseGate: invalid nets or widths");
+  auto* model = NLDB0::getOrCreateBitwiseGate(gateType(kind), operands.size(), width);
+  auto* instance = SNLInstance::create(design, model);
+  for (size_t position = 0; position < width; ++position) {
+    for (size_t operand = 0; operand < operands.size(); ++operand)
+      instance->setTermNet(NLDB0::getBitwiseGateOperand(model, operand)->getBit(position),
+          bitAtHardwarePosition(operands[operand], position));
+    instance->setTermNet(NLDB0::getBitwiseGateOutput(model)->getBit(position),
+        bitAtHardwarePosition(output, position));
+  }
+  return instance;
+}
+
 std::vector<SNLInstance*> SNLRTLPrimitives::createAssign(
   SNLDesign* design, SNLNet* input, SNLNet* output) {
   const auto width = output ? static_cast<size_t>(output->getWidth()) : 0;
@@ -268,7 +289,7 @@ std::vector<SNLInstance*> SNLRTLPrimitives::createAssign(
   return instances;
 }
 
-std::vector<SNLInstance*> SNLRTLPrimitives::createBitwiseGate(
+std::vector<SNLInstance*> SNLRTLPrimitives::createScalarBitwiseGates(
   SNLDesign* design, GateKind kind,
   const std::vector<SNLNet*>& inputs, SNLNet* output) {
   const auto width = output ? static_cast<size_t>(output->getWidth()) : 0;

@@ -2528,7 +2528,8 @@ TEST_F(NLDB0Test, CanonicalLibraryGroupsEndWithGateFamilies) {
     NLDB0::getOrCreateVectorUpdate({4, 2, 3, true}),
     NLDB0::getOrCreateVectorSelect({4, 2, 3, true}),
     NLDB0::getOrCreateFormalProperty(4),
-    NLDB0::getOrCreateALDFF(4)
+    NLDB0::getOrCreateALDFF(4),
+    NLDB0::getOrCreateBitwiseGate(NLDB0::GateType::And, 2, 4)
   };
   for (size_t id = 0; id < fixedFamilies.size(); ++id) {
     if (auto* model = fixedFamilies[id]) {
@@ -2995,4 +2996,88 @@ TEST_F(NLDB0Test, VectorUpdateSharedControlArcsPreserveLaneDependencies) {
     EXPECT_EQ(term, *consumers.begin());
   }
   EXPECT_EQ(256u, SNLDesignModeling::getCombinatorialOutputs(NLDB0::getVectorUpdateEnable(model)).size());
+}
+
+TEST(NLDB0BitwiseGateTest, ModelingAndCanonicalIdentity) {
+  auto* universe = NLUniverse::create();
+  auto* top = SNLDesign::create(NLLibrary::create(NLDB::create(universe)));
+  using G = NLDB0::GateType;
+  for (auto type : {G::And, G::Nand, G::Or, G::Nor, G::Xor, G::Xnor, G::Buf, G::Not}) {
+    const bool unary = type == G::Buf || type == G::Not;
+    for (size_t operands : unary ? std::vector<size_t>{1} : std::vector<size_t>{2, 3, 70}) {
+      for (size_t width : {1u, 4u, 33u}) {
+        SCOPED_TRACE(G(type).getString() + std::to_string(operands) + "w" + std::to_string(width));
+        auto* model = NLDB0::getOrCreateBitwiseGate(type, operands, width);
+        EXPECT_EQ(model, NLDB0::getOrCreateBitwiseGate(type, operands, width));
+        EXPECT_TRUE(NLDB0::isBitwiseGate(model));
+        EXPECT_FALSE(NLDB0::isGate(model));
+        const NLDB0::BitwiseGateSignature expected{type, operands, width};
+        EXPECT_EQ(expected, NLDB0::getBitwiseGateSignature(model));
+        EXPECT_EQ(type, NLDB0::getBitwiseGateType(model));
+        auto* instance = SNLInstance::create(top, model);
+        EXPECT_EQ(expected, NLDB0::getBitwiseGateSignature(instance));
+        instance->destroy();
+        EXPECT_EQ(operands + 1, model->getTerms().size());
+        auto* output = NLDB0::getBitwiseGateOutput(model);
+        EXPECT_EQ("Y", output->getName().getString());
+        EXPECT_EQ(width, SNLDesignModeling::getTruthTableCount(model));
+        for (size_t bit = 0; bit < width; ++bit) {
+          auto* y = output->getBit(bit);
+          std::vector<size_t> dependencyIDs;
+          std::vector<SNLBitTerm*> inputTerms;
+          for (size_t operand = 0; operand < operands; ++operand) {
+            auto* input = NLDB0::getBitwiseGateOperand(model, operand);
+            EXPECT_EQ("A" + std::to_string(operand), input->getName().getString());
+            EXPECT_EQ(width, input->getWidth());
+            auto* a = input->getBit(bit);
+            dependencyIDs.push_back(a->getOrderID());
+            inputTerms.push_back(a);
+            expectTerms(collectTerms(SNLDesignModeling::getCombinatorialOutputs(a)), {y});
+          }
+          expectTerms(collectTerms(SNLDesignModeling::getCombinatorialInputs(y)), inputTerms);
+          const auto table = SNLDesignModeling::getTruthTable(model, y->getOrderID());
+          EXPECT_TRUE(table.isInitialized());
+          EXPECT_EQ(operands, table.size());
+          EXPECT_EQ(NLBitDependencies::encodeBits(dependencyIDs), table.getDependencies());
+          EXPECT_THROW(SNLDesignModeling::getTruthTable(model, dependencyIDs.front()), NLException);
+        }
+        if (width == 1) {
+          auto* scalar = unary ? NLDB0::getOrCreateNOutputGate(type, 1) : NLDB0::getOrCreateNInputGate(type, operands);
+          EXPECT_EQ(NLDB0::getPrimitiveTruthTable(scalar), NLDB0::getPrimitiveTruthTable(model));
+          EXPECT_EQ(NLDB0::getPrimitiveTruthTable(scalar), SNLDesignModeling::getTruthTable(model));
+        } else {
+          EXPECT_FALSE(SNLDesignModeling::getTruthTable(model).isInitialized());
+          EXPECT_THROW(NLDB0::getPrimitiveTruthTable(model), NLException);
+        }
+        NLDB0::PrimitiveParameters parameters;
+        for (auto* parameter : model->getParameters())
+          parameters.emplace(parameter->getName().getString(), parameter->getValue());
+        auto libraryID = model->getLibrary()->getID();
+        // Force recreation with another creation order and a deliberately unrelated ID.
+        model->destroy();
+        auto* rebuilt = NLDB0::getOrCreatePrimitive(libraryID, 999, parameters);
+        EXPECT_EQ(expected, NLDB0::getBitwiseGateSignature(rebuilt));
+        EXPECT_EQ(rebuilt, NLDB0::getOrCreatePrimitive(libraryID, 999, parameters));
+      }
+    }
+  }
+  EXPECT_FALSE(NLDB0::isBitwiseGate(nullptr));
+  EXPECT_THROW(NLDB0::getBitwiseGateSignature(static_cast<SNLDesign*>(nullptr)), NLException);
+  EXPECT_THROW(NLDB0::getBitwiseGateSignature(static_cast<SNLInstance*>(nullptr)), NLException);
+  EXPECT_THROW(NLDB0::getBitwiseGateSignature(top), NLException);
+  EXPECT_THROW(NLDB0::getBitwiseGateOperand(NLDB0::getOrCreateBitwiseGate(G::And, 2, 4), 2), NLException);
+  for (auto args : {std::pair{G::And, 0u}, {G::And, 1u}, {G::Buf, 0u}, {G::Not, 2u}, {G::Buf, 2u}, {G::Unknown, 2u}})
+    EXPECT_THROW(NLDB0::getOrCreateBitwiseGate(args.first, args.second, 4), NLException);
+  EXPECT_THROW(NLDB0::getOrCreateBitwiseGate(G::And, 2, 0), NLException);
+  EXPECT_THROW(NLDB0::getOrCreateBitwiseGate(G::And, 2, std::numeric_limits<size_t>::max()), NLException);
+  auto* model = NLDB0::getOrCreateBitwiseGate(G::And, 2, 4);
+  EXPECT_THROW(NLDB0::getOrCreatePrimitive(model->getLibrary()->getID(), 0,
+      {{"GATE_TYPE", "4294967296"}, {"OPERANDS", "2"}, {"WIDTH", "4"}}), NLException);
+  auto* instance = SNLInstance::create(top, model);
+  SNLInstParameter::create(instance, model->getParameter(NLName("WIDTH")), "4");
+  EXPECT_EQ(4u, NLDB0::getBitwiseGateSignature(instance).width);
+  instance->getInstParameter(NLName("WIDTH"))->setValue("3");
+  EXPECT_THROW(NLDB0::getBitwiseGateSignature(instance), NLException);
+  universe->destroy();
+  EXPECT_EQ(nullptr, NLDB0::getOrCreateBitwiseGate(G::And, 2, 4));
 }

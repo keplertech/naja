@@ -987,7 +987,7 @@ SNLDesign* VHDLConstructor::constructInputs(
       if (expression.kind == vhdl::Expression::Kind::Unary) {
         auto* input = lowerExpression(*expression.left, nullptr);
         auto* result = requestedOutput ? requestedOutput : createExpressionNet(expression);
-        annotate(SNLRTLPrimitives::createBitwiseGate(
+        annotate(SNLRTLPrimitives::createScalarBitwiseGates(
             design, SNLRTLPrimitives::GateKind::Not, {input}, result), expression.span);
         return result;
       }
@@ -995,7 +995,7 @@ SNLDesign* VHDLConstructor::constructInputs(
         auto* left = lowerExpression(*expression.left, nullptr);
         auto* right = lowerExpression(*expression.right, nullptr);
         auto* result = requestedOutput ? requestedOutput : createExpressionNet(expression);
-        annotate(SNLRTLPrimitives::createBitwiseGate(
+        annotate(SNLRTLPrimitives::createScalarBitwiseGates(
             design, logicGateKind(expression.text), {left, right}, result), expression.span);
         return result;
       }

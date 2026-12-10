@@ -29,6 +29,7 @@ cc_test(
         "//test/nl/formats/vhdl:VHDLTestUtils.h",
     ],
     deps = [
+        "//src/nl/formats/hdl:naja_snl_hdl",
         "//src/nl/formats/liberty:naja_snl_liberty",
         "//src/nl/netlist:naja_snl_visual",
         "//src/optimization:naja_opt",

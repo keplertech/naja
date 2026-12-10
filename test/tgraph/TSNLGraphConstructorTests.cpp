@@ -20,10 +20,13 @@
 #include "NLDB.h"
 #include "NLClock.h"
 #include "NLDB0.h"
+#include "SNLRTLPrimitives.h"
 #include "NLException.h"
 #include "NLLibrary.h"
 #include "NLUniverse.h"
 #include "SNLBusTerm.h"
+#include "SNLBusNet.h"
+#include "SNLBusNetBit.h"
 #include "SNLBusTermBit.h"
 #include "SNLDesign.h"
 #include "SNLDesignModeling.h"
@@ -671,6 +674,52 @@ TEST_F(TSNLGraphConstructorTests, clockControlFeedbackSharesStructureWithDataFan
   for (const auto& candidate : graph.getEdgesStorage()) EXPECT_FALSE(candidate.isDisabled());
   EXPECT_EQ(14u, graph.getNodesCount());
   EXPECT_EQ(13u, graph.getEdgesCount());
+}
+
+TEST_F(TSNLGraphConstructorTests, bitwiseClockGateCandidatesPerOutput) {
+  for (size_t width : {1u, 4u}) {
+    auto* child = SNLDesign::create(library_);
+    // Each lane is a separate clock-gating-shaped latch / inverse / AND cone.
+    std::vector<SNLNet*> clocks, held, results;
+    for (size_t bit = 0; bit < width; ++bit) {
+      auto parts = decomposedGate(child);
+      clocks.push_back(parts.clock->getNet());
+      held.push_back(parts.held->getNet());
+      results.push_back(parts.output->getNet());
+      parts.conjunction->destroy();
+      // The helper uses fixed instance names; release names before the next lane.
+      parts.latch->setName(NLName());
+      parts.inverter->setName(NLName());
+      parts.clockPort->setName(NLName());
+      parts.enablePort->setName(NLName());
+      parts.outputPort->setName(NLName());
+    }
+    // Use scalar nets at width one and buses assembled from the independent lanes otherwise.
+    if (width == 1) {
+      SNLRTLPrimitives::createBitwiseGate(child, SNLRTLPrimitives::GateKind::And, {clocks[0], held[0]}, results[0]);
+    } else {
+      auto* a = SNLBusNet::create(child, width - 1, 0);
+      auto* b = SNLBusNet::create(child, width - 1, 0);
+      auto* y = SNLBusNet::create(child, width - 1, 0);
+      for (size_t bit = 0; bit < width; ++bit) {
+        const auto move = [](SNLNet* from, SNLBitNet* to) {
+          std::vector<SNLNetComponent*> components;
+          for (auto* component : static_cast<SNLBitNet*>(from)->getComponents()) components.push_back(component);
+          for (auto* component : components) component->setNet(to);
+        };
+        move(clocks[bit], a->getBit(bit));
+        move(held[bit], b->getBit(bit));
+        move(results[bit], y->getBit(bit));
+      }
+      SNLRTLPrimitives::createBitwiseGate(child, SNLRTLPrimitives::GateKind::And, {a, b}, y);
+    }
+    auto* wrapper = SNLInstance::create(top_, child);
+    TSNLGraphConstructor constructor;
+    construct(constructor);
+    EXPECT_EQ(width, constructor.getClockGates().size());
+    wrapper->destroy();
+    child->destroy();
+  }
 }
 
 TEST_F(TSNLGraphConstructorTests, decomposedClockGatePreservesPhysicalStructure) {

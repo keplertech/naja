@@ -664,7 +664,7 @@ void buildCombinational(LeafArcsBuilder& graph, const LeafNodes& nodes,
       }
     }
     if (NLDB0::isDB0Primitive(model) && arcs.size() == inputs.size()) {
-      if (NLDB0::isGate(model) && table.isAnd() && table.size() == 2 && inputs.size() == 2) {
+      if ((NLDB0::isGate(model) || NLDB0::isBitwiseGate(model)) && table.isAnd() && table.size() == 2 && inputs.size() == 2) {
         candidates.conjunctions.push_back({{inputIds[0], inputIds[1]}, nodeId(output), {arcs[0], arcs[1]}});
       } else if (inputs.size() == 1 && table.size() == 1 &&
           (table.bits() == SNLTruthTable::Buf().bits() || table.bits() == SNLTruthTable::Inv().bits())) {

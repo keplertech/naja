@@ -20,6 +20,13 @@
 #include "SNLScalarTerm.h"
 #include "SNLRTLPrimitives.h"
 #include "SNLHDLMuxSelection.h"
+#include "../vhdl/VHDLTestUtils.h"
+#include "SNLVRLDumper.h"
+#include "SNLSVConstructor.h"
+#include <filesystem>
+#include <fstream>
+#include <random>
+#include <sstream>
 
 using namespace naja::NL;
 
@@ -174,7 +181,7 @@ TEST_F(SNLRTLPrimitivesTest, GatesUseCanonicalModelsAndCallerOutput) {
 TEST_F(SNLRTLPrimitivesTest, BitwiseGateMapsRightmostBitsToHardwarePositionZero) {
   auto* input = SNLBusNet::create(design_, -1, 2);
   auto* output = SNLBusNet::create(design_, 5, 2);
-  const auto instances = SNLRTLPrimitives::createBitwiseGate(
+  const auto instances = SNLRTLPrimitives::createScalarBitwiseGates(
       design_, SNLRTLPrimitives::GateKind::Buf, {input}, output);
   ASSERT_EQ(instances.size(), 4);
   auto* model = NLDB0::getOrCreateNOutputGate(NLDB0::GateType::Buf, 1);
@@ -228,7 +235,7 @@ TEST_F(SNLRTLPrimitivesTest, RejectsInvalidInputsBeforeCreatingInstances) {
       design_, SNLRTLPrimitives::GateKind::And, {bit}, bus), NLException);
   EXPECT_THROW(SNLRTLPrimitives::createGate(
       design_, static_cast<SNLRTLPrimitives::GateKind>(-1), {bit}, bit), NLException);
-  EXPECT_THROW(SNLRTLPrimitives::createBitwiseGate(
+  EXPECT_THROW(SNLRTLPrimitives::createScalarBitwiseGates(
       design_, SNLRTLPrimitives::GateKind::And, {bus, bit}, bus), NLException);
   EXPECT_TRUE(design_->getInstances().empty());
 }
@@ -403,4 +410,111 @@ TEST_F(SNLRTLPrimitivesTest, PendingMuxSelectionsMaterializeAtFallbackBoundaries
   EXPECT_EQ(5u, emitted);
   changedCommon.materialize(emit);
   EXPECT_EQ(6u, emitted);
+}
+
+TEST_F(SNLRTLPrimitivesTest, WordBitwiseEquivalenceAndVerilogRoundTrip) {
+  using K = SNLRTLPrimitives::GateKind;
+  std::mt19937_64 random(17);
+  for (auto kind : {K::And, K::Nand, K::Or, K::Nor, K::Xor, K::Xnor, K::Buf, K::Not}) {
+    const bool unary = kind == K::Buf || kind == K::Not;
+    for (size_t operands : unary ? std::vector<size_t>{1} : std::vector<size_t>{2, 3}) {
+      for (size_t width : {1u, 4u, 33u}) {
+        auto* design = SNLDesign::create(library_, NLName("word_test"));
+        std::vector<SNLNet*> inputs;
+        for (size_t operand = 0; operand < operands; ++operand) {
+          auto name = NLName("a" + std::to_string(operand));
+          auto* net = SNLBusNet::create(design, width - 1, 0, name);
+          SNLBusTerm::create(design, SNLTerm::Direction::Input, width - 1, 0, name)->setNet(net);
+          inputs.push_back(net);
+        }
+        auto* y = SNLBusNet::create(design, width - 1, 0, NLName("y"));
+        SNLBusTerm::create(design, SNLTerm::Direction::Output, width - 1, 0, NLName("y"))->setNet(y);
+        auto* word = SNLRTLPrimitives::createBitwiseGate(design, kind, inputs, y);
+        EXPECT_TRUE(NLDB0::isBitwiseGate(word->getModel()));
+        const auto path = std::filesystem::path(BITWISE_TEST_PATH) / "bitwise_roundtrip.v";
+        {
+          std::ofstream out(path);
+          SNLVRLDumper dumper;
+          dumper.dumpDesign(design, out);
+        }
+        auto* reloadedLibrary = NLLibrary::create(library_->getDB());
+        SNLSVConstructor constructor(reloadedLibrary);
+        ASSERT_NO_THROW(constructor.construct(path));
+        auto* reloaded = reloadedLibrary->getSNLDesign(NLName("word_test"));
+        ASSERT_NE(nullptr, reloaded);
+        const auto reloadedNet = [&](const NLName& name, size_t bit) -> SNLBitNet* {
+          auto* term = reloaded->getTerm(name);
+          if (auto* scalar = dynamic_cast<SNLScalarTerm*>(term)) return scalar->getNet();
+          return static_cast<SNLBusTerm*>(term)->getBit(bit)->getNet();
+        };
+        auto* z = SNLBusNet::create(design, width - 1, 0);
+        SNLRTLPrimitives::createScalarBitwiseGates(design, kind, inputs, z);
+        const size_t inputBits = width * operands;
+        const size_t samples = inputBits <= 12 ? (size_t(1) << inputBits) : 256;
+        for (size_t sample = 0; sample < samples; ++sample) {
+          std::unordered_map<SNLBitNet*, bool> values, reloadedValues;
+          std::unordered_set<SNLBitNet*> visiting, reloadedVisiting;
+          for (size_t operand = 0; operand < operands; ++operand) {
+            for (size_t bit = 0; bit < width; ++bit) {
+              const bool value = inputBits <= 12 ? (sample >> (operand * width + bit)) & 1 : random() & 1;
+              values[static_cast<SNLBusNet*>(inputs[operand])->getBit(bit)] = value;
+              reloadedValues[reloadedNet(NLName("a" + std::to_string(operand)), bit)] = value;
+            }
+          }
+          for (size_t bit = 0; bit < width; ++bit) {
+            const auto expected = test::evaluateRTL(z->getBit(bit), values, visiting);
+            EXPECT_EQ(expected, test::evaluateRTL(y->getBit(bit), values, visiting));
+            EXPECT_EQ(expected, test::evaluateRTL(reloadedNet(NLName("y"), bit),
+                reloadedValues, reloadedVisiting));
+          }
+        }
+        reloadedLibrary->destroy();
+        design->destroy();
+        std::filesystem::remove(path);
+      }
+    }
+  }
+}
+
+TEST_F(SNLRTLPrimitivesTest, WordBitwiseHardwareOrderAndValidation) {
+  auto* a = SNLBusNet::create(design_, -1, 2);
+  auto* b = SNLBusNet::create(design_, 6, 3);
+  auto* y = SNLBusNet::create(design_, 5, 2);
+  auto* instance = SNLRTLPrimitives::createBitwiseGate(design_, SNLRTLPrimitives::GateKind::And, {a, b}, y);
+  auto* model = instance->getModel();
+  for (size_t position = 0; position < 4; ++position) {
+    EXPECT_EQ(a->getBitAtPosition(3 - position), instance->getInstTerm(NLDB0::getBitwiseGateOperand(model, 0)->getBit(position))->getNet());
+    EXPECT_EQ(b->getBitAtPosition(3 - position), instance->getInstTerm(NLDB0::getBitwiseGateOperand(model, 1)->getBit(position))->getNet());
+    EXPECT_EQ(y->getBitAtPosition(3 - position), instance->getInstTerm(NLDB0::getBitwiseGateOutput(model)->getBit(position))->getNet());
+  }
+  const auto count = design_->getInstances().size();
+  using K = SNLRTLPrimitives::GateKind;
+  auto* bit = SNLScalarNet::create(design_);
+  auto* other = SNLDesign::create(library_);
+  auto* foreign = SNLBusNet::create(other, 3, 0);
+  EXPECT_THROW(SNLRTLPrimitives::createBitwiseGate(design_, K::And, {a, bit}, y), NLException);
+  EXPECT_THROW(SNLRTLPrimitives::createBitwiseGate(design_, K::And, {a, foreign}, y), NLException);
+  EXPECT_THROW(SNLRTLPrimitives::createBitwiseGate(design_, K::And, {a, nullptr}, y), NLException);
+  EXPECT_THROW(SNLRTLPrimitives::createBitwiseGate(design_, K::And, {a, b}, nullptr), NLException);
+  EXPECT_THROW(SNLRTLPrimitives::createBitwiseGate(design_, K::And, {}, y), NLException);
+  EXPECT_THROW(SNLRTLPrimitives::createBitwiseGate(design_, K::And, {a}, y), NLException);
+  EXPECT_THROW(SNLRTLPrimitives::createBitwiseGate(design_, K::Not, {a, b}, y), NLException);
+  EXPECT_THROW(SNLRTLPrimitives::createBitwiseGate(design_, K(99), {a, b}, y), NLException);
+  EXPECT_EQ(count, design_->getInstances().size());
+}
+
+TEST_F(SNLRTLPrimitivesTest, WordBitwiseDumpHandlesDisconnectedPins) {
+  auto* a = SNLBusNet::create(design_, 3, 0);
+  auto* b = SNLBusNet::create(design_, 3, 0);
+  auto* y = SNLBusNet::create(design_, 3, 0);
+  auto* instance = SNLRTLPrimitives::createBitwiseGate(design_, SNLRTLPrimitives::GateKind::And, {a, b}, y);
+  auto* model = instance->getModel();
+  instance->getInstTerm(NLDB0::getBitwiseGateOperand(model, 0)->getBit(2))->setNet(nullptr);
+  instance->getInstTerm(NLDB0::getBitwiseGateOutput(model)->getBit(1))->setNet(nullptr);
+  std::ostringstream stream;
+  SNLVRLDumper dumper;
+  ASSERT_NO_THROW(dumper.dumpDesign(design_, stream));
+  EXPECT_NE(std::string::npos, stream.str().find("assign "));
+  EXPECT_NE(std::string::npos, stream.str().find(" & "));
+  EXPECT_NE(std::string::npos, stream.str().find("wire "));
 }

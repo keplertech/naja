@@ -632,6 +632,33 @@ normal loading and exporting use the high-level API.
 Sampled asynchronous loads
 ~~~~~~~~~~~~~~~~~~~~~~~~~~
 
+``naja.getOrCreateBitwiseGate(type, nbOperands, width)`` creates or reuses a
+canonical word-level bitwise primitive in an existing universe. Types are the
+lowercase strings ``and``, ``nand``, ``or``, ``nor``, ``xor``, ``xnor`` (at least
+two operands), and ``buf``, ``not`` (exactly one). Width must be positive.
+Every pin is a bus ``[width-1:0]``, including width one. Output ``Y`` has term
+ID 0; operands ``A0``, ``A1``, ... have IDs 1, 2, ... . Each output bit depends
+only on the corresponding bit of each operand.
+
+Use ``design.isBitwiseGate()``, ``design.getBitwiseGateType()``, and
+``design.getBitwiseGateSignature()`` to identify these models; the signature
+is a tuple ``(type, nbOperands, width)``. ``design.getBitwiseGateOperand(index)``
+and ``design.getBitwiseGateOutput()`` return bus terms. Connect their bits using
+``instance.getInstTerm(term.getBusTermBit(bit)).setNet(net)``.
+``instance.getBitwiseGateSignature()`` also checks that instance parameters do
+not override the model's dimensions or operation. Invalid native signatures
+raise ``RuntimeError``; nonpositive Python constructor dimensions raise
+``ValueError``. Width-one truth tables match the existing scalar gates;
+wider models expose a separate truth table for each output bit.
+
+These constructors are intended for experts building or inspecting primitive
+netlists through the raw API. A high-level wrapper is deferred until the HDL
+lowering adopts the family. Frontend lowering continues to create scalar gates.
+NajaIF snapshots reconstruct these models from their parameters. Canonical
+library identity version 9 supersedes version 8; existing snapshots must be
+regenerated, and the current exact-build producer check also rejects snapshots
+from other builds.
+
 ``naja.getOrCreateALDFF(width)`` returns a canonical NLDB0 primitive after an
 ``NLUniverse`` has been created. Use it directly when constructing or inspecting
 storage with an asynchronous runtime load value; ordinary high-level design
@@ -1108,6 +1135,10 @@ The C++ SNL API remains the semantic source of truth.
       :meth:`getLibraries <najaeda.naja.NLLibrary.getLibraries>`.
 
 :class:`~najaeda.naja.SNLDesign`
+    * ``isBitwiseGate()``, ``getBitwiseGateType()``,
+      ``getBitwiseGateSignature()``, ``getBitwiseGateOperand(index)``,
+      ``getBitwiseGateOutput()``; created by ``naja.getOrCreateBitwiseGate``.
+
     * :meth:`getTermCaseInsensitive <najaeda.naja.SNLDesign.getTermCaseInsensitive>`: unique ASCII case-insensitive name lookup.
 
     * :meth:`getContentHash <najaeda.naja.SNLDesign.getContentHash>`,
@@ -1221,6 +1252,8 @@ The C++ SNL API remains the semantic source of truth.
       :meth:`getClocks <najaeda.naja.SNLDesign.getClocks>`.
 
 :class:`~najaeda.naja.SNLInstance`
+    * ``getBitwiseGateSignature()``: validate and return the word-level gate signature.
+
     * :meth:`getContentHash <najaeda.naja.SNLInstance.getContentHash>`,
       :meth:`create <najaeda.naja.SNLInstance.create>`,
       :meth:`destroy <najaeda.naja.SNLInstance.destroy>`,
@@ -1427,6 +1460,8 @@ The C++ SNL API remains the semantic source of truth.
       :meth:`getNodeCount <najaeda.naja.LogicCone.getNodeCount>`.
 
 Module functions
+    * Canonical word-level bitwise gates: ``getOrCreateBitwiseGate(type, nbOperands, width)``.
+
     * Canonical sampled storage: ``getOrCreateALDFF(width)``.
     * Build and snapshots: :func:`najaeda.naja.getVersion`,
       :func:`najaeda.naja.getGitHash`,
@@ -2674,6 +2709,7 @@ Module functions
 .. autosummary::
 
    getOrCreateALDFF
+   getOrCreateBitwiseGate
    getVersion
    getGitHash
    getContentHashVersion
@@ -2705,6 +2741,8 @@ Module functions
 .. autofunction:: najaeda.naja.getContentHashAttributeNames
 
 .. autofunction:: najaeda.naja.getContentHashPropertyNames
+
+.. autofunction:: najaeda.naja.getOrCreateBitwiseGate
 
 .. autofunction:: najaeda.naja.getOrCreateALDFF
 

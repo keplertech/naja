@@ -78,6 +78,7 @@ namespace {
 
     FormalPropertyLibraryID,
     ALDFFLibraryID,
+    BitwiseGateLibraryID,
 
     // One ID per GateType; designID carries fan-in or fan-out.
     // Add fixed families above this final enumerator.
@@ -1805,6 +1806,96 @@ SNLDesign* NLDB0::getOrCreateAddSub(size_t width, bool subtract) {
   return model;
 }
 
+bool NLDB0::isBitwiseGate(const SNLDesign* design) {
+  return design && design->isPrimitive() &&
+      design->getLibrary() == getPrimitiveLibrary(BitwiseGateLibraryID);
+}
+
+NLDB0::GateType NLDB0::getBitwiseGateType(const SNLDesign* design) {
+  return getBitwiseGateSignature(design).type;
+}
+
+NLDB0::BitwiseGateSignature NLDB0::getBitwiseGateSignature(const SNLDesign* design) {
+  if (!isBitwiseGate(design)) throw NLException("Design is not a bitwise gate primitive");
+  return {GateType(GateType::GateTypeEnum(getMemoryDecimalParameter(design, "GATE_TYPE"))),
+      getMemoryDecimalParameter(design, "OPERANDS"), getMemoryDecimalParameter(design, "WIDTH")};
+}
+
+NLDB0::BitwiseGateSignature NLDB0::getBitwiseGateSignature(const SNLInstance* instance) {
+  if (!instance) throw NLException("Null bitwise gate instance");
+  const auto signature = getBitwiseGateSignature(instance->getModel());
+  for (const auto& [name, value] : PrimitiveParameters{
+      {"GATE_TYPE", std::to_string(int(GateType::GateTypeEnum(signature.type)))},
+      {"OPERANDS", std::to_string(signature.nbOperands)}, {"WIDTH", std::to_string(signature.width)}}) {
+    if (auto* parameter = instance->getInstParameter(NLName(name));
+        parameter && parameter->getValue() != value)
+      throw NLException("Bitwise gate instance signature differs from its model");
+  }
+  return signature;
+}
+
+SNLBusTerm* NLDB0::getBitwiseGateOperand(const SNLDesign* design, size_t operand) {
+  if (operand >= getBitwiseGateSignature(design).nbOperands)
+    throw NLException("Bitwise gate operand index out of range");
+  return design->getBusTerm(NLID::DesignObjectID(operand + 1));
+}
+
+SNLBusTerm* NLDB0::getBitwiseGateOutput(const SNLDesign* design) {
+  getBitwiseGateSignature(design);
+  return design->getBusTerm(Term0ID);
+}
+
+SNLDesign* NLDB0::getOrCreateBitwiseGate(const GateType& type, size_t nbOperands, size_t width) {
+  const bool unary = type == GateType::Buf || type == GateType::Not;
+  if ((!type.isNInput() && !unary) || (unary ? nbOperands != 1 : nbOperands < 2) ||
+      !width || width - 1 > size_t(std::numeric_limits<NLID::Bit>::max()) ||
+      nbOperands >= std::numeric_limits<NLID::DesignObjectID>::max() ||
+      nbOperands + 1 > std::numeric_limits<NLID::DesignObjectID>::max() / width)
+    throw NLException("NLDB0::getOrCreateBitwiseGate: invalid type, operand count or width");
+  auto* library = getOrCreatePrimitiveLibrary(BitwiseGateLibraryID, "naja_bitwise");
+  if (!library) return nullptr;
+  const auto name = NLName("naja_bitwise_" + type.getString() + "__n" +
+      std::to_string(nbOperands) + "_w" + std::to_string(width));
+  if (auto* existing = library->getSNLDesign(name)) return existing;
+  auto* model = SNLDesign::create(library, SNLDesign::Type::Primitive, name);
+  for (const auto& [parameter, value] : PrimitiveParameters{
+      {"GATE_TYPE", std::to_string(int(GateType::GateTypeEnum(type)))},
+      {"OPERANDS", std::to_string(nbOperands)}, {"WIDTH", std::to_string(width)}})
+    SNLParameter::create(model, NLName(parameter), SNLParameter::Type::Decimal, value);
+  auto* output = SNLBusTerm::create(model, Term0ID, SNLTerm::Direction::Output,
+      width - 1, 0, NLName("Y"));
+  for (size_t operand = 0; operand < nbOperands; ++operand) {
+    auto* input = SNLBusTerm::create(model, NLID::DesignObjectID(operand + 1),
+        SNLTerm::Direction::Input, width - 1, 0, NLName("A" + std::to_string(operand)));
+    for (size_t bit = 0; bit < width; ++bit)
+      SNLDesignModeling::addCombinatorialArcs({input->getBit(bit)}, {output->getBit(bit)});
+  }
+  return model;
+}
+
+SNLTruthTable NLDB0::getBitwiseGateTruthTable(const SNLDesign* design, size_t flatTermID) {
+  const auto signature = getBitwiseGateSignature(design);
+  const SNLBusTermBit* output = nullptr;
+  for (auto* bit : getBitwiseGateOutput(design)->getBusBits())
+    if (bit->getOrderID() == flatTermID) { output = bit; break; }
+  if (!output) throw NLException("Bitwise gate truth table requires an output bit");
+  std::vector<size_t> inputs;
+  for (size_t operand = 0; operand < signature.nbOperands; ++operand)
+    inputs.push_back(getBitwiseGateOperand(design, operand)->getBit(output->getBit())->getOrderID());
+  const auto deps = NLBitDependencies::encodeBits(inputs);
+  switch (signature.type) {
+    case GateType::Buf: return SNLTruthTable(1, 0b10, deps);
+    case GateType::Not: return SNLTruthTable(1, 0b01, deps);
+    case GateType::And: return SNLTruthTable(signature.nbOperands, SNLTruthTable::GenericType::AND, deps);
+    case GateType::Nand: return SNLTruthTable(signature.nbOperands, SNLTruthTable::GenericType::NAND, deps);
+    case GateType::Or: return SNLTruthTable(signature.nbOperands, SNLTruthTable::GenericType::OR, deps);
+    case GateType::Nor: return SNLTruthTable(signature.nbOperands, SNLTruthTable::GenericType::NOR, deps);
+    case GateType::Xor: return SNLTruthTable(signature.nbOperands, SNLTruthTable::GenericType::XOR, deps);
+    case GateType::Xnor: return SNLTruthTable(signature.nbOperands, SNLTruthTable::GenericType::XNOR, deps);
+    default: throw NLException("Invalid bitwise gate type"); // LCOV_EXCL_LINE
+  }
+}
+
 bool NLDB0::isShift(const SNLDesign* design) {
   return design && design->isPrimitive() &&
       design->getLibrary() == getPrimitiveLibrary(ShiftLibraryID);
@@ -2506,6 +2597,11 @@ SNLTruthTable NLDB0::getWordTruthTable(
 }
 
 SNLTruthTable NLDB0::getPrimitiveTruthTable(const SNLDesign* design) {
+  if (isBitwiseGate(design)) {
+    if (getBitwiseGateSignature(design).width != 1)
+      throw NLException("Bitwise gate requires an output-bit truth table");
+    return getBitwiseGateTruthTable(design, getBitwiseGateOutput(design)->getBit(0)->getOrderID());
+  }
   if (isAddSub(design)) {
     throw NLException("NLDB0::getPrimitiveTruthTable: add/subtract primitive has no truth table");
   }
@@ -4203,6 +4299,12 @@ SNLDesign* NLDB0::getOrCreatePrimitive(
       return getOrCreateDivMod(DivModSignature{size_t(designID), false});
     case DivModSignedLibraryID:
       return getOrCreateDivMod(DivModSignature{size_t(designID), true});
+    case BitwiseGateLibraryID: {
+      const auto type = getDecimalParameter(parameters, "GATE_TYPE");
+      if (type >= size_t(GateType::Unknown)) throw NLException("Invalid bitwise gate type parameter");
+      return getOrCreateBitwiseGate(GateType(GateType::GateTypeEnum(type)),
+          getDecimalParameter(parameters, "OPERANDS"), getDecimalParameter(parameters, "WIDTH"));
+    }
     case ShiftLibraryID:
       return getOrCreateShift({getDecimalParameter(parameters, "WIDTH"),
           getDecimalParameter(parameters, "COUNT_WIDTH"),

@@ -39,7 +39,7 @@ class NLDB0 {
   friend class NLUniverse;
   public:
     // Snapshot compatibility version for canonical primitive library identities.
-    static constexpr unsigned LibraryIDVersion = 8;
+    static constexpr unsigned LibraryIDVersion = 9;
 
     /// Opaque verification-source capture. This primitive does not interpret
     /// source text or define a Boolean / temporal execution model. Bindings
@@ -288,6 +288,24 @@ class NLDB0 {
         GateTypeEnum  gateTypeEnum_;
     };
 
+    struct BitwiseGateSignature {
+      GateType type;
+      size_t nbOperands;
+      size_t width;
+      bool operator==(const BitwiseGateSignature&) const = default;
+    };
+    /// Independent bitwise operation. All pins are buses [width-1:0], even
+    /// at width one. Output Y has term ID 0; operands A0, A1, ... have IDs 1, 2, ... .
+    /// And/Nand/Or/Nor/Xor/Xnor require >=2 operands; Buf/Not require one.
+    static SNLDesign* getOrCreateBitwiseGate(const GateType& type, size_t nbOperands, size_t width);
+    static bool isBitwiseGate(const SNLDesign* design);
+    static GateType getBitwiseGateType(const SNLDesign* design);
+    static BitwiseGateSignature getBitwiseGateSignature(const SNLDesign* design);
+    static BitwiseGateSignature getBitwiseGateSignature(const SNLInstance* instance);
+    static SNLBusTerm* getBitwiseGateOperand(const SNLDesign* design, size_t operand);
+    static SNLBusTerm* getBitwiseGateOutput(const SNLDesign* design);
+    static SNLTruthTable getBitwiseGateTruthTable(const SNLDesign* design, size_t flatTermID);
+
     static NLDB* getDB0();
     static bool isDB0(const NLDB* db);
     static NLLibrary* getDB0RootLibrary();
@@ -348,7 +366,7 @@ class NLDB0 {
     /// DB0 (NLID::DBID 0) primitive IDs are canonical: \p libraryID selects the
     /// primitive family and \p designID encodes the single size parameter
     /// (gate fan-in/out, mux/dff/divmod/multiply/add/subtract width).
-    /// Multi-parameter families (memory, table select, shift, vector update) are rebuilt from
+    /// Multi-parameter families (memory, table select, shift, vector update, bitwise gate) are rebuilt from
     /// \p parameters, which must carry the full model signature independently
     /// of instance overrides. Returns nullptr if the
     /// reference does not designate a known DB0 primitive family.

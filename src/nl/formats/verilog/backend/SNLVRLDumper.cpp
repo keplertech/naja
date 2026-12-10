@@ -1543,7 +1543,7 @@ void SNLVRLDumper::collectUnusedWireNames(
     if (NLDB0::isAssign(instance->getModel())) {
       continue;
     }
-    if (NLDB0::isGate(instance->getModel())) {
+    if (NLDB0::isGate(instance->getModel()) || NLDB0::isBitwiseGate(instance->getModel())) {
       for (auto instTerm: instance->getInstTerms()) {
         if (not instTerm->getNet()) {
           createUnusedWireName(instTerm, naming);
@@ -2056,6 +2056,31 @@ bool SNLVRLDumper::dumpInstance(
   if (auto* model = instance->getModel();
       NLDB0::isFA(model)) {
     emitNajaPrimitiveModels_ = true;
+  }
+  if (auto* model = instance->getModel(); NLDB0::isBitwiseGate(model)) {
+    const auto signature = NLDB0::getBitwiseGateSignature(instance);
+    using G = NLDB0::GateType;
+    const auto type = signature.type;
+    const bool invert = type == G::Nand || type == G::Nor || type == G::Xnor || type == G::Not;
+    const char* op = (type == G::And || type == G::Nand) ? " & " :
+        (type == G::Or || type == G::Nor) ? " | " : " ^ ";
+    const auto pin = [&](SNLBitTerm* term) {
+      auto* instTerm = instance->getInstTerm(term);
+      return instTerm->getNet() ? getBitNetString(instTerm->getNet(), naming) :
+          dumpName(getUnusedWireName(instTerm, naming).getString());
+    };
+    for (size_t bit = 0; bit < signature.width; ++bit) {
+      dumpAttributes(instance, o, AttributeDumpSite::Instance);
+      o << "assign " << pin(NLDB0::getBitwiseGateOutput(model)->getBit(bit)) << " = ";
+      if (invert) o << "~";
+      o << "(";
+      for (size_t operand = 0; operand < signature.nbOperands; ++operand) {
+        if (operand) o << op;
+        o << pin(NLDB0::getBitwiseGateOperand(model, operand)->getBit(bit));
+      }
+      o << ");\n";
+    }
+    return true;
   }
   if (NLDB0::isGate(instance->getModel())) {
     dumpAttributes(instance, o, AttributeDumpSite::Instance);

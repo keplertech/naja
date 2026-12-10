@@ -129,6 +129,16 @@ std::vector<PrimitiveCase> primitiveCases(bool wide = true) {
     cases.push_back({"masked" + std::to_string(width),
         [=] { return NLDB0::getOrCreateMemory({width, 3, 2, 2, 2, NLDB0::MemoryResetMode::None, true}); }});
   }
+  for (auto type : {NLDB0::GateType::And, NLDB0::GateType::Nand, NLDB0::GateType::Or,
+      NLDB0::GateType::Nor, NLDB0::GateType::Xor, NLDB0::GateType::Xnor,
+      NLDB0::GateType::Buf, NLDB0::GateType::Not}) {
+    const bool unary = type == NLDB0::GateType::Buf || type == NLDB0::GateType::Not;
+    for (size_t operands : unary ? std::vector<size_t>{1} : std::vector<size_t>{2, 3})
+      for (size_t width : {1u, 4u, 33u})
+        cases.push_back({"bitwise_" + NLDB0::GateType(type).getString() +
+            std::to_string(operands) + "w" + std::to_string(width),
+            [=] { return NLDB0::getOrCreateBitwiseGate(type, operands, width); }});
+  }
   // Exercise compact groups in the cross-process artifact audit as well.
   cases.push_back({"grouped_vector_select", [] {
     return NLDB0::getOrCreateVectorSelect({23, 7, 5, true});

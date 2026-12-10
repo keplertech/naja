@@ -937,6 +937,27 @@ static PyObject* getContentHashPropertyNames(PyObject*, PyObject*) {
   return contentHashNames(naja::NL::getContentHashPropertyNames());
 }
 
+static PyObject* getOrCreateBitwiseGate(PyObject*, PyObject* args) {
+  const char* type = nullptr;
+  Py_ssize_t operands = 0, width = 0;
+  if (!PyArg_ParseTuple(args, "snn:getOrCreateBitwiseGate", &type, &operands, &width)) return nullptr;
+  if (operands <= 0 || width <= 0) {
+    PyErr_SetString(PyExc_ValueError, "Bitwise gate dimensions must be positive");
+    return nullptr;
+  }
+  try {
+    if (!naja::NL::NLUniverse::get()) {
+      PyErr_SetString(PyExc_RuntimeError, "getOrCreateBitwiseGate: create an NLUniverse first");
+      return nullptr;
+    }
+    return PySNLDesign_Link(naja::NL::NLDB0::getOrCreateBitwiseGate(
+        naja::NL::NLDB0::GateType(std::string(type)), size_t(operands), size_t(width)));
+  } catch (const naja::NL::NLException& error) {
+    PyErr_SetString(PyExc_RuntimeError, error.what());
+    return nullptr;
+  }
+}
+
 static PyObject* getOrCreateALDFF(PyObject*, PyObject* args) {
   Py_ssize_t width = 0;
   if (!PyArg_ParseTuple(args, "n:getOrCreateALDFF", &width)) return nullptr;
@@ -957,6 +978,8 @@ static PyObject* getOrCreateALDFF(PyObject*, PyObject* args) {
 }
 
 static PyMethodDef NajaMethods[] = {
+  { "getOrCreateBitwiseGate", getOrCreateBitwiseGate, METH_VARARGS,
+    "Return a canonical word-level gate (lowercase type, operand count, width)."},
   { "getOrCreateALDFF", getOrCreateALDFF, METH_VARARGS,
     "Return the canonical sampled asynchronous-load D flip-flop of the given width."},
   { "getContentHashVersion", getContentHashVersion, METH_NOARGS, "Return the content hash format version." },

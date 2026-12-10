@@ -2011,6 +2011,48 @@ endmodule
     with self.assertRaises(RuntimeError) as context: db.dumpNajaIF()
     with self.assertRaises(RuntimeError) as context: db.dumpNajaIF(db)
 
+class BitwiseGateTest(unittest.TestCase):
+  def tearDown(self):
+    if naja.NLUniverse.get():
+      naja.NLUniverse.get().destroy()
+
+  def test_word_gate_api(self):
+    with self.assertRaises(RuntimeError):
+      naja.getOrCreateBitwiseGate("and", 2, 4)
+    u = naja.NLUniverse.create()
+    db = naja.NLDB.create(u)
+    top = naja.SNLDesign.create(naja.NLLibrary.create(db), "top")
+    self.assertFalse(top.isBitwiseGate())
+    for gate in ("and", "nand", "or", "nor", "xor", "xnor", "buf", "not"):
+      count = 1 if gate in ("buf", "not") else 3
+      for width in (1, 4, 33):
+        model = naja.getOrCreateBitwiseGate(gate, count, width)
+        self.assertEqual(model, naja.getOrCreateBitwiseGate(gate, count, width))
+        self.assertTrue(model.isBitwiseGate())
+        self.assertEqual(gate, model.getBitwiseGateType())
+        self.assertEqual((gate, count, width), model.getBitwiseGateSignature())
+        cell = naja.SNLInstance.create(top, model)
+        self.assertEqual((gate, count, width), cell.getBitwiseGateSignature())
+        self.assertEqual("Y", model.getBitwiseGateOutput().getName())
+        for operand in range(count):
+          term = model.getBitwiseGateOperand(operand)
+          self.assertEqual("A" + str(operand), term.getName())
+          self.assertEqual(width, term.getWidth())
+          self.assertIsInstance(term, naja.SNLBusTerm)
+        with self.assertRaises(RuntimeError): model.getBitwiseGateOperand(count)
+        with self.assertRaises(OverflowError): model.getBitwiseGateOperand(-1)
+        with self.assertRaises(TypeError): model.getBitwiseGateOperand("a")
+    for obj in (top, naja.SNLInstance.create(top, top.clone("other"))):
+      with self.assertRaises(RuntimeError): obj.getBitwiseGateSignature()
+    with self.assertRaises(RuntimeError): top.getBitwiseGateType()
+    with self.assertRaises(RuntimeError): top.getBitwiseGateOperand(0)
+    with self.assertRaises(RuntimeError): top.getBitwiseGateOutput()
+    for args in (("and", 1, 4), ("not", 2, 4), ("unknown", 2, 4)):
+      with self.assertRaises(RuntimeError): naja.getOrCreateBitwiseGate(*args)
+    for args in (("and", 0, 4), ("and", 2, 0), ("and", -1, 4)):
+      with self.assertRaises(ValueError): naja.getOrCreateBitwiseGate(*args)
+    with self.assertRaises(TypeError): naja.getOrCreateBitwiseGate()
+
 if __name__ == '__main__':
   faulthandler.enable()
   unittest.main()

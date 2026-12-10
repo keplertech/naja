@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 The Naja authors <https://github.com/najaeda/naja/blob/main/AUTHORS>
 // SPDX-License-Identifier: Apache-2.0
 
+#include "VHDLRTLBitwiseEvaluation.h"
 #include "VHDLRTLConstructor.h"
 #include "VHDLSourceInfo.h"
 
@@ -5510,6 +5511,8 @@ class RTLConstructor {
           } else if (a && b && *a == *b) result = a;
           else if (a && c && *a == *c) result = a;
           else if (b && c && *b == *c) result = b;
+        } else if (NLDB0::isBitwiseGate(model)) {
+          result = naja::NL::vhdl_detail::evaluateBitwiseGate(output, read);
         } else if (NLDB0::isGate(model)) {
           const auto op = NLDB0::getGateName(model);
           const bool conjunction = op == "and" || op == "nand";
@@ -5545,7 +5548,7 @@ class RTLConstructor {
         if (SNLDesignModeling::isSequential(model)) {
           const auto role = SNLDesignModeling::getTermRole(term);
           safe = role == SNLDesignModeling::SNLTermRole::DataInput || role == SNLDesignModeling::SNLTermRole::Enable;
-        } else if (NLDB0::isAssign(model) || NLDB0::isGate(model) || NLDB0::isFA(model) ||
+        } else if (NLDB0::isAssign(model) || NLDB0::isGate(model) || NLDB0::isBitwiseGate(model) || NLDB0::isFA(model) ||
             NLDB0::isMux2(model) || NLDB0::isTableSelect(model) || NLDB0::isShift(model)) {
           for (auto* output : term->getInstance()->getInstTerms()) if (output->getDirection() == SNLTerm::Direction::Output)
             if (output->getNet() && !self(self, output->getNet())) { safe = false; break; }
@@ -6206,7 +6209,7 @@ class RTLConstructor {
       if (NLDB0::isAssign(model) || NLDB0::isGate(model) || NLDB0::isMux2(model) ||
           NLDB0::isFA(model) || NLDB0::isTableSelect(model) || NLDB0::isShift(model)) {
         for (auto* term : model->getBitTerms()) if (term->getDirection() == SNLTerm::Direction::Input) result.insert(term);
-      } else if (NLDB0::isMemory(model)) {
+      } else if (NLDB0::isMemory(model) || NLDB0::isBitwiseGate(model)) {
         for (auto* term : SNLDesignModeling::getCombinatorialInputs(output)) result.insert(term);
       } else if (!SNLDesignModeling::isSequential(model)) {
         if (model->isLeaf()) fail("cannot prove an acyclic combinational self-read through instance model: " + model->getName().getString());

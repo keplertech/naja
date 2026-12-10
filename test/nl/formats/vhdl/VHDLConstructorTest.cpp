@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: 2026 The Naja authors <https://github.com/najaeda/naja/blob/main/AUTHORS>
 // SPDX-License-Identifier: Apache-2.0
 
+#include "VHDLRTLBitwiseEvaluation.h"
+#include "SNLRTLPrimitives.h"
 #include "gtest/gtest.h"
 
 #include "NLDB.h"
@@ -9188,4 +9190,44 @@ architecture rtl of top is
   } catch (const NLException& error) {
     EXPECT_NE(std::string(error.what()).find("configuration declarations are not supported"), std::string::npos);
   }
+}
+
+TEST(VHDLBitwiseEvaluationTest, IndependentLanesAndUnknownInputs) {
+  auto* universe = NLUniverse::create();
+  auto* top = SNLDesign::create(NLLibrary::create(NLDB::create(universe)));
+  using K = SNLRTLPrimitives::GateKind;
+  for (auto kind : {K::And, K::Nand, K::Or, K::Nor, K::Xor, K::Xnor, K::Buf, K::Not}) {
+    const bool unary = kind == K::Buf || kind == K::Not;
+    auto* a = SNLBusNet::create(top, 3, 0);
+    auto* b = SNLBusNet::create(top, 3, 0);
+    auto* y = SNLBusNet::create(top, 3, 0);
+    auto* instance = SNLRTLPrimitives::createBitwiseGate(top, kind,
+        unary ? std::vector<SNLNet*>{a} : std::vector<SNLNet*>{a, b}, y);
+    auto* model = instance->getModel();
+    for (int first = -1; first <= 1; ++first) for (int second = -1; second <= 1; ++second) {
+      for (int bit = 0; bit < 4; ++bit) {
+        const auto read = [&](SNLBitTerm* term) -> std::optional<bool> {
+          // Access to another lane is an error, even if its value is known.
+          EXPECT_EQ(bit, static_cast<SNLBusTermBit*>(term)->getBit());
+          const auto value = term == NLDB0::getBitwiseGateOperand(model, 0)->getBit(bit) ? first : second;
+          return value < 0 ? std::nullopt : std::optional<bool>(value);
+        };
+        const auto result = naja::NL::vhdl_detail::evaluateBitwiseGate(
+            instance->getInstTerm(NLDB0::getBitwiseGateOutput(model)->getBit(bit)), read);
+        const bool conjunction = kind == K::And || kind == K::Nand;
+        const bool disjunction = kind == K::Or || kind == K::Nor;
+        const bool decisive = !unary && ((conjunction && (first == 0 || second == 0)) ||
+            (disjunction && (first == 1 || second == 1)));
+        const bool known = first >= 0 && (unary || second >= 0);
+        EXPECT_EQ(known || decisive, result.has_value());
+        if (result) {
+          bool expected = unary ? bool(first) : conjunction ? first == 1 && second == 1 :
+              disjunction ? first == 1 || second == 1 : bool(first) ^ bool(second);
+          if (kind == K::Nand || kind == K::Nor || kind == K::Xnor || kind == K::Not) expected = !expected;
+          EXPECT_EQ(expected, *result);
+        }
+      }
+    }
+  }
+  universe->destroy();
 }
