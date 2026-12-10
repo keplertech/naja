@@ -81,14 +81,6 @@ class SNLRTLPrimitives {
       SNLDesign* design, GateKind kind,
       const std::vector<SNLNet*>& operands, SNLNet* output);
 
-    /// Compatibility names; forward to the explicit scalar / word constructors.
-    static SNLInstance* createGate(
-      SNLDesign* design, GateKind kind,
-      const std::vector<SNLNet*>& inputs, SNLNet* output);
-    static SNLInstance* createBitwiseGate(
-      SNLDesign* design, GateKind kind,
-      const std::vector<SNLNet*>& operands, SNLNet* output);
-
     /// Connect matching hardware bit positions through canonical DB0 Assigns.
     /// Input and output must belong to design and have the same nonzero width.
     static std::vector<SNLInstance*> createAssign(

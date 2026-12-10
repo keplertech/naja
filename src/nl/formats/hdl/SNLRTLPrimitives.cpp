@@ -315,16 +315,4 @@ std::vector<SNLInstance*> SNLRTLPrimitives::createScalarBitwiseGates(
   return instances;
 }
 
-SNLInstance* SNLRTLPrimitives::createGate(
-  SNLDesign* design, GateKind kind,
-  const std::vector<SNLNet*>& inputs, SNLNet* output) {
-  return createScalarGate(design, kind, inputs, output);
-}
-
-SNLInstance* SNLRTLPrimitives::createBitwiseGate(
-  SNLDesign* design, GateKind kind,
-  const std::vector<SNLNet*>& operands, SNLNet* output) {
-  return createWordBitwiseGate(design, kind, operands, output);
-}
-
 }  // namespace naja::NL

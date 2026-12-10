@@ -660,27 +660,8 @@ raise ``RuntimeError``; nonpositive Python constructor dimensions raise
 ``ValueError``. Width-one truth tables match the existing scalar gates;
 wider models expose a separate truth table for each output bit.
 
-The previous Python names remain supported forwarding aliases:
-
-.. list-table:: Word-level gate compatibility names
-   :header-rows: 1
-
-   * - Previous name
-     - Explicit name
-   * - ``naja.getOrCreateBitwiseGate``
-     - ``naja.getOrCreateWordBitwiseGate``
-   * - ``design.isBitwiseGate``
-     - ``design.isWordBitwiseGate``
-   * - ``design.getBitwiseGateType``
-     - ``design.getWordBitwiseGateType``
-   * - ``design.getBitwiseGateSignature``
-     - ``design.getWordBitwiseGateSignature``
-   * - ``design.getBitwiseGateOperand``
-     - ``design.getWordBitwiseGateOperand``
-   * - ``design.getBitwiseGateOutput``
-     - ``design.getWordBitwiseGateOutput``
-   * - ``instance.getBitwiseGateSignature``
-     - ``instance.getWordBitwiseGateSignature``
+The former gate API spellings are removed. Callers must use the explicit
+``ScalarGate`` and ``WordBitwiseGate`` names shown above.
 
 The terminology change preserves model and pin names, canonical IDs, signatures
 and netlist behavior. It does not introduce another snapshot identity version.
@@ -2744,7 +2725,6 @@ Module functions
 
    getOrCreateALDFF
    getOrCreateWordBitwiseGate
-   getOrCreateBitwiseGate
    getVersion
    getGitHash
    getContentHashVersion
@@ -2778,8 +2758,6 @@ Module functions
 .. autofunction:: najaeda.naja.getContentHashPropertyNames
 
 .. autofunction:: najaeda.naja.getOrCreateWordBitwiseGate
-
-.. autofunction:: najaeda.naja.getOrCreateBitwiseGate
 
 .. autofunction:: najaeda.naja.getOrCreateALDFF
 

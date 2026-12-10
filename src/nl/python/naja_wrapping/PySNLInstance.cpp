@@ -157,8 +157,6 @@ static PyObject* PySNLInstance_getWordBitwiseGateSignature(PySNLInstance* self) 
 PyMethodDef PySNLInstance_Methods[] = {
   {"getWordBitwiseGateSignature", (PyCFunction)PySNLInstance_getWordBitwiseGateSignature, METH_NOARGS,
     "Return (type, operands, width), rejecting model signature overrides."},
-  {"getBitwiseGateSignature", (PyCFunction)PySNLInstance_getWordBitwiseGateSignature, METH_NOARGS,
-    "Return (type, operands, width), rejecting model signature overrides."},
   { "getContentHash", (PyCFunction)PySNLInstance_getContentHash, METH_NOARGS,
     "Return the versioned content SHA-256 as lowercase hex."},
 

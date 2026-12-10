@@ -980,8 +980,6 @@ static PyObject* getOrCreateALDFF(PyObject*, PyObject* args) {
 static PyMethodDef NajaMethods[] = {
   { "getOrCreateWordBitwiseGate", getOrCreateWordBitwiseGate, METH_VARARGS,
     "Return a canonical word-level gate (lowercase type, operand count, width)."},
-  { "getOrCreateBitwiseGate", getOrCreateWordBitwiseGate, METH_VARARGS,
-    "Return a canonical word-level gate (lowercase type, operand count, width)."},
   { "getOrCreateALDFF", getOrCreateALDFF, METH_VARARGS,
     "Return the canonical sampled asynchronous-load D flip-flop of the given width."},
   { "getContentHashVersion", getContentHashVersion, METH_NOARGS, "Return the content hash format version." },

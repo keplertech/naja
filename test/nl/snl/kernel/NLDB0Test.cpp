@@ -23,7 +23,6 @@
 #include <algorithm>
 #include <limits>
 #include <set>
-#include <type_traits>
 using namespace naja::NL;
 
 TEST(NLDB0FormalPropertyTest, ContractAndValidation) {
@@ -3081,55 +3080,4 @@ TEST(NLDB0BitwiseGateTest, ModelingAndCanonicalIdentity) {
   EXPECT_THROW(NLDB0::getWordBitwiseGateSignature(instance), NLException);
   universe->destroy();
   EXPECT_EQ(nullptr, NLDB0::getOrCreateWordBitwiseGate(G::And, 2, 4));
-}
-
-TEST(NLDB0GateTerminologyTest, CompatibilityAliasesPreserveFamiliesAndInterfaces) {
-  static_assert(std::is_same_v<NLDB0::BitwiseGateSignature, NLDB0::WordBitwiseGateSignature>);
-  auto* universe = NLUniverse::create();
-  auto* top = SNLDesign::create(NLLibrary::create(NLDB::create(universe)));
-  using G = NLDB0::GateType;
-  EXPECT_EQ(9u, NLDB0::LibraryIDVersion);
-  for (auto type : {G::And, G::Nand, G::Or, G::Nor, G::Xor, G::Xnor, G::Buf, G::Not}) {
-    const bool unary = G(type).isNOutput();
-    auto* scalar = unary ? NLDB0::getOrCreateNOutputScalarGate(type, 3) :
-        NLDB0::getOrCreateNInputScalarGate(type, 3);
-    EXPECT_EQ(scalar, unary ? NLDB0::getOrCreateNOutputGate(type, 3) :
-        NLDB0::getOrCreateNInputGate(type, 3));
-    EXPECT_EQ(G(type).getString() + "_3", scalar->getName().getString());
-    EXPECT_EQ(NLDB0::getScalarGateLibrary(type), NLDB0::getGateLibrary(type));
-    EXPECT_EQ(NLDB0::getOrCreateScalarGateLibrary(type), NLDB0::getOrCreateGateLibrary(type));
-    EXPECT_TRUE(NLDB0::isScalarGateLibrary(scalar->getLibrary()));
-    EXPECT_EQ(NLDB0::isScalarGateLibrary(scalar->getLibrary()), NLDB0::isGateLibrary(scalar->getLibrary()));
-    EXPECT_TRUE(NLDB0::isScalarGate(scalar));
-    EXPECT_EQ(NLDB0::isScalarGate(scalar), NLDB0::isGate(scalar));
-    EXPECT_EQ(!unary, NLDB0::isNInputScalarGate(scalar));
-    EXPECT_EQ(unary, NLDB0::isNOutputScalarGate(scalar));
-    EXPECT_EQ(NLDB0::isNInputScalarGate(scalar), NLDB0::isNInputGate(scalar));
-    EXPECT_EQ(NLDB0::isNOutputScalarGate(scalar), NLDB0::isNOutputGate(scalar));
-    EXPECT_EQ(NLDB0::getScalarGateName(scalar), NLDB0::getGateName(scalar));
-    EXPECT_EQ(NLDB0::getScalarGateSingleTerm(scalar), NLDB0::getGateSingleTerm(scalar));
-    EXPECT_EQ(NLDB0::getScalarGateNTerms(scalar), NLDB0::getGateNTerms(scalar));
-    for (size_t width : {1u, 4u}) {
-      const size_t operands = unary ? 1 : 3;
-      auto* word = NLDB0::getOrCreateWordBitwiseGate(type, operands, width);
-      EXPECT_EQ(word, NLDB0::getOrCreateBitwiseGate(type, operands, width));
-      EXPECT_EQ("naja_bitwise_" + G(type).getString() + "__n" + std::to_string(operands) +
-          "_w" + std::to_string(width), word->getName().getString());
-      EXPECT_TRUE(NLDB0::isWordBitwiseGate(word));
-      EXPECT_FALSE(NLDB0::isScalarGate(word));
-      EXPECT_FALSE(NLDB0::isWordBitwiseGate(scalar));
-      EXPECT_EQ(NLDB0::isWordBitwiseGate(word), NLDB0::isBitwiseGate(word));
-      EXPECT_EQ(NLDB0::getWordBitwiseGateType(word), NLDB0::getBitwiseGateType(word));
-      EXPECT_EQ(NLDB0::getWordBitwiseGateSignature(word), NLDB0::getBitwiseGateSignature(word));
-      auto* instance = SNLInstance::create(top, word);
-      EXPECT_EQ(NLDB0::getWordBitwiseGateSignature(instance), NLDB0::getBitwiseGateSignature(instance));
-      EXPECT_EQ(NLDB0::getWordBitwiseGateOutput(word), NLDB0::getBitwiseGateOutput(word));
-      for (size_t operand = 0; operand < operands; ++operand)
-        EXPECT_EQ(NLDB0::getWordBitwiseGateOperand(word, operand), NLDB0::getBitwiseGateOperand(word, operand));
-      for (auto* bit : NLDB0::getWordBitwiseGateOutput(word)->getBusBits())
-        EXPECT_EQ(NLDB0::getWordBitwiseGateTruthTable(word, bit->getOrderID()),
-            NLDB0::getBitwiseGateTruthTable(word, bit->getOrderID()));
-    }
-  }
-  universe->destroy();
 }

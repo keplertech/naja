@@ -321,7 +321,7 @@ Unsupported operators, types and ambiguous character literals produce diagnostic
 instead of authorizing hardware construction.
 
 The Naja adapter lowers nested scalar `bit` names, `'0'`/`'1'` literals and those
-logical operators through `SNLRTLPrimitives::createGate()`. Conditional branches
+logical operators through `SNLRTLPrimitives::createScalarGate()`. Conditional branches
 may contain the same expressions and still use the shared mux builder; the narrow
 condition profile remains `name = '1'`. Canonical gate models are shared with the
 SystemVerilog frontend. Boolean hardware, arithmetic, general equality lowering,

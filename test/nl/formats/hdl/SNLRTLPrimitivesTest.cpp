@@ -518,19 +518,3 @@ TEST_F(SNLRTLPrimitivesTest, WordBitwiseDumpHandlesDisconnectedPins) {
   EXPECT_NE(std::string::npos, stream.str().find(" & "));
   EXPECT_NE(std::string::npos, stream.str().find("wire "));
 }
-
-TEST_F(SNLRTLPrimitivesTest, ConstructorCompatibilityAliasesKeepTermShape) {
-  auto* a = SNLScalarNet::create(design_);
-  auto* b = SNLScalarNet::create(design_);
-  using K = SNLRTLPrimitives::GateKind;
-  auto* scalar = SNLRTLPrimitives::createScalarGate(design_, K::And, {a, b}, SNLScalarNet::create(design_));
-  auto* oldScalar = SNLRTLPrimitives::createGate(design_, K::And, {a, b}, SNLScalarNet::create(design_));
-  EXPECT_EQ(scalar->getModel(), oldScalar->getModel());
-  auto* word = SNLRTLPrimitives::createWordBitwiseGate(design_, K::And, {a, b}, SNLScalarNet::create(design_));
-  auto* oldWord = SNLRTLPrimitives::createBitwiseGate(design_, K::And, {a, b}, SNLScalarNet::create(design_));
-  EXPECT_EQ(word->getModel(), oldWord->getModel());
-  EXPECT_NE(scalar->getModel(), word->getModel());
-  EXPECT_EQ(a, oldWord->getInstTerm(NLDB0::getWordBitwiseGateOperand(word->getModel(), 0)->getBit(0))->getNet());
-  EXPECT_EQ(b, oldWord->getInstTerm(NLDB0::getWordBitwiseGateOperand(word->getModel(), 1)->getBit(0))->getNet());
-  EXPECT_EQ(1u, NLDB0::getWordBitwiseGateOutput(word->getModel())->getWidth());
-}
