@@ -145,17 +145,19 @@ static PyObject* PySNLInstance_getContentHash(PySNLInstance* self) {
   return nullptr; // LCOV_EXCL_LINE Unreachable: the success path and every NLCATCH handler return.
 }
 
-static PyObject* PySNLInstance_getBitwiseGateSignature(PySNLInstance* self) {
-  METHOD_HEAD("SNLInstance.getBitwiseGateSignature()")
+static PyObject* PySNLInstance_getWordBitwiseGateSignature(PySNLInstance* self) {
+  METHOD_HEAD("SNLInstance.getWordBitwiseGateSignature()")
   TRY
-  const auto signature = NLDB0::getBitwiseGateSignature(selfObject);
+  const auto signature = NLDB0::getWordBitwiseGateSignature(selfObject);
   return Py_BuildValue("sKK", signature.type.getString().c_str(),
       (unsigned long long)signature.nbOperands, (unsigned long long)signature.width);
   NLCATCH
 }
 
 PyMethodDef PySNLInstance_Methods[] = {
-  {"getBitwiseGateSignature", (PyCFunction)PySNLInstance_getBitwiseGateSignature, METH_NOARGS,
+  {"getWordBitwiseGateSignature", (PyCFunction)PySNLInstance_getWordBitwiseGateSignature, METH_NOARGS,
+    "Return (type, operands, width), rejecting model signature overrides."},
+  {"getBitwiseGateSignature", (PyCFunction)PySNLInstance_getWordBitwiseGateSignature, METH_NOARGS,
     "Return (type, operands, width), rejecting model signature overrides."},
   { "getContentHash", (PyCFunction)PySNLInstance_getContentHash, METH_NOARGS,
     "Return the versioned content SHA-256 as lowercase hex."},

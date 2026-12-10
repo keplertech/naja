@@ -792,37 +792,38 @@ GetBoolAttribute(SNLDesign, isMux)
 GetBoolAttributeWithFunction(SNLDesign, isAddSub, NLDB0::isAddSub)
 GetBoolAttributeWithFunction(SNLDesign, isSubtract, NLDB0::isSubtract)
 GetBoolAttributeWithFunction(SNLDesign, isMultiply, NLDB0::isMultiply)
-GetBoolAttributeWithFunction(SNLDesign, isBitwiseGate, NLDB0::isBitwiseGate)
+GetBoolAttributeWithFunction(SNLDesign, isScalarGate, NLDB0::isScalarGate)
+GetBoolAttributeWithFunction(SNLDesign, isWordBitwiseGate, NLDB0::isWordBitwiseGate)
 
-static PyObject* PySNLDesign_getBitwiseGateType(PySNLDesign* self) {
-  METHOD_HEAD("SNLDesign.getBitwiseGateType()")
+static PyObject* PySNLDesign_getWordBitwiseGateType(PySNLDesign* self) {
+  METHOD_HEAD("SNLDesign.getWordBitwiseGateType()")
   TRY
-  return PyUnicode_FromString(NLDB0::getBitwiseGateType(selfObject).getString().c_str());
+  return PyUnicode_FromString(NLDB0::getWordBitwiseGateType(selfObject).getString().c_str());
   NLCATCH
 }
 
-static PyObject* PySNLDesign_getBitwiseGateSignature(PySNLDesign* self) {
-  METHOD_HEAD("SNLDesign.getBitwiseGateSignature()")
+static PyObject* PySNLDesign_getWordBitwiseGateSignature(PySNLDesign* self) {
+  METHOD_HEAD("SNLDesign.getWordBitwiseGateSignature()")
   TRY
-  const auto signature = NLDB0::getBitwiseGateSignature(selfObject);
+  const auto signature = NLDB0::getWordBitwiseGateSignature(selfObject);
   return Py_BuildValue("sKK", signature.type.getString().c_str(),
       (unsigned long long)signature.nbOperands, (unsigned long long)signature.width);
   NLCATCH
 }
 
-static PyObject* PySNLDesign_getBitwiseGateOperand(PySNLDesign* self, PyObject* arg) {
-  METHOD_HEAD("SNLDesign.getBitwiseGateOperand()")
+static PyObject* PySNLDesign_getWordBitwiseGateOperand(PySNLDesign* self, PyObject* arg) {
+  METHOD_HEAD("SNLDesign.getWordBitwiseGateOperand()")
   const auto index = PyLong_AsSize_t(arg);
   if (PyErr_Occurred()) return nullptr;
   TRY
-  return PySNLBusTerm_Link(NLDB0::getBitwiseGateOperand(selfObject, index));
+  return PySNLBusTerm_Link(NLDB0::getWordBitwiseGateOperand(selfObject, index));
   NLCATCH
 }
 
-static PyObject* PySNLDesign_getBitwiseGateOutput(PySNLDesign* self) {
-  METHOD_HEAD("SNLDesign.getBitwiseGateOutput()")
+static PyObject* PySNLDesign_getWordBitwiseGateOutput(PySNLDesign* self) {
+  METHOD_HEAD("SNLDesign.getWordBitwiseGateOutput()")
   TRY
-  return PySNLBusTerm_Link(NLDB0::getBitwiseGateOutput(selfObject));
+  return PySNLBusTerm_Link(NLDB0::getWordBitwiseGateOutput(selfObject));
   NLCATCH
 }
 
@@ -1116,11 +1117,17 @@ PyMethodDef PySNLDesign_Methods[] = {
     "Returns True if this design is an NLDB0 subtract primitive"},
   { "isMultiply", (PyCFunction)PySNLDesign_isMultiply, METH_NOARGS,
     "Returns True if this design is an NLDB0 multiply primitive"},
-  { "isBitwiseGate", (PyCFunction)PySNLDesign_isBitwiseGate, METH_NOARGS, "Is a canonical word-level gate."},
-  { "getBitwiseGateType", (PyCFunction)PySNLDesign_getBitwiseGateType, METH_NOARGS, "Return the lowercase gate type."},
-  { "getBitwiseGateSignature", (PyCFunction)PySNLDesign_getBitwiseGateSignature, METH_NOARGS, "Return (type, operands, width)."},
-  { "getBitwiseGateOperand", (PyCFunction)PySNLDesign_getBitwiseGateOperand, METH_O, "Return operand bus by zero-based index."},
-  { "getBitwiseGateOutput", (PyCFunction)PySNLDesign_getBitwiseGateOutput, METH_NOARGS, "Return output bus Y."},
+  { "isScalarGate", (PyCFunction)PySNLDesign_isScalarGate, METH_NOARGS, "Is a canonical scalar gate."},
+  { "isWordBitwiseGate", (PyCFunction)PySNLDesign_isWordBitwiseGate, METH_NOARGS, "Is a canonical word-level gate."},
+  { "isBitwiseGate", (PyCFunction)PySNLDesign_isWordBitwiseGate, METH_NOARGS, "Is a canonical word-level gate."},
+  { "getWordBitwiseGateType", (PyCFunction)PySNLDesign_getWordBitwiseGateType, METH_NOARGS, "Return the lowercase gate type."},
+  { "getBitwiseGateType", (PyCFunction)PySNLDesign_getWordBitwiseGateType, METH_NOARGS, "Return the lowercase gate type."},
+  { "getWordBitwiseGateSignature", (PyCFunction)PySNLDesign_getWordBitwiseGateSignature, METH_NOARGS, "Return (type, operands, width)."},
+  { "getBitwiseGateSignature", (PyCFunction)PySNLDesign_getWordBitwiseGateSignature, METH_NOARGS, "Return (type, operands, width)."},
+  { "getWordBitwiseGateOperand", (PyCFunction)PySNLDesign_getWordBitwiseGateOperand, METH_O, "Return operand bus by zero-based index."},
+  { "getBitwiseGateOperand", (PyCFunction)PySNLDesign_getWordBitwiseGateOperand, METH_O, "Return operand bus by zero-based index."},
+  { "getWordBitwiseGateOutput", (PyCFunction)PySNLDesign_getWordBitwiseGateOutput, METH_NOARGS, "Return output bus Y."},
+  { "getBitwiseGateOutput", (PyCFunction)PySNLDesign_getWordBitwiseGateOutput, METH_NOARGS, "Return output bus Y."},
   { "isShift", (PyCFunction)PySNLDesign_isShift, METH_NOARGS,
     "Returns True if this design is an NLDB0 shift primitive"},
   { "isDivMod", (PyCFunction)PySNLDesign_isDivMod, METH_NOARGS,

@@ -1543,7 +1543,7 @@ void SNLVRLDumper::collectUnusedWireNames(
     if (NLDB0::isAssign(instance->getModel())) {
       continue;
     }
-    if (NLDB0::isGate(instance->getModel()) || NLDB0::isBitwiseGate(instance->getModel())) {
+    if (NLDB0::isScalarGate(instance->getModel()) || NLDB0::isWordBitwiseGate(instance->getModel())) {
       for (auto instTerm: instance->getInstTerms()) {
         if (not instTerm->getNet()) {
           createUnusedWireName(instTerm, naming);
@@ -2057,8 +2057,8 @@ bool SNLVRLDumper::dumpInstance(
       NLDB0::isFA(model)) {
     emitNajaPrimitiveModels_ = true;
   }
-  if (auto* model = instance->getModel(); NLDB0::isBitwiseGate(model)) {
-    const auto signature = NLDB0::getBitwiseGateSignature(instance);
+  if (auto* model = instance->getModel(); NLDB0::isWordBitwiseGate(model)) {
+    const auto signature = NLDB0::getWordBitwiseGateSignature(instance);
     using G = NLDB0::GateType;
     const auto type = signature.type;
     const bool invert = type == G::Nand || type == G::Nor || type == G::Xnor || type == G::Not;
@@ -2071,20 +2071,20 @@ bool SNLVRLDumper::dumpInstance(
     };
     for (size_t bit = 0; bit < signature.width; ++bit) {
       dumpAttributes(instance, o, AttributeDumpSite::Instance);
-      o << "assign " << pin(NLDB0::getBitwiseGateOutput(model)->getBit(bit)) << " = ";
+      o << "assign " << pin(NLDB0::getWordBitwiseGateOutput(model)->getBit(bit)) << " = ";
       if (invert) o << "~";
       o << "(";
       for (size_t operand = 0; operand < signature.nbOperands; ++operand) {
         if (operand) o << op;
-        o << pin(NLDB0::getBitwiseGateOperand(model, operand)->getBit(bit));
+        o << pin(NLDB0::getWordBitwiseGateOperand(model, operand)->getBit(bit));
       }
       o << ");\n";
     }
     return true;
   }
-  if (NLDB0::isGate(instance->getModel())) {
+  if (NLDB0::isScalarGate(instance->getModel())) {
     dumpAttributes(instance, o, AttributeDumpSite::Instance);
-    auto gateName = NLDB0::getGateName(instance->getModel());
+    auto gateName = NLDB0::getScalarGateName(instance->getModel());
     o << gateName << " ";
     if (not instance->isUnnamed()) {
       o << instance->getName().getString();

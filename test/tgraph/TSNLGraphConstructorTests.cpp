@@ -131,11 +131,11 @@ class TSNLGraphConstructorTests: public ::testing::Test {
     }
     SNLInstance* toggler(SNLDesign* design, SNLBitNet* clockNet) {
       auto* flop = SNLInstance::create(design, NLDB0::getDFF());
-      auto* model = NLDB0::getOrCreateNOutputGate(NLDB0::GateType::Not, 1);
+      auto* model = NLDB0::getOrCreateNOutputScalarGate(NLDB0::GateType::Not, 1);
       auto* inverter = SNLInstance::create(design, model);
       term(flop, "C")->setNet(clockNet);
-      connect(design, {term(flop, "Q"), inverter->getInstTerm(NLDB0::getGateSingleTerm(model))});
-      connect(design, {inverter->getInstTerm(NLDB0::getGateNTerms(model)->getBit(0)), term(flop, "D")});
+      connect(design, {term(flop, "Q"), inverter->getInstTerm(NLDB0::getScalarGateSingleTerm(model))});
+      connect(design, {inverter->getInstTerm(NLDB0::getScalarGateNTerms(model)->getBit(0)), term(flop, "D")});
       return flop;
     }
     struct GateParts {
@@ -156,21 +156,21 @@ class TSNLGraphConstructorTests: public ::testing::Test {
     };
     GateParts decomposedGate(SNLDesign* design, bool swapInputs = false) {
       auto* latch = SNLInstance::create(design, NLDB0::getDLatch(), NLName("state"));
-      auto* invModel = NLDB0::getOrCreateNOutputGate(NLDB0::GateType::Not, 1);
+      auto* invModel = NLDB0::getOrCreateNOutputScalarGate(NLDB0::GateType::Not, 1);
       auto* inverter = SNLInstance::create(design, invModel, NLName("inverse"));
-      auto* andModel = NLDB0::getOrCreateNInputGate(NLDB0::GateType::And, 2);
+      auto* andModel = NLDB0::getOrCreateNInputScalarGate(NLDB0::GateType::And, 2);
       auto* conjunction = SNLInstance::create(design, andModel, NLName("conjunction"));
       auto* root = port(design, "root", SNLTerm::Direction::Input);
       auto* enable = port(design, "control", SNLTerm::Direction::Input);
       auto* output = port(design, "result", SNLTerm::Direction::Output);
-      auto* c = conjunction->getInstTerm(NLDB0::getGateNTerms(andModel)->getBit(swapInputs ? 1 : 0));
-      auto* h = conjunction->getInstTerm(NLDB0::getGateNTerms(andModel)->getBit(swapInputs ? 0 : 1));
-      auto* g = conjunction->getInstTerm(NLDB0::getGateSingleTerm(andModel));
+      auto* c = conjunction->getInstTerm(NLDB0::getScalarGateNTerms(andModel)->getBit(swapInputs ? 1 : 0));
+      auto* h = conjunction->getInstTerm(NLDB0::getScalarGateNTerms(andModel)->getBit(swapInputs ? 0 : 1));
+      auto* g = conjunction->getInstTerm(NLDB0::getScalarGateSingleTerm(andModel));
       auto* latchGate = latch->getInstTerm(NLDB0::getDLatchEnable());
       auto* data = latch->getInstTerm(NLDB0::getDLatchData());
       auto* held = latch->getInstTerm(NLDB0::getDLatchOutput());
-      auto* invInput = inverter->getInstTerm(NLDB0::getGateSingleTerm(invModel));
-      auto* invOutput = inverter->getInstTerm(NLDB0::getGateNTerms(invModel)->getBit(0));
+      auto* invInput = inverter->getInstTerm(NLDB0::getScalarGateSingleTerm(invModel));
+      auto* invOutput = inverter->getInstTerm(NLDB0::getScalarGateNTerms(invModel)->getBit(0));
       connect(design, {root, c, invInput});
       connect(design, {invOutput, latchGate});
       connect(design, {enable, data});
@@ -696,7 +696,7 @@ TEST_F(TSNLGraphConstructorTests, bitwiseClockGateCandidatesPerOutput) {
     }
     // Use scalar nets at width one and buses assembled from the independent lanes otherwise.
     if (width == 1) {
-      SNLRTLPrimitives::createBitwiseGate(child, SNLRTLPrimitives::GateKind::And, {clocks[0], held[0]}, results[0]);
+      SNLRTLPrimitives::createWordBitwiseGate(child, SNLRTLPrimitives::GateKind::And, {clocks[0], held[0]}, results[0]);
     } else {
       auto* a = SNLBusNet::create(child, width - 1, 0);
       auto* b = SNLBusNet::create(child, width - 1, 0);
@@ -711,7 +711,7 @@ TEST_F(TSNLGraphConstructorTests, bitwiseClockGateCandidatesPerOutput) {
         move(held[bit], b->getBit(bit));
         move(results[bit], y->getBit(bit));
       }
-      SNLRTLPrimitives::createBitwiseGate(child, SNLRTLPrimitives::GateKind::And, {a, b}, y);
+      SNLRTLPrimitives::createWordBitwiseGate(child, SNLRTLPrimitives::GateKind::And, {a, b}, y);
     }
     auto* wrapper = SNLInstance::create(top_, child);
     TSNLGraphConstructor constructor;
@@ -826,8 +826,8 @@ TEST_F(TSNLGraphConstructorTests, decomposedClockGateReportsWrongPhaseOrSource) 
     if (variant == 4) {
       auto* invModel = parts.inverter->getModel();
       auto* second = SNLInstance::create(child, invModel);
-      auto* input = second->getInstTerm(NLDB0::getGateSingleTerm(invModel));
-      auto* output = second->getInstTerm(NLDB0::getGateNTerms(invModel)->getBit(0));
+      auto* input = second->getInstTerm(NLDB0::getScalarGateSingleTerm(invModel));
+      auto* output = second->getInstTerm(NLDB0::getScalarGateNTerms(invModel)->getBit(0));
       input->setNet(parts.held->getNet());
       connect(child, {output, parts.heldInput}); //Inverted held state.
     }
@@ -910,8 +910,8 @@ TEST_F(TSNLGraphConstructorTests, decomposedClockGateReportsAmbiguousHeldInputs)
   auto parts = decomposedGate(top_);
   auto* second = SNLInstance::create(top_, NLDB0::getDLatch());
   auto* inverse = SNLInstance::create(top_, parts.inverter->getModel());
-  auto* invInput = inverse->getInstTerm(NLDB0::getGateSingleTerm(inverse->getModel()));
-  auto* invOutput = inverse->getInstTerm(NLDB0::getGateNTerms(inverse->getModel())->getBit(0));
+  auto* invInput = inverse->getInstTerm(NLDB0::getScalarGateSingleTerm(inverse->getModel()));
+  auto* invOutput = inverse->getInstTerm(NLDB0::getScalarGateNTerms(inverse->getModel())->getBit(0));
   invInput->setNet(parts.held->getNet());
   second->getInstTerm(NLDB0::getDLatchData())->setNet(parts.enablePort->getNet());
   connect(top_, {invOutput, second->getInstTerm(NLDB0::getDLatchEnable())});
@@ -926,11 +926,11 @@ TEST_F(TSNLGraphConstructorTests, decomposedClockGateSeparatesControlAndDataProp
   auto* enableSource = SNLInstance::create(top_, NLDB0::getDFF(), NLName("source"));
   auto* receiver = SNLInstance::create(top_, NLDB0::getDFF(), NLName("receiver"));
   auto* dataReceiver = SNLInstance::create(top_, NLDB0::getDFF(), NLName("data_receiver"));
-  auto* orModel = NLDB0::getOrCreateNInputGate(NLDB0::GateType::Or, 2);
+  auto* orModel = NLDB0::getOrCreateNInputScalarGate(NLDB0::GateType::Or, 2);
   auto* merge = SNLInstance::create(top_, orModel, NLName("merge"));
-  auto* left = merge->getInstTerm(NLDB0::getGateNTerms(orModel)->getBit(0));
-  auto* right = merge->getInstTerm(NLDB0::getGateNTerms(orModel)->getBit(1));
-  auto* merged = merge->getInstTerm(NLDB0::getGateSingleTerm(orModel));
+  auto* left = merge->getInstTerm(NLDB0::getScalarGateNTerms(orModel)->getBit(0));
+  auto* right = merge->getInstTerm(NLDB0::getScalarGateNTerms(orModel)->getBit(1));
+  auto* merged = merge->getInstTerm(NLDB0::getScalarGateSingleTerm(orModel));
   connect(top_, {otherClock, term(enableSource, "C"), term(dataReceiver, "C")});
   term(enableSource, "D")->setNet(parts.enablePort->getNet());
   term(receiver, "D")->setNet(parts.enablePort->getNet());
@@ -999,12 +999,12 @@ TEST_F(TSNLGraphConstructorTests, dividerChainsPreserveDomainsAndDataFanout) {
       std::vector<SNLInstance*> dividers;
       for (unsigned i = 0; i < stages; ++i) {
         auto* divider = SNLInstance::create(design, NLDB0::getDFF());
-        auto* invModel = NLDB0::getOrCreateNOutputGate(NLDB0::GateType::Not, 1);
+        auto* invModel = NLDB0::getOrCreateNOutputScalarGate(NLDB0::GateType::Not, 1);
         auto* inv = SNLInstance::create(design, invModel);
         term(divider, "C")->setNet(last->getNet());
         if (!last->getNet()) connect(design, {last, term(divider, "C")});
-        connect(design, {term(divider, "Q"), inv->getInstTerm(NLDB0::getGateSingleTerm(invModel))});
-        connect(design, {inv->getInstTerm(NLDB0::getGateNTerms(invModel)->getBit(0)), term(divider, "D")});
+        connect(design, {term(divider, "Q"), inv->getInstTerm(NLDB0::getScalarGateSingleTerm(invModel))});
+        connect(design, {inv->getInstTerm(NLDB0::getScalarGateNTerms(invModel)->getBit(0)), term(divider, "D")});
         last = term(divider, "Q");
         dividers.push_back(divider);
       }
@@ -1047,21 +1047,21 @@ TEST_F(TSNLGraphConstructorTests, plainGateFeedbackAndForeignEnableKeepWaveforms
     auto* input = port(design, "input", SNLTerm::Direction::Input);
     std::vector<SNLInstance*> flops;
     for (unsigned i = 0; i < 4; ++i) flops.push_back(SNLInstance::create(design, NLDB0::getDFF()));
-    auto* andModel = NLDB0::getOrCreateNInputGate(NLDB0::GateType::And, 2);
+    auto* andModel = NLDB0::getOrCreateNInputScalarGate(NLDB0::GateType::And, 2);
     auto* gate = SNLInstance::create(design, andModel);
-    auto* orModel = NLDB0::getOrCreateNInputGate(NLDB0::GateType::Or, 3);
+    auto* orModel = NLDB0::getOrCreateNInputScalarGate(NLDB0::GateType::Or, 3);
     auto* control = SNLInstance::create(design, orModel);
-    auto* clockIn = gate->getInstTerm(NLDB0::getGateNTerms(andModel)->getBit(0));
-    auto* enableIn = gate->getInstTerm(NLDB0::getGateNTerms(andModel)->getBit(1));
-    auto* gated = gate->getInstTerm(NLDB0::getGateSingleTerm(andModel));
+    auto* clockIn = gate->getInstTerm(NLDB0::getScalarGateNTerms(andModel)->getBit(0));
+    auto* enableIn = gate->getInstTerm(NLDB0::getScalarGateNTerms(andModel)->getBit(1));
+    auto* gated = gate->getInstTerm(NLDB0::getScalarGateSingleTerm(andModel));
     connect(design, {root, term(flops[0], "C"), term(flops[1], "C")});
     if (foreign) connect(design, {other, clockIn});
     else clockIn->setNet(root->getNet());
     connect(design, {gated, term(flops[2], "C"), term(flops[3], "C")});
     for (unsigned i = 0; i < 3; ++i) {
-      connect(design, {term(flops[i], "Q"), control->getInstTerm(NLDB0::getGateNTerms(orModel)->getBit(i))});
+      connect(design, {term(flops[i], "Q"), control->getInstTerm(NLDB0::getScalarGateNTerms(orModel)->getBit(i))});
     }
-    connect(design, {control->getInstTerm(NLDB0::getGateSingleTerm(orModel)), enableIn});
+    connect(design, {control->getInstTerm(NLDB0::getScalarGateSingleTerm(orModel)), enableIn});
     connect(design, {input, term(flops[0], "D"), term(flops[1], "D"), term(flops[2], "D")});
     term(flops[3], "D")->setNet(term(flops[2], "Q")->getNet());
     TSNLGraphConstructor constructor;
@@ -1130,10 +1130,10 @@ TEST_F(TSNLGraphConstructorTests, dividerOccurrencesHaveIndependentOrigins) {
   auto* divider = SNLInstance::create(child, NLDB0::getDFF(), NLName("divider"));
   auto* sink = SNLInstance::create(child, NLDB0::getDFF(), NLName("sink"));
   connect(child, {root, term(divider, "C")});
-  auto* invModel = NLDB0::getOrCreateNOutputGate(NLDB0::GateType::Not, 1);
+  auto* invModel = NLDB0::getOrCreateNOutputScalarGate(NLDB0::GateType::Not, 1);
   auto* inv = SNLInstance::create(child, invModel);
-  connect(child, {term(divider, "Q"), term(sink, "C"), inv->getInstTerm(NLDB0::getGateSingleTerm(invModel))});
-  connect(child, {inv->getInstTerm(NLDB0::getGateNTerms(invModel)->getBit(0)), term(divider, "D")});
+  connect(child, {term(divider, "Q"), term(sink, "C"), inv->getInstTerm(NLDB0::getScalarGateSingleTerm(invModel))});
+  connect(child, {inv->getInstTerm(NLDB0::getScalarGateNTerms(invModel)->getBit(0)), term(divider, "D")});
   connect(child, {data, term(sink, "D")});
   connect(child, {term(sink, "Q"), output});
   auto* first = SNLInstance::create(top_, child, NLName("first"));
@@ -1177,13 +1177,13 @@ TEST_F(TSNLGraphConstructorTests, foreignPlainGateEnableDoesNotPolluteDirectDoma
   auto* source = SNLInstance::create(top_, NLDB0::getDFF());
   auto* middle = SNLInstance::create(top_, NLDB0::getDFF());
   auto* sink = SNLInstance::create(top_, NLDB0::getDFF());
-  auto* model = NLDB0::getOrCreateNInputGate(NLDB0::GateType::And, 2);
+  auto* model = NLDB0::getOrCreateNInputScalarGate(NLDB0::GateType::And, 2);
   auto* gate = SNLInstance::create(top_, model);
   connect(top_, {a, term(source, "C")});
   connect(top_, {en, term(source, "D")});
-  connect(top_, {b, term(sink, "C"), gate->getInstTerm(NLDB0::getGateNTerms(model)->getBit(0))});
-  connect(top_, {term(source, "Q"), gate->getInstTerm(NLDB0::getGateNTerms(model)->getBit(1))});
-  connect(top_, {gate->getInstTerm(NLDB0::getGateSingleTerm(model)), term(middle, "C")});
+  connect(top_, {b, term(sink, "C"), gate->getInstTerm(NLDB0::getScalarGateNTerms(model)->getBit(0))});
+  connect(top_, {term(source, "Q"), gate->getInstTerm(NLDB0::getScalarGateNTerms(model)->getBit(1))});
+  connect(top_, {gate->getInstTerm(NLDB0::getScalarGateSingleTerm(model)), term(middle, "C")});
   connect(top_, {data, term(middle, "D")});
   connect(top_, {term(middle, "Q"), term(sink, "D")});
   TSNLGraphConstructor constructor;
@@ -1319,12 +1319,12 @@ TEST_F(TSNLGraphConstructorTests, unclassifiedDividerMergesRemainUnclocked) {
       connect(design, {control, term(second, "D")});
       connect(design, {term(second, "Q")});
     }
-    auto* model = NLDB0::getOrCreateNInputGate(exclusiveOr ? NLDB0::GateType::Xor : NLDB0::GateType::And, 2);
+    auto* model = NLDB0::getOrCreateNInputScalarGate(exclusiveOr ? NLDB0::GateType::Xor : NLDB0::GateType::And, 2);
     auto* merge = SNLInstance::create(design, model);
     auto* sink = SNLInstance::create(design, NLDB0::getDFF());
-    merge->getInstTerm(NLDB0::getGateNTerms(model)->getBit(0))->setNet(term(first, "Q")->getNet());
-    merge->getInstTerm(NLDB0::getGateNTerms(model)->getBit(1))->setNet(term(second, "Q")->getNet());
-    connect(design, {merge->getInstTerm(NLDB0::getGateSingleTerm(model)), term(sink, "C")});
+    merge->getInstTerm(NLDB0::getScalarGateNTerms(model)->getBit(0))->setNet(term(first, "Q")->getNet());
+    merge->getInstTerm(NLDB0::getScalarGateNTerms(model)->getBit(1))->setNet(term(second, "Q")->getNet());
+    connect(design, {merge->getInstTerm(NLDB0::getScalarGateSingleTerm(model)), term(sink, "C")});
     TSNLGraphConstructor constructor;
     construct(constructor, design);
     auto& graph = constructor.getGraph();
@@ -1411,16 +1411,16 @@ TEST_F(TSNLGraphConstructorTests, generatedClockStateFeedbackUsesFixedPoint) {
   term(sink, "C")->setNet(term(second, "Q")->getNet());
   term(source, "C")->setNet(root->getNet());
   connect(top_, {term(source, "Q"), term(sink, "D")});
-  auto* model = NLDB0::getOrCreateNInputGate(NLDB0::GateType::Xor, 2);
+  auto* model = NLDB0::getOrCreateNInputScalarGate(NLDB0::GateType::Xor, 2);
   auto* merge = SNLInstance::create(top_, model);
   // Replace first's feedback with Q1 xor ~Q2. The old inverter remains physical.
-  auto* invModel = NLDB0::getOrCreateNOutputGate(NLDB0::GateType::Not, 1);
+  auto* invModel = NLDB0::getOrCreateNOutputScalarGate(NLDB0::GateType::Not, 1);
   auto* inverse = SNLInstance::create(top_, invModel);
-  inverse->getInstTerm(NLDB0::getGateSingleTerm(invModel))->setNet(term(second, "Q")->getNet());
-  merge->getInstTerm(NLDB0::getGateNTerms(model)->getBit(0))->setNet(term(first, "Q")->getNet());
-  connect(top_, {inverse->getInstTerm(NLDB0::getGateNTerms(invModel)->getBit(0)),
-    merge->getInstTerm(NLDB0::getGateNTerms(model)->getBit(1))});
-  connect(top_, {merge->getInstTerm(NLDB0::getGateSingleTerm(model)), term(first, "D")});
+  inverse->getInstTerm(NLDB0::getScalarGateSingleTerm(invModel))->setNet(term(second, "Q")->getNet());
+  merge->getInstTerm(NLDB0::getScalarGateNTerms(model)->getBit(0))->setNet(term(first, "Q")->getNet());
+  connect(top_, {inverse->getInstTerm(NLDB0::getScalarGateNTerms(invModel)->getBit(0)),
+    merge->getInstTerm(NLDB0::getScalarGateNTerms(model)->getBit(1))});
+  connect(top_, {merge->getInstTerm(NLDB0::getScalarGateSingleTerm(model)), term(first, "D")});
   TSNLGraphConstructor constructor;
   construct(constructor);
   auto& graph = constructor.getGraph();
@@ -1485,17 +1485,17 @@ TEST_F(TSNLGraphConstructorTests, nestedClockEnableFeedbackKeepsOneDomain) {
   auto* input = port(top_, "input", SNLTerm::Direction::Input);
   std::vector<SNLInstance*> flops;
   for (unsigned i = 0; i < 4; ++i) flops.push_back(SNLInstance::create(top_, NLDB0::getDFF()));
-  auto* andModel = NLDB0::getOrCreateNInputGate(NLDB0::GateType::And, 2);
-  auto* orModel = NLDB0::getOrCreateNInputGate(NLDB0::GateType::Or, 2);
-  auto* wakeModel = NLDB0::getOrCreateNInputGate(NLDB0::GateType::Or, 3);
+  auto* andModel = NLDB0::getOrCreateNInputScalarGate(NLDB0::GateType::And, 2);
+  auto* orModel = NLDB0::getOrCreateNInputScalarGate(NLDB0::GateType::Or, 2);
+  auto* wakeModel = NLDB0::getOrCreateNInputScalarGate(NLDB0::GateType::Or, 3);
   auto* gate = SNLInstance::create(top_, andModel);
   auto* enable = SNLInstance::create(top_, andModel);
   auto* busy = SNLInstance::create(top_, orModel);
   auto* wake = SNLInstance::create(top_, wakeModel);
   auto in = [&](SNLInstance* cell, unsigned bit) {
-    return cell->getInstTerm(NLDB0::getGateNTerms(cell->getModel())->getBit(bit));
+    return cell->getInstTerm(NLDB0::getScalarGateNTerms(cell->getModel())->getBit(bit));
   };
-  auto out = [&](SNLInstance* cell) { return cell->getInstTerm(NLDB0::getGateSingleTerm(cell->getModel())); };
+  auto out = [&](SNLInstance* cell) { return cell->getInstTerm(NLDB0::getScalarGateSingleTerm(cell->getModel())); };
   connect(top_, {root, term(flops[0], "C"), term(flops[1], "C"), in(gate, 0)});
   connect(top_, {out(gate), term(flops[2], "C"), term(flops[3], "C")});
   connect(top_, {term(flops[0], "Q"), in(enable, 0)});
@@ -1558,20 +1558,20 @@ TEST_F(TSNLGraphConstructorTests, gateDecomposedMuxReportsSuppressedDivider) {
   auto* select = port(top_, "select", SNLTerm::Direction::Input);
   connect(top_, {aPort});
   auto* divider = toggler(top_, aPort->getNet());
-  auto* invModel = NLDB0::getOrCreateNOutputGate(NLDB0::GateType::Not, 1);
-  auto* andModel = NLDB0::getOrCreateNInputGate(NLDB0::GateType::And, 2);
-  auto* orModel = NLDB0::getOrCreateNInputGate(NLDB0::GateType::Or, 2);
+  auto* invModel = NLDB0::getOrCreateNOutputScalarGate(NLDB0::GateType::Not, 1);
+  auto* andModel = NLDB0::getOrCreateNInputScalarGate(NLDB0::GateType::And, 2);
+  auto* orModel = NLDB0::getOrCreateNInputScalarGate(NLDB0::GateType::Or, 2);
   auto* inverse = SNLInstance::create(top_, invModel);
   auto* left = SNLInstance::create(top_, andModel);
   auto* right = SNLInstance::create(top_, andModel);
   auto* merge = SNLInstance::create(top_, orModel);
   auto* sink = SNLInstance::create(top_, NLDB0::getDFF());
-  auto in = [&](SNLInstance* cell, unsigned bit) { return cell->getInstTerm(NLDB0::getGateNTerms(cell->getModel())->getBit(bit)); };
-  auto out = [&](SNLInstance* cell) { return cell->getInstTerm(NLDB0::getGateSingleTerm(cell->getModel())); };
+  auto in = [&](SNLInstance* cell, unsigned bit) { return cell->getInstTerm(NLDB0::getScalarGateNTerms(cell->getModel())->getBit(bit)); };
+  auto out = [&](SNLInstance* cell) { return cell->getInstTerm(NLDB0::getScalarGateSingleTerm(cell->getModel())); };
   in(left, 0)->setNet(term(divider, "Q")->getNet());
   connect(top_, {bPort, in(right, 0)});
-  connect(top_, {select, in(left, 1), inverse->getInstTerm(NLDB0::getGateSingleTerm(invModel))});
-  connect(top_, {inverse->getInstTerm(NLDB0::getGateNTerms(invModel)->getBit(0)), in(right, 1)});
+  connect(top_, {select, in(left, 1), inverse->getInstTerm(NLDB0::getScalarGateSingleTerm(invModel))});
+  connect(top_, {inverse->getInstTerm(NLDB0::getScalarGateNTerms(invModel)->getBit(0)), in(right, 1)});
   connect(top_, {out(left), in(merge, 0)});
   connect(top_, {out(right), in(merge, 1)});
   connect(top_, {out(merge), term(sink, "C")});

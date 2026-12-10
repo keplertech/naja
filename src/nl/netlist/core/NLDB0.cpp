@@ -78,11 +78,11 @@ namespace {
 
     FormalPropertyLibraryID,
     ALDFFLibraryID,
-    BitwiseGateLibraryID,
+    WordBitwiseGateLibraryID,
 
     // One ID per GateType; designID carries fan-in or fan-out.
     // Add fixed families above this final enumerator.
-    GateLibraryIDBase
+    ScalarGateLibraryIDBase
   };
 
   constexpr naja::NL::NLID::DesignID ScalarPrimitiveDesignID = 1;
@@ -1540,6 +1540,82 @@ NLDB* NLDB0::create(NLUniverse* universe) {
   return db;
 }
 
+NLLibrary* NLDB0::getGateLibrary(const GateType& type) {
+  return getScalarGateLibrary(type);
+}
+
+bool NLDB0::isGateLibrary(const NLLibrary* lib) {
+  return isScalarGateLibrary(lib);
+}
+
+NLLibrary* NLDB0::getOrCreateGateLibrary(const GateType& type) {
+  return getOrCreateScalarGateLibrary(type);
+}
+
+SNLDesign* NLDB0::getOrCreateNOutputGate(const GateType& type, size_t nbOutputs) {
+  return getOrCreateNOutputScalarGate(type, nbOutputs);
+}
+
+SNLDesign* NLDB0::getOrCreateNInputGate(const GateType& type, size_t nbInputs) {
+  return getOrCreateNInputScalarGate(type, nbInputs);
+}
+
+bool NLDB0::isGate(const SNLDesign* design) {
+  return isScalarGate(design);
+}
+
+std::string NLDB0::getGateName(const SNLDesign* design) {
+  return getScalarGateName(design);
+}
+
+bool NLDB0::isNInputGate(const SNLDesign* design) {
+  return isNInputScalarGate(design);
+}
+
+bool NLDB0::isNOutputGate(const SNLDesign* design) {
+  return isNOutputScalarGate(design);
+}
+
+SNLScalarTerm* NLDB0::getGateSingleTerm(const SNLDesign* gate) {
+  return getScalarGateSingleTerm(gate);
+}
+
+SNLBusTerm* NLDB0::getGateNTerms(const SNLDesign* gate) {
+  return getScalarGateNTerms(gate);
+}
+
+SNLDesign* NLDB0::getOrCreateBitwiseGate(const GateType& type, size_t nbOperands, size_t width) {
+  return getOrCreateWordBitwiseGate(type, nbOperands, width);
+}
+
+bool NLDB0::isBitwiseGate(const SNLDesign* design) {
+  return isWordBitwiseGate(design);
+}
+
+NLDB0::GateType NLDB0::getBitwiseGateType(const SNLDesign* design) {
+  return getWordBitwiseGateType(design);
+}
+
+NLDB0::BitwiseGateSignature NLDB0::getBitwiseGateSignature(const SNLDesign* design) {
+  return getWordBitwiseGateSignature(design);
+}
+
+NLDB0::BitwiseGateSignature NLDB0::getBitwiseGateSignature(const SNLInstance* instance) {
+  return getWordBitwiseGateSignature(instance);
+}
+
+SNLBusTerm* NLDB0::getBitwiseGateOperand(const SNLDesign* design, size_t operand) {
+  return getWordBitwiseGateOperand(design, operand);
+}
+
+SNLBusTerm* NLDB0::getBitwiseGateOutput(const SNLDesign* design) {
+  return getWordBitwiseGateOutput(design);
+}
+
+SNLTruthTable NLDB0::getBitwiseGateTruthTable(const SNLDesign* design, size_t flatTermID) {
+  return getWordBitwiseGateTruthTable(design, flatTermID);
+}
+
 NLDB* NLDB0::getDB0() {
   return NLUniverse::getDB0();
 }
@@ -1806,24 +1882,24 @@ SNLDesign* NLDB0::getOrCreateAddSub(size_t width, bool subtract) {
   return model;
 }
 
-bool NLDB0::isBitwiseGate(const SNLDesign* design) {
+bool NLDB0::isWordBitwiseGate(const SNLDesign* design) {
   return design && design->isPrimitive() &&
-      design->getLibrary() == getPrimitiveLibrary(BitwiseGateLibraryID);
+      design->getLibrary() == getPrimitiveLibrary(WordBitwiseGateLibraryID);
 }
 
-NLDB0::GateType NLDB0::getBitwiseGateType(const SNLDesign* design) {
-  return getBitwiseGateSignature(design).type;
+NLDB0::GateType NLDB0::getWordBitwiseGateType(const SNLDesign* design) {
+  return getWordBitwiseGateSignature(design).type;
 }
 
-NLDB0::BitwiseGateSignature NLDB0::getBitwiseGateSignature(const SNLDesign* design) {
-  if (!isBitwiseGate(design)) throw NLException("Design is not a bitwise gate primitive");
+NLDB0::WordBitwiseGateSignature NLDB0::getWordBitwiseGateSignature(const SNLDesign* design) {
+  if (!isWordBitwiseGate(design)) throw NLException("Design is not a bitwise gate primitive");
   return {GateType(GateType::GateTypeEnum(getMemoryDecimalParameter(design, "GATE_TYPE"))),
       getMemoryDecimalParameter(design, "OPERANDS"), getMemoryDecimalParameter(design, "WIDTH")};
 }
 
-NLDB0::BitwiseGateSignature NLDB0::getBitwiseGateSignature(const SNLInstance* instance) {
+NLDB0::WordBitwiseGateSignature NLDB0::getWordBitwiseGateSignature(const SNLInstance* instance) {
   if (!instance) throw NLException("Null bitwise gate instance");
-  const auto signature = getBitwiseGateSignature(instance->getModel());
+  const auto signature = getWordBitwiseGateSignature(instance->getModel());
   for (const auto& [name, value] : PrimitiveParameters{
       {"GATE_TYPE", std::to_string(int(GateType::GateTypeEnum(signature.type)))},
       {"OPERANDS", std::to_string(signature.nbOperands)}, {"WIDTH", std::to_string(signature.width)}}) {
@@ -1834,25 +1910,25 @@ NLDB0::BitwiseGateSignature NLDB0::getBitwiseGateSignature(const SNLInstance* in
   return signature;
 }
 
-SNLBusTerm* NLDB0::getBitwiseGateOperand(const SNLDesign* design, size_t operand) {
-  if (operand >= getBitwiseGateSignature(design).nbOperands)
+SNLBusTerm* NLDB0::getWordBitwiseGateOperand(const SNLDesign* design, size_t operand) {
+  if (operand >= getWordBitwiseGateSignature(design).nbOperands)
     throw NLException("Bitwise gate operand index out of range");
   return design->getBusTerm(NLID::DesignObjectID(operand + 1));
 }
 
-SNLBusTerm* NLDB0::getBitwiseGateOutput(const SNLDesign* design) {
-  getBitwiseGateSignature(design);
+SNLBusTerm* NLDB0::getWordBitwiseGateOutput(const SNLDesign* design) {
+  getWordBitwiseGateSignature(design);
   return design->getBusTerm(Term0ID);
 }
 
-SNLDesign* NLDB0::getOrCreateBitwiseGate(const GateType& type, size_t nbOperands, size_t width) {
+SNLDesign* NLDB0::getOrCreateWordBitwiseGate(const GateType& type, size_t nbOperands, size_t width) {
   const bool unary = type == GateType::Buf || type == GateType::Not;
   if ((!type.isNInput() && !unary) || (unary ? nbOperands != 1 : nbOperands < 2) ||
       !width || width - 1 > size_t(std::numeric_limits<NLID::Bit>::max()) ||
       nbOperands >= std::numeric_limits<NLID::DesignObjectID>::max() ||
       nbOperands + 1 > std::numeric_limits<NLID::DesignObjectID>::max() / width)
-    throw NLException("NLDB0::getOrCreateBitwiseGate: invalid type, operand count or width");
-  auto* library = getOrCreatePrimitiveLibrary(BitwiseGateLibraryID, "naja_bitwise");
+    throw NLException("NLDB0::getOrCreateWordBitwiseGate: invalid type, operand count or width");
+  auto* library = getOrCreatePrimitiveLibrary(WordBitwiseGateLibraryID, "naja_bitwise");
   if (!library) return nullptr;
   const auto name = NLName("naja_bitwise_" + type.getString() + "__n" +
       std::to_string(nbOperands) + "_w" + std::to_string(width));
@@ -1873,15 +1949,15 @@ SNLDesign* NLDB0::getOrCreateBitwiseGate(const GateType& type, size_t nbOperands
   return model;
 }
 
-SNLTruthTable NLDB0::getBitwiseGateTruthTable(const SNLDesign* design, size_t flatTermID) {
-  const auto signature = getBitwiseGateSignature(design);
+SNLTruthTable NLDB0::getWordBitwiseGateTruthTable(const SNLDesign* design, size_t flatTermID) {
+  const auto signature = getWordBitwiseGateSignature(design);
   const SNLBusTermBit* output = nullptr;
-  for (auto* bit : getBitwiseGateOutput(design)->getBusBits())
+  for (auto* bit : getWordBitwiseGateOutput(design)->getBusBits())
     if (bit->getOrderID() == flatTermID) { output = bit; break; }
   if (!output) throw NLException("Bitwise gate truth table requires an output bit");
   std::vector<size_t> inputs;
   for (size_t operand = 0; operand < signature.nbOperands; ++operand)
-    inputs.push_back(getBitwiseGateOperand(design, operand)->getBit(output->getBit())->getOrderID());
+    inputs.push_back(getWordBitwiseGateOperand(design, operand)->getBit(output->getBit())->getOrderID());
   const auto deps = NLBitDependencies::encodeBits(inputs);
   switch (signature.type) {
     case GateType::Buf: return SNLTruthTable(1, 0b10, deps);
@@ -2597,10 +2673,10 @@ SNLTruthTable NLDB0::getWordTruthTable(
 }
 
 SNLTruthTable NLDB0::getPrimitiveTruthTable(const SNLDesign* design) {
-  if (isBitwiseGate(design)) {
-    if (getBitwiseGateSignature(design).width != 1)
+  if (isWordBitwiseGate(design)) {
+    if (getWordBitwiseGateSignature(design).width != 1)
       throw NLException("Bitwise gate requires an output-bit truth table");
-    return getBitwiseGateTruthTable(design, getBitwiseGateOutput(design)->getBit(0)->getOrderID());
+    return getWordBitwiseGateTruthTable(design, getWordBitwiseGateOutput(design)->getBit(0)->getOrderID());
   }
   if (isAddSub(design)) {
     throw NLException("NLDB0::getPrimitiveTruthTable: add/subtract primitive has no truth table");
@@ -2634,7 +2710,7 @@ SNLTruthTable NLDB0::getPrimitiveTruthTable(const SNLDesign* design) {
     return getMux2TruthTable();
   }
 
-  if (isNOutputGate(design)) {
+  if (isNOutputScalarGate(design)) {
     size_t size = design->getBusTerm(NLID::DesignObjectID(0))->getWidth();
     if (size != 1) {
       throw NLException("NLDB0::getPrimitiveTruthTable: gate with more than 1 output is not supported");
@@ -2653,7 +2729,7 @@ SNLTruthTable NLDB0::getPrimitiveTruthTable(const SNLDesign* design) {
     }
   }
 
-  if (isNInputGate(design)) {
+  if (isNInputScalarGate(design)) {
     size_t size = design->getBusTerm(NLID::DesignObjectID(1))->getWidth();
     const auto deps = getInputFlatTermDependencies(design);
     auto type = GateType(design->getLibrary()->getName().getString());
@@ -2941,11 +3017,11 @@ void NLDB0::registerMemoryReads(SNLDesign* design,
                 for (auto* pin : guard->getInstTerms()) {
                   if (pin->getDirection() != SNLTerm::Direction::Output) continue;
                   auto* gate = pin->getInstance();
-                  if (!isGate(gate->getModel())) continue;
-                  const auto name = getGateName(gate->getModel());
-                  if (name == "not" && !low && source(gate->getInstTerm(getGateSingleTerm(gate->getModel()))->getNet(), true) == reset) return true;
+                  if (!isScalarGate(gate->getModel())) continue;
+                  const auto name = getScalarGateName(gate->getModel());
+                  if (name == "not" && !low && source(gate->getInstTerm(getScalarGateSingleTerm(gate->getModel()))->getNet(), true) == reset) return true;
                   if (name == "and")
-                    for (auto* input : getGateNTerms(gate->getModel())->getBits())
+                    for (auto* input : getScalarGateNTerms(gate->getModel())->getBits())
                       if (excludesReset(gate->getInstTerm(input)->getNet(), depth+1)) return true;
                 }
                 return false;
@@ -2982,9 +3058,9 @@ void NLDB0::registerMemoryReads(SNLDesign* design,
         auto* enableSource = source(enable, true);
         for (auto* pin : enableSource->getInstTerms()) {
           auto* gate = pin->getInstance();
-          if (pin->getDirection() == SNLTerm::Direction::Output && isGate(gate->getModel()) &&
-              getGateName(gate->getModel()) == "not" &&
-              source(gate->getInstTerm(getGateSingleTerm(gate->getModel()))->getNet(), true) ==
+          if (pin->getDirection() == SNLTerm::Direction::Output && isScalarGate(gate->getModel()) &&
+              getScalarGateName(gate->getModel()) == "not" &&
+              source(gate->getInstTerm(getScalarGateSingleTerm(gate->getModel()))->getNet(), true) ==
                 source(control(memory, "WE"), true)) holdsOnWrite = true;
         }
       }
@@ -3975,8 +4051,8 @@ SNLScalarTerm* NLDB0::getDFFSSNData() { return getDFFSSN() ? getDFFSSN()->getSca
 SNLScalarTerm* NLDB0::getDFFSSNSetN() { return getDFFSSN() ? getDFFSSN()->getScalarTerm(Term2ID) : nullptr; }
 SNLScalarTerm* NLDB0::getDFFSSNOutput() { return getDFFSSN() ? getDFFSSN()->getScalarTerm(Term3ID) : nullptr; }
 
-NLLibrary* NLDB0::getOrCreateGateLibrary(const GateType& type) {
-  auto gateLib = getGateLibrary(type);
+NLLibrary* NLDB0::getOrCreateScalarGateLibrary(const GateType& type) {
+  auto gateLib = getScalarGateLibrary(type);
   if (gateLib) {
     return gateLib;
   }
@@ -3985,11 +4061,11 @@ NLLibrary* NLDB0::getOrCreateGateLibrary(const GateType& type) {
     return nullptr;
   }
   auto libraryID = static_cast<NLID::LibraryID>(
-    GateLibraryIDBase + static_cast<int>(static_cast<GateType::GateTypeEnum>(type)));
+    ScalarGateLibraryIDBase + static_cast<int>(static_cast<GateType::GateTypeEnum>(type)));
   return NLLibrary::create(rootLib, libraryID, NLLibrary::Type::Primitives, NLName(type.getString()));
 }
 
-NLLibrary* NLDB0::getGateLibrary(const GateType& type) {
+NLLibrary* NLDB0::getScalarGateLibrary(const GateType& type) {
   auto rootLib = getDB0RootLibrary();
   if (not rootLib) {
     return nullptr;
@@ -4001,7 +4077,7 @@ NLLibrary* NLDB0::getGateLibrary(const GateType& type) {
   return nullptr;
 }
 
-bool NLDB0::isGateLibrary(const NLLibrary* library) {
+bool NLDB0::isScalarGateLibrary(const NLLibrary* library) {
   if (library->isRoot()) {
     return false;
   }
@@ -4013,18 +4089,18 @@ bool NLDB0::isGateLibrary(const NLLibrary* library) {
   return type != GateType::Unknown;
 }
 
-SNLDesign* NLDB0::getOrCreateNOutputGate(const GateType& type, size_t nbOutputs) {
+SNLDesign* NLDB0::getOrCreateNOutputScalarGate(const GateType& type, size_t nbOutputs) {
   if (not type.isNOutput()) {
     throw NLException(
-      "NLDB0::getOrCreateNOutputGate: type " + type.getString() + " is not an NOutput gate" 
+      "NLDB0::getOrCreateNOutputScalarGate: type " + type.getString() + " is not an NOutput gate"
     );
   }
   if (nbOutputs == 0) {
-    throw NLException("NLDB0::getOrCreateNOutputGate: nbOutputs is 0");
+    throw NLException("NLDB0::getOrCreateNOutputScalarGate: nbOutputs is 0");
   }
-  auto gateLibrary = getOrCreateGateLibrary(type);
+  auto gateLibrary = getOrCreateScalarGateLibrary(type);
   if (not gateLibrary) {
-    throw NLException("NLDB0::getOrCreateNOutputGate: cannot create gate library");
+    throw NLException("NLDB0::getOrCreateNOutputScalarGate: cannot create gate library");
   }
   std::string gateName(type.getString() + "_" + std::to_string(nbOutputs));
   auto gate = gateLibrary->getSNLDesign(NLName(gateName));
@@ -4040,16 +4116,16 @@ SNLDesign* NLDB0::getOrCreateNOutputGate(const GateType& type, size_t nbOutputs)
   return gate;
 }
 
-SNLDesign* NLDB0::getOrCreateNInputGate(const GateType& type, size_t nbInputs) {
+SNLDesign* NLDB0::getOrCreateNInputScalarGate(const GateType& type, size_t nbInputs) {
   if (not type.isNInput()) {
-    throw NLException("NLDB0::getOrCreateNInputGate: type is not an NInput gate");
+    throw NLException("NLDB0::getOrCreateNInputScalarGate: type is not an NInput gate");
   }
   if (nbInputs == 0) {
-    throw NLException("NLDB0::getOrCreateNInputGate: nbInputs is 0");
+    throw NLException("NLDB0::getOrCreateNInputScalarGate: nbInputs is 0");
   }
-  auto gateLibrary = getOrCreateGateLibrary(type);
+  auto gateLibrary = getOrCreateScalarGateLibrary(type);
   if (not gateLibrary) {
-    throw NLException("NLDB0::getOrCreateNInputGate: cannot create gate library");
+    throw NLException("NLDB0::getOrCreateNInputScalarGate: cannot create gate library");
   }
   std::string gateName(type.getString() + "_" + std::to_string(nbInputs));
   auto gate = gateLibrary->getSNLDesign(NLName(gateName));
@@ -4065,8 +4141,8 @@ SNLDesign* NLDB0::getOrCreateNInputGate(const GateType& type, size_t nbInputs) {
   return gate;
 }
 
-std::string NLDB0::getGateName(const SNLDesign* design) {
-  if (not isGate(design)) {
+std::string NLDB0::getScalarGateName(const SNLDesign* design) {
+  if (not isScalarGate(design)) {
     return std::string();
   }
   auto lib = design->getLibrary();
@@ -4074,55 +4150,55 @@ std::string NLDB0::getGateName(const SNLDesign* design) {
   return type.getString();
 }
 
-bool NLDB0::isNInputGate(const SNLDesign* design) {
+bool NLDB0::isNInputScalarGate(const SNLDesign* design) {
   if (not design) {
     return false;
   }
   auto lib = design->getLibrary();
-  if (not isGateLibrary(lib)) {
+  if (not isScalarGateLibrary(lib)) {
     return false;
   }
   auto type = GateType(lib->getName().getString());
   return type.isNInput();
 }
 
-bool NLDB0::isNOutputGate(const SNLDesign* design) {
+bool NLDB0::isNOutputScalarGate(const SNLDesign* design) {
   if (not design) {
     return false;
   }
   auto lib = design->getLibrary();
-  if (not isGateLibrary(lib)) {
+  if (not isScalarGateLibrary(lib)) {
     return false;
   }
   auto type = GateType(lib->getName().getString());
   return type.isNOutput();
 }
 
-bool NLDB0::isGate(const SNLDesign* design) {
+bool NLDB0::isScalarGate(const SNLDesign* design) {
   if (not design) {
     return false;
   }
   auto lib = design->getLibrary();
-  if (not isGateLibrary(lib)) {
+  if (not isScalarGateLibrary(lib)) {
     return false;
   }
   auto type = GateType(lib->getName().getString());
   return type != GateType::Unknown;
 }
 
-SNLScalarTerm* NLDB0::getGateSingleTerm(const SNLDesign* gate) {
-  if (isNInputGate(gate)) {
+SNLScalarTerm* NLDB0::getScalarGateSingleTerm(const SNLDesign* gate) {
+  if (isNInputScalarGate(gate)) {
     return gate->getScalarTerm(NLID::DesignObjectID(0));
-  } else if (isNOutputGate(gate)) {
+  } else if (isNOutputScalarGate(gate)) {
     return gate->getScalarTerm(NLID::DesignObjectID(1));
   }
   return nullptr;
 }
 
-SNLBusTerm* NLDB0::getGateNTerms(const SNLDesign* gate) {
-  if (isNInputGate(gate)) {
+SNLBusTerm* NLDB0::getScalarGateNTerms(const SNLDesign* gate) {
+  if (isNInputScalarGate(gate)) {
     return gate->getBusTerm(NLID::DesignObjectID(1));
-  } else if (isNOutputGate(gate)) {
+  } else if (isNOutputScalarGate(gate)) {
     return gate->getBusTerm(NLID::DesignObjectID(0));
   }
   return nullptr;
@@ -4299,10 +4375,10 @@ SNLDesign* NLDB0::getOrCreatePrimitive(
       return getOrCreateDivMod(DivModSignature{size_t(designID), false});
     case DivModSignedLibraryID:
       return getOrCreateDivMod(DivModSignature{size_t(designID), true});
-    case BitwiseGateLibraryID: {
+    case WordBitwiseGateLibraryID: {
       const auto type = getDecimalParameter(parameters, "GATE_TYPE");
       if (type >= size_t(GateType::Unknown)) throw NLException("Invalid bitwise gate type parameter");
-      return getOrCreateBitwiseGate(GateType(GateType::GateTypeEnum(type)),
+      return getOrCreateWordBitwiseGate(GateType(GateType::GateTypeEnum(type)),
           getDecimalParameter(parameters, "OPERANDS"), getDecimalParameter(parameters, "WIDTH"));
     }
     case ShiftLibraryID:
@@ -4350,14 +4426,14 @@ SNLDesign* NLDB0::getOrCreatePrimitive(
       break;
   }
   //Gate libraries: one reserved ID per GateType, designID = fan-in/out.
-  if (libraryID >= GateLibraryIDBase &&
-      libraryID < GateLibraryIDBase + static_cast<int>(GateType::Unknown)) {
-    GateType type(GateType::GateTypeEnum(libraryID - GateLibraryIDBase));
+  if (libraryID >= ScalarGateLibraryIDBase &&
+      libraryID < ScalarGateLibraryIDBase + static_cast<int>(GateType::Unknown)) {
+    GateType type(GateType::GateTypeEnum(libraryID - ScalarGateLibraryIDBase));
     if (type.isNInput()) {
-      return getOrCreateNInputGate(type, designID);
+      return getOrCreateNInputScalarGate(type, designID);
     }
     if (type.isNOutput()) {
-      return getOrCreateNOutputGate(type, designID);
+      return getOrCreateNOutputScalarGate(type, designID);
     }
   }
   return nullptr;

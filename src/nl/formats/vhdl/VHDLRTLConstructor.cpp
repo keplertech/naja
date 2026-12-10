@@ -4105,7 +4105,7 @@ class RTLConstructor {
         {"xor", Gate::Xor}, {"nand", Gate::Nand}, {"nor", Gate::Nor},
         {"xnor", Gate::Xnor}, {"not", Gate::Not}};
     auto* output = origin(SNLScalarNet::create(design_));
-    origin(SNLRTLPrimitives::createGate(design_, kinds.at(op),
+    origin(SNLRTLPrimitives::createScalarGate(design_, kinds.at(op),
         std::vector<SNLNet*>(inputs.begin(), inputs.end()), output));
     gates_.emplace(cacheKey, output);
     return output;
@@ -5511,10 +5511,10 @@ class RTLConstructor {
           } else if (a && b && *a == *b) result = a;
           else if (a && c && *a == *c) result = a;
           else if (b && c && *b == *c) result = b;
-        } else if (NLDB0::isBitwiseGate(model)) {
+        } else if (NLDB0::isWordBitwiseGate(model)) {
           result = naja::NL::vhdl_detail::evaluateBitwiseGate(output, read);
-        } else if (NLDB0::isGate(model)) {
-          const auto op = NLDB0::getGateName(model);
+        } else if (NLDB0::isScalarGate(model)) {
+          const auto op = NLDB0::getScalarGateName(model);
           const bool conjunction = op == "and" || op == "nand";
           const bool disjunction = op == "or" || op == "nor";
           bool accumulator = conjunction, unknown = false, decisive = false;
@@ -5548,7 +5548,7 @@ class RTLConstructor {
         if (SNLDesignModeling::isSequential(model)) {
           const auto role = SNLDesignModeling::getTermRole(term);
           safe = role == SNLDesignModeling::SNLTermRole::DataInput || role == SNLDesignModeling::SNLTermRole::Enable;
-        } else if (NLDB0::isAssign(model) || NLDB0::isGate(model) || NLDB0::isBitwiseGate(model) || NLDB0::isFA(model) ||
+        } else if (NLDB0::isAssign(model) || NLDB0::isScalarGate(model) || NLDB0::isWordBitwiseGate(model) || NLDB0::isFA(model) ||
             NLDB0::isMux2(model) || NLDB0::isTableSelect(model) || NLDB0::isShift(model)) {
           for (auto* output : term->getInstance()->getInstTerms()) if (output->getDirection() == SNLTerm::Direction::Output)
             if (output->getNet() && !self(self, output->getNet())) { safe = false; break; }
@@ -6206,10 +6206,10 @@ class RTLConstructor {
       if (!activeOutputs.insert(output).second) fail("combinational cycle in child instance");
       auto* model = output->getDesign();
       std::set<SNLBitTerm*> result;
-      if (NLDB0::isAssign(model) || NLDB0::isGate(model) || NLDB0::isMux2(model) ||
+      if (NLDB0::isAssign(model) || NLDB0::isScalarGate(model) || NLDB0::isMux2(model) ||
           NLDB0::isFA(model) || NLDB0::isTableSelect(model) || NLDB0::isShift(model)) {
         for (auto* term : model->getBitTerms()) if (term->getDirection() == SNLTerm::Direction::Input) result.insert(term);
-      } else if (NLDB0::isMemory(model) || NLDB0::isBitwiseGate(model)) {
+      } else if (NLDB0::isMemory(model) || NLDB0::isWordBitwiseGate(model)) {
         for (auto* term : SNLDesignModeling::getCombinatorialInputs(output)) result.insert(term);
       } else if (!SNLDesignModeling::isSequential(model)) {
         if (model->isLeaf()) fail("cannot prove an acyclic combinational self-read through instance model: " + model->getName().getString());

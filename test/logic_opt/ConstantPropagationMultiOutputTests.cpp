@@ -126,7 +126,7 @@ TEST_P(MultiOutputConstantPropagationTests, BitwiseMasksAndScalarReduction) {
       output->setNet(y->getBit(bit));
       outputs.push_back(output);
     }
-    return SNLRTLPrimitives::createBitwiseGate(top, SNLRTLPrimitives::GateKind::And, {a, b}, y);
+    return SNLRTLPrimitives::createWordBitwiseGate(top, SNLRTLPrimitives::GateKind::And, {a, b}, y);
   };
   auto* partial = create(4, 3);
   auto* zero = create(4, 0);
@@ -136,7 +136,7 @@ TEST_P(MultiOutputConstantPropagationTests, BitwiseMasksAndScalarReduction) {
   scalar->setName(NLName("word_scalar"));
   auto scalarID = scalar->getID();
   // Compare the scalar path with the legacy and_2 in the same pass.
-  auto* legacy = cell(NLDB0::getOrCreateNInputGate(NLDB0::GateType::And, 2), {-1, 1});
+  auto* legacy = cell(NLDB0::getOrCreateNInputScalarGate(NLDB0::GateType::And, 2), {-1, 1});
   legacy->setName(NLName("legacy_scalar"));
   auto legacyID = legacy->getID();
   const auto before = sample();

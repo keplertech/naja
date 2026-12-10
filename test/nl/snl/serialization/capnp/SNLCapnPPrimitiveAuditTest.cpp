@@ -89,8 +89,8 @@ std::vector<PrimitiveCase> primitiveCases(bool wide = true) {
         NLDB0::GateType::Buf, NLDB0::GateType::Not}) {
       NLDB0::GateType gate(type);
       cases.push_back({gate.getString() + std::to_string(width), [=] {
-        return gate.isNInput() ? NLDB0::getOrCreateNInputGate(gate, width)
-            : NLDB0::getOrCreateNOutputGate(gate, width);
+        return gate.isNInput() ? NLDB0::getOrCreateNInputScalarGate(gate, width)
+            : NLDB0::getOrCreateNOutputScalarGate(gate, width);
       }});
     }
     for (size_t countWidth : {1u, 80u}) {
@@ -137,7 +137,7 @@ std::vector<PrimitiveCase> primitiveCases(bool wide = true) {
       for (size_t width : {1u, 4u, 33u})
         cases.push_back({"bitwise_" + NLDB0::GateType(type).getString() +
             std::to_string(operands) + "w" + std::to_string(width),
-            [=] { return NLDB0::getOrCreateBitwiseGate(type, operands, width); }});
+            [=] { return NLDB0::getOrCreateWordBitwiseGate(type, operands, width); }});
   }
   // Exercise compact groups in the cross-process artifact audit as well.
   cases.push_back({"grouped_vector_select", [] {
@@ -187,8 +187,8 @@ std::string state(SNLDesign* top) {
         out << '\n';
       }
     }
-    if (NLDB0::isNInputGate(model) ||
-        (NLDB0::isNOutputGate(model) && NLDB0::getGateNTerms(model)->getWidth() == 1) ||
+    if (NLDB0::isNInputScalarGate(model) ||
+        (NLDB0::isNOutputScalarGate(model) && NLDB0::getScalarGateNTerms(model)->getWidth() == 1) ||
         NLDB0::isAssign(model) || NLDB0::isMux2(model)) {
       const auto truth = NLDB0::getPrimitiveTruthTable(model);
       out << truth.toString() << ' ' << truth.isGeneric() << ' '
@@ -576,7 +576,7 @@ TEST_F(SNLCapnPPrimitiveIdentityTest, SeparateInterfaceAndImplementationRoundTri
 
 TEST_F(SNLCapnPPrimitiveIdentityTest, SelfDescribingModelsLoadWithoutDB0Interface) {
   auto* top = createTop();
-  auto* gate = NLDB0::getOrCreateNInputGate(NLDB0::GateType::And, 3);
+  auto* gate = NLDB0::getOrCreateNInputScalarGate(NLDB0::GateType::And, 3);
   auto* flop = NLDB0::getOrCreateDFF(5);
   const auto gateReference = gate->getReference();
   const auto flopReference = flop->getReference();
@@ -597,7 +597,7 @@ TEST_F(SNLCapnPPrimitiveIdentityTest, SelfDescribingModelsLoadWithoutDB0Interfac
   ASSERT_EQ(db, SNLCapnP::loadImplementation(path / "implementation", configuration));
   top = db->getTopDesign();
   EXPECT_EQ(expected, state(top));
-  EXPECT_EQ(NLDB0::getOrCreateNInputGate(NLDB0::GateType::And, 3),
+  EXPECT_EQ(NLDB0::getOrCreateNInputScalarGate(NLDB0::GateType::And, 3),
       top->getInstance(NLName("gate0"))->getModel());
   EXPECT_EQ(top->getInstance(NLName("gate0"))->getModel(),
       top->getInstance(NLName("gate1"))->getModel());

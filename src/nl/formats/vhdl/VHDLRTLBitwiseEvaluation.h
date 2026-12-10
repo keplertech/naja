@@ -17,7 +17,7 @@ template<typename Read>
 std::optional<bool> evaluateBitwiseGate(SNLInstTerm* output, const Read& read) {
   auto* instance = output->getInstance();
   auto* model = instance->getModel();
-  const auto signature = NLDB0::getBitwiseGateSignature(instance);
+  const auto signature = NLDB0::getWordBitwiseGateSignature(instance);
   const auto bit = static_cast<SNLBusTermBit*>(output->getBitTerm())->getBit();
   using G = NLDB0::GateType;
   const auto type = signature.type;
@@ -25,7 +25,7 @@ std::optional<bool> evaluateBitwiseGate(SNLInstTerm* output, const Read& read) {
   const bool disjunction = type == G::Or || type == G::Nor;
   bool accumulator = conjunction, unknown = false, decisive = false;
   for (size_t operand = 0; operand < signature.nbOperands; ++operand) {
-    const auto value = read(NLDB0::getBitwiseGateOperand(model, operand)->getBit(bit));
+    const auto value = read(NLDB0::getWordBitwiseGateOperand(model, operand)->getBit(bit));
     if (!value) { unknown = true; continue; }
     if (conjunction) { accumulator &= *value; decisive |= !*value; }
     else if (disjunction) { accumulator |= *value; decisive |= *value; }

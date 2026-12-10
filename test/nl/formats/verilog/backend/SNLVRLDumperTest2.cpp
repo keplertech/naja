@@ -261,10 +261,10 @@ class SNLVRLDumperTest2: public ::testing::Test {
       }
       auto and2 = SNLInstance::create(
         topAssignsBeforeGate,
-        NLDB0::getOrCreateNInputGate(NLDB0::GateType::And, 2),
+        NLDB0::getOrCreateNInputScalarGate(NLDB0::GateType::And, 2),
         NLName("and2"));
-      and2->getInstTerm(NLDB0::getGateSingleTerm(and2->getModel()))->setNet(gateOutBeforeGate);
-      auto and2Inputs = NLDB0::getGateNTerms(and2->getModel());
+      and2->getInstTerm(NLDB0::getScalarGateSingleTerm(and2->getModel()))->setNet(gateOutBeforeGate);
+      auto and2Inputs = NLDB0::getScalarGateNTerms(and2->getModel());
       and2->getInstTerm(and2Inputs->getBitAtPosition(0))->setNet(sinkBusBeforeGate->getBit(0));
       and2->getInstTerm(and2Inputs->getBitAtPosition(1))->setNet(sinkBusBeforeGate->getBit(1));
 

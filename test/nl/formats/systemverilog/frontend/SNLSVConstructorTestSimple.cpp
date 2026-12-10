@@ -1048,10 +1048,10 @@ AnonymousAssignAliasFixture createAnonymousAssignAliasFixture(
   fixture.alias = SNLScalarNet::create(design, aliasName);
   fixture.destination = SNLScalarNet::create(design, NLName("destination"));
 
-  auto* buffer = NLDB0::getOrCreateNOutputGate(NLDB0::GateType::Buf, 1);
+  auto* buffer = NLDB0::getOrCreateNOutputScalarGate(NLDB0::GateType::Buf, 1);
   fixture.producer = SNLInstance::create(design, buffer);
-  fixture.producer->getInstTerm(NLDB0::getGateSingleTerm(buffer))->setNet(fixture.input);
-  auto* outputs = NLDB0::getGateNTerms(buffer);
+  fixture.producer->getInstTerm(NLDB0::getScalarGateSingleTerm(buffer))->setNet(fixture.input);
+  auto* outputs = NLDB0::getScalarGateNTerms(buffer);
   fixture.producerOutput =
     fixture.producer->getInstTerm(outputs->getBitAtPosition(0));
   fixture.producerOutput->setNet(fixture.alias);
@@ -1325,8 +1325,8 @@ TEST_F(SNLSVConstructorTestSimple, parseSimpleModule) {
   for (auto inst : top->getInstances()) {
     if (NLDB0::isAssign(inst->getModel())) {
       assignInst = inst;
-    } else if (NLDB0::isGate(inst->getModel()) &&
-               NLDB0::getGateName(inst->getModel()) == "and") {
+    } else if (NLDB0::isScalarGate(inst->getModel()) &&
+               NLDB0::getScalarGateName(inst->getModel()) == "and") {
       andInst = inst;
     }
   }
@@ -1349,8 +1349,8 @@ TEST_F(SNLSVConstructorTestSimple, parseSimpleModule) {
   ASSERT_NE(yBitNet, nullptr);
   EXPECT_EQ(assignOutTerm->getNet(), yBitNet);
 
-  auto andInputs = NLDB0::getGateNTerms(andInst->getModel());
-  auto andOutput = NLDB0::getGateSingleTerm(andInst->getModel());
+  auto andInputs = NLDB0::getScalarGateNTerms(andInst->getModel());
+  auto andOutput = NLDB0::getScalarGateSingleTerm(andInst->getModel());
   ASSERT_NE(andInputs, nullptr);
   ASSERT_NE(andOutput, nullptr);
   auto andIn0 = andInst->getInstTerm(andInputs->getBitAtPosition(0));
@@ -1428,7 +1428,7 @@ endmodule
   ASSERT_NE(nullptr, wDecl);
   ASSERT_NE(nullptr, wAssign);
   EXPECT_TRUE(haveEquivalentFanIn(wDecl, wAssign));
-  EXPECT_EQ(2u, countPrimitiveInstances(top, NLDB0::isGate));
+  EXPECT_EQ(2u, countPrimitiveInstances(top, NLDB0::isScalarGate));
 }
 
 TEST_F(SNLSVConstructorTestSimple, parseGeneratedPackedNetInitializerMatchesAssign) {
@@ -1462,7 +1462,7 @@ endmodule
   for (int bit = 0; bit < 4; ++bit) {
     EXPECT_TRUE(haveEquivalentFanIn(yDecl->getBit(bit), yAssign->getBit(bit))) << bit;
   }
-  EXPECT_EQ(8u, countPrimitiveInstances(top, NLDB0::isGate));
+  EXPECT_EQ(8u, countPrimitiveInstances(top, NLDB0::isScalarGate));
 }
 
 TEST_F(SNLSVConstructorTestSimple, parseNetDeclarationSubtractionInitializerMatchesAssign) {
@@ -1556,7 +1556,7 @@ endmodule
   for (int bit = 0; bit < 3; ++bit) {
     EXPECT_TRUE(haveEquivalentFanIn(yDecl->getBit(bit), yAssign->getBit(bit))) << bit;
   }
-  EXPECT_EQ(6u, countPrimitiveInstances(top, NLDB0::isGate));
+  EXPECT_EQ(6u, countPrimitiveInstances(top, NLDB0::isScalarGate));
 }
 
 TEST_F(SNLSVConstructorTestSimple, parseUnsupportedNetInitializerIsReported) {
@@ -4151,10 +4151,10 @@ endmodule
 
   size_t orGateCount = 0;
   for (auto inst : top->getInstances()) {
-    if (!NLDB0::isGate(inst->getModel())) {
+    if (!NLDB0::isScalarGate(inst->getModel())) {
       continue;
     }
-    if (NLDB0::getGateName(inst->getModel()) == "or") {
+    if (NLDB0::getScalarGateName(inst->getModel()) == "or") {
       ++orGateCount;
     }
   }
@@ -4191,8 +4191,8 @@ endmodule
 
   size_t xnorGateCount = 0;
   for (auto inst : top->getInstances()) {
-    if (NLDB0::isGate(inst->getModel()) &&
-        NLDB0::getGateName(inst->getModel()) == "xnor") {
+    if (NLDB0::isScalarGate(inst->getModel()) &&
+        NLDB0::getScalarGateName(inst->getModel()) == "xnor") {
       ++xnorGateCount;
     }
   }
@@ -4279,10 +4279,10 @@ endmodule
 
   size_t orGateCount = 0;
   for (auto inst : top->getInstances()) {
-    if (!NLDB0::isGate(inst->getModel())) {
+    if (!NLDB0::isScalarGate(inst->getModel())) {
       continue;
     }
-    if (NLDB0::getGateName(inst->getModel()) == "or") {
+    if (NLDB0::getScalarGateName(inst->getModel()) == "or") {
       ++orGateCount;
     }
   }
@@ -5252,7 +5252,7 @@ endmodule
 
   size_t orGateCount = 0;
   for (auto inst : top->getInstances()) {
-    if (NLDB0::getGateName(inst->getModel()) == "or") {
+    if (NLDB0::getScalarGateName(inst->getModel()) == "or") {
       ++orGateCount;
     }
   }
@@ -6944,8 +6944,8 @@ static bool evaluateFunctionResultBit(
         ? NLDB0::getMux2InputB(model) : NLDB0::getMux2InputA(model);
       return read(term->getBit(driver->getBitTerm()->getBit()));
     }
-    if (NLDB0::isGate(model)) {
-      const auto name = NLDB0::getGateName(model);
+    if (NLDB0::isScalarGate(model)) {
+      const auto name = NLDB0::getScalarGateName(model);
       bool result = name == "and" || name == "nand";
       for (auto* term : model->getBitTerms()) {
         if (term->getDirection() != SNLTerm::Direction::Input) {
@@ -8241,8 +8241,8 @@ TEST_F(SNLSVConstructorTestSimple, constantMatrixFunctionAndInlineSizeAndTruthTa
     ASSERT_NE(nullptr, top);
     EXPECT_LE(top->getInstances().size(), 17);
     for (auto* instance : top->getInstances()) {
-      ASSERT_TRUE(NLDB0::isGate(instance->getModel()));
-      EXPECT_EQ("xor", NLDB0::getGateName(instance->getModel()));
+      ASSERT_TRUE(NLDB0::isScalarGate(instance->getModel()));
+      EXPECT_EQ("xor", NLDB0::getScalarGateName(instance->getModel()));
     }
     constexpr std::array<unsigned, 8> matrix {0x58,0x2d,0x9e,0x0b,0xdc,0x04,0x03,0x24};
     for (unsigned input = 0; input < 256; ++input) {
@@ -11085,10 +11085,10 @@ endmodule
     bool foundInverter = false;
     for (auto* term : result->getInstTerms()) {
       if (term->getDirection() == SNLTerm::Direction::Output &&
-          NLDB0::isGate(term->getInstance()->getModel()) &&
-          NLDB0::getGateName(term->getInstance()->getModel()) == "not") {
+          NLDB0::isScalarGate(term->getInstance()->getModel()) &&
+          NLDB0::getScalarGateName(term->getInstance()->getModel()) == "not") {
         auto* input = term->getInstance()->getInstTerm(
-          NLDB0::getGateSingleTerm(term->getInstance()->getModel()));
+          NLDB0::getScalarGateSingleTerm(term->getInstance()->getModel()));
         ASSERT_NE(input, nullptr);
         EXPECT_EQ(data->getBit(bit), traceAssignments(input->getNet()));
         foundInverter = true;
@@ -13925,10 +13925,10 @@ TEST_F(SNLSVConstructorTestSimple, parseBinaryOperatorsSupported) {
       ++assignCount;
       continue;
     }
-    if (!NLDB0::isGate(inst->getModel())) {
+    if (!NLDB0::isScalarGate(inst->getModel())) {
       continue;
     }
-    auto gateName = NLDB0::getGateName(inst->getModel());
+    auto gateName = NLDB0::getScalarGateName(inst->getModel());
     if (gateName == "and") {
       ++andGateCount;
     } else if (gateName == "or") {
@@ -14399,10 +14399,10 @@ TEST_F(SNLSVConstructorTestSimple, parseContinuousSubSupported) {
       ++addSubCount;
       continue;
     }
-    if (!NLDB0::isGate(inst->getModel())) {
+    if (!NLDB0::isScalarGate(inst->getModel())) {
       continue;
     }
-    const auto gateName = NLDB0::getGateName(inst->getModel());
+    const auto gateName = NLDB0::getScalarGateName(inst->getModel());
     if (gateName == "not") {
       ++notGateCount;
     }
@@ -14436,10 +14436,10 @@ TEST_F(SNLSVConstructorTestSimple, parseContinuousSubUnknownOperandSupported) {
       ++addSubCount;
       continue;
     }
-    if (!NLDB0::isGate(inst->getModel())) {
+    if (!NLDB0::isScalarGate(inst->getModel())) {
       continue;
     }
-    if (NLDB0::getGateName(inst->getModel()) == "not") {
+    if (NLDB0::getScalarGateName(inst->getModel()) == "not") {
       ++notGateCount;
     }
   }
@@ -15647,10 +15647,10 @@ TEST_F(SNLSVConstructorTestSimple, parseContinuousEqualitySupported) {
       ++assignCount;
       continue;
     }
-    if (!NLDB0::isGate(inst->getModel())) {
+    if (!NLDB0::isScalarGate(inst->getModel())) {
       continue;
     }
-    const auto gateName = NLDB0::getGateName(inst->getModel());
+    const auto gateName = NLDB0::getScalarGateName(inst->getModel());
     if (gateName == "and") {
       ++andGateCount;
     } else if (gateName == "xnor") {
@@ -15697,10 +15697,10 @@ TEST_F(SNLSVConstructorTestSimple, parseContinuousInequalitySupported) {
       ++assignCount;
       continue;
     }
-    if (!NLDB0::isGate(inst->getModel())) {
+    if (!NLDB0::isScalarGate(inst->getModel())) {
       continue;
     }
-    const auto gateName = NLDB0::getGateName(inst->getModel());
+    const auto gateName = NLDB0::getScalarGateName(inst->getModel());
     if (gateName == "and") {
       ++andGateCount;
     } else if (gateName == "xnor") {
@@ -15757,10 +15757,10 @@ TEST_F(SNLSVConstructorTestSimple, parseContinuousEqualityMemberAccessSupported)
   size_t andGateCount = 0;
   size_t xnorGateCount = 0;
   for (auto inst : top->getInstances()) {
-    if (!NLDB0::isGate(inst->getModel())) {
+    if (!NLDB0::isScalarGate(inst->getModel())) {
       continue;
     }
-    const auto gateName = NLDB0::getGateName(inst->getModel());
+    const auto gateName = NLDB0::getScalarGateName(inst->getModel());
     if (gateName == "and") {
       ++andGateCount;
     } else if (gateName == "xnor") {
@@ -15880,8 +15880,8 @@ TEST_F(SNLSVConstructorTestSimple, parseGateOnBusLHSSupported) {
 
   size_t andGateCount = 0;
   for (auto inst : top->getInstances()) {
-    if (NLDB0::isGate(inst->getModel()) &&
-        NLDB0::getGateName(inst->getModel()) == "and") {
+    if (NLDB0::isScalarGate(inst->getModel()) &&
+        NLDB0::getScalarGateName(inst->getModel()) == "and") {
       ++andGateCount;
     }
   }
@@ -15919,10 +15919,10 @@ endmodule
   size_t andGateCount = 0;
   size_t notGateCount = 0;
   for (auto inst : top->getInstances()) {
-    if (!NLDB0::isGate(inst->getModel())) {
+    if (!NLDB0::isScalarGate(inst->getModel())) {
       continue;
     }
-    const auto gateName = NLDB0::getGateName(inst->getModel());
+    const auto gateName = NLDB0::getScalarGateName(inst->getModel());
     if (gateName == "and") {
       ++andGateCount;
     } else if (gateName == "not") {
@@ -15964,10 +15964,10 @@ endmodule
   size_t andGateCount = 0;
   size_t notGateCount = 0;
   for (auto inst : top->getInstances()) {
-    if (!NLDB0::isGate(inst->getModel())) {
+    if (!NLDB0::isScalarGate(inst->getModel())) {
       continue;
     }
-    const auto gateName = NLDB0::getGateName(inst->getModel());
+    const auto gateName = NLDB0::getScalarGateName(inst->getModel());
     if (gateName == "and") {
       ++andGateCount;
     } else if (gateName == "not") {
@@ -16050,10 +16050,10 @@ endmodule
 
   size_t notGateCount = 0;
   for (auto inst : top->getInstances()) {
-    if (!NLDB0::isGate(inst->getModel())) {
+    if (!NLDB0::isScalarGate(inst->getModel())) {
       continue;
     }
-    if (NLDB0::getGateName(inst->getModel()) == "not") {
+    if (NLDB0::getScalarGateName(inst->getModel()) == "not") {
       ++notGateCount;
     }
   }
@@ -16106,8 +16106,8 @@ TEST_F(SNLSVConstructorTestSimple, parseGateOperandLiteralSupported) {
 
   size_t andGateCount = 0;
   for (auto inst : top->getInstances()) {
-    if (NLDB0::isGate(inst->getModel()) &&
-        NLDB0::getGateName(inst->getModel()) == "and") {
+    if (NLDB0::isScalarGate(inst->getModel()) &&
+        NLDB0::getScalarGateName(inst->getModel()) == "and") {
       ++andGateCount;
     }
   }
@@ -16126,10 +16126,10 @@ TEST_F(SNLSVConstructorTestSimple, parseGateMixedBinaryTreeSupported) {
   size_t andGateCount = 0;
   size_t orGateCount = 0;
   for (auto inst : top->getInstances()) {
-    if (!NLDB0::isGate(inst->getModel())) {
+    if (!NLDB0::isScalarGate(inst->getModel())) {
       continue;
     }
-    const auto gateName = NLDB0::getGateName(inst->getModel());
+    const auto gateName = NLDB0::getScalarGateName(inst->getModel());
     if (gateName == "and") {
       ++andGateCount;
     } else if (gateName == "or") {
@@ -16174,10 +16174,10 @@ endmodule
   size_t orGateCount = 0;
   size_t notGateCount = 0;
   for (auto inst : top->getInstances()) {
-    if (!NLDB0::isGate(inst->getModel())) {
+    if (!NLDB0::isScalarGate(inst->getModel())) {
       continue;
     }
-    const auto gateName = NLDB0::getGateName(inst->getModel());
+    const auto gateName = NLDB0::getScalarGateName(inst->getModel());
     if (gateName == "and") {
       ++andGateCount;
     } else if (gateName == "or") {
@@ -16275,10 +16275,10 @@ endmodule
   size_t orGateCount = 0;
   size_t notGateCount = 0;
   for (auto inst : top->getInstances()) {
-    if (!NLDB0::isGate(inst->getModel())) {
+    if (!NLDB0::isScalarGate(inst->getModel())) {
       continue;
     }
-    const auto gateName = NLDB0::getGateName(inst->getModel());
+    const auto gateName = NLDB0::getScalarGateName(inst->getModel());
     if (gateName == "and") {
       ++andGateCount;
     } else if (gateName == "or") {
@@ -16321,10 +16321,10 @@ endmodule
 
   size_t orGateCount = 0;
   for (auto inst : top->getInstances()) {
-    if (!NLDB0::isGate(inst->getModel())) {
+    if (!NLDB0::isScalarGate(inst->getModel())) {
       continue;
     }
-    if (NLDB0::getGateName(inst->getModel()) == "or") {
+    if (NLDB0::getScalarGateName(inst->getModel()) == "or") {
       ++orGateCount;
     }
   }
@@ -16498,10 +16498,10 @@ endmodule
   size_t xorGateCount = 0;
   size_t notGateCount = 0;
   for (auto inst : top->getInstances()) {
-    if (!NLDB0::isGate(inst->getModel())) {
+    if (!NLDB0::isScalarGate(inst->getModel())) {
       continue;
     }
-    const auto gateName = NLDB0::getGateName(inst->getModel());
+    const auto gateName = NLDB0::getScalarGateName(inst->getModel());
     if (gateName == "xor") {
       ++xorGateCount;
     } else if (gateName == "not") {
@@ -16580,10 +16580,10 @@ endmodule
   size_t orGateCount = 0;
   size_t notGateCount = 0;
   for (auto inst : top->getInstances()) {
-    if (!NLDB0::isGate(inst->getModel())) {
+    if (!NLDB0::isScalarGate(inst->getModel())) {
       continue;
     }
-    const auto gateName = NLDB0::getGateName(inst->getModel());
+    const auto gateName = NLDB0::getScalarGateName(inst->getModel());
     if (gateName == "or") {
       ++orGateCount;
     } else if (gateName == "not") {
@@ -16709,10 +16709,10 @@ endmodule
   size_t andGateCount = 0;
   size_t xnorGateCount = 0;
   for (auto inst : top->getInstances()) {
-    if (!NLDB0::isGate(inst->getModel())) {
+    if (!NLDB0::isScalarGate(inst->getModel())) {
       continue;
     }
-    const auto gateName = NLDB0::getGateName(inst->getModel());
+    const auto gateName = NLDB0::getScalarGateName(inst->getModel());
     if (gateName == "and") {
       ++andGateCount;
     } else if (gateName == "xnor") {
@@ -16962,10 +16962,10 @@ TEST_F(SNLSVConstructorTestSimple, parseAlwaysCombSupported) {
 
   size_t andGateCount = 0;
   for (auto inst : top->getInstances()) {
-    if (!NLDB0::isGate(inst->getModel())) {
+    if (!NLDB0::isScalarGate(inst->getModel())) {
       continue;
     }
-    if (NLDB0::getGateName(inst->getModel()) == "and") {
+    if (NLDB0::getScalarGateName(inst->getModel()) == "and") {
       ++andGateCount;
     }
   }
@@ -17091,10 +17091,10 @@ endmodule
 
   size_t andGateCount = 0;
   for (auto inst : top->getInstances()) {
-    if (!NLDB0::isGate(inst->getModel())) {
+    if (!NLDB0::isScalarGate(inst->getModel())) {
       continue;
     }
-    if (NLDB0::getGateName(inst->getModel()) == "and") {
+    if (NLDB0::getScalarGateName(inst->getModel()) == "and") {
       ++andGateCount;
     }
   }
@@ -17603,9 +17603,9 @@ TEST_F(
   auto fixture = createAnonymousAssignAliasFixture(design);
   auto* secondConsumer = SNLInstance::create(
     design,
-    NLDB0::getOrCreateNOutputGate(NLDB0::GateType::Buf, 1));
+    NLDB0::getOrCreateNOutputScalarGate(NLDB0::GateType::Buf, 1));
   secondConsumer->getInstTerm(
-    NLDB0::getGateSingleTerm(secondConsumer->getModel()))->setNet(fixture.alias);
+    NLDB0::getScalarGateSingleTerm(secondConsumer->getModel()))->setNet(fixture.alias);
 
   EXPECT_FALSE(detail::testSVConstructorTryCollapseAnonymousAssignAlias(fixture.assign));
   EXPECT_EQ(fixture.alias, fixture.producerOutput->getNet());
@@ -17642,11 +17642,11 @@ TEST_F(
   auto* input = SNLScalarNet::create(design, NLName("input"));
   auto* aliasBus = SNLBusNet::create(design, 0, 1);
   auto* destination = SNLScalarNet::create(design, NLName("destination"));
-  auto* buffer = NLDB0::getOrCreateNOutputGate(NLDB0::GateType::Buf, 1);
+  auto* buffer = NLDB0::getOrCreateNOutputScalarGate(NLDB0::GateType::Buf, 1);
   auto* producer = SNLInstance::create(design, buffer);
-  producer->getInstTerm(NLDB0::getGateSingleTerm(buffer))->setNet(input);
+  producer->getInstTerm(NLDB0::getScalarGateSingleTerm(buffer))->setNet(input);
   auto* producerOutput = producer->getInstTerm(
-    NLDB0::getGateNTerms(buffer)->getBitAtPosition(0));
+    NLDB0::getScalarGateNTerms(buffer)->getBitAtPosition(0));
   producerOutput->setNet(aliasBus->getBit(1));
   auto* assign = SNLInstance::create(design, NLDB0::getAssign());
   assign->getInstTerm(NLDB0::getAssignInput())->setNet(aliasBus->getBit(1));
@@ -17663,11 +17663,11 @@ TEST_F(
   auto* design = SNLDesign::create(library_, NLName("alias_existing_driver"));
   auto fixture = createAnonymousAssignAliasFixture(design);
   auto* otherInput = SNLScalarNet::create(design, NLName("other_input"));
-  auto* buffer = NLDB0::getOrCreateNOutputGate(NLDB0::GateType::Buf, 1);
+  auto* buffer = NLDB0::getOrCreateNOutputScalarGate(NLDB0::GateType::Buf, 1);
   auto* otherProducer = SNLInstance::create(design, buffer);
-  otherProducer->getInstTerm(NLDB0::getGateSingleTerm(buffer))->setNet(otherInput);
+  otherProducer->getInstTerm(NLDB0::getScalarGateSingleTerm(buffer))->setNet(otherInput);
   otherProducer->getInstTerm(
-    NLDB0::getGateNTerms(buffer)->getBitAtPosition(0))->setNet(fixture.destination);
+    NLDB0::getScalarGateNTerms(buffer)->getBitAtPosition(0))->setNet(fixture.destination);
 
   EXPECT_FALSE(detail::testSVConstructorTryCollapseAnonymousAssignAlias(fixture.assign));
   EXPECT_EQ(fixture.alias, fixture.producerOutput->getNet());
@@ -21626,10 +21626,10 @@ endmodule
 
   size_t compareGateCount = 0;
   for (auto inst : top->getInstances()) {
-    if (!NLDB0::isGate(inst->getModel())) {
+    if (!NLDB0::isScalarGate(inst->getModel())) {
       continue;
     }
-    const auto gateName = NLDB0::getGateName(inst->getModel());
+    const auto gateName = NLDB0::getScalarGateName(inst->getModel());
     if (gateName == "xnor" || gateName == "and" || gateName == "not") {
       ++compareGateCount;
     }
@@ -21843,8 +21843,8 @@ endmodule
   std::set<SNLNet*> invertedInputs;
   for (auto* instance : top->getInstances()) {
     auto* model = instance->getModel();
-    if (!NLDB0::isGate(model) || NLDB0::getGateName(model) != "not") continue;
-    auto* input = instance->getInstTerm(NLDB0::getGateSingleTerm(model))->getNet();
+    if (!NLDB0::isScalarGate(model) || NLDB0::getScalarGateName(model) != "not") continue;
+    auto* input = instance->getInstTerm(NLDB0::getScalarGateSingleTerm(model))->getNet();
     EXPECT_TRUE(invertedInputs.insert(input).second) << input->getString();
   }
   EXPECT_EQ(4u, invertedInputs.size());
@@ -22901,10 +22901,10 @@ endmodule
 
   size_t orGateCount = 0;
   for (auto inst : top->getInstances()) {
-    if (!NLDB0::isGate(inst->getModel())) {
+    if (!NLDB0::isScalarGate(inst->getModel())) {
       continue;
     }
-    if (NLDB0::getGateName(inst->getModel()) == "or") {
+    if (NLDB0::getScalarGateName(inst->getModel()) == "or") {
       ++orGateCount;
     }
   }
@@ -23316,10 +23316,10 @@ endmodule
       ++addSubCount;
       continue;
     }
-    if (!NLDB0::isGate(inst->getModel())) {
+    if (!NLDB0::isScalarGate(inst->getModel())) {
       continue;
     }
-    if (NLDB0::getGateName(inst->getModel()) == "not") {
+    if (NLDB0::getScalarGateName(inst->getModel()) == "not") {
       ++notGateCount;
     }
   }
@@ -27101,8 +27101,8 @@ TEST_F(SNLSVConstructorTestSimple, parseUnaryNotCreatesNOutputGate) {
       ++assignCount;
       continue;
     }
-    if (NLDB0::isGate(inst->getModel()) &&
-        NLDB0::getGateName(inst->getModel()) == "not") {
+    if (NLDB0::isScalarGate(inst->getModel()) &&
+        NLDB0::getScalarGateName(inst->getModel()) == "not") {
       ++notGateCount;
     }
   }
@@ -27144,10 +27144,10 @@ TEST_F(SNLSVConstructorTestSimple, parseUnaryNotOnBinaryOperatorsSupported) {
       ++assignCount;
       continue;
     }
-    if (!NLDB0::isGate(inst->getModel())) {
+    if (!NLDB0::isScalarGate(inst->getModel())) {
       continue;
     }
-    auto gateName = NLDB0::getGateName(inst->getModel());
+    auto gateName = NLDB0::getScalarGateName(inst->getModel());
     if (gateName == "nand") {
       ++nandGateCount;
     } else if (gateName == "nor") {
@@ -29252,7 +29252,7 @@ TEST_F(SNLSVConstructorTestSimple, parseUpCounter) {
       }
       continue;
     }
-    if (NLDB0::isGate(model) || NLDB0::isFA(model)) {
+    if (NLDB0::isScalarGate(model) || NLDB0::isFA(model)) {
       ++gateCount;
     }
   }
@@ -31961,8 +31961,8 @@ TEST_F(SNLSVConstructorTestSimple, parseSequentialEnableBus2Supported) {
     if (isSequentialDFFPrimitive(inst->getModel())) {
       dffCount += getPrimitiveWidth(inst);
     }
-    if (NLDB0::isGate(inst->getModel()) &&
-        NLDB0::getGateName(inst->getModel()) == "or") {
+    if (NLDB0::isScalarGate(inst->getModel()) &&
+        NLDB0::getScalarGateName(inst->getModel()) == "or") {
       ++orGateCount;
     }
   }
@@ -32707,8 +32707,8 @@ TEST_F(SNLSVConstructorTestSimple, parseSequentialEnableCondBinarySupported) {
     if (isSequentialDFFPrimitive(inst->getModel())) {
       dffCount += getPrimitiveWidth(inst);
     }
-    if (NLDB0::isGate(inst->getModel()) &&
-        NLDB0::getGateName(inst->getModel()) == "xor") {
+    if (NLDB0::isScalarGate(inst->getModel()) &&
+        NLDB0::getScalarGateName(inst->getModel()) == "xor") {
       ++xorGateCount;
     }
   }
@@ -33006,10 +33006,10 @@ endmodule
 
   size_t andGateCount = 0;
   for (auto inst : top->getInstances()) {
-    if (!NLDB0::isGate(inst->getModel())) {
+    if (!NLDB0::isScalarGate(inst->getModel())) {
       continue;
     }
-    if (NLDB0::getGateName(inst->getModel()) == "and") {
+    if (NLDB0::getScalarGateName(inst->getModel()) == "and") {
       ++andGateCount;
     }
   }
@@ -33056,10 +33056,10 @@ endmodule
 
   size_t orGateCount = 0;
   for (auto inst : top->getInstances()) {
-    if (!NLDB0::isGate(inst->getModel())) {
+    if (!NLDB0::isScalarGate(inst->getModel())) {
       continue;
     }
-    if (NLDB0::getGateName(inst->getModel()) == "or") {
+    if (NLDB0::getScalarGateName(inst->getModel()) == "or") {
       ++orGateCount;
     }
   }
@@ -33225,7 +33225,7 @@ endmodule
     if (NLDB0::isDFFRN(inst->getModel())) {
       dffrnCount += getPrimitiveWidth(inst);
     }
-    if (NLDB0::isGate(inst->getModel()) && NLDB0::getGateName(inst->getModel()) == "or") {
+    if (NLDB0::isScalarGate(inst->getModel()) && NLDB0::getScalarGateName(inst->getModel()) == "or") {
       ++orGateCount;
     }
   }
@@ -33281,10 +33281,10 @@ endmodule
 
   size_t orGateCount = 0;
   for (auto inst : top->getInstances()) {
-    if (!NLDB0::isGate(inst->getModel())) {
+    if (!NLDB0::isScalarGate(inst->getModel())) {
       continue;
     }
-    if (NLDB0::getGateName(inst->getModel()) == "or") {
+    if (NLDB0::getScalarGateName(inst->getModel()) == "or") {
       ++orGateCount;
     }
   }
@@ -33639,8 +33639,8 @@ TEST_F(SNLSVConstructorTestSimple, parseSequentialEnableCondUnaryNotSupported) {
   for (auto inst : top->getInstances()) {
     if (isSequentialDFFPrimitive(inst->getModel())) {
       dffCount += getPrimitiveWidth(inst);
-    } else if (NLDB0::isGate(inst->getModel()) &&
-               NLDB0::getGateName(inst->getModel()) == "not") {
+    } else if (NLDB0::isScalarGate(inst->getModel()) &&
+               NLDB0::getScalarGateName(inst->getModel()) == "not") {
       ++notGateCount;
     }
   }
@@ -33814,8 +33814,8 @@ TEST_F(SNLSVConstructorTestSimple, parseSequentialResetCondBus2Supported) {
     if (NLDB0::isDFF(inst->getModel())) {
       dffCount += getPrimitiveWidth(inst);
     }
-    if (NLDB0::isGate(inst->getModel()) &&
-        NLDB0::getGateName(inst->getModel()) == "or") {
+    if (NLDB0::isScalarGate(inst->getModel()) &&
+        NLDB0::getScalarGateName(inst->getModel()) == "or") {
       ++orGateCount;
     }
   }
@@ -34988,10 +34988,10 @@ endmodule
   size_t xnorGateCount = 0;
   for (auto* inst : top->getInstances()) {
     auto* model = inst ? inst->getModel() : nullptr;
-    if (!model || !NLDB0::isGate(model)) {
+    if (!model || !NLDB0::isScalarGate(model)) {
       continue;
     }
-    const auto gateName = NLDB0::getGateName(model);
+    const auto gateName = NLDB0::getScalarGateName(model);
     if (gateName == "and") {
       ++andGateCount;
     } else if (gateName == "not") {
@@ -35789,8 +35789,8 @@ endmodule
 
   size_t notGateCount = 0;
   for (auto* inst : top->getInstances()) {
-    if (NLDB0::isGate(inst->getModel()) &&
-        NLDB0::getGateName(inst->getModel()) == "not") {
+    if (NLDB0::isScalarGate(inst->getModel()) &&
+        NLDB0::getScalarGateName(inst->getModel()) == "not") {
       ++notGateCount;
     }
   }
@@ -39767,8 +39767,8 @@ endmodule
 
   size_t orGateCount = 0;
   for (auto* inst : top->getInstances()) {
-    if (NLDB0::isGate(inst->getModel()) &&
-        NLDB0::getGateName(inst->getModel()) == "or") {
+    if (NLDB0::isScalarGate(inst->getModel()) &&
+        NLDB0::getScalarGateName(inst->getModel()) == "or") {
       ++orGateCount;
     }
   }
@@ -40215,8 +40215,8 @@ endmodule
     if (NLDB0::isDLatch(inst->getModel())) {
       ++dlatchCount;
     }
-    if (NLDB0::isGate(inst->getModel()) &&
-        NLDB0::getGateName(inst->getModel()) == "xor") {
+    if (NLDB0::isScalarGate(inst->getModel()) &&
+        NLDB0::getScalarGateName(inst->getModel()) == "xor") {
       ++xorGateCount;
     }
   }

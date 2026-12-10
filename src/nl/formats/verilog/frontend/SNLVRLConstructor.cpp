@@ -1336,9 +1336,9 @@ void SNLVRLConstructor::endGateInstantiation() {
     SNLDesign* gate = nullptr;
     size_t nbTerms = currentGateInstance_.connections_.size();
     if (currentGateInstance_.gateType_.isNInput()) {
-      gate = NLDB0::getOrCreateNInputGate(currentGateInstance_.gateType_, nbTerms-1);
+      gate = NLDB0::getOrCreateNInputScalarGate(currentGateInstance_.gateType_, nbTerms-1);
     } else {
-      gate = NLDB0::getOrCreateNOutputGate(currentGateInstance_.gateType_, nbTerms-1);
+      gate = NLDB0::getOrCreateNOutputScalarGate(currentGateInstance_.gateType_, nbTerms-1);
     }
     currentInstance_ = SNLInstance::create(
       currentModule_,
@@ -1350,15 +1350,15 @@ void SNLVRLConstructor::endGateInstantiation() {
     if (currentGateInstance_.gateType_.isNInput()) {
       //first term is the gate output single term
       //then n-inputs (bus)
-      terms.push_back(NLDB0::getGateSingleTerm(gate));
-      auto nterm = NLDB0::getGateNTerms(gate);
+      terms.push_back(NLDB0::getScalarGateSingleTerm(gate));
+      auto nterm = NLDB0::getScalarGateNTerms(gate);
       terms.insert(terms.end(), nterm->getBits().begin(), nterm->getBits().end());
     } else {
       //first term is the gate n-output (bus)
       //then single input
-      auto nterm = NLDB0::getGateNTerms(gate);
+      auto nterm = NLDB0::getScalarGateNTerms(gate);
       terms.insert(terms.end(), nterm->getBits().begin(), nterm->getBits().end());
-      terms.push_back(NLDB0::getGateSingleTerm(gate));
+      terms.push_back(NLDB0::getScalarGateSingleTerm(gate));
     }
 
     for (size_t i=0; i<currentGateInstance_.connections_.size(); ++i) {

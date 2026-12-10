@@ -2920,7 +2920,7 @@ size_t SNLDesignModeling::getTruthTableCount(const SNLDesign* design) {
       for (const auto& port : signature.readConfigs) if (port.clocked) --ports;
       return ports * signature.width;
     }
-    if (readOnlyMemory || NLDB0::isBitwiseGate(design) ||
+    if (readOnlyMemory || NLDB0::isWordBitwiseGate(design) ||
         NLDB0::isVectorSelect(design) || NLDB0::isVectorUpdate(design) || NLDB0::isMux2(design) || NLDB0::isTableSelect(design) ||
         NLDB0::isDivMod(design) || NLDB0::isShift(design) ||
         NLDB0::isMultiply(design) || NLDB0::isAddSub(design)) {
@@ -2987,7 +2987,7 @@ size_t SNLDesignModeling::getTruthTableCount(const SNLDesign* design) {
 
 SNLTruthTable SNLDesignModeling::getTruthTable(const SNLDesign* design) {
   if (NLDB0::isDB0Primitive(design)) {
-    if ((NLDB0::isBitwiseGate(design) && NLDB0::getBitwiseGateSignature(design).width > 1) ||
+    if ((NLDB0::isWordBitwiseGate(design) && NLDB0::getWordBitwiseGateSignature(design).width > 1) ||
         isDB0SequentialPrimitive(design) || NLDB0::isMemory(design) ||
         NLDB0::isShift(design) || NLDB0::isMultiply(design) || NLDB0::isAddSub(design) ||
         NLDB0::isDivMod(design) || NLDB0::isVectorSelect(design) || NLDB0::isVectorUpdate(design)) {
@@ -3156,8 +3156,8 @@ SNLTruthTable SNLDesignModeling::getTruthTable(const SNLDesign* design,
               NLDB0::getMux2InputA(design)->getBit(bit)->getOrderID(),
               NLDB0::getMux2InputB(design)->getBit(bit)->getOrderID(),
               NLDB0::getMux2Select(design)->getOrderID()}));
-    } else if (NLDB0::isBitwiseGate(design)) {
-      return NLDB0::getBitwiseGateTruthTable(design, flatTermID);
+    } else if (NLDB0::isWordBitwiseGate(design)) {
+      return NLDB0::getWordBitwiseGateTruthTable(design, flatTermID);
     } else if (NLDB0::isVectorSelect(design)) {
       return NLDB0::getVectorSelectTruthTable(design, flatTermID);
     } else if (NLDB0::isVectorUpdate(design)) {
