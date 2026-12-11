@@ -7834,7 +7834,7 @@ endmodule
     constructor, svPath, library_, "qd_next_indexed_commit_rhs_selector_mismatch_fallback");
 }
 
-TEST_F(SNLSVConstructorTestMemoryInference, parseQDNextDynamicIndexedCommitTargetFallback) {
+TEST_F(SNLSVConstructorTestMemoryInference, rejectQDNextIncompleteDynamicIndexedCommitTarget) {
   SNLSVConstructor constructor(library_);
   std::filesystem::path outPath(SNL_SV_DUMPER_TEST_PATH);
   outPath = outPath / "qd_next_dynamic_indexed_commit_target_fallback";
@@ -7878,8 +7878,8 @@ endmodule
 )";
   svFile.close();
 
-  expectGenericArrayRegisterFallback(
-    constructor, svPath, library_, "qd_next_dynamic_indexed_commit_target_fallback");
+  // The unselected elements retain state; generic zero-fill is not a valid fallback.
+  expectUnsupportedConstruct(constructor, svPath, {"requires latch inference"});
 }
 
 TEST_F(SNLSVConstructorTestMemoryInference, parseQDNextIfTrueIndexedCommitFailureFallback) {
@@ -8140,7 +8140,7 @@ endmodule
   EXPECT_EQ("1", wrPortsParam->getValue());
 }
 
-TEST_F(SNLSVConstructorTestMemoryInference, parseQDNextCompoundCommitBlockFallback) {
+TEST_F(SNLSVConstructorTestMemoryInference, rejectQDNextIncompleteCompoundCommitBlock) {
   SNLSVConstructor constructor(library_);
   std::filesystem::path outPath(SNL_SV_DUMPER_TEST_PATH);
   outPath = outPath / "qd_next_compound_commit_block_fallback";
@@ -8181,8 +8181,8 @@ endmodule
 )";
   svFile.close();
 
-  expectGenericArrayRegisterFallback(
-    constructor, svPath, library_, "qd_next_compound_commit_block_fallback");
+  // The unselected elements retain state; generic zero-fill is not a valid fallback.
+  expectUnsupportedConstruct(constructor, svPath, {"requires latch inference"});
 }
 
 TEST_F(SNLSVConstructorTestMemoryInference, parseQDNextSelfCopyCommitBlockFallback) {

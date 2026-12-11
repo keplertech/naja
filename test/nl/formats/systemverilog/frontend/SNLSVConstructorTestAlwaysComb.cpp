@@ -10,6 +10,8 @@
 #include <initializer_list>
 #include <string>
 #include <vector>
+#include <unordered_map>
+#include <unordered_set>
 
 #include "NLDB0.h"
 #include "NLDB.h"
@@ -2716,5 +2718,317 @@ TEST_F(SNLSVConstructorTestAlwaysComb, parsePriorityReturnFunctionNestedStatemen
     auto* top = library_->getSNLDesign(NLName("top"));
     ASSERT_NE(nullptr, top);
     top->destroy();
+  }
+}
+
+namespace {
+// Evaluate the small gate networks with explicit primary inputs and latch Qs.
+// A latch is settled separately so both retained values exercise every hold path.
+bool evaluateLatchLogic(SNLBitNet* net, const std::unordered_map<SNLBitNet*, bool>& values,
+                        size_t depth = 0) {
+  if (auto found = values.find(net); found != values.end()) return found->second;
+  if (!net || depth > 200) {
+    ADD_FAILURE() << "Missing net or combinational cycle";
+    return false;
+  }
+  if (net->isConstant()) return net->isConstant1();
+  SNLInstTerm* driver = nullptr;
+  for (auto* term : net->getInstTerms()) {
+    if (term->getDirection() == SNLTerm::Direction::Output) {
+      EXPECT_EQ(nullptr, driver);
+      driver = term;
+    }
+  }
+  if (!driver) {
+    ADD_FAILURE() << "Undriven net: " << net->getString();
+    return false;
+  }
+  auto* instance = driver->getInstance();
+  auto* model = instance->getModel();
+  auto read = [&](SNLBitTerm* term) {
+    return evaluateLatchLogic(instance->getInstTerm(term)->getNet(), values, depth + 1);
+  };
+  if (NLDB0::isAssign(model)) return read(NLDB0::getAssignInput());
+  if (NLDB0::isMux2(model)) {
+    auto* port = read(NLDB0::getMux2Select(model))
+      ? NLDB0::getMux2InputB(model) : NLDB0::getMux2InputA(model);
+    return read(port->getBit(driver->getBitTerm()->getBit()));
+  }
+  if (NLDB0::isGate(model)) {
+    const auto name = NLDB0::getGateName(model);
+    bool result = name == "and" || name == "nand";
+    for (auto* port : model->getBitTerms()) {
+      if (port->getDirection() != SNLTerm::Direction::Input) continue;
+      const bool value = read(port);
+      if (name == "and" || name == "nand") result &= value;
+      else if (name == "or" || name == "nor") result |= value;
+      else if (name == "xor" || name == "xnor") result ^= value;
+      else if (name == "not" || name == "buf") result = value;
+      else { ADD_FAILURE() << "Unexpected gate: " << name; return false; }
+    }
+    return name == "not" || name == "nand" || name == "nor" || name == "xnor" ? !result : result;
+  }
+  ADD_FAILURE() << "Unexpected model: " << model->getString();
+  return false;
+}
+
+std::string readLatchReport(const std::filesystem::path& path) {
+  std::ifstream stream(path);
+  return {std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>()};
+}
+}
+
+TEST_F(SNLSVConstructorTestAlwaysComb, inferIncompleteCaseLatchAndReplayReads) {
+  const auto directory = createTestDirectory("incomplete_case_latch");
+  const auto source = directory / "top.sv";
+  std::ofstream(source) << R"(module t(input logic a, input logic [1:0] s, output logic y);
+  logic v;
+  always_comb begin
+    case (s)
+      2'b00: v = a;
+      2'b01: v = ~a;
+      default: ;
+    endcase
+    y = v;
+  end
+endmodule
+)";
+  SNLSVConstructor constructor(library_);
+  SNLSVConstructor::ConstructOptions options;
+  options.diagnosticsReportPath = directory / "report.log";
+  constructor.construct(source, options);
+  auto* top = library_->getSNLDesign(NLName("t"));
+  ASSERT_NE(nullptr, top);
+  std::vector<SNLInstance*> latches;
+  for (auto* instance : top->getInstances()) {
+    if (NLDB0::isDLatch(instance->getModel())) latches.push_back(instance);
+  }
+  ASSERT_EQ(1u, latches.size());
+  auto* latch = latches.front();
+  auto* v = top->getScalarNet(NLName("v"));
+  ASSERT_EQ(v, latch->getInstTerm(NLDB0::getDLatchOutput())->getNet());
+  auto* enable = latch->getInstTerm(NLDB0::getDLatchEnable())->getNet();
+  auto* data = latch->getInstTerm(NLDB0::getDLatchData())->getNet();
+  for (unsigned s = 0; s < 4; ++s) {
+    for (bool a : {false, true}) for (bool previous : {false, true}) {
+      std::unordered_map<SNLBitNet*, bool> values{
+        {top->getScalarNet(NLName("a")), a}, {v, previous},
+        {top->getBusNet(NLName("s"))->getBit(0), bool(s & 1)},
+        {top->getBusNet(NLName("s"))->getBit(1), bool(s & 2)}};
+      const bool enabled = evaluateLatchLogic(enable, values);
+      EXPECT_EQ(s < 2, enabled);
+      const bool expected = s < 2 ? (a != bool(s & 1)) : previous;
+      const bool q = enabled ? evaluateLatchLogic(data, values) : previous;
+      EXPECT_EQ(expected, q);
+      values[v] = q;
+      EXPECT_EQ(q, evaluateLatchLogic(top->getScalarNet(NLName("y")), values));
+    }
+  }
+  const auto report = readLatchReport(*options.diagnosticsReportPath);
+  EXPECT_NE(std::string::npos, report.find("inferred_latch_in_combinational_block"));
+  EXPECT_NE(std::string::npos, report.find("top.sv"));
+  EXPECT_NE(std::string::npos, report.find("line=5 "));
+  EXPECT_NE(std::string::npos, report.find("variable v:"));
+  EXPECT_NE(std::string::npos, report.find("retained bits:"));
+}
+
+TEST_F(SNLSVConstructorTestAlwaysComb, inferIncompleteIfAndPartialVectorAndEnum) {
+  const auto directory = createTestDirectory("incomplete_typed_latches");
+  const auto source = directory / "top.sv";
+  std::ofstream(source) << R"(module t(input logic a, en, output logic x,
+    output logic [5:3] v, output logic y);
+  typedef enum logic {LOW, HIGH} kind_t;
+  kind_t kind;
+  always_comb begin
+    if (en) x = a;
+    v[3] = a;
+    if (en) v[5:4] = {a, ~a};
+    if (en) kind = a ? HIGH : LOW;
+    y = kind;
+  end
+endmodule
+)";
+  SNLSVConstructor constructor(library_);
+  SNLSVConstructor::ConstructOptions options;
+  options.diagnosticsReportPath = directory / "report.log";
+  constructor.construct(source, options);
+  auto* top = library_->getSNLDesign(NLName("t"));
+  ASSERT_NE(nullptr, top);
+  std::unordered_set<SNLBitNet*> outputs;
+  for (auto* instance : top->getInstances()) {
+    if (NLDB0::isDLatch(instance->getModel())) {
+      outputs.insert(instance->getInstTerm(NLDB0::getDLatchOutput())->getNet());
+    }
+  }
+  ASSERT_EQ(4u, outputs.size());
+  EXPECT_TRUE(outputs.contains(top->getScalarNet(NLName("x"))));
+  EXPECT_TRUE(outputs.contains(top->getScalarNet(NLName("kind"))));
+  auto* v = top->getBusNet(NLName("v"));
+  EXPECT_TRUE(outputs.contains(v->getBit(5)));
+  EXPECT_TRUE(outputs.contains(v->getBit(4)));
+  EXPECT_FALSE(outputs.contains(v->getBit(3)));
+  for (bool a : {false, true}) for (bool en : {false, true}) {
+    for (unsigned previous = 0; previous < 16; ++previous) {
+      std::unordered_map<SNLBitNet*, bool> values{
+        {top->getScalarNet(NLName("a")), a}, {top->getScalarNet(NLName("en")), en}};
+      size_t bit = 0;
+      // Explicit net order also makes the test independent of pointer ordering.
+      for (auto* net : std::initializer_list<SNLBitNet*>{top->getScalarNet(NLName("x")), top->getScalarNet(NLName("kind")),
+                        static_cast<SNLBitNet*>(v->getBit(4)), static_cast<SNLBitNet*>(v->getBit(5))}) {
+        values[net] = bool(previous & (1u << bit++));
+      }
+      for (auto* instance : top->getInstances()) {
+        if (!NLDB0::isDLatch(instance->getModel())) continue;
+        auto* q = instance->getInstTerm(NLDB0::getDLatchOutput())->getNet();
+        EXPECT_EQ(en, evaluateLatchLogic(instance->getInstTerm(NLDB0::getDLatchEnable())->getNet(), values));
+        if (en) {
+          const bool d = evaluateLatchLogic(instance->getInstTerm(NLDB0::getDLatchData())->getNet(), values);
+          EXPECT_EQ(q == v->getBit(4) ? !a : a, d);
+          values[q] = d;
+        }
+      }
+      EXPECT_EQ(a, evaluateLatchLogic(v->getBit(3), values));
+      EXPECT_EQ(values.at(top->getScalarNet(NLName("kind"))),
+                evaluateLatchLogic(top->getScalarNet(NLName("y")), values));
+    }
+  }
+  const auto report = readLatchReport(*options.diagnosticsReportPath);
+  EXPECT_NE(std::string::npos, report.find("inferred_latch_in_combinational_block"));
+  EXPECT_NE(std::string::npos, report.find("variable kind:"));
+  EXPECT_NE(std::string::npos, report.find("retained bits: v[4] v[5]"));
+  EXPECT_EQ(std::string::npos, report.find("v[3]"));
+}
+
+TEST_F(SNLSVConstructorTestAlwaysComb, inferDecodedVariableReadByStateCase) {
+  const auto directory = createTestDirectory("incomplete_decoder_fsm");
+  const auto source = directory / "top.sv";
+  std::ofstream(source) << R"(module t(input logic clk, valid, a, input logic [1:0] op,
+      output logic y);
+  logic decoded;
+  logic state;
+  always_ff @(posedge clk) state <= ~state;
+  always_comb begin
+    if (valid) begin
+      case (op)
+        0: decoded = a;
+        1: decoded = ~a;
+        default: decoded = 0;
+      endcase
+    end
+    case (state)
+      0: y = decoded;
+      1: y = ~decoded;
+    endcase
+  end
+endmodule
+)";
+  SNLSVConstructor constructor(library_);
+  constructor.construct(source);
+  auto* top = library_->getSNLDesign(NLName("t"));
+  ASSERT_NE(nullptr, top);
+  SNLInstance* latch = nullptr;
+  for (auto* instance : top->getInstances()) {
+    if (NLDB0::isDLatch(instance->getModel())) { ASSERT_EQ(nullptr, latch); latch = instance; }
+  }
+  ASSERT_NE(nullptr, latch);
+  auto* decoded = top->getScalarNet(NLName("decoded"));
+  for (unsigned op = 0; op < 4; ++op) for (bool valid : {false, true}) {
+    for (bool state : {false, true}) for (bool a : {false, true}) for (bool previous : {false, true}) {
+      std::unordered_map<SNLBitNet*, bool> values{
+        {top->getScalarNet(NLName("a")), a}, {top->getScalarNet(NLName("valid")), valid},
+        {top->getScalarNet(NLName("state")), state}, {decoded, previous},
+        {top->getBusNet(NLName("op"))->getBit(0), bool(op & 1)},
+        {top->getBusNet(NLName("op"))->getBit(1), bool(op & 2)}};
+      EXPECT_EQ(valid, evaluateLatchLogic(latch->getInstTerm(NLDB0::getDLatchEnable())->getNet(), values));
+      const bool expected = valid ? (op < 2 && (a != bool(op & 1))) : previous;
+      if (valid) EXPECT_EQ(expected, evaluateLatchLogic(latch->getInstTerm(NLDB0::getDLatchData())->getNet(), values));
+      values[decoded] = expected;
+      EXPECT_EQ(expected != state, evaluateLatchLogic(top->getScalarNet(NLName("y")), values));
+    }
+  }
+}
+
+TEST_F(SNLSVConstructorTestAlwaysComb, completeCaseDefaultDoesNotInferLatch) {
+  const auto directory = createTestDirectory("complete_case_default");
+  const auto source = directory / "top.sv";
+  std::ofstream(source) << R"(module t(input logic a, input logic [1:0] s, output logic y);
+  logic v;
+  always_comb begin
+    v = '0;
+    case (s)
+      0: v = a;
+      1: v = ~a;
+      default: ;
+    endcase
+    y = v;
+  end
+endmodule
+)";
+  SNLSVConstructor constructor(library_);
+  SNLSVConstructor::ConstructOptions options;
+  options.diagnosticsReportPath = directory / "report.log";
+  constructor.construct(source, options);
+  auto* top = library_->getSNLDesign(NLName("t"));
+  ASSERT_NE(nullptr, top);
+  for (auto* instance : top->getInstances()) EXPECT_FALSE(NLDB0::isDLatch(instance->getModel()));
+  EXPECT_EQ(std::string::npos, readLatchReport(*options.diagnosticsReportPath).find("inferred_latch_in_combinational_block"));
+  for (unsigned s = 0; s < 4; ++s) for (bool a : {false, true}) {
+    const std::unordered_map<SNLBitNet*, bool> values{
+      {top->getScalarNet(NLName("a")), a},
+      {top->getBusNet(NLName("s"))->getBit(0), bool(s & 1)},
+      {top->getBusNet(NLName("s"))->getBit(1), bool(s & 2)}};
+    const bool expected = s < 2 && (a != bool(s & 1));
+    EXPECT_EQ(expected, evaluateLatchLogic(top->getScalarNet(NLName("v")), values));
+    EXPECT_EQ(expected, evaluateLatchLogic(top->getScalarNet(NLName("y")), values));
+  }
+}
+
+TEST_F(SNLSVConstructorTestAlwaysComb, rejectUnsupportedIncompleteCombinationalPatterns) {
+  const auto directory = createTestDirectory("unsupported_incomplete_patterns");
+  size_t index = 0;
+  for (const auto& pattern : {std::string("if (en) v[index] = a;"),
+                            std::string("if (en) v = f(a);")}) {
+    const auto source = directory / "top.sv";
+    std::ofstream(source) << "module t(input logic en, a, index, output logic [1:0] v);\n"
+      "function automatic logic [1:0] f(input logic x); return {x, ~x}; endfunction\n"
+      "always_comb begin " << pattern << " end\nendmodule\n";
+    auto* library = NLLibrary::create(library_->getDB(), NLName("TEST" + std::to_string(index++)));
+    SNLSVConstructor constructor(library);
+    expectUnsupportedConstruct(constructor, source, {"requires latch inference"});
+  }
+}
+
+
+TEST_F(SNLSVConstructorTestAlwaysComb, inferredLatchPreservesIntermediateBlockingRead) {
+  const auto directory = createTestDirectory("inferred_latch_blocking_read");
+  const auto source = directory / "top.sv";
+  std::ofstream(source) << R"(module t(input logic a, en, output logic y);
+  logic v;
+  always_comb begin
+    if (en) v = a;
+    y = v;
+    if (en) v = ~a;
+  end
+endmodule
+)";
+  SNLSVConstructor constructor(library_);
+  constructor.construct(source);
+  auto* top = library_->getSNLDesign(NLName("t"));
+  ASSERT_NE(nullptr, top);
+  SNLInstance* latch = nullptr;
+  for (auto* instance : top->getInstances()) {
+    if (NLDB0::isDLatch(instance->getModel())) { ASSERT_EQ(nullptr, latch); latch = instance; }
+  }
+  ASSERT_NE(nullptr, latch);
+  auto* v = top->getScalarNet(NLName("v"));
+  for (bool a : {false, true}) for (bool en : {false, true}) for (bool previous : {false, true}) {
+    std::unordered_map<SNLBitNet*, bool> values{
+      {top->getScalarNet(NLName("a")), a}, {top->getScalarNet(NLName("en")), en}, {v, previous}};
+    EXPECT_EQ(en, evaluateLatchLogic(latch->getInstTerm(NLDB0::getDLatchEnable())->getNet(), values));
+    if (en) {
+      EXPECT_EQ(!a, evaluateLatchLogic(latch->getInstTerm(NLDB0::getDLatchData())->getNet(), values));
+      values[v] = !a;
+    }
+    EXPECT_EQ(en ? a : previous, evaluateLatchLogic(top->getScalarNet(NLName("y")), values));
   }
 }

@@ -708,6 +708,27 @@ library (timing_cells) {
                 else:
                     self.assert_artifacts_equal(baseline, original)
 
+    def test_systemverilog_inferred_combinational_latches(self):
+        self.check_determinism("sv", """
+module top(input logic a, valid, input logic [1:0] select,
+           output logic y, output logic [5:3] bits);
+  typedef enum logic {LOW, HIGH} kind_t;
+  kind_t decoded;
+  always_comb begin
+    if (valid) begin
+      case (select)
+        0: decoded = a ? HIGH : LOW;
+        1: decoded = a ? LOW : HIGH;
+        default: ;
+      endcase
+    end
+    bits[3] = a;
+    if (valid) bits[5:4] = {a, ~a};
+    y = decoded;
+  end
+endmodule
+""")
+
     def test_systemverilog_initializers_async_blocking(self):
         self.check_determinism("sv", """
 module top(input logic clk, rst, a, b, output logic y, held,

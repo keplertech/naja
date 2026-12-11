@@ -254,6 +254,17 @@ before the statement, including when the index is variable. Combinational cycles
 in the logic emitted for a single ``always_comb`` or ``always @*`` block are
 rejected with a ``combinational cycle inside procedural block`` diagnostic.
 
+Variables incompletely assigned in ``always_comb`` or ``always @*`` retain
+previous values through canonical D-latch primitives, with a separate enable
+for each retained bit. The warning
+``inferred_latch_in_combinational_block`` identifies the source location,
+variable and affected bits. Later blocking reads use the same retained values.
+A default assignment covering every bit avoids both the latch and this warning.
+Storage inference currently supports integral variables, static bit selections,
+and blocking assignments guarded by ``if`` and ``case`` statements. Unsupported
+patterns, including dynamic assignment selections and calls in storage-bearing
+blocks, raise an unsupported-construct error instead of choosing a value.
+
 Sequential dynamic writes to packed struct fields drive only the selected
 field's bits; independent processes may drive disjoint fields. This also applies
 to fields inside dynamically selected packed array elements. Dynamic sequential

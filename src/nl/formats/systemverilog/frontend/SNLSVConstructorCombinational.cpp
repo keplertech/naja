@@ -1791,7 +1791,23 @@ bool SNLSVConstructorImpl::collectProceduralAssignmentOffsets(
         if (!width || !*width || offsets.size() % *width) {
           return false; // LCOV_EXCL_LINE: Slang fixed-range array elements have positive widths dividing their resolved parent width.
         }
+        // A narrow selector cannot reach every declared element. Do not
+        // interpret unreachable elements as incompletely assigned storage.
+        const auto& selectorType = step.element->selector().type->getCanonicalType();
+        const auto selectorWidth = getIntegralExpressionBitWidth(step.element->selector());
+        int64_t minimum = selectorType.isSigned() ? std::numeric_limits<int32_t>::min() : 0;
+        int64_t maximum = std::numeric_limits<int64_t>::max();
+        if (selectorWidth && *selectorWidth > 0 && *selectorWidth < 32) {
+          const auto magnitude = int64_t(1) << (*selectorWidth - (selectorType.isSigned() ? 1 : 0));
+          minimum = selectorType.isSigned() ? -magnitude : 0;
+          maximum = magnitude - 1;
+        }
+        const auto range = step.element->value().type->getCanonicalType().getFixedRange();
         for (size_t offset = 0; offset < offsets.size(); offset += *width) {
+          const auto element = static_cast<int64_t>(offset / *width);
+          const auto selectedIndex = static_cast<int64_t>(range.right) +
+            (range.left >= range.right ? element : -element);
+          if (selectedIndex < minimum || selectedIndex > maximum) continue;
           nextCandidates.emplace_back(
             offsets.begin() + offset, offsets.begin() + offset + *width);
         }
@@ -2314,6 +2330,45 @@ bool SNLSVConstructorImpl::lowerCombinationalProceduralBlock(
     std::unordered_set<const slang::ast::ValueSymbol*>{};
   effectiveIgnored.insert(unreadLocals.begin(), unreadLocals.end());
   if (!effectiveIgnored.empty()) ignoredSymbols = &effectiveIgnored;
+
+  // Detect storage before replay: every target and every later read must
+  // start with the same retained value, independently of target visit order.
+  std::unordered_set<SNLBitNet*> retainedBits;
+  for (const auto* lhs : lhsExpressions) {
+    if (!lhs || shouldIgnoreTrackedLHS(lhs, ignoredSymbols)) continue;
+    std::vector<SNLBitNet*> bits;
+    std::string resolutionFailure;
+    if (!resolveAssignmentLHSBits(design, *lhs, bits, &resolutionFailure, true)) continue;
+    const auto assigned = makeProceduralAssignedBitMask(
+      design, stmt, *lhs, bits, ignoredSymbols);
+    const auto definite = makeProceduralAssignedBitMask(
+      design, stmt, *lhs, bits, ignoredSymbols, true);
+    std::ostringstream missing;
+    for (size_t bit = 0; bit < bits.size(); ++bit) {
+      if (assigned[bit] && !definite[bit]) {
+        if (retainedBits.insert(bits[bit]).second) {
+          missing << " " << bits[bit]->getString();
+        }
+      }
+    }
+    if (!missing.str().empty()) {
+      reportWarning("inferred_latch_in_combinational_block",
+        "Latch inferred for variable " + describeLHSForDiagnostics(*lhs) +
+        ": not assigned on every path; retained bits:" + missing.str(),
+        getSourceRange(*lhs));
+    }
+  }
+  if (!retainedBits.empty()) {
+    if (ignoredSymbols || allowNonBlockingAssignments) {
+      failureReason = "incomplete combinational assignments with ignored storage or nonblocking scheduling are unsupported";
+      return false;
+    }
+    if (!lowerIndependentLatchWrites(design, stmt, sourceRange, failureReason, &retainedBits)) {
+      failureReason = "incomplete combinational assignment requires latch inference: " + failureReason;
+      return false;
+    }
+    return checkCombinationalBlockCycles(design, firstInstanceID, failureReason);
+  }
 
   ProceduralReplayDependencyMap replayDependencyMap;
   {

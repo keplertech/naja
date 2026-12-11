@@ -3348,7 +3348,8 @@ bool SNLSVConstructorImpl::lowerIndependentLatchWrites(
   SNLDesign* design,
   const Statement& stmt,
   const std::optional<slang::SourceRange>& sourceRange,
-  std::string& failureReason) {
+  std::string& failureReason,
+  const std::unordered_set<SNLBitNet*>* retainedBits) {
   struct BitWrite {
     SNLBitNet* output;
     SNLBitNet* data;
@@ -3360,6 +3361,30 @@ bool SNLSVConstructorImpl::lowerIndependentLatchWrites(
   std::unordered_set<const slang::ast::ValueSymbol*> writtenSymbols;
   std::unordered_set<const slang::ast::ValueSymbol*> loopVariables;
   std::unordered_map<const slang::ast::ValueSymbol*, ProceduralAssignmentScheduling> scheduling;
+  // The combinational storage path replays blocking values in program order.
+  // Physical nets are the incoming values; guarded writes replace only the
+  // selected bits. Pre-seeding avoids treating an absent branch as don't-care.
+  ProceduralReplayEnv replayEnv;
+  std::unordered_map<SNLBitNet*, std::pair<const slang::ast::ValueSymbol*, size_t>> replayOffsets;
+  if (retainedBits) {
+    std::vector<const Expression*> targets;
+    if (!collectAssignedLHSExpressions(stmt, targets, &failureReason, true)) return false;
+    for (const auto* target : targets) {
+      const slang::ast::ValueSymbol* symbol = nullptr;
+      std::vector<SNLBitNet*> bits;
+      if (!tryGetRootValueSymbolReference(*target, symbol) ||
+          !symbol->getType().isIntegral() ||
+          !resolveAssignmentLHSBits(design, *target, bits, &failureReason, true)) {
+        failureReason = "latch replay requires integral storage targets";
+        return false;
+      }
+      replayEnv[symbol] = bits;
+      for (size_t bit = 0; bit < bits.size(); ++bit) replayOffsets[bits[bit]] = {symbol, bit};
+    }
+  }
+  auto* savedEnv = activeProceduralReplayEnv_;
+  if (retainedBits) activeProceduralReplayEnv_ = &replayEnv;
+  const auto replayGuard = slang::ScopeGuard([&]() { activeProceduralReplayEnv_ = savedEnv; });
   auto* const0 = static_cast<SNLBitNet*>(getConstNet(design, false));
   auto* const1 = static_cast<SNLBitNet*>(getConstNet(design, true));
   auto mux = [&](SNLBitNet* select, SNLBitNet* low, SNLBitNet* high) -> SNLBitNet* {
@@ -3457,11 +3482,38 @@ bool SNLSVConstructorImpl::lowerIndependentLatchWrites(
       return trueGuard && falseGuard && visit(conditional.ifTrue, trueGuard) &&
         (!conditional.ifFalse || visit(*conditional.ifFalse, falseGuard));
     }
+    if (retainedBits && current->kind == slang::ast::StatementKind::Case) {
+      const auto& caseStmt = current->as<slang::ast::CaseStatement>();
+      if (!collectReads(caseStmt.expr)) return false;
+      // Freeze all matches before visiting any arm: arm writes must not
+      // change the selector used for later arms of the same case.
+      std::vector<SNLBitNet*> matches;
+      for (const auto& item : caseStmt.items) {
+        for (const auto* expression : item.expressions) {
+          if (!collectReads(*expression)) return false;
+        }
+        auto* match = buildCaseItemMatchBit(design, caseStmt.expr, caseStmt, item, failureReason);
+        if (!match) return false;
+        matches.push_back(match);
+      }
+      auto* remaining = guard;
+      size_t index = 0;
+      for (const auto& item : caseStmt.items) {
+        auto* selected = mux(matches[index], const0, remaining);
+        remaining = mux(matches[index++], remaining, const0);
+        if (!selected || !remaining || !visit(*item.stmt, selected)) return false;
+      }
+      return !caseStmt.defaultCase || visit(*caseStmt.defaultCase, remaining);
+    }
     const Expression* lhs = nullptr;
     AssignAction action;
     if (!extractAssignment(*current, lhs, action) || !action.rhs ||
         assignmentActionRequiresCurrentBits(action)) {
       failureReason = "unsupported statement in independent latch writes";
+      return false;
+    }
+    if (retainedBits && action.scheduling != ProceduralAssignmentScheduling::Blocking) {
+      failureReason = "nonblocking latch replay is unsupported";
       return false;
     }
     const auto& assignment = current->as<slang::ast::ExpressionStatement>().expr;
@@ -3488,17 +3540,37 @@ bool SNLSVConstructorImpl::lowerIndependentLatchWrites(
       return false;
     }
     std::vector<SNLBitNet*> lhsBits;
-    if (!resolveAssignmentLHSBits(design, *lhs, lhsBits, &failureReason, true) ||
+    // Resolve destinations as storage, not as the current procedural value.
+    if (retainedBits) activeProceduralReplayEnv_ = nullptr;
+    const bool resolvedLHS = resolveAssignmentLHSBits(design, *lhs, lhsBits, &failureReason, true);
+    if (retainedBits) activeProceduralReplayEnv_ = &replayEnv;
+    if (!resolvedLHS ||
         lhsBits.empty()) {
       return false;
     }
-    auto dataBits = buildAssignBits(design, action, resolveExpressionNet(design, *lhs),
-                                    lhsBits, nullptr, sourceRange);
+    std::vector<SNLBitNet*> dataBits;
+    if (retainedBits) {
+      if (!buildCombinationalAssignBits(
+            design, action, lhsBits.size(), dataBits, nullptr, failureReason)) return false;
+    } else {
+      dataBits = buildAssignBits(design, action, resolveExpressionNet(design, *lhs),
+                                lhsBits, nullptr, sourceRange);
+    }
     if (dataBits.size() != lhsBits.size()) {
       failureReason = "unable to resolve independent latch data";
       return false;
     }
     for (size_t bit = 0; bit < lhsBits.size(); ++bit) {
+      if (retainedBits) {
+        const auto offset = replayOffsets.find(lhsBits[bit]);
+        if (offset == replayOffsets.end()) {
+          failureReason = "unable to map latch replay destination";
+          return false;
+        }
+        auto& value = replayEnv.at(offset->second.first)[offset->second.second];
+        value = mux(guard, value, dataBits[bit]);
+        if (!value) return false;
+      }
       auto [it, inserted] = writeIndices.emplace(lhsBits[bit], writes.size());
       if (inserted) {
         writes.push_back({lhsBits[bit], dataBits[bit], guard});
@@ -3519,16 +3591,16 @@ bool SNLSVConstructorImpl::lowerIndependentLatchWrites(
   if (!visit(stmt, const1)) {
     return false;
   }
-  // This path deliberately excludes procedural read-after-write and feedback.
-  // Such blocks need scheduling replay, not independent write accumulation.
+  // Independent always_latch writes exclude read-after-write and feedback.
+  // The combinational storage mode above carries a blocking replay environment.
   for (const auto* symbol : writtenSymbols) {
-    if (readSymbols.contains(symbol)) {
+    if (!retainedBits && readSymbols.contains(symbol)) {
       failureReason = "independent latch writes read a variable assigned in the same block";
       return false;
     }
   }
   for (const auto& write : writes) {
-    if (write.enable == const1) {
+    if (write.enable == const1 || (retainedBits && !retainedBits->contains(write.output))) {
       createAssignInstance(design, write.data, write.output, sourceRange);
     } else {
       createDLatchInstance(design, write.enable, write.data, write.output, sourceRange);
