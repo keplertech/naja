@@ -2754,11 +2754,14 @@ bool evaluateLatchLogic(SNLBitNet* net, const std::unordered_map<SNLBitNet*, boo
       ? NLDB0::getMux2InputB(model) : NLDB0::getMux2InputA(model);
     return read(port->getBit(driver->getBitTerm()->getBit()));
   }
-  if (NLDB0::isGate(model)) {
-    const auto name = NLDB0::getGateName(model);
+  if (NLDB0::isScalarGate(model) || NLDB0::isWordBitwiseGate(model)) {
+    const bool word = NLDB0::isWordBitwiseGate(model);
+    const auto name = word ? NLDB0::getWordBitwiseGateType(model).getString()
+                           : NLDB0::getScalarGateName(model);
     bool result = name == "and" || name == "nand";
     for (auto* port : model->getBitTerms()) {
-      if (port->getDirection() != SNLTerm::Direction::Input) continue;
+      if (port->getDirection() != SNLTerm::Direction::Input ||
+          (word && port->getBit() != driver->getBitTerm()->getBit())) continue;
       const bool value = read(port);
       if (name == "and" || name == "nand") result &= value;
       else if (name == "or" || name == "nor") result |= value;
