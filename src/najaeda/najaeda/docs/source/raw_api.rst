@@ -654,8 +654,7 @@ Use ``design.isWordBitwiseGate()``, ``design.getWordBitwiseGateType()``, and
 is a tuple ``(type, nbOperands, width)``. ``design.getWordBitwiseGateOperand(index)``
 and ``design.getWordBitwiseGateOutput()`` return bus terms. Connect their bits using
 ``instance.getInstTerm(term.getBusTermBit(bit)).setNet(net)``.
-``instance.getWordBitwiseGateSignature()`` also checks that instance parameters do
-not override the model's dimensions or operation. Invalid native signatures
+Invalid native signatures
 raise ``RuntimeError``; nonpositive Python constructor dimensions raise
 ``ValueError``. Width-one truth tables match the existing scalar gates;
 wider models expose a separate truth table for each output bit.
@@ -1267,7 +1266,6 @@ The C++ SNL API remains the semantic source of truth.
       :meth:`getClocks <najaeda.naja.SNLDesign.getClocks>`.
 
 :class:`~najaeda.naja.SNLInstance`
-    * ``getWordBitwiseGateSignature()``: validate and return the word-level gate signature.
 
     * :meth:`getContentHash <najaeda.naja.SNLInstance.getContentHash>`,
       :meth:`create <najaeda.naja.SNLInstance.create>`,

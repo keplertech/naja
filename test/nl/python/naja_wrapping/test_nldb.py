@@ -2032,8 +2032,6 @@ class BitwiseGateTest(unittest.TestCase):
         self.assertFalse(model.isScalarGate())
         self.assertEqual(gate, model.getWordBitwiseGateType())
         self.assertEqual((gate, count, width), model.getWordBitwiseGateSignature())
-        cell = naja.SNLInstance.create(top, model)
-        self.assertEqual((gate, count, width), cell.getWordBitwiseGateSignature())
         self.assertEqual("Y", model.getWordBitwiseGateOutput().getName())
         for operand in range(count):
           term = model.getWordBitwiseGateOperand(operand)
@@ -2043,8 +2041,7 @@ class BitwiseGateTest(unittest.TestCase):
         with self.assertRaises(RuntimeError): model.getWordBitwiseGateOperand(count)
         with self.assertRaises(OverflowError): model.getWordBitwiseGateOperand(-1)
         with self.assertRaises(TypeError): model.getWordBitwiseGateOperand("a")
-    for obj in (top, naja.SNLInstance.create(top, top.clone("other"))):
-      with self.assertRaises(RuntimeError): obj.getWordBitwiseGateSignature()
+    with self.assertRaises(RuntimeError): top.getWordBitwiseGateSignature()
     with self.assertRaises(RuntimeError): top.getWordBitwiseGateType()
     with self.assertRaises(RuntimeError): top.getWordBitwiseGateOperand(0)
     with self.assertRaises(RuntimeError): top.getWordBitwiseGateOutput()

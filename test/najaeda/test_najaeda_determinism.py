@@ -373,7 +373,7 @@ def worker(kind, source, output, run):
                 for width in (1, 4, 33):
                     model = naja.getOrCreateWordBitwiseGate(gate, operands, width)
                     cell = naja.SNLInstance.create(top, model)
-                    assert cell.getWordBitwiseGateSignature() == (gate, operands, width)
+                    assert cell.getModel().getWordBitwiseGateSignature() == (gate, operands, width)
                     for term in model.getBusTerms():
                         net = naja.SNLBusNet.create(top, width - 1, 0)
                         port = naja.SNLBusTerm.create(top, term.getDirection(), width - 1, 0)
