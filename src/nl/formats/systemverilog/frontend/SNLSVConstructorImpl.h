@@ -2769,7 +2769,8 @@ class SNLSVConstructorImpl {
       const Statement& stmt,
       const std::optional<slang::SourceRange>& sourceRange,
       std::string& failureReason,
-      const std::unordered_set<SNLBitNet*>* retainedBits = nullptr);
+      const std::unordered_set<SNLBitNet*>* retainedBits = nullptr,
+      const std::unordered_set<const slang::ast::ValueSymbol*>* ignoredSymbols = nullptr);
 
     bool extractAlwaysLatchPattern(
       const Statement& stmt,

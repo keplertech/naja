@@ -44422,7 +44422,7 @@ TEST_F(SNLSVConstructorTestSimple, parseInoutWidthMismatchStillRejected) {
 }
 
 
-TEST_F(SNLSVConstructorTestSimple, parseIgnoredConstantWritePreservesLatchRejection) {
+TEST_F(SNLSVConstructorTestSimple, parseIgnoredConstantWritePreservesLatchInference) {
   const auto dir = std::filesystem::path(SNL_SV_DUMPER_TEST_PATH) / "ignored_write_latch";
   std::filesystem::create_directories(dir);
   const auto source = dir / "source.sv";
@@ -44431,7 +44431,25 @@ TEST_F(SNLSVConstructorTestSimple, parseIgnoredConstantWritePreservesLatchReject
      << "always_comb if (choose) y=a; else y[8]=a[0]; endmodule\n";
   sv.close();
   SNLSVConstructor constructor(library_);
-  EXPECT_THROW(constructor.construct(source), SNLSVConstructorException);
+  constructor.construct(source);
+  auto* top = library_->getSNLDesign(NLName("root"));
+  ASSERT_NE(nullptr, top);
+  size_t latches = 0;
+  for (auto* instance : top->getInstances()) {
+    if (!NLDB0::isDLatch(instance->getModel())) continue;
+    ++latches;
+    auto* q = instance->getInstTerm(NLDB0::getDLatchOutput())->getNet();
+    const auto bit = static_cast<SNLBusNetBit*>(q)->getBit();
+    for (unsigned input = 0; input < 16; ++input) for (bool choose : {false, true}) {
+      std::unordered_map<SNLBitNet*, std::optional<bool>> memo{
+        {top->getScalarNet(NLName("choose")), choose}};
+      EXPECT_EQ(choose, evaluateFunctionResultBit(top,
+        instance->getInstTerm(NLDB0::getDLatchEnable())->getNet(), input, 0, &memo));
+      if (choose) EXPECT_EQ(bool(input & (1u << bit)), evaluateFunctionResultBit(top,
+        instance->getInstTerm(NLDB0::getDLatchData())->getNet(), input, 0, &memo));
+    }
+  }
+  EXPECT_EQ(4u, latches);
 }
 
 TEST_F(SNLSVConstructorTestSimple, parseConstantPartialWriteShapesSimulate) {
@@ -45894,4 +45912,132 @@ endmodule
     R"(message="cannot open readmem file 'missing\"\\\r\t.mem'; leaving memory uninitialized")"));
   EXPECT_NE(std::string::npos, report.find("summary.status=success"));
   EXPECT_EQ(report.find("=== Summary ==="), report.rfind("=== Summary ==="));
+}
+
+TEST_F(SNLSVConstructorTestSimple, inferPerBitLatchesForDynamicArrayWrites) {
+  const auto source = writeSVTestFile("dynamic_array_latch", R"(module t(
+      input logic [4:0] a, output wire [3:0] y);
+  logic [1:0] words [1:0];
+  always_comb if (a[4]) words[a[3:2]] = a[1:0];
+  assign y = {words[1], words[0]};
+endmodule
+)");
+  SNLSVConstructor constructor(library_);
+  constructor.construct(source);
+  auto* top = library_->getSNLDesign(NLName("t"));
+  ASSERT_NE(nullptr, top);
+  auto* words = top->getBusNet(NLName("words"));
+  ASSERT_NE(nullptr, words);
+  std::vector<SNLInstance*> latches;
+  for (auto* instance : top->getInstances())
+    if (NLDB0::isDLatch(instance->getModel())) latches.push_back(instance);
+  ASSERT_EQ(4u, latches.size());
+  for (unsigned input = 0; input < 32; ++input) for (unsigned previous = 0; previous < 16; ++previous) {
+    const unsigned index = (input >> 2) & 3u;
+    const bool enabled = (input & 16u) && index < 2;
+    unsigned expected = previous;
+    if (enabled) expected = (previous & ~(3u << (index * 2))) | ((input & 3u) << (index * 2));
+    std::unordered_map<SNLBitNet*, std::optional<bool>> memo;
+    for (unsigned bit = 0; bit < 4; ++bit) memo[words->getBit(bit)] = bool(previous & (1u << bit));
+    for (auto* latch : latches) {
+      auto* q = latch->getInstTerm(NLDB0::getDLatchOutput())->getNet();
+      const auto bit = static_cast<SNLBusNetBit*>(q)->getBit();
+      const bool writes = enabled && unsigned(bit / 2) == index;
+      EXPECT_EQ(writes, evaluateFunctionResultBit(top,
+        latch->getInstTerm(NLDB0::getDLatchEnable())->getNet(), input, 0, &memo));
+      if (writes) EXPECT_EQ(bool(expected & (1u << bit)), evaluateFunctionResultBit(top,
+        latch->getInstTerm(NLDB0::getDLatchData())->getNet(), input, 0, &memo));
+    }
+    memo.clear();
+    for (unsigned bit = 0; bit < 4; ++bit) memo[words->getBit(bit)] = bool(expected & (1u << bit));
+    for (unsigned bit = 0; bit < 4; ++bit) EXPECT_EQ(bool(expected & (1u << bit)),
+      evaluateFunctionResultBit(top, top->getBusNet(NLName("y"))->getBit(bit), input, 0, &memo));
+  }
+}
+
+TEST_F(SNLSVConstructorTestSimple, mixedLatchAndCompleteDynamicWritesWithIgnoredLocal) {
+  const auto source = writeSVTestFile("mixed_dynamic_latch", R"(module t(
+      input logic [4:0] a, output logic [3:0] y);
+  logic held;
+  always_comb begin
+    logic unused;
+    unused = a[0];
+    if (a[4]) held = a[0];
+    y = 4'b1010;
+    if (a[1]) y[a[3:2]] = held;
+    y ^= 4'b0011;
+  end
+endmodule
+)");
+  SNLSVConstructor constructor(library_);
+  constructor.construct(source);
+  auto* top = library_->getSNLDesign(NLName("t"));
+  ASSERT_NE(nullptr, top);
+  size_t latches = 0;
+  for (auto* instance : top->getInstances()) latches += NLDB0::isDLatch(instance->getModel());
+  EXPECT_EQ(1u, latches);
+  for (unsigned input = 0; input < 32; ++input) for (bool previous : {false, true}) {
+    const bool held = input & 16u ? bool(input & 1u) : previous;
+    unsigned expected = 10;
+    if (input & 2u) {
+      const auto bit = (input >> 2) & 3u;
+      expected = (expected & ~(1u << bit)) | (unsigned(held) << bit);
+    }
+    expected ^= 3u;
+    std::unordered_map<SNLBitNet*, std::optional<bool>> memo{
+      {top->getScalarNet(NLName("held")), held}};
+    for (unsigned bit = 0; bit < 4; ++bit) EXPECT_EQ(bool(expected & (1u << bit)),
+      evaluateFunctionResultBit(top, top->getBusNet(NLName("y"))->getBit(bit), input, 0, &memo));
+  }
+}
+
+TEST_F(SNLSVConstructorTestSimple, dynamicLatchWriteBoundsSimulate) {
+  const auto source = writeSVTestFile("dynamic_latch_bounds", R"(module top(
+      input logic en, input logic signed [3:0] index, input logic [1:0] data,
+      output wire [3:0] y);
+  logic [1:0] words [2:3];
+  always_comb if (en) words[index] = data;
+  assign y = {words[3], words[2]};
+endmodule
+)");
+  SNLSVConstructor(library_).construct(source);
+  const auto* top = library_->getSNLDesign(NLName("top"));
+  ASSERT_NE(nullptr, top);
+  const auto dumped = dumpTopAndGetVerilogPath(top, "dynamic_latch_bounds_dump");
+  const auto tbPath = dumped.parent_path() / "tb.sv";
+  std::ofstream(tbPath) << R"(module tb;
+  reg en=0;
+  reg signed [3:0] index=0;
+  reg [1:0] data=0;
+  wire [3:0] y;
+  top dut(.*);
+  task write_word(input signed [3:0] i, input [1:0] d);
+    en=0; #1; index=i; data=d; #1; en=1; #1; en=0; #1;
+  endtask
+  task check(input [3:0] expected);
+    if (y !== expected) $fatal(1,"selected latch write mismatch");
+  endtask
+  initial begin
+    write_word(2,1); write_word(3,2); check(4'b1001);
+    write_word(-1,3); check(4'b1001);
+    write_word(4,3); check(4'b1001);
+    write_word(0,3); check(4'b1001);
+    write_word(4'bxxxx,3); check(4'b1001);
+    write_word(4'bzzzz,3); check(4'b1001);
+    write_word(2,3); check(4'b1011);
+    write_word(3,0); check(4'b0011);
+    $finish;
+  end
+endmodule
+)";
+  const auto quote = [](const std::filesystem::path& p) { return "'" + p.string() + "'"; };
+  const auto executable = dumped.parent_path() / "simulation.vvp";
+  const auto compile = "iverilog -g2012 -s tb -o " + quote(executable) + " " + quote(tbPath) +
+    " " + quote(dumped) + " " + quote(dumped.parent_path() / "naja_primitives.v");
+  ASSERT_EQ(0, std::system(compile.c_str()));
+  ASSERT_EQ(0, std::system(("vvp " + quote(executable)).c_str()));
+  const auto rtlCompile = "iverilog -g2012 -s tb -o " + quote(executable) + " " +
+    quote(tbPath) + " " + quote(source);
+  ASSERT_EQ(0, std::system(rtlCompile.c_str()));
+  ASSERT_EQ(0, std::system(("vvp " + quote(executable)).c_str()));
 }

@@ -7834,7 +7834,7 @@ endmodule
     constructor, svPath, library_, "qd_next_indexed_commit_rhs_selector_mismatch_fallback");
 }
 
-TEST_F(SNLSVConstructorTestMemoryInference, rejectQDNextIncompleteDynamicIndexedCommitTarget) {
+TEST_F(SNLSVConstructorTestMemoryInference, parseQDNextDynamicIndexedCommitTargetWithLatches) {
   SNLSVConstructor constructor(library_);
   std::filesystem::path outPath(SNL_SV_DUMPER_TEST_PATH);
   outPath = outPath / "qd_next_dynamic_indexed_commit_target_fallback";
@@ -7878,8 +7878,12 @@ endmodule
 )";
   svFile.close();
 
-  // The unselected elements retain state; generic zero-fill is not a valid fallback.
-  expectUnsupportedConstruct(constructor, svPath, {"requires latch inference"});
+  expectGenericArrayRegisterFallback(
+    constructor, svPath, library_, "qd_next_dynamic_indexed_commit_target_fallback");
+  auto* top = library_->getSNLDesign(NLName("qd_next_dynamic_indexed_commit_target_fallback"));
+  size_t latches = 0;
+  for (auto* instance : top->getInstances()) latches += NLDB0::isDLatch(instance->getModel());
+  EXPECT_EQ(32u, latches);
 }
 
 TEST_F(SNLSVConstructorTestMemoryInference, parseQDNextIfTrueIndexedCommitFailureFallback) {
@@ -8140,7 +8144,7 @@ endmodule
   EXPECT_EQ("1", wrPortsParam->getValue());
 }
 
-TEST_F(SNLSVConstructorTestMemoryInference, rejectQDNextIncompleteCompoundCommitBlock) {
+TEST_F(SNLSVConstructorTestMemoryInference, parseQDNextCompoundCommitBlockWithLatches) {
   SNLSVConstructor constructor(library_);
   std::filesystem::path outPath(SNL_SV_DUMPER_TEST_PATH);
   outPath = outPath / "qd_next_compound_commit_block_fallback";
@@ -8181,8 +8185,12 @@ endmodule
 )";
   svFile.close();
 
-  // The unselected elements retain state; generic zero-fill is not a valid fallback.
-  expectUnsupportedConstruct(constructor, svPath, {"requires latch inference"});
+  expectGenericArrayRegisterFallback(
+    constructor, svPath, library_, "qd_next_compound_commit_block_fallback");
+  auto* top = library_->getSNLDesign(NLName("qd_next_compound_commit_block_fallback"));
+  size_t latches = 0;
+  for (auto* instance : top->getInstances()) latches += NLDB0::isDLatch(instance->getModel());
+  EXPECT_EQ(32u, latches);
 }
 
 TEST_F(SNLSVConstructorTestMemoryInference, parseQDNextSelfCopyCommitBlockFallback) {

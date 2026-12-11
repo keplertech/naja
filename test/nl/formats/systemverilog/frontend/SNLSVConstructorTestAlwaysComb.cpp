@@ -2986,8 +2986,7 @@ endmodule
 TEST_F(SNLSVConstructorTestAlwaysComb, rejectUnsupportedIncompleteCombinationalPatterns) {
   const auto directory = createTestDirectory("unsupported_incomplete_patterns");
   size_t index = 0;
-  for (const auto& pattern : {std::string("if (en) v[index] = a;"),
-                            std::string("if (en) v = f(a);")}) {
+  for (const auto& pattern : {std::string("if (en) v = f(a);")}) {
     const auto source = directory / "top.sv";
     std::ofstream(source) << "module t(input logic en, a, index, output logic [1:0] v);\n"
       "function logic [1:0] f(input logic x); return {x, ~x}; endfunction\n"
@@ -3194,5 +3193,48 @@ endmodule
       {top->getScalarNet(NLName("en")), en}, {top->getScalarNet(NLName("a")), a},
       {top->getScalarNet(NLName("v")), en ? !a : previous}};
     EXPECT_EQ(en ? a : previous, evaluateLatchLogic(top->getScalarNet(NLName("y")), values));
+  }
+}
+
+TEST_F(SNLSVConstructorTestAlwaysComb, inferNonblockingLevelSensitiveLatch) {
+  const auto directory = createTestDirectory("nonblocking_level_latch");
+  const auto source = directory / "top.sv";
+  std::ofstream(source) << R"(module t(input logic clk, request, output logic y);
+  logic held;
+  always @(clk or request) if (!clk) held <= request;
+  assign y = clk & held;
+endmodule
+)";
+  SNLSVConstructor constructor(library_);
+  constructor.construct(source);
+  auto* top = library_->getSNLDesign(NLName("t"));
+  ASSERT_NE(nullptr, top);
+  SNLInstance* latch = nullptr;
+  for (auto* instance : top->getInstances()) {
+    if (NLDB0::isDLatch(instance->getModel())) { ASSERT_EQ(nullptr, latch); latch = instance; }
+  }
+  ASSERT_NE(nullptr, latch);
+  for (bool clk : {false, true}) for (bool request : {false, true}) for (bool previous : {false, true}) {
+    std::unordered_map<SNLBitNet*, bool> values{
+      {top->getScalarNet(NLName("clk")), clk}, {top->getScalarNet(NLName("request")), request},
+      {top->getScalarNet(NLName("held")), previous}};
+    EXPECT_EQ(!clk, evaluateLatchLogic(latch->getInstTerm(NLDB0::getDLatchEnable())->getNet(), values));
+    EXPECT_EQ(request, evaluateLatchLogic(latch->getInstTerm(NLDB0::getDLatchData())->getNet(), values));
+    values[top->getScalarNet(NLName("held"))] = clk ? previous : request;
+    EXPECT_EQ(clk && previous, evaluateLatchLogic(top->getScalarNet(NLName("y")), values));
+  }
+}
+
+TEST_F(SNLSVConstructorTestAlwaysComb, rejectScheduledLatchReadAfterNonblockingWrite) {
+  const auto directory = createTestDirectory("scheduled_latch_pending_read");
+  for (const bool functionRead : {false, true}) {
+    const auto source = directory / "top.sv";
+    std::ofstream(source) << "module t(input logic en, a, output logic y);\n"
+      "logic v;\nfunction automatic logic read_value(); return v; endfunction\n"
+      "always @(en or a) begin if (en) v <= a; y = "
+      << (functionRead ? "read_value()" : "v") << "; end\nendmodule\n";
+    auto* library = NLLibrary::create(library_->getDB(), NLName(functionRead ? "FUNCTION" : "DIRECT"));
+    SNLSVConstructor constructor(library);
+    expectUnsupportedConstruct(constructor, source, {"after an earlier non-blocking assignment"});
   }
 }

@@ -754,6 +754,26 @@ module top(input logic en, input logic [2:0] a, output logic [2:0] y);
 endmodule
 """)
 
+    def test_systemverilog_dynamic_latch_writes(self):
+        self.check_determinism("sv", """
+module top(input logic clk, en, input logic [1:0] index, data,
+           output wire [3:0] words_out, output logic [3:0] y, output wire clock_out);
+  logic [1:0] words [1:0];
+  logic held, gate_enable;
+  always @(clk or en) if (!clk) gate_enable <= en;
+  assign clock_out = clk & gate_enable;
+  always_comb begin
+    logic unused;
+    unused = en;
+    if (en) begin words[index] = data; held = data[0]; end
+    y = 4'b1010;
+    if (data[1]) y[index] = held;
+    y ^= 4'b0011;
+  end
+  assign words_out = {words[1], words[0]};
+endmodule
+""")
+
     def test_systemverilog_initializers_async_blocking(self):
         self.check_determinism("sv", """
 module top(input logic clk, rst, a, b, output logic y, held,

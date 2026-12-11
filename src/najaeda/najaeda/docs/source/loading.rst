@@ -260,11 +260,16 @@ for each retained bit. The warning
 ``inferred_latch_in_combinational_block`` identifies the source location,
 variable and affected bits. Later blocking reads use the same retained values.
 A default assignment covering every bit avoids both the latch and this warning.
-Storage inference currently supports integral variables, static bit selections,
-and blocking assignments guarded by ``if`` and ``case`` statements. Calls to
+Storage inference supports integral variables and fixed-size unpacked arrays,
+including supported dynamic bit and element writes. Each write's bit mask uses
+the same indexing and bounds semantics as its data update. Blocking assignments
+are replayed in statement order; nonblocking latch writes are accepted only
+when scheduling analysis proves that no pending value is read later in the block,
+including through function calls. Supported combinational statements can share
+a block with retained variables. Calls to
 supported automatic functions proven free of side effects use the same blocking
 values as other expressions, including nested calls and static loops. Unsupported
-patterns, including dynamic assignment selections, static function storage and
+patterns, including unsupported selection shapes, static function storage and
 calls with output arguments or other side effects, raise an unsupported-construct
 error instead of choosing a value.
 

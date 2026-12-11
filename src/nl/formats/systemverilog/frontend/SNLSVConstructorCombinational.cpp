@@ -2359,11 +2359,12 @@ bool SNLSVConstructorImpl::lowerCombinationalProceduralBlock(
     }
   }
   if (!retainedBits.empty()) {
-    if (ignoredSymbols || allowNonBlockingAssignments) {
-      failureReason = "incomplete combinational assignments with ignored storage or nonblocking scheduling are unsupported";
-      return false;
+    if (schedulingSummary.hasNonBlocking) {
+      std::unordered_map<const slang::ast::ValueSymbol*, std::vector<bool>> pending;
+      if (!analyzeCombinationalNonBlockingSafety(stmt, pending, failureReason)) return false;
     }
-    if (!lowerIndependentLatchWrites(design, stmt, sourceRange, failureReason, &retainedBits)) {
+    if (!lowerIndependentLatchWrites(
+          design, stmt, sourceRange, failureReason, &retainedBits, ignoredSymbols)) {
       failureReason = "incomplete combinational assignment requires latch inference: " + failureReason;
       return false;
     }
