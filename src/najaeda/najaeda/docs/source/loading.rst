@@ -266,8 +266,10 @@ the same indexing and bounds semantics as its data update. Blocking assignments
 are replayed in statement order; nonblocking latch writes are accepted only
 when scheduling analysis proves that no pending value is read later in the block,
 including through function calls. Supported combinational statements can share
-a block with retained variables. Calls to
-supported automatic functions proven free of side effects use the same blocking
+a block with retained variables, including local declarations, automatic local
+initializers and standalone increment/decrement statements. Supported value
+system functions, including constant sizing queries, use the existing expression
+lowering. Calls to supported automatic functions proven free of side effects use the same blocking
 values as other expressions, including nested calls and static loops. Unsupported
 patterns, including unsupported selection shapes, static function storage and
 calls with output arguments or other side effects, raise an unsupported-construct

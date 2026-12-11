@@ -3366,6 +3366,7 @@ bool SNLSVConstructorImpl::lowerIndependentLatchWrites(
   // Physical nets are the incoming values; guarded writes replace only the
   // selected bits. Pre-seeding avoids treating an absent branch as don't-care.
   ProceduralReplayEnv replayEnv;
+  std::unordered_set<const slang::ast::ValueSymbol*> automaticLocals;
   std::unordered_map<SNLBitNet*, std::pair<const slang::ast::ValueSymbol*, size_t>> replayOffsets;
   if (retainedBits) {
     std::vector<const Expression*> targets;
@@ -3429,7 +3430,11 @@ bool SNLSVConstructorImpl::lowerIndependentLatchWrites(
       });
     expression.visit(visitor);
     if (!supported) {
-      failureReason = "calls and expression side effects in independent latch writes are unsupported";
+      failureReason = "calls and expression side effects in independent latch writes are unsupported: " +
+        describeExpression(expression);
+      if (const auto info = getSourceInfo(getSourceRange(expression))) {
+        failureReason += " at " + info->file + ":" + std::to_string(info->line);
+      }
     }
     return supported;
   };
@@ -3459,8 +3464,25 @@ bool SNLSVConstructorImpl::lowerIndependentLatchWrites(
     if (current->kind == slang::ast::StatementKind::VariableDeclaration) {
       const auto& variable = current->as<slang::ast::VariableDeclStatement>().symbol;
       if (loopVariables.contains(&variable) ||
-          (ignoredSymbols && ignoredSymbols->contains(&variable))) {
-        return true;
+          (ignoredSymbols && ignoredSymbols->contains(&variable))) return true;
+      if (retainedBits) {
+        if (variable.lifetime == slang::ast::VariableLifetime::Automatic) {
+          const auto& type = variable.getType();
+          const auto width = getRepresentableTypeBitWidth(type);
+          std::vector<SNLBitNet*> initial;
+          const auto* initializer = variable.getInitializer();
+          if (initializer && !collectReads(*initializer)) return false;
+          if (!width || (initializer
+                ? !resolveExpressionBits(design, *initializer, *width, initial)
+                : !resolveUnpackedConstantBits(design, type.getDefaultValue(), type, *width, initial))) {
+            failureReason = "unable to initialize automatic local in latch replay";
+            return false;
+          }
+          replayEnv[&variable] = std::move(initial);
+          automaticLocals.insert(&variable);
+          return true;
+        }
+        if (!variable.getInitializer()) return true;
       }
     }
     if (current->kind == slang::ast::StatementKind::ForLoop ||
@@ -3516,12 +3538,16 @@ bool SNLSVConstructorImpl::lowerIndependentLatchWrites(
     AssignAction action;
     if (!extractAssignment(*current, lhs, action) || !action.rhs ||
         (!retainedBits && assignmentActionRequiresCurrentBits(action))) {
-      failureReason = "unsupported statement in independent latch writes";
+      failureReason = "unsupported statement in independent latch writes: " + std::string(toString(current->kind));
+      if (const auto info = getSourceInfo(getSourceRange(*current))) {
+        failureReason += " at " + info->file + ":" + std::to_string(info->line);
+      }
       return false;
     }
     if (shouldIgnoreTrackedLHS(lhs, ignoredSymbols)) return true;
     const auto& assignment = current->as<slang::ast::ExpressionStatement>().expr;
-    if (assignment.as<slang::ast::AssignmentExpression>().timingControl) {
+    if (assignment.kind == slang::ast::ExpressionKind::Assignment &&
+        assignment.as<slang::ast::AssignmentExpression>().timingControl) {
       failureReason = "timed independent latch writes are unsupported";
       return false;
     }
@@ -3544,9 +3570,12 @@ bool SNLSVConstructorImpl::lowerIndependentLatchWrites(
         return false;
       }
       collectProceduralLHSIndexSymbols(*lhs, readSymbols);
+      const bool automatic = automaticLocals.contains(symbol);
       std::vector<SNLBitNet*> physical;
       activeProceduralReplayEnv_ = nullptr;
-      const bool resolved = resolveAssignmentLHSBits(design, *root, physical, &failureReason, true);
+      bool resolved = true;
+      if (automatic) physical = replayEnv.at(symbol);
+      else resolved = resolveAssignmentLHSBits(design, *root, physical, &failureReason, true);
       activeProceduralReplayEnv_ = &replayEnv;
       const auto width = getRepresentableExpressionBitWidth(*lhs);
       if (!resolved || !width || !*width || physical.size() != replayEnv.at(symbol).size()) {
@@ -3613,6 +3642,7 @@ bool SNLSVConstructorImpl::lowerIndependentLatchWrites(
           value = mux(enable, value, data[bit]);
           if (!value) return false;
         }
+        if (automatic) continue;
         auto [it, inserted] = writeIndices.emplace(physical[bit], writes.size());
         if (inserted) writes.push_back({physical[bit], data[bit], enable});
         else {
@@ -4109,9 +4139,12 @@ bool SNLSVConstructorImpl::analyzeCombinationalNonBlockingSafety(
 
   const Statement* current = unwrapStatement(stmt);
   if (!current || current->kind == slang::ast::StatementKind::Empty ||
-      current->kind == slang::ast::StatementKind::VariableDeclaration ||
-      isIgnorableSequentialTimingStatement(*current)) {
-    return true;
+      isIgnorableSequentialTimingStatement(*current)) return true;
+  if (current->kind == slang::ast::StatementKind::VariableDeclaration) {
+    const auto& variable = current->as<slang::ast::VariableDeclStatement>().symbol;
+    const auto* initializer = variable.getInitializer();
+    return variable.lifetime != slang::ast::VariableLifetime::Automatic ||
+      !initializer || rejectPendingRead(*initializer);
   }
   if (current->kind == slang::ast::StatementKind::List) {
     for (const auto* item : current->as<slang::ast::StatementList>().list) {

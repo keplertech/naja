@@ -46041,3 +46041,78 @@ endmodule
   ASSERT_EQ(0, std::system(rtlCompile.c_str()));
   ASSERT_EQ(0, std::system(("vvp " + quote(executable)).c_str()));
 }
+
+TEST_F(SNLSVConstructorTestSimple, latchReplayLocalDeclarationsAndUnaryUpdates) {
+  unsigned variant = 0;
+  for (unsigned declaration = 0; declaration < 3; ++declaration) {
+    const bool automatic = declaration != 0;
+    for (const auto* update : {"temporary++;", "++temporary;", "temporary--;", "--temporary;",
+                              "temporary[1:0]++;", "++temporary[1:0];",
+                              "temporary[1:0]--;", "--temporary[1:0];"}) {
+      SCOPED_TRACE(std::string(automatic ? "automatic " : "static ") + update);
+      const auto source = writeSVTestFile("latch_local_step_" + std::to_string(variant),
+        "module t(input logic [4:0] a, output logic [5:0] y);\n"
+        "logic [2:0] held;\nalways_comb begin\n" +
+        std::string(automatic ? "automatic " : "") + "logic [2:0] temporary" +
+        (declaration == 2 ? " = a[$clog2(8)-1:0];\n" : ";\ntemporary = a[$clog2(8)-1:0];\n") +
+        "if (a[$bits(a)-2]) begin " + update + " end\n"
+        "if (a[4]) held = temporary;\ny = {$unsigned(temporary),held};\nend\nendmodule\n");
+      auto* library = NLLibrary::create(library_->getDB(), NLName("LOCAL" + std::to_string(variant++)));
+      SNLSVConstructor(library).construct(source);
+      auto* top = library->getSNLDesign(NLName("t"));
+      ASSERT_NE(nullptr, top);
+      std::vector<SNLInstance*> latches;
+      for (auto* instance : top->getInstances())
+        if (NLDB0::isDLatch(instance->getModel())) latches.push_back(instance);
+      ASSERT_EQ(3u, latches.size());
+      const bool decrement = std::string(update).find("--") != std::string::npos;
+      const unsigned mask = std::string(update).find('[') != std::string::npos ? 3u : 7u;
+      for (unsigned input = 0; input < 32; ++input) for (unsigned previous = 0; previous < 8; ++previous) {
+        const auto temporary = (input & (7u ^ mask)) |
+          (((input & mask) + ((input & 8u) ? (decrement ? mask : 1u) : 0u)) & mask);
+        const auto held = input & 16u ? temporary : previous;
+        std::unordered_map<SNLBitNet*, std::optional<bool>> memo;
+        for (unsigned bit = 0; bit < 3; ++bit)
+          memo[top->getBusNet(NLName("held"))->getBit(bit)] = bool(held & (1u << bit));
+        for (auto* latch : latches) {
+          const auto bit = static_cast<SNLBusNetBit*>(
+            latch->getInstTerm(NLDB0::getDLatchOutput())->getNet())->getBit();
+          EXPECT_EQ(bool(input & 16u), evaluateFunctionResultBit(top,
+            latch->getInstTerm(NLDB0::getDLatchEnable())->getNet(), input, 0, &memo));
+          if (input & 16u) EXPECT_EQ(bool(temporary & (1u << bit)), evaluateFunctionResultBit(top,
+            latch->getInstTerm(NLDB0::getDLatchData())->getNet(), input, 0, &memo));
+        }
+        const auto expected = (temporary << 3) | held;
+        for (unsigned bit = 0; bit < 6; ++bit) EXPECT_EQ(bool(expected & (1u << bit)),
+          evaluateFunctionResultBit(top, top->getBusNet(NLName("y"))->getBit(bit), input, 0, &memo));
+      }
+    }
+  }
+}
+
+TEST_F(SNLSVConstructorTestSimple, rejectPendingNonblockingReadInAutomaticInitializer) {
+  const auto source = writeSVTestFile("latch_initializer_pending_read", R"(module t(
+      input logic en, a, output logic y);
+  logic held;
+  always @(en or a) begin
+    if (en) held <= a;
+    begin
+      automatic logic temporary = held;
+      y = temporary;
+    end
+  end
+endmodule
+)");
+  SNLSVConstructor constructor(library_);
+  expectUnsupportedConstruct(constructor, source, {"after an earlier non-blocking assignment"});
+}
+
+TEST_F(SNLSVConstructorTestSimple, rejectNondeterministicSystemCallInLatchReplay) {
+  const auto source = writeSVTestFile("latch_random_call", R"(module t(
+      input logic en, output logic y);
+  always_comb if (en) y = $urandom;
+endmodule
+)");
+  SNLSVConstructor constructor(library_);
+  expectUnsupportedConstruct(constructor, source, {"requires latch inference"});
+}

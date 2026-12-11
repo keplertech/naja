@@ -763,9 +763,11 @@ module top(input logic clk, en, input logic [1:0] index, data,
   always @(clk or en) if (!clk) gate_enable <= en;
   assign clock_out = clk & gate_enable;
   always_comb begin
+    automatic logic [1:0] temporary = $unsigned(data);
     logic unused;
+    temporary++;
     unused = en;
-    if (en) begin words[index] = data; held = data[0]; end
+    if (en) begin words[index[$clog2(4)-1:0]] = temporary; held = data[0]; end
     y = 4'b1010;
     if (data[1]) y[index] = held;
     y ^= 4'b0011;

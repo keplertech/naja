@@ -4,6 +4,8 @@
 
 #include "SNLSVConstructorImpl.h"
 
+#include <slang/ast/SystemSubroutine.h>
+
 namespace naja::NL::svconstructor {
 
 bool SNLSVConstructorImpl::buildCombinationalAssignBits(
@@ -2103,7 +2105,22 @@ bool SNLSVConstructorImpl::isPureProceduralValue(const Expression& expression) {
         visitor.visitDefault(unary);
       },
       [&](auto& visitor, const slang::ast::CallExpression& call) {
-        if (call.isSystemCall() || !canEvaluateConstantFunctionCall(call)) {
+        if (call.isSystemCall()) {
+          const auto& system = std::get<slang::ast::CallExpression::SystemCallInfo>(call.subroutine).subroutine;
+          const auto name = call.getSubroutineName();
+          const bool runtimeValue = name == "$signed" || name == "signed" ||
+            name == "$unsigned" || name == "unsigned" || name == "$countones";
+          int64_t constant = 0;
+          if (system->kind != slang::ast::SubroutineKind::Function || system->hasOutputArgs ||
+              system->neverReturns || (!runtimeValue &&
+                (name.empty() || name.front() != '$' || !getConstantInt64(call, constant)))) {
+            pure = false;
+            return;
+          }
+          visitor.visitDefault(call);
+          return;
+        }
+        if (!canEvaluateConstantFunctionCall(call)) {
           pure = false;
           return;
         }
