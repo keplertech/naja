@@ -2990,7 +2990,7 @@ TEST_F(SNLSVConstructorTestAlwaysComb, rejectUnsupportedIncompleteCombinationalP
                             std::string("if (en) v = f(a);")}) {
     const auto source = directory / "top.sv";
     std::ofstream(source) << "module t(input logic en, a, index, output logic [1:0] v);\n"
-      "function automatic logic [1:0] f(input logic x); return {x, ~x}; endfunction\n"
+      "function logic [1:0] f(input logic x); return {x, ~x}; endfunction\n"
       "always_comb begin " << pattern << " end\nendmodule\n";
     auto* library = NLLibrary::create(library_->getDB(), NLName("TEST" + std::to_string(index++)));
     SNLSVConstructor constructor(library);
@@ -3029,6 +3029,170 @@ endmodule
       EXPECT_EQ(!a, evaluateLatchLogic(latch->getInstTerm(NLDB0::getDLatchData())->getNet(), values));
       values[v] = !a;
     }
+    EXPECT_EQ(en ? a : previous, evaluateLatchLogic(top->getScalarNet(NLName("y")), values));
+  }
+}
+
+TEST_F(SNLSVConstructorTestAlwaysComb, inferredLatchesReplayPureFunctionCalls) {
+  const auto directory = createTestDirectory("inferred_latch_pure_calls");
+  const auto source = directory / "top.sv";
+  std::ofstream(source) << R"(module t(input logic en, input logic [2:0] a,
+      input logic [1:0] s, output logic [2:0] y);
+  logic [2:0] v;
+  function automatic logic [2:0] invert(input logic [2:0] x);
+    logic [2:0] result;
+    for (int k = 0; k < 3; k++) result[k] = ~x[k];
+    return result;
+  endfunction
+  function automatic logic [2:0] adjust(input logic [2:0] x);
+    return invert(x) ^ 3'b101;
+  endfunction
+  function automatic logic active(input logic x); return x; endfunction
+  function automatic logic [1:0] select_mode(input logic [1:0] x); return x; endfunction
+  function automatic logic [1:0] first_mode(); return 2'd1; endfunction
+  always_comb begin
+    if (active(en)) begin
+      case (select_mode(s))
+        first_mode(): begin v = adjust(a); v[0] = a[1]; end
+        2: v = ~adjust(a);
+        default: ;
+      endcase
+    end
+    y = adjust(v);
+    if (en && s == 1) v = a;
+  end
+endmodule
+)";
+  SNLSVConstructor constructor(library_);
+  constructor.construct(source);
+  auto* top = library_->getSNLDesign(NLName("t"));
+  ASSERT_NE(nullptr, top);
+  std::vector<SNLInstance*> latches;
+  for (auto* instance : top->getInstances()) {
+    if (NLDB0::isDLatch(instance->getModel())) latches.push_back(instance);
+  }
+  ASSERT_EQ(3u, latches.size());
+  auto adjust = [](unsigned value) { return ((~value) ^ 5u) & 7u; };
+  for (unsigned a = 0; a < 8; ++a) for (unsigned s = 0; s < 4; ++s) {
+    for (bool en : {false, true}) for (unsigned previous = 0; previous < 8; ++previous) {
+      std::unordered_map<SNLBitNet*, bool> values{{top->getScalarNet(NLName("en")), en}};
+      for (unsigned bit = 0; bit < 3; ++bit) {
+        values[top->getBusNet(NLName("a"))->getBit(bit)] = bool(a & (1u << bit));
+        values[top->getBusNet(NLName("v"))->getBit(bit)] = bool(previous & (1u << bit));
+      }
+      for (unsigned bit = 0; bit < 2; ++bit)
+        values[top->getBusNet(NLName("s"))->getBit(bit)] = bool(s & (1u << bit));
+      unsigned intermediate = previous;
+      if (en && s == 1) intermediate = (adjust(a) & 6u) | ((a >> 1) & 1u);
+      if (en && s == 2) intermediate = (~adjust(a)) & 7u;
+      const unsigned finalValue = en && s == 1 ? a : intermediate;
+      for (auto* latch : latches) {
+        auto* output = latch->getInstTerm(NLDB0::getDLatchOutput())->getNet();
+        const auto bit = static_cast<SNLBusNetBit*>(output)->getBit();
+        const bool enabled = evaluateLatchLogic(latch->getInstTerm(NLDB0::getDLatchEnable())->getNet(), values);
+        EXPECT_EQ(en && (s == 1 || s == 2), enabled);
+        if (enabled) EXPECT_EQ(bool(finalValue & (1u << bit)),
+          evaluateLatchLogic(latch->getInstTerm(NLDB0::getDLatchData())->getNet(), values));
+      }
+      for (unsigned bit = 0; bit < 3; ++bit)
+        values[top->getBusNet(NLName("v"))->getBit(bit)] = bool(finalValue & (1u << bit));
+      for (unsigned bit = 0; bit < 3; ++bit) EXPECT_EQ(bool(adjust(intermediate) & (1u << bit)),
+        evaluateLatchLogic(top->getBusNet(NLName("y"))->getBit(bit), values));
+    }
+  }
+}
+
+TEST_F(SNLSVConstructorTestAlwaysComb, inferredLatchesAllowPureCallsWithPackedStructs) {
+  const auto directory = createTestDirectory("inferred_latch_struct_calls");
+  const auto source = directory / "top.sv";
+  std::ofstream(source) << R"(module t(input logic en, input logic [2:0] a,
+      output logic [1:0] y);
+  typedef struct packed {logic [1:0] data; logic flag;} item_t;
+  item_t v;
+  function automatic item_t make_item(input logic [2:0] x);
+    item_t result;
+    result.data = ~x[2:1];
+    result.flag = x[0];
+    return result;
+  endfunction
+  function automatic logic [1:0] read_item(input item_t x);
+    return x.flag ? x.data : ~x.data;
+  endfunction
+  always_comb begin
+    y = '0;
+    if (en) begin
+      v = make_item(a);
+      v.flag = 1'b1;
+      y = read_item(v);
+    end
+  end
+endmodule
+)";
+  SNLSVConstructor constructor(library_);
+  constructor.construct(source);
+  auto* top = library_->getSNLDesign(NLName("t"));
+  ASSERT_NE(nullptr, top);
+  size_t latches = 0;
+  for (auto* instance : top->getInstances()) latches += NLDB0::isDLatch(instance->getModel());
+  EXPECT_EQ(3u, latches);
+  for (unsigned a = 0; a < 8; ++a) for (bool en : {false, true}) {
+    for (unsigned previous = 0; previous < 8; ++previous) {
+      std::unordered_map<SNLBitNet*, bool> values{{top->getScalarNet(NLName("en")), en}};
+      const auto retained = en ? ((~a) & 6u) | 1u : previous;
+      for (unsigned bit = 0; bit < 3; ++bit) {
+        values[top->getBusNet(NLName("a"))->getBit(bit)] = bool(a & (1u << bit));
+        values[top->getBusNet(NLName("v"))->getBit(bit)] = bool(retained & (1u << bit));
+      }
+      for (unsigned bit = 0; bit < 2; ++bit) EXPECT_EQ(en && !bool(a & (1u << (bit + 1))),
+        evaluateLatchLogic(top->getBusNet(NLName("y"))->getBit(bit), values));
+    }
+  }
+}
+
+TEST_F(SNLSVConstructorTestAlwaysComb, inferredLatchesRejectFunctionEffects) {
+  const auto directory = createTestDirectory("inferred_latch_function_effects");
+  const std::vector<std::string> bodies{
+    "function automatic logic f(input logic x); other = x; return x; endfunction",
+    "function automatic logic f(input logic x, output logic z); z = x; return x; endfunction",
+    "function automatic logic f(input logic x); static logic state; state = x; return state; endfunction",
+    "function automatic logic f(input logic x); return g(x); endfunction "
+      "function automatic logic g(input logic x); other = x; return x; endfunction"};
+  for (size_t index = 0; index < bodies.size(); ++index) {
+    const auto source = directory / "top.sv";
+    std::ofstream(source) << "module t(input logic en, a, output logic v, other);\n"
+      << bodies[index] << "\nalways_comb if (en) v = "
+      << (index == 1 ? "f(a, other)" : "f(a)") << ";\nendmodule\n";
+    auto* library = NLLibrary::create(library_->getDB(), NLName("TEST" + std::to_string(index)));
+    SNLSVConstructor constructor(library);
+    expectUnsupportedConstruct(constructor, source, {"requires latch inference"});
+  }
+}
+
+TEST_F(SNLSVConstructorTestAlwaysComb, inferredLatchesPreserveFunctionGlobalReads) {
+  const auto directory = createTestDirectory("inferred_latch_function_global_reads");
+  const auto source = directory / "top.sv";
+  std::ofstream(source) << R"(module t(input logic en, a, output logic y);
+  logic v;
+  function automatic logic read_value();
+    logic value;
+    value = v;
+    return value;
+  endfunction
+  always_comb begin
+    if (en) v = a;
+    y = read_value();
+    if (en) v = ~a;
+  end
+endmodule
+)";
+  SNLSVConstructor constructor(library_);
+  constructor.construct(source);
+  auto* top = library_->getSNLDesign(NLName("t"));
+  ASSERT_NE(nullptr, top);
+  for (bool en : {false, true}) for (bool a : {false, true}) for (bool previous : {false, true}) {
+    const std::unordered_map<SNLBitNet*, bool> values{
+      {top->getScalarNet(NLName("en")), en}, {top->getScalarNet(NLName("a")), a},
+      {top->getScalarNet(NLName("v")), en ? !a : previous}};
     EXPECT_EQ(en ? a : previous, evaluateLatchLogic(top->getScalarNet(NLName("y")), values));
   }
 }

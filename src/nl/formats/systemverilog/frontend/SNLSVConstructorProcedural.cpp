@@ -3410,7 +3410,12 @@ bool SNLSVConstructorImpl::lowerIndependentLatchWrites(
       [&](auto&, const slang::ast::ValueExpressionBase& value) {
         readSymbols.insert(&value.symbol);
       },
-      [&](auto&, const slang::ast::CallExpression&) { supported = false; },
+      [&](auto& visitor, const slang::ast::CallExpression& call) {
+        // Blocking replay can reuse the normal expression lowering for pure
+        // calls. Output arguments and other effects still require scheduling.
+        if (!retainedBits || !isPureProceduralValue(call)) supported = false;
+        else visitor.visitDefault(call);
+      },
       [&](auto&, const slang::ast::AssignmentExpression&) { supported = false; },
       [&](auto& visitor, const slang::ast::UnaryExpression& unary) {
         using Op = slang::ast::UnaryOperator;

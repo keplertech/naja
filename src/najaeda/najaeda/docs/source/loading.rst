@@ -261,9 +261,12 @@ for each retained bit. The warning
 variable and affected bits. Later blocking reads use the same retained values.
 A default assignment covering every bit avoids both the latch and this warning.
 Storage inference currently supports integral variables, static bit selections,
-and blocking assignments guarded by ``if`` and ``case`` statements. Unsupported
-patterns, including dynamic assignment selections and calls in storage-bearing
-blocks, raise an unsupported-construct error instead of choosing a value.
+and blocking assignments guarded by ``if`` and ``case`` statements. Calls to
+supported automatic functions proven free of side effects use the same blocking
+values as other expressions, including nested calls and static loops. Unsupported
+patterns, including dynamic assignment selections, static function storage and
+calls with output arguments or other side effects, raise an unsupported-construct
+error instead of choosing a value.
 
 Sequential dynamic writes to packed struct fields drive only the selected
 field's bits; independent processes may drive disjoint fields. This also applies

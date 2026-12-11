@@ -729,6 +729,31 @@ module top(input logic a, valid, input logic [1:0] select,
 endmodule
 """)
 
+    def test_systemverilog_inferred_latches_with_pure_calls(self):
+        self.check_determinism("sv", """
+module top(input logic en, input logic [2:0] a, output logic [2:0] y);
+  logic [2:0] held;
+  function automatic logic [2:0] invert(input logic [2:0] x);
+    logic [2:0] value;
+    for (int k = 0; k < 3; k++) value[k] = ~x[k];
+    return value;
+  endfunction
+  function automatic logic [2:0] adjust(input logic [2:0] x);
+    return invert(x) ^ 3'b101;
+  endfunction
+  function automatic logic [2:0] read_held();
+    logic [2:0] value;
+    value = held;
+    return adjust(value);
+  endfunction
+  always_comb begin
+    if (en) held = adjust(a);
+    y = read_held();
+    if (en && a[0]) held = a;
+  end
+endmodule
+""")
+
     def test_systemverilog_initializers_async_blocking(self):
         self.check_determinism("sv", """
 module top(input logic clk, rst, a, b, output logic y, held,

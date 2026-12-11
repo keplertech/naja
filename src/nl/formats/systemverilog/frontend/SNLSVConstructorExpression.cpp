@@ -3351,7 +3351,11 @@ bool SNLSVConstructorImpl::resolveSimpleProceduralReturnFunctionCallBits(
       if (expr) collectExpressionRootValueSymbols(*expr, replaySymbols);
     }
   }
-  ProceduralReplayEnv replayEnv;
+  // Nonlocal reads in the callee observe the caller's blocking values.
+  // Copy the environment so local replay cannot modify the caller's state;
+  // nested calls also retain globals absent from their explicit arguments.
+  ProceduralReplayEnv replayEnv = activeProceduralReplayEnv_
+    ? *activeProceduralReplayEnv_ : ProceduralReplayEnv{};
   for (const auto* symbol : symbolsInDeclarationOrder(replaySymbols)) {
     if (!isSymbolInSubroutineScope(*symbol, *subroutine)) continue;
     // Branch-local arrays acquire their language-default value when their
