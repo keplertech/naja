@@ -13,6 +13,7 @@ cc_test(
         "TStaticTimingAnalysisTests.cpp",
     ],
     deps = [
+        "//src/nl/formats/hdl:naja_snl_hdl",
         "//src/nl/netlist:naja_nl",
         "//src/nl/formats/systemverilog:naja_snl_systemverilog",
         "//src/dnl:naja_dnl",

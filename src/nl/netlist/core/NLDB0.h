@@ -39,7 +39,7 @@ class NLDB0 {
   friend class NLUniverse;
   public:
     // Snapshot compatibility version for canonical primitive library identities.
-    static constexpr unsigned LibraryIDVersion = 8;
+    static constexpr unsigned LibraryIDVersion = 9;
 
     /// Opaque verification-source capture. This primitive does not interpret
     /// source text or define a Boolean / temporal execution model. Bindings
@@ -269,6 +269,7 @@ class NLDB0 {
     static SNLBusTerm* getVectorSelectOutput(const SNLDesign* design);
     static SNLTruthTable getVectorSelectTruthTable(const SNLDesign* design, size_t flatTermID);
 
+    /// Boolean operation, shared by scalar and word-level bitwise gates.
     class GateType {
       public:
         enum GateTypeEnum {
@@ -287,6 +288,24 @@ class NLDB0 {
       private:
         GateTypeEnum  gateTypeEnum_;
     };
+
+    struct WordBitwiseGateSignature {
+      GateType type;
+      size_t nbOperands;
+      size_t width;
+      bool operator==(const WordBitwiseGateSignature&) const = default;
+    };
+    /// Independent bitwise operation. All pins are buses [width-1:0], even
+    /// at width one. Output Y has term ID 0; operands A0, A1, ... have IDs 1, 2, ... .
+    /// And/Nand/Or/Nor/Xor/Xnor require >=2 operands; Buf/Not require one.
+    static SNLDesign* getOrCreateWordBitwiseGate(const GateType& type, size_t nbOperands, size_t width);
+    static bool isWordBitwiseGate(const SNLDesign* design);
+    static GateType getWordBitwiseGateType(const SNLDesign* design);
+    static WordBitwiseGateSignature getWordBitwiseGateSignature(const SNLDesign* design);
+    static WordBitwiseGateSignature getWordBitwiseGateSignature(const SNLInstance* instance);
+    static SNLBusTerm* getWordBitwiseGateOperand(const SNLDesign* design, size_t operand);
+    static SNLBusTerm* getWordBitwiseGateOutput(const SNLDesign* design);
+    static SNLTruthTable getWordBitwiseGateTruthTable(const SNLDesign* design, size_t flatTermID);
 
     static NLDB* getDB0();
     static bool isDB0(const NLDB* db);
@@ -348,7 +367,7 @@ class NLDB0 {
     /// DB0 (NLID::DBID 0) primitive IDs are canonical: \p libraryID selects the
     /// primitive family and \p designID encodes the single size parameter
     /// (gate fan-in/out, mux/dff/divmod/multiply/add/subtract width).
-    /// Multi-parameter families (memory, table select, shift, vector update) are rebuilt from
+    /// Multi-parameter families (memory, table select, shift, vector update, bitwise gate) are rebuilt from
     /// \p parameters, which must carry the full model signature independently
     /// of instance overrides. Returns nullptr if the
     /// reference does not designate a known DB0 primitive family.
@@ -518,19 +537,22 @@ class NLDB0 {
     static SNLDesign* getDFFSSNE();
     static SNLDesign* getOrCreateDFFSSNE(size_t width);
     static bool isDFFSSNE(const SNLDesign* design);
-    static NLLibrary* getGateLibrary(const GateType& type);
-    static bool isGateLibrary(const NLLibrary* lib);
-    static NLLibrary* getOrCreateGateLibrary(const GateType& type);
-    static SNLDesign* getOrCreateNOutputGate(const GateType& type, size_t nbOutputs);
-    static SNLDesign* getOrCreateNInputGate(const GateType& type, size_t nbInputs);
-    static bool isGate(const SNLDesign* design);
-    static std::string getGateName(const SNLDesign* design);
-    static bool isNInputGate(const SNLDesign* design);
-    static bool isNOutputGate(const SNLDesign* design);
-    ///\return the single terminal of a N-Gate: output if N-input, input if N-output.
-    static SNLScalarTerm* getGateSingleTerm(const SNLDesign* gate);
-    ///\return the bus term of size N of a N-Gate: output if N-output, input if N-input.
-    static SNLBusTerm* getGateNTerms(const SNLDesign* gate);
+    /// Scalar gates operate on individual bits. N-input gates reduce N bits
+    /// to one bit; N-output Buf/Not gates replicate one bit to N outputs.
+    /// The N-bit term groups separate scalar operands or outputs, not words.
+    static NLLibrary* getScalarGateLibrary(const GateType& type);
+    static bool isScalarGateLibrary(const NLLibrary* lib);
+    static NLLibrary* getOrCreateScalarGateLibrary(const GateType& type);
+    static SNLDesign* getOrCreateNOutputScalarGate(const GateType& type, size_t nbOutputs);
+    static SNLDesign* getOrCreateNInputScalarGate(const GateType& type, size_t nbInputs);
+    static bool isScalarGate(const SNLDesign* design);
+    static std::string getScalarGateName(const SNLDesign* design);
+    static bool isNInputScalarGate(const SNLDesign* design);
+    static bool isNOutputScalarGate(const SNLDesign* design);
+    ///\return the single terminal of a scalar gate: output if N-input, input if N-output.
+    static SNLScalarTerm* getScalarGateSingleTerm(const SNLDesign* gate);
+    ///\return the bus of N separate bits of a scalar gate: output if N-output, input if N-input.
+    static SNLBusTerm* getScalarGateNTerms(const SNLDesign* gate);
     /// \brief Create or reuse a DB0 divider/remainder primitive.
     static SNLDesign* getOrCreateDivMod(const DivModSignature& signature);
     /// \brief Create or reuse a fully managed DB0 memory primitive.

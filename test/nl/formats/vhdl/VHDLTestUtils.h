@@ -170,12 +170,18 @@ inline bool evaluateRTL(SNLBitNet* net, std::unordered_map<SNLBitNet*, bool>& va
         ? read(NLDB0::getMux2InputB(model)->getBit(bit))
         : read(NLDB0::getMux2InputA(model)->getBit(bit));
   } else {
-    if (!NLDB0::isGate(model)) throw std::runtime_error("unexpected primitive");
     SNLTruthTable::ConstantInputs inputs;
-    for (auto* term : driver->getInstTerms())
-      if (term->getDirection() == SNLTerm::Direction::Input)
-        inputs.emplace_back(inputs.size(), evaluateRTL(term->getNet(), values, visiting, memories));
-    const auto table = NLDB0::getPrimitiveTruthTable(model);
+    if (NLDB0::isWordBitwiseGate(model)) {
+      const auto bit = static_cast<SNLBusTermBit*>(output)->getBit();
+      for (size_t operand = 0; operand < NLDB0::getWordBitwiseGateSignature(driver).nbOperands; ++operand)
+        inputs.emplace_back(inputs.size(), read(NLDB0::getWordBitwiseGateOperand(model, operand)->getBit(bit)));
+    } else {
+      for (auto* term : driver->getInstTerms())
+        if (term->getDirection() == SNLTerm::Direction::Input)
+          inputs.emplace_back(inputs.size(), evaluateRTL(term->getNet(), values, visiting, memories));
+    }
+    const auto table = SNLDesignModeling::getTruthTable(model, output->getOrderID());
+    if (!table.isInitialized()) throw std::runtime_error("unexpected primitive");
     const auto dependencies = SNLTruthTable::fullDependencies(inputs.size());
     const auto normalized = table.getGenericType() == SNLTruthTable::GenericType::NONE
         ? SNLTruthTable(inputs.size(), static_cast<uint64_t>(table.bits()), dependencies)
@@ -268,7 +274,7 @@ inline std::vector<unsigned> simulateFIR(SNLDesign* top, const std::vector<unsig
   if (!input || !output) throw std::runtime_error("missing FIR ports");
   for (auto* instance : top->getInstances()) {
     if (NLDB0::isAssign(instance->getModel()) ||
-        NLDB0::isGate(instance->getModel()) || NLDB0::isFA(instance->getModel()) ||
+        NLDB0::isScalarGate(instance->getModel()) || NLDB0::isFA(instance->getModel()) ||
         NLDB0::isMux2(instance->getModel())) continue;
     auto& state = states[instance];
     for (auto* flop : instance->getModel()->getInstances()) if (NLDB0::isDFF(flop->getModel()))

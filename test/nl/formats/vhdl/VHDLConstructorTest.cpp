@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: 2026 The Naja authors <https://github.com/najaeda/naja/blob/main/AUTHORS>
 // SPDX-License-Identifier: Apache-2.0
 
+#include "VHDLRTLBitwiseEvaluation.h"
+#include "SNLRTLPrimitives.h"
 #include "gtest/gtest.h"
 
 #include "NLDB.h"
@@ -715,7 +717,7 @@ TEST_F(VHDLConstructorTest, LowersTypedScalarLogicalOperators) {
     auto* design = VHDLConstructor(library_).construct(source);
     ASSERT_EQ(design->getInstances().size(), 1);
     EXPECT_EQ((*design->getInstances().begin())->getModel(),
-              NLDB0::getOrCreateNInputGate(gateType, 2));
+              NLDB0::getOrCreateNInputScalarGate(gateType, 2));
     design->destroy();
   }
   auto* design = VHDLConstructor(library_).construct(
@@ -723,7 +725,7 @@ TEST_F(VHDLConstructorTest, LowersTypedScalarLogicalOperators) {
       "architecture rtl of logic is begin y <= not a; end;");
   ASSERT_EQ(design->getInstances().size(), 1);
   EXPECT_EQ((*design->getInstances().begin())->getModel(),
-            NLDB0::getOrCreateNOutputGate(NLDB0::GateType::Not, 1));
+            NLDB0::getOrCreateNOutputScalarGate(NLDB0::GateType::Not, 1));
 }
 
 TEST_F(VHDLConstructorTest, PreservesVectorRangesAndPositionalMuxMapping) {
@@ -876,8 +878,8 @@ architecture rtl of vector_logic is begin y <= a xor not b; end;
   std::unordered_map<SNLDesign*, size_t> models;
   for (auto* instance : design->getInstances())
     ++models[instance->getModel()];
-  EXPECT_EQ(models[NLDB0::getOrCreateNOutputGate(NLDB0::GateType::Not, 1)], 4);
-  EXPECT_EQ(models[NLDB0::getOrCreateNInputGate(NLDB0::GateType::Xor, 2)], 4);
+  EXPECT_EQ(models[NLDB0::getOrCreateNOutputScalarGate(NLDB0::GateType::Not, 1)], 4);
+  EXPECT_EQ(models[NLDB0::getOrCreateNInputScalarGate(NLDB0::GateType::Xor, 2)], 4);
   EXPECT_EQ(design->getInstances().size(), 8);
 }
 
@@ -928,26 +930,26 @@ TEST_F(VHDLConstructorTest, NestedLogicalExpressionConnectivity) {
   SNLInstance* xorInstance = nullptr;
   for (auto* instance : design->getInstances()) {
     auto* model = instance->getModel();
-    if (model == NLDB0::getOrCreateNInputGate(NLDB0::GateType::And, 2)) {
-      auto* inputs = NLDB0::getGateNTerms(model);
+    if (model == NLDB0::getOrCreateNInputScalarGate(NLDB0::GateType::And, 2)) {
+      auto* inputs = NLDB0::getScalarGateNTerms(model);
       std::unordered_set<SNLNet*> nets{
           instance->getInstTerm(inputs->getBitAtPosition(0))->getNet(),
           instance->getInstTerm(inputs->getBitAtPosition(1))->getNet()};
       EXPECT_EQ(nets, (std::unordered_set<SNLNet*>{a, b}));
-      andOutput = instance->getInstTerm(NLDB0::getGateSingleTerm(model))->getNet();
-    } else if (model == NLDB0::getOrCreateNOutputGate(NLDB0::GateType::Not, 1)) {
-      EXPECT_EQ(instance->getInstTerm(NLDB0::getGateSingleTerm(model))->getNet(), c);
+      andOutput = instance->getInstTerm(NLDB0::getScalarGateSingleTerm(model))->getNet();
+    } else if (model == NLDB0::getOrCreateNOutputScalarGate(NLDB0::GateType::Not, 1)) {
+      EXPECT_EQ(instance->getInstTerm(NLDB0::getScalarGateSingleTerm(model))->getNet(), c);
       notOutput = instance->getInstTerm(
-          NLDB0::getGateNTerms(model)->getBitAtPosition(0))->getNet();
-    } else if (model == NLDB0::getOrCreateNInputGate(NLDB0::GateType::Xor, 2)) {
+          NLDB0::getScalarGateNTerms(model)->getBitAtPosition(0))->getNet();
+    } else if (model == NLDB0::getOrCreateNInputScalarGate(NLDB0::GateType::Xor, 2)) {
       xorInstance = instance;
-      EXPECT_EQ(instance->getInstTerm(NLDB0::getGateSingleTerm(model))->getNet(), y);
+      EXPECT_EQ(instance->getInstTerm(NLDB0::getScalarGateSingleTerm(model))->getNet(), y);
     }
   }
   ASSERT_NE(andOutput, nullptr);
   ASSERT_NE(notOutput, nullptr);
   ASSERT_NE(xorInstance, nullptr);
-  auto* xorInputs = NLDB0::getGateNTerms(xorInstance->getModel());
+  auto* xorInputs = NLDB0::getScalarGateNTerms(xorInstance->getModel());
   EXPECT_EQ((std::unordered_set<SNLNet*>{
                 xorInstance->getInstTerm(xorInputs->getBitAtPosition(0))->getNet(),
                 xorInstance->getInstTerm(xorInputs->getBitAtPosition(1))->getNet()}),
@@ -964,20 +966,20 @@ TEST_F(VHDLConstructorTest, NestedLogicalExpressionConnectivity) {
     for (std::size_t pass = 0; pass < design->getInstances().size(); ++pass) {
       for (auto* instance : design->getInstances()) {
         auto* model = instance->getModel();
-        const auto gate = NLDB0::getGateName(model);
-        if (NLDB0::isNInputGate(model)) {
-          auto* inputs = NLDB0::getGateNTerms(model);
+        const auto gate = NLDB0::getScalarGateName(model);
+        if (NLDB0::isNInputScalarGate(model)) {
+          auto* inputs = NLDB0::getScalarGateNTerms(model);
           auto* lhs = instance->getInstTerm(inputs->getBitAtPosition(0))->getNet();
           auto* rhs = instance->getInstTerm(inputs->getBitAtPosition(1))->getNet();
           if (!values.contains(lhs) || !values.contains(rhs)) continue;
           const int value = gate == "and" ? values[lhs] & values[rhs]
                                            : values[lhs] ^ values[rhs];
-          values[instance->getInstTerm(NLDB0::getGateSingleTerm(model))->getNet()] = value;
+          values[instance->getInstTerm(NLDB0::getScalarGateSingleTerm(model))->getNet()] = value;
         } else {
-          auto* input = instance->getInstTerm(NLDB0::getGateSingleTerm(model))->getNet();
+          auto* input = instance->getInstTerm(NLDB0::getScalarGateSingleTerm(model))->getNet();
           if (!values.contains(input)) continue;
           values[instance->getInstTerm(
-              NLDB0::getGateNTerms(model)->getBitAtPosition(0))->getNet()] = 1 - values[input];
+              NLDB0::getScalarGateNTerms(model)->getBitAtPosition(0))->getNet()] = 1 - values[input];
         }
       }
     }
@@ -1002,9 +1004,9 @@ TEST_F(VHDLConstructorTest, EquivalentSystemVerilogUsesSameLogicalModels) {
   ASSERT_NE(design, nullptr);
   std::unordered_map<SNLDesign*, std::size_t> models;
   for (auto* instance : design->getInstances()) ++models[instance->getModel()];
-  EXPECT_EQ(models[NLDB0::getOrCreateNInputGate(NLDB0::GateType::And, 2)], 1);
-  EXPECT_EQ(models[NLDB0::getOrCreateNInputGate(NLDB0::GateType::Xor, 2)], 1);
-  EXPECT_EQ(models[NLDB0::getOrCreateNOutputGate(NLDB0::GateType::Not, 1)], 1);
+  EXPECT_EQ(models[NLDB0::getOrCreateNInputScalarGate(NLDB0::GateType::And, 2)], 1);
+  EXPECT_EQ(models[NLDB0::getOrCreateNInputScalarGate(NLDB0::GateType::Xor, 2)], 1);
+  EXPECT_EQ(models[NLDB0::getOrCreateNOutputScalarGate(NLDB0::GateType::Not, 1)], 1);
 }
 
 TEST_F(VHDLConstructorTest, ScalarExpressionTypeErrorsPublishNoDesign) {
@@ -1743,13 +1745,13 @@ end;
   for (auto* instance : design->getInstances()) {
     const auto* model = instance->getModel();
     if (NLDB0::isMux2(model)) ++muxes;
-    if (!NLDB0::isGate(model)) continue;
-    if (NLDB0::getGateName(model) == "not") ++inverters;
-    if (NLDB0::getGateName(model) == "and") {
+    if (!NLDB0::isScalarGate(model)) continue;
+    if (NLDB0::getScalarGateName(model) == "not") ++inverters;
+    if (NLDB0::getScalarGateName(model) == "and") {
       ++ands;
-      if (NLDB0::getGateNTerms(model)->getWidth() == 4) ++reductions;
+      if (NLDB0::getScalarGateNTerms(model)->getWidth() == 4) ++reductions;
     }
-    EXPECT_NE(NLDB0::getGateName(model), "xnor");
+    EXPECT_NE(NLDB0::getScalarGateName(model), "xnor");
   }
   EXPECT_EQ(inverters, 4u);
   EXPECT_EQ(ands, 2u);
@@ -1803,7 +1805,7 @@ TEST_F(VHDLConstructorTest, IndexedTablePrimitivesAndSharing) {
       ++constantTables;
     } else if (NLDB0::isMux2(model)) ++muxes;
     else if (NLDB0::isDFF(model)) ++flops;
-    else if (NLDB0::isGate(model) || NLDB0::isFA(model)) ++gates;
+    else if (NLDB0::isScalarGate(model) || NLDB0::isFA(model)) ++gates;
     else if (NLDB0::isAssign(model)) continue;
     else FAIL() << "unexpected primitive: " << model->getName().getString();
   }
@@ -2359,9 +2361,9 @@ TEST_F(VHDLConstructorTest, EquivalentSystemVerilogPreservesArithmeticResults) {
           }
         } else if (NLDB0::isFA(model)) ++fullAdders;
         else if (!NLDB0::isAssign(model)) {
-          ASSERT_TRUE(NLDB0::isGate(model));
-          EXPECT_NE(model, NLDB0::getOrCreateNInputGate(NLDB0::GateType::Xor, 2));
-          EXPECT_NE(model, NLDB0::getOrCreateNInputGate(NLDB0::GateType::Or, 2));
+          ASSERT_TRUE(NLDB0::isScalarGate(model));
+          EXPECT_NE(model, NLDB0::getOrCreateNInputScalarGate(NLDB0::GateType::Xor, 2));
+          EXPECT_NE(model, NLDB0::getOrCreateNInputScalarGate(NLDB0::GateType::Or, 2));
         }
       }
       EXPECT_EQ(fullAdders, design == vhdl ? count : 0u);
@@ -2513,7 +2515,7 @@ TEST_F(VHDLConstructorTest, LegacyUnsignedArithmeticUsesFullAdders) {
       auto* model = instance->getModel();
       if (NLDB0::isFA(model)) ++fullAdders;
       else EXPECT_TRUE(model->isAssign() ||
-          model == NLDB0::getOrCreateNOutputGate(NLDB0::GateType::Not, 1));
+          model == NLDB0::getOrCreateNOutputScalarGate(NLDB0::GateType::Not, 1));
     }
     EXPECT_EQ(fullAdders, 8);
     for (unsigned a = 0; a < 16; ++a) for (unsigned b = 0; b < 16; ++b) {
@@ -4841,7 +4843,7 @@ end;
     ASSERT_NE(design, nullptr);
     for (auto* instance : design->getInstances())
       EXPECT_TRUE(NLDB0::isAssign(instance->getModel()) ||
-          NLDB0::isGate(instance->getModel()) || NLDB0::isFA(instance->getModel()) ||
+          NLDB0::isScalarGate(instance->getModel()) || NLDB0::isFA(instance->getModel()) ||
           NLDB0::isMux2(instance->getModel()));
     for (unsigned pattern = 0; pattern < 64; ++pattern) {
       const auto d = pattern & 15;
@@ -8027,7 +8029,7 @@ TEST_F(VHDLConstructorTest, RTLMultilineSourceReferencesWithWideColumns) {
   auto* design = VHDLConstructor(library_).construct(source);
   size_t gates = 0;
   for (auto* instance : design->getInstances()) {
-    if (NLDB0::getGateName(instance->getModel()) != "and") continue;
+    if (NLDB0::getScalarGateName(instance->getModel()) != "and") continue;
     ++gates;
     const auto* infos = instance->getRTLInfos();
     ASSERT_NE(nullptr, infos);
@@ -9188,4 +9190,44 @@ architecture rtl of top is
   } catch (const NLException& error) {
     EXPECT_NE(std::string(error.what()).find("configuration declarations are not supported"), std::string::npos);
   }
+}
+
+TEST(VHDLBitwiseEvaluationTest, IndependentLanesAndUnknownInputs) {
+  auto* universe = NLUniverse::create();
+  auto* top = SNLDesign::create(NLLibrary::create(NLDB::create(universe)));
+  using K = SNLRTLPrimitives::GateKind;
+  for (auto kind : {K::And, K::Nand, K::Or, K::Nor, K::Xor, K::Xnor, K::Buf, K::Not}) {
+    const bool unary = kind == K::Buf || kind == K::Not;
+    auto* a = SNLBusNet::create(top, 3, 0);
+    auto* b = SNLBusNet::create(top, 3, 0);
+    auto* y = SNLBusNet::create(top, 3, 0);
+    auto* instance = SNLRTLPrimitives::createWordBitwiseGate(top, kind,
+        unary ? std::vector<SNLNet*>{a} : std::vector<SNLNet*>{a, b}, y);
+    auto* model = instance->getModel();
+    for (int first = -1; first <= 1; ++first) for (int second = -1; second <= 1; ++second) {
+      for (int bit = 0; bit < 4; ++bit) {
+        const auto read = [&](SNLBitTerm* term) -> std::optional<bool> {
+          // Access to another lane is an error, even if its value is known.
+          EXPECT_EQ(bit, static_cast<SNLBusTermBit*>(term)->getBit());
+          const auto value = term == NLDB0::getWordBitwiseGateOperand(model, 0)->getBit(bit) ? first : second;
+          return value < 0 ? std::nullopt : std::optional<bool>(value);
+        };
+        const auto result = naja::NL::vhdl_detail::evaluateBitwiseGate(
+            instance->getInstTerm(NLDB0::getWordBitwiseGateOutput(model)->getBit(bit)), read);
+        const bool conjunction = kind == K::And || kind == K::Nand;
+        const bool disjunction = kind == K::Or || kind == K::Nor;
+        const bool decisive = !unary && ((conjunction && (first == 0 || second == 0)) ||
+            (disjunction && (first == 1 || second == 1)));
+        const bool known = first >= 0 && (unary || second >= 0);
+        EXPECT_EQ(known || decisive, result.has_value());
+        if (result) {
+          bool expected = unary ? bool(first) : conjunction ? first == 1 && second == 1 :
+              disjunction ? first == 1 || second == 1 : bool(first) ^ bool(second);
+          if (kind == K::Nand || kind == K::Nor || kind == K::Xnor || kind == K::Not) expected = !expected;
+          EXPECT_EQ(expected, *result);
+        }
+      }
+    }
+  }
+  universe->destroy();
 }

@@ -372,28 +372,28 @@ TEST_F(NLDB0Test, testAND) {
   NLUniverse::create();
   ASSERT_NE(nullptr, NLUniverse::get());
 
-  SNLDesign* and2 = NLDB0::getOrCreateNInputGate(NLDB0::GateType::And, 2);
+  SNLDesign* and2 = NLDB0::getOrCreateNInputScalarGate(NLDB0::GateType::And, 2);
   ASSERT_NE(nullptr, and2);
-  SNLScalarTerm* and2Out = NLDB0::getGateSingleTerm(and2);
+  SNLScalarTerm* and2Out = NLDB0::getScalarGateSingleTerm(and2);
   ASSERT_NE(nullptr, and2Out);
   EXPECT_EQ(NLID::DesignObjectID(0), and2Out->getID());
   EXPECT_EQ(SNLTerm::Direction::Output, and2Out->getDirection());
-  SNLBusTerm* and2Inputs = NLDB0::getGateNTerms(and2);
+  SNLBusTerm* and2Inputs = NLDB0::getScalarGateNTerms(and2);
   ASSERT_NE(nullptr, and2Inputs);
   EXPECT_EQ(NLID::DesignObjectID(1), and2Inputs->getID());
   EXPECT_EQ(SNLTerm::Direction::Input, and2Inputs->getDirection());
   EXPECT_EQ(2, and2Inputs->getWidth());
 
-  SNLDesign* and2Test = NLDB0::getOrCreateNInputGate(NLDB0::GateType::And, 2);
+  SNLDesign* and2Test = NLDB0::getOrCreateNInputScalarGate(NLDB0::GateType::And, 2);
   EXPECT_EQ(and2, and2Test);
 
-  SNLDesign* and48 = NLDB0::getOrCreateNInputGate(NLDB0::GateType::And, 48);
+  SNLDesign* and48 = NLDB0::getOrCreateNInputScalarGate(NLDB0::GateType::And, 48);
   ASSERT_NE(nullptr, and48);
-  SNLScalarTerm* and48Out = NLDB0::getGateSingleTerm(and48);
+  SNLScalarTerm* and48Out = NLDB0::getScalarGateSingleTerm(and48);
   ASSERT_NE(nullptr, and48Out);
   EXPECT_EQ(NLID::DesignObjectID(0), and48Out->getID());
   EXPECT_EQ(SNLTerm::Direction::Output, and48Out->getDirection());
-  SNLBusTerm* and48Inputs = NLDB0::getGateNTerms(and48);
+  SNLBusTerm* and48Inputs = NLDB0::getScalarGateNTerms(and48);
   ASSERT_NE(nullptr, and48Inputs);
   EXPECT_EQ(NLID::DesignObjectID(1), and48Inputs->getID());
   EXPECT_EQ(SNLTerm::Direction::Input, and48Inputs->getDirection());
@@ -420,12 +420,12 @@ TEST_F(NLDB0Test, testGatePrimitiveModeling) {
     NLDB0::GateType::Xnor,
   };
   for (const auto& type: nInputTypes) {
-    auto* gate = NLDB0::getOrCreateNInputGate(type, 4);
+    auto* gate = NLDB0::getOrCreateNInputScalarGate(type, 4);
     ASSERT_NE(nullptr, gate);
     EXPECT_TRUE(SNLDesignModeling::hasModeling(gate));
 
-    auto* output = NLDB0::getGateSingleTerm(gate);
-    auto* inputs = NLDB0::getGateNTerms(gate);
+    auto* output = NLDB0::getScalarGateSingleTerm(gate);
+    auto* inputs = NLDB0::getScalarGateNTerms(gate);
     ASSERT_NE(nullptr, output);
     ASSERT_NE(nullptr, inputs);
 
@@ -452,7 +452,7 @@ TEST_F(NLDB0Test, testGatePrimitiveModeling) {
         SNLDesignModeling::getCombinatorialInputs(instance->getInstTerm(output))),
       expectedInstInputs);
 
-    EXPECT_EQ(gate, NLDB0::getOrCreateNInputGate(type, 4));
+    EXPECT_EQ(gate, NLDB0::getOrCreateNInputScalarGate(type, 4));
     EXPECT_EQ(
       expectedInputs.size(),
       SNLDesignModeling::getCombinatorialInputs(output).size());
@@ -463,12 +463,12 @@ TEST_F(NLDB0Test, testGatePrimitiveModeling) {
     NLDB0::GateType::Not,
   };
   for (const auto& type: nOutputTypes) {
-    auto* gate = NLDB0::getOrCreateNOutputGate(type, 4);
+    auto* gate = NLDB0::getOrCreateNOutputScalarGate(type, 4);
     ASSERT_NE(nullptr, gate);
     EXPECT_TRUE(SNLDesignModeling::hasModeling(gate));
 
-    auto* input = NLDB0::getGateSingleTerm(gate);
-    auto* outputs = NLDB0::getGateNTerms(gate);
+    auto* input = NLDB0::getScalarGateSingleTerm(gate);
+    auto* outputs = NLDB0::getScalarGateNTerms(gate);
     ASSERT_NE(nullptr, input);
     ASSERT_NE(nullptr, outputs);
 
@@ -495,7 +495,7 @@ TEST_F(NLDB0Test, testGatePrimitiveModeling) {
         SNLDesignModeling::getCombinatorialOutputs(instance->getInstTerm(input))),
       expectedInstOutputs);
 
-    EXPECT_EQ(gate, NLDB0::getOrCreateNOutputGate(type, 4));
+    EXPECT_EQ(gate, NLDB0::getOrCreateNOutputScalarGate(type, 4));
     EXPECT_EQ(
       expectedOutputs.size(),
       SNLDesignModeling::getCombinatorialOutputs(input).size());
@@ -2084,7 +2084,7 @@ TEST_F(NLDB0Test, testNULLUniverse) {
   EXPECT_EQ(nullptr, NLDB0::getDFFSEEnable());
   EXPECT_EQ(nullptr, NLDB0::getDFFSESet());
   EXPECT_EQ(nullptr, NLDB0::getDFFSEOutput());
-  EXPECT_EQ(nullptr, NLDB0::getGateLibrary(NLDB0::GateType::And));
+  EXPECT_EQ(nullptr, NLDB0::getScalarGateLibrary(NLDB0::GateType::And));
   NLDB0::MemorySignature signature;
   signature.width = 4;
   signature.depth = 8;
@@ -2100,13 +2100,13 @@ TEST_F(NLDB0Test, testNULLUniverse) {
   tableSelectSignature.depth = 3;
   tableSelectSignature.abits = 2;
   EXPECT_EQ(nullptr, NLDB0::getOrCreateTableSelect(tableSelectSignature));
-  EXPECT_THROW(NLDB0::getOrCreateNInputGate(NLDB0::GateType::And, 2), NLException);
+  EXPECT_THROW(NLDB0::getOrCreateNInputScalarGate(NLDB0::GateType::And, 2), NLException);
 }
 
 TEST_F(NLDB0Test, testErrors) {
-  EXPECT_FALSE(NLDB0::isNInputGate(nullptr));
-  EXPECT_FALSE(NLDB0::isNOutputGate(nullptr));
-  EXPECT_FALSE(NLDB0::isGate(nullptr));
+  EXPECT_FALSE(NLDB0::isNInputScalarGate(nullptr));
+  EXPECT_FALSE(NLDB0::isNOutputScalarGate(nullptr));
+  EXPECT_FALSE(NLDB0::isScalarGate(nullptr));
 
   auto universe = NLUniverse::create();
   ASSERT_NE(nullptr, universe);
@@ -2116,15 +2116,15 @@ TEST_F(NLDB0Test, testErrors) {
 
   auto childLibrary = NLLibrary::create(library, NLName("childLibrary"));
   ASSERT_NE(nullptr, childLibrary);
-  EXPECT_FALSE(NLDB0::isGateLibrary(childLibrary));
+  EXPECT_FALSE(NLDB0::isScalarGateLibrary(childLibrary));
 
   auto model = SNLDesign::create(library, NLName("testGate"));
-  EXPECT_FALSE(NLDB0::isNInputGate(model));
-  EXPECT_FALSE(NLDB0::isNOutputGate(model));
-  EXPECT_FALSE(NLDB0::isGate(model));
-  EXPECT_EQ(std::string(), NLDB0::getGateName(model));
-  EXPECT_EQ(nullptr, NLDB0::getGateSingleTerm(model));
-  EXPECT_EQ(nullptr, NLDB0::getGateNTerms(model));
+  EXPECT_FALSE(NLDB0::isNInputScalarGate(model));
+  EXPECT_FALSE(NLDB0::isNOutputScalarGate(model));
+  EXPECT_FALSE(NLDB0::isScalarGate(model));
+  EXPECT_EQ(std::string(), NLDB0::getScalarGateName(model));
+  EXPECT_EQ(nullptr, NLDB0::getScalarGateSingleTerm(model));
+  EXPECT_EQ(nullptr, NLDB0::getScalarGateNTerms(model));
   NLDB0::MemorySignature invalidMemorySignature;
   invalidMemorySignature.depth = 8;
   invalidMemorySignature.abits = 3;
@@ -2134,13 +2134,13 @@ TEST_F(NLDB0Test, testErrors) {
   NLDB0::DivModSignature invalidDivModSignature;
   EXPECT_THROW(NLDB0::getOrCreateDivMod(invalidDivModSignature), NLException);
   EXPECT_THROW(NLDB0::getOrCreateMux2(0), NLException);
-  EXPECT_THROW(NLDB0::getOrCreateNOutputGate(NLDB0::GateType::Unknown, 2), NLException);
-  EXPECT_THROW(NLDB0::getOrCreateNInputGate(NLDB0::GateType::Unknown, 2), NLException);
-  EXPECT_THROW(NLDB0::getOrCreateNOutputGate(NLDB0::GateType::Buf, 0), NLException);
-  EXPECT_THROW(NLDB0::getOrCreateNInputGate(NLDB0::GateType::And, 0), NLException);
+  EXPECT_THROW(NLDB0::getOrCreateNOutputScalarGate(NLDB0::GateType::Unknown, 2), NLException);
+  EXPECT_THROW(NLDB0::getOrCreateNInputScalarGate(NLDB0::GateType::Unknown, 2), NLException);
+  EXPECT_THROW(NLDB0::getOrCreateNOutputScalarGate(NLDB0::GateType::Buf, 0), NLException);
+  EXPECT_THROW(NLDB0::getOrCreateNInputScalarGate(NLDB0::GateType::And, 0), NLException);
   NLUniverse::get()->destroy();
-  EXPECT_THROW(NLDB0::getOrCreateNOutputGate(NLDB0::GateType::Buf, 2), NLException);
-  EXPECT_THROW(NLDB0::getOrCreateNInputGate(NLDB0::GateType::And, 2), NLException);
+  EXPECT_THROW(NLDB0::getOrCreateNOutputScalarGate(NLDB0::GateType::Buf, 2), NLException);
+  EXPECT_THROW(NLDB0::getOrCreateNInputScalarGate(NLDB0::GateType::And, 2), NLException);
 }
 
 TEST_F(NLDB0Test, testGetOrCreatePrimitiveDispatch) {
@@ -2230,8 +2230,8 @@ TEST_F(NLDB0Test, testGetOrCreatePrimitiveDispatch) {
           tableSelect->getID(),
           tableSelectParameters));
 
-  auto* andGate = NLDB0::getOrCreateNInputGate(NLDB0::GateType::And, 4);
-  auto* buffer = NLDB0::getOrCreateNOutputGate(NLDB0::GateType::Buf, 4);
+  auto* andGate = NLDB0::getOrCreateNInputScalarGate(NLDB0::GateType::And, 4);
+  auto* buffer = NLDB0::getOrCreateNOutputScalarGate(NLDB0::GateType::Buf, 4);
   ASSERT_NE(nullptr, andGate);
   ASSERT_NE(nullptr, buffer);
   EXPECT_EQ(andGate, resolve(andGate));
@@ -2528,7 +2528,8 @@ TEST_F(NLDB0Test, CanonicalLibraryGroupsEndWithGateFamilies) {
     NLDB0::getOrCreateVectorUpdate({4, 2, 3, true}),
     NLDB0::getOrCreateVectorSelect({4, 2, 3, true}),
     NLDB0::getOrCreateFormalProperty(4),
-    NLDB0::getOrCreateALDFF(4)
+    NLDB0::getOrCreateALDFF(4),
+    NLDB0::getOrCreateWordBitwiseGate(NLDB0::GateType::And, 2, 4)
   };
   for (size_t id = 0; id < fixedFamilies.size(); ++id) {
     if (auto* model = fixedFamilies[id]) {
@@ -2542,8 +2543,8 @@ TEST_F(NLDB0Test, CanonicalLibraryGroupsEndWithGateFamilies) {
       NLDB0::GateType::Xnor, NLDB0::GateType::Buf, NLDB0::GateType::Not}) {
     const NLDB0::GateType gateType(type);
     auto* model = gateType.isNInput()
-      ? NLDB0::getOrCreateNInputGate(gateType, 4)
-      : NLDB0::getOrCreateNOutputGate(gateType, 4);
+      ? NLDB0::getOrCreateNInputScalarGate(gateType, 4)
+      : NLDB0::getOrCreateNOutputScalarGate(gateType, 4);
     EXPECT_EQ(expectedGateID++, model->getLibrary()->getID());
     EXPECT_EQ(model, NLDB0::getOrCreatePrimitive(
       model->getLibrary()->getID(), model->getID()));
@@ -2995,4 +2996,88 @@ TEST_F(NLDB0Test, VectorUpdateSharedControlArcsPreserveLaneDependencies) {
     EXPECT_EQ(term, *consumers.begin());
   }
   EXPECT_EQ(256u, SNLDesignModeling::getCombinatorialOutputs(NLDB0::getVectorUpdateEnable(model)).size());
+}
+
+TEST(NLDB0BitwiseGateTest, ModelingAndCanonicalIdentity) {
+  auto* universe = NLUniverse::create();
+  auto* top = SNLDesign::create(NLLibrary::create(NLDB::create(universe)));
+  using G = NLDB0::GateType;
+  for (auto type : {G::And, G::Nand, G::Or, G::Nor, G::Xor, G::Xnor, G::Buf, G::Not}) {
+    const bool unary = type == G::Buf || type == G::Not;
+    for (size_t operands : unary ? std::vector<size_t>{1} : std::vector<size_t>{2, 3, 70}) {
+      for (size_t width : {1u, 4u, 33u}) {
+        SCOPED_TRACE(G(type).getString() + std::to_string(operands) + "w" + std::to_string(width));
+        auto* model = NLDB0::getOrCreateWordBitwiseGate(type, operands, width);
+        EXPECT_EQ(model, NLDB0::getOrCreateWordBitwiseGate(type, operands, width));
+        EXPECT_TRUE(NLDB0::isWordBitwiseGate(model));
+        EXPECT_FALSE(NLDB0::isScalarGate(model));
+        const NLDB0::WordBitwiseGateSignature expected{type, operands, width};
+        EXPECT_EQ(expected, NLDB0::getWordBitwiseGateSignature(model));
+        EXPECT_EQ(type, NLDB0::getWordBitwiseGateType(model));
+        auto* instance = SNLInstance::create(top, model);
+        EXPECT_EQ(expected, NLDB0::getWordBitwiseGateSignature(instance));
+        instance->destroy();
+        EXPECT_EQ(operands + 1, model->getTerms().size());
+        auto* output = NLDB0::getWordBitwiseGateOutput(model);
+        EXPECT_EQ("Y", output->getName().getString());
+        EXPECT_EQ(width, SNLDesignModeling::getTruthTableCount(model));
+        for (size_t bit = 0; bit < width; ++bit) {
+          auto* y = output->getBit(bit);
+          std::vector<size_t> dependencyIDs;
+          std::vector<SNLBitTerm*> inputTerms;
+          for (size_t operand = 0; operand < operands; ++operand) {
+            auto* input = NLDB0::getWordBitwiseGateOperand(model, operand);
+            EXPECT_EQ("A" + std::to_string(operand), input->getName().getString());
+            EXPECT_EQ(width, input->getWidth());
+            auto* a = input->getBit(bit);
+            dependencyIDs.push_back(a->getOrderID());
+            inputTerms.push_back(a);
+            expectTerms(collectTerms(SNLDesignModeling::getCombinatorialOutputs(a)), {y});
+          }
+          expectTerms(collectTerms(SNLDesignModeling::getCombinatorialInputs(y)), inputTerms);
+          const auto table = SNLDesignModeling::getTruthTable(model, y->getOrderID());
+          EXPECT_TRUE(table.isInitialized());
+          EXPECT_EQ(operands, table.size());
+          EXPECT_EQ(NLBitDependencies::encodeBits(dependencyIDs), table.getDependencies());
+          EXPECT_THROW(SNLDesignModeling::getTruthTable(model, dependencyIDs.front()), NLException);
+        }
+        if (width == 1) {
+          auto* scalar = unary ? NLDB0::getOrCreateNOutputScalarGate(type, 1) : NLDB0::getOrCreateNInputScalarGate(type, operands);
+          EXPECT_EQ(NLDB0::getPrimitiveTruthTable(scalar), NLDB0::getPrimitiveTruthTable(model));
+          EXPECT_EQ(NLDB0::getPrimitiveTruthTable(scalar), SNLDesignModeling::getTruthTable(model));
+        } else {
+          EXPECT_FALSE(SNLDesignModeling::getTruthTable(model).isInitialized());
+          EXPECT_THROW(NLDB0::getPrimitiveTruthTable(model), NLException);
+        }
+        NLDB0::PrimitiveParameters parameters;
+        for (auto* parameter : model->getParameters())
+          parameters.emplace(parameter->getName().getString(), parameter->getValue());
+        auto libraryID = model->getLibrary()->getID();
+        // Force recreation with another creation order and a deliberately unrelated ID.
+        model->destroy();
+        auto* rebuilt = NLDB0::getOrCreatePrimitive(libraryID, 999, parameters);
+        EXPECT_EQ(expected, NLDB0::getWordBitwiseGateSignature(rebuilt));
+        EXPECT_EQ(rebuilt, NLDB0::getOrCreatePrimitive(libraryID, 999, parameters));
+      }
+    }
+  }
+  EXPECT_FALSE(NLDB0::isWordBitwiseGate(nullptr));
+  EXPECT_THROW(NLDB0::getWordBitwiseGateSignature(static_cast<SNLDesign*>(nullptr)), NLException);
+  EXPECT_THROW(NLDB0::getWordBitwiseGateSignature(static_cast<SNLInstance*>(nullptr)), NLException);
+  EXPECT_THROW(NLDB0::getWordBitwiseGateSignature(top), NLException);
+  EXPECT_THROW(NLDB0::getWordBitwiseGateOperand(NLDB0::getOrCreateWordBitwiseGate(G::And, 2, 4), 2), NLException);
+  for (auto args : {std::pair{G::And, 0u}, {G::And, 1u}, {G::Buf, 0u}, {G::Not, 2u}, {G::Buf, 2u}, {G::Unknown, 2u}})
+    EXPECT_THROW(NLDB0::getOrCreateWordBitwiseGate(args.first, args.second, 4), NLException);
+  EXPECT_THROW(NLDB0::getOrCreateWordBitwiseGate(G::And, 2, 0), NLException);
+  EXPECT_THROW(NLDB0::getOrCreateWordBitwiseGate(G::And, 2, std::numeric_limits<size_t>::max()), NLException);
+  auto* model = NLDB0::getOrCreateWordBitwiseGate(G::And, 2, 4);
+  EXPECT_THROW(NLDB0::getOrCreatePrimitive(model->getLibrary()->getID(), 0,
+      {{"GATE_TYPE", "4294967296"}, {"OPERANDS", "2"}, {"WIDTH", "4"}}), NLException);
+  auto* instance = SNLInstance::create(top, model);
+  SNLInstParameter::create(instance, model->getParameter(NLName("WIDTH")), "4");
+  EXPECT_EQ(4u, NLDB0::getWordBitwiseGateSignature(instance).width);
+  instance->getInstParameter(NLName("WIDTH"))->setValue("3");
+  EXPECT_THROW(NLDB0::getWordBitwiseGateSignature(instance), NLException);
+  universe->destroy();
+  EXPECT_EQ(nullptr, NLDB0::getOrCreateWordBitwiseGate(G::And, 2, 4));
 }

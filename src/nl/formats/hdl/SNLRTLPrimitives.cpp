@@ -47,7 +47,7 @@ NLDB0::GateType gateType(SNLRTLPrimitives::GateKind kind) {
     case SNLRTLPrimitives::GateKind::Buf: return NLDB0::GateType::Buf;
     case SNLRTLPrimitives::GateKind::Not: return NLDB0::GateType::Not;
   }
-  throw NLException("SNLRTLPrimitives::createGate: invalid gate kind");
+  throw NLException("SNLRTLPrimitives: invalid gate kind");
 }
 
 SNLBitNet* bitAtHardwarePosition(SNLNet* net, size_t position) {
@@ -222,7 +222,7 @@ SNLInstance* SNLRTLPrimitives::createDFFSRE(
   return instance;
 }
 
-SNLInstance* SNLRTLPrimitives::createGate(
+SNLInstance* SNLRTLPrimitives::createScalarGate(
   SNLDesign* design, GateKind kind,
   const std::vector<SNLNet*>& inputs, SNLNet* output) {
   if (!validNet(design, output, 1) || inputs.empty() ||
@@ -230,22 +230,43 @@ SNLInstance* SNLRTLPrimitives::createGate(
       std::any_of(inputs.begin(), inputs.end(), [design](auto* input) {
         return !validNet(design, input, 1);
       })) {
-    throw NLException("SNLRTLPrimitives::createGate: invalid nets, widths, or fan-in");
+    throw NLException("SNLRTLPrimitives::createScalarGate: invalid nets, widths, or fan-in");
   }
   const auto type = gateType(kind);
   const bool nOutput = kind == GateKind::Buf || kind == GateKind::Not;
   auto* model = nOutput
-      ? NLDB0::getOrCreateNOutputGate(type, 1)
-      : NLDB0::getOrCreateNInputGate(type, inputs.size());
+      ? NLDB0::getOrCreateNOutputScalarGate(type, 1)
+      : NLDB0::getOrCreateNInputScalarGate(type, inputs.size());
   auto* instance = SNLInstance::create(design, model);
   if (nOutput) {
-    instance->setTermNet(NLDB0::getGateSingleTerm(model), inputs.front());
-    instance->setTermNet(NLDB0::getGateNTerms(model)->getBitAtPosition(0), output);
+    instance->setTermNet(NLDB0::getScalarGateSingleTerm(model), inputs.front());
+    instance->setTermNet(NLDB0::getScalarGateNTerms(model)->getBitAtPosition(0), output);
   } else {
-    auto* inputTerms = NLDB0::getGateNTerms(model);
+    auto* inputTerms = NLDB0::getScalarGateNTerms(model);
     for (size_t position = 0; position < inputs.size(); ++position)
       instance->setTermNet(inputTerms->getBitAtPosition(position), inputs[position]);
-    instance->setTermNet(NLDB0::getGateSingleTerm(model), output);
+    instance->setTermNet(NLDB0::getScalarGateSingleTerm(model), output);
+  }
+  return instance;
+}
+
+SNLInstance* SNLRTLPrimitives::createWordBitwiseGate(
+  SNLDesign* design, GateKind kind,
+  const std::vector<SNLNet*>& operands, SNLNet* output) {
+  const auto width = output ? size_t(output->getWidth()) : 0;
+  if (!width || !validNet(design, output, width) ||
+      std::any_of(operands.begin(), operands.end(), [design, width](auto* net) {
+        return !validNet(design, net, width);
+      }))
+    throw NLException("SNLRTLPrimitives::createWordBitwiseGate: invalid nets or widths");
+  auto* model = NLDB0::getOrCreateWordBitwiseGate(gateType(kind), operands.size(), width);
+  auto* instance = SNLInstance::create(design, model);
+  for (size_t position = 0; position < width; ++position) {
+    for (size_t operand = 0; operand < operands.size(); ++operand)
+      instance->setTermNet(NLDB0::getWordBitwiseGateOperand(model, operand)->getBit(position),
+          bitAtHardwarePosition(operands[operand], position));
+    instance->setTermNet(NLDB0::getWordBitwiseGateOutput(model)->getBit(position),
+        bitAtHardwarePosition(output, position));
   }
   return instance;
 }
@@ -268,7 +289,7 @@ std::vector<SNLInstance*> SNLRTLPrimitives::createAssign(
   return instances;
 }
 
-std::vector<SNLInstance*> SNLRTLPrimitives::createBitwiseGate(
+std::vector<SNLInstance*> SNLRTLPrimitives::createScalarBitwiseGates(
   SNLDesign* design, GateKind kind,
   const std::vector<SNLNet*>& inputs, SNLNet* output) {
   const auto width = output ? static_cast<size_t>(output->getWidth()) : 0;
@@ -278,7 +299,7 @@ std::vector<SNLInstance*> SNLRTLPrimitives::createBitwiseGate(
         return !validNet(design, input, width);
       })) {
     throw NLException(
-      "SNLRTLPrimitives::createBitwiseGate: invalid nets, widths, or fan-in");
+      "SNLRTLPrimitives::createScalarBitwiseGates: invalid nets, widths, or fan-in");
   }
   gateType(kind);
   std::vector<SNLInstance*> instances;
@@ -288,7 +309,7 @@ std::vector<SNLInstance*> SNLRTLPrimitives::createBitwiseGate(
     inputBits.reserve(inputs.size());
     for (auto* input : inputs)
       inputBits.push_back(bitAtHardwarePosition(input, position));
-    instances.push_back(createGate(
+    instances.push_back(createScalarGate(
       design, kind, inputBits, bitAtHardwarePosition(output, position)));
   }
   return instances;

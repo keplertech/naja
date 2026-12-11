@@ -1639,7 +1639,7 @@ TEST_F(SNLDesignModelingTest0, GatePolarityGenericAndExclusions) {
       {Kind::And, Gate::AND}, {Kind::Nand, Gate::NAND},
       {Kind::Or, Gate::OR}, {Kind::Nor, Gate::NOR},
       {Kind::Xor, Gate::XOR}, {Kind::Xnor, Gate::XNOR}}) {
-    auto* cell = NLDB0::getOrCreateNInputGate(kind, 10);
+    auto* cell = NLDB0::getOrCreateNInputScalarGate(kind, 10);
     ASSERT_TRUE(SNLDesignModeling::getTruthTable(cell).isGeneric());
     auto polarity = SNLDesignModeling::getGatePolarity(cell);
     ASSERT_TRUE(polarity);
@@ -1666,7 +1666,7 @@ TEST_F(SNLDesignModelingTest0, GatePolarityGenericAndExclusions) {
   EXPECT_TRUE(SNLDesignModeling::isSequential(sequential));
   EXPECT_FALSE(SNLDesignModeling::getGatePolarity(sequential));
   for (auto kind : {Kind::Buf, Kind::Not}) {
-    EXPECT_FALSE(SNLDesignModeling::getGatePolarity(NLDB0::getOrCreateNOutputGate(kind, 1)));
+    EXPECT_FALSE(SNLDesignModeling::getGatePolarity(NLDB0::getOrCreateNOutputScalarGate(kind, 1)));
   }
   auto* multi = SNLDesign::create(prims, SNLDesign::Type::Primitive);
   SNLScalarTerm::create(multi, SNLTerm::Direction::Input);
@@ -2047,14 +2047,14 @@ TEST_F(SNLDesignModelingTest0, FunctionRejectsGenericTableWithNonLocalDependenci
   using Expression = SNLDesignModeling::BooleanExpression;
   using Op = Expression::Operator;
   for (auto type : {NLDB0::GateType::And, NLDB0::GateType::Or, NLDB0::GateType::Xor}) {
-    auto* design = NLDB0::getOrCreateNInputGate(type, 7);
-    auto* output = NLDB0::getGateSingleTerm(design);
+    auto* design = NLDB0::getOrCreateNInputScalarGate(type, 7);
+    auto* output = NLDB0::getScalarGateSingleTerm(design);
     const auto table = SNLDesignModeling::getTruthTable(design, output->getOrderID());
     ASSERT_TRUE(table.isGeneric());
     ASSERT_FALSE(NLBitDependencies::isSimple(table.getDependencies()));
     Expression expression;
     std::vector<Expression::NodeID> terms;
-    for (auto* input : NLDB0::getGateNTerms(design)->getBusBits())
+    for (auto* input : NLDB0::getScalarGateNTerms(design)->getBusBits())
       terms.push_back(expression.addTerm(input));
     const auto operation = type == NLDB0::GateType::And ? Op::And :
         type == NLDB0::GateType::Or ? Op::Or : Op::Xor;
