@@ -13,11 +13,11 @@ SNLInstance* SNLSVConstructorImpl::createGateInstance(SNLDesign* design, const N
     return nullptr; // LCOV_EXCL_LINE
   }
   if (type.isNInput()) {
-    auto gate = NLDB0::getOrCreateNInputGate(type, inputNets.size());
+    auto gate = NLDB0::getOrCreateNInputScalarGate(type, inputNets.size());
     auto inst = SNLInstance::create(design, gate);
     annotateSourceInfo(inst, sourceRange);
-    auto inputs = NLDB0::getGateNTerms(gate);
-    auto output = NLDB0::getGateSingleTerm(gate);
+    auto inputs = NLDB0::getScalarGateNTerms(gate);
+    auto output = NLDB0::getScalarGateSingleTerm(gate);
     if (!inputs || !output) {
       return nullptr; // LCOV_EXCL_LINE
     }
@@ -46,11 +46,11 @@ SNLInstance* SNLSVConstructorImpl::createGateInstance(SNLDesign* design, const N
     if (inputNets.size() != 1) {
       return nullptr; // LCOV_EXCL_LINE
     }
-    auto gate = NLDB0::getOrCreateNOutputGate(type, 1);
+    auto gate = NLDB0::getOrCreateNOutputScalarGate(type, 1);
     auto inst = SNLInstance::create(design, gate);
     annotateSourceInfo(inst, sourceRange);
-    auto input = NLDB0::getGateSingleTerm(gate);
-    auto outputs = NLDB0::getGateNTerms(gate);
+    auto input = NLDB0::getScalarGateSingleTerm(gate);
+    auto outputs = NLDB0::getScalarGateNTerms(gate);
     if (!input || !outputs) {
       return nullptr; // LCOV_EXCL_LINE
     }

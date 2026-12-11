@@ -2011,6 +2011,61 @@ endmodule
     with self.assertRaises(RuntimeError) as context: db.dumpNajaIF()
     with self.assertRaises(RuntimeError) as context: db.dumpNajaIF(db)
 
+class BitwiseGateTest(unittest.TestCase):
+  def tearDown(self):
+    if naja.NLUniverse.get():
+      naja.NLUniverse.get().destroy()
+
+  def test_word_gate_api(self):
+    with self.assertRaises(RuntimeError):
+      naja.getOrCreateWordBitwiseGate("and", 2, 4)
+    u = naja.NLUniverse.create()
+    db = naja.NLDB.create(u)
+    top = naja.SNLDesign.create(naja.NLLibrary.create(db), "top")
+    self.assertFalse(top.isWordBitwiseGate())
+    for gate in ("and", "nand", "or", "nor", "xor", "xnor", "buf", "not"):
+      count = 1 if gate in ("buf", "not") else 3
+      for width in (1, 4, 33):
+        model = naja.getOrCreateWordBitwiseGate(gate, count, width)
+        self.assertEqual(model, naja.getOrCreateWordBitwiseGate(gate, count, width))
+        self.assertTrue(model.isWordBitwiseGate())
+        self.assertFalse(model.isScalarGate())
+        self.assertEqual(gate, model.getWordBitwiseGateType())
+        self.assertEqual((gate, count, width), model.getWordBitwiseGateSignature())
+        self.assertEqual("Y", model.getWordBitwiseGateOutput().getName())
+        for operand in range(count):
+          term = model.getWordBitwiseGateOperand(operand)
+          self.assertEqual("A" + str(operand), term.getName())
+          self.assertEqual(width, term.getWidth())
+          self.assertIsInstance(term, naja.SNLBusTerm)
+        with self.assertRaises(RuntimeError): model.getWordBitwiseGateOperand(count)
+        with self.assertRaises(OverflowError): model.getWordBitwiseGateOperand(-1)
+        with self.assertRaises(TypeError): model.getWordBitwiseGateOperand("a")
+    with self.assertRaises(RuntimeError): top.getWordBitwiseGateSignature()
+    with self.assertRaises(RuntimeError): top.getWordBitwiseGateType()
+    with self.assertRaises(RuntimeError): top.getWordBitwiseGateOperand(0)
+    with self.assertRaises(RuntimeError): top.getWordBitwiseGateOutput()
+    for args in (("and", 1, 4), ("not", 2, 4), ("unknown", 2, 4)):
+      with self.assertRaises(RuntimeError): naja.getOrCreateWordBitwiseGate(*args)
+    for args in (("and", 0, 4), ("and", 2, 0), ("and", -1, 4)):
+      with self.assertRaises(ValueError): naja.getOrCreateWordBitwiseGate(*args)
+    with self.assertRaises(TypeError): naja.getOrCreateWordBitwiseGate()
+
+  def test_scalar_and_word_families_are_distinct(self):
+    universe = naja.NLUniverse.create()
+    db = naja.NLDB.create(universe)
+    with tempfile.TemporaryDirectory() as directory:
+      source = os.path.join(directory, "scalar.v")
+      with open(source, "w", encoding="utf-8") as stream:
+        stream.write("module scalar(input a, b, output y); and g(y, a, b); endmodule\n")
+      db.loadGateLevelVerilog([source])
+    scalar = universe.getTopDesign().getInstance("g").getModel()
+    word = naja.getOrCreateWordBitwiseGate("and", 2, 1)
+    self.assertTrue(scalar.isScalarGate())
+    self.assertFalse(scalar.isWordBitwiseGate())
+    self.assertFalse(word.isScalarGate())
+    self.assertTrue(word.isWordBitwiseGate())
+
 if __name__ == '__main__':
   faulthandler.enable()
   unittest.main()

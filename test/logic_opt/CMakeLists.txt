@@ -33,7 +33,7 @@ if(ENABLE_TEST_DOT)
     NAJA_ENABLE_TEST_DOT)
 endif()
 
-TARGET_LINK_LIBRARIES(constantPropagationTests naja_opt naja_snl_visual naja_snl_liberty TBB::tbb gmock gtest)
+TARGET_LINK_LIBRARIES(constantPropagationTests naja_snl_hdl naja_opt naja_snl_visual naja_snl_liberty TBB::tbb gmock gtest)
 
 GTEST_DISCOVER_TESTS(constantPropagationTests)
 

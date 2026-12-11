@@ -365,7 +365,22 @@ def worker(kind, source, output, run):
     universe = naja.NLUniverse.create()
     db = naja.NLDB.create(universe)
     universe.setTopDB(db)
-    if kind in ("sv_liberty", "vhd_liberty"):
+    if kind == "bitwise":
+        top = naja.SNLDesign.create(naja.NLLibrary.create(db, "designs"), "top")
+        universe.setTopDesign(top)
+        for gate in ("and", "nand", "or", "nor", "xor", "xnor", "buf", "not"):
+            for operands in ((1,) if gate in ("buf", "not") else (2, 3)):
+                for width in (1, 4, 33):
+                    model = naja.getOrCreateWordBitwiseGate(gate, operands, width)
+                    cell = naja.SNLInstance.create(top, model)
+                    assert cell.getModel().getWordBitwiseGateSignature() == (gate, operands, width)
+                    for term in model.getBusTerms():
+                        net = naja.SNLBusNet.create(top, width - 1, 0)
+                        port = naja.SNLBusTerm.create(top, term.getDirection(), width - 1, 0)
+                        port.setNet(net)
+                        for bit in range(width):
+                            cell.getInstTerm(term.getBusTermBit(bit)).setNet(net.getBit(bit))
+    elif kind in ("sv_liberty", "vhd_liberty"):
         db.loadLibertyPrimitives([str(Path(source).with_name("cells.lib"))])
         if kind == "sv_liberty":
             db.loadSystemVerilog([source], diagnostics_report_path=None)
@@ -605,6 +620,9 @@ library (binary) {
   }
 }
 """)
+
+    def test_word_bitwise_primitives(self):
+        self.check_determinism("bitwise", "")
 
     def test_logic_cone_mixed_timing(self):
         self.check_determinism("liberty_cones", """

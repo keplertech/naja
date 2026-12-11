@@ -15,6 +15,9 @@
 #include "SNLDesignModeling.h"
 #include "SNLScalarNet.h"
 #include "SNLScalarTerm.h"
+#include "SNLRTLPrimitives.h"
+#include "SNLBusNet.h"
+#include "SNLBusNetBit.h"
 
 using namespace naja::NL;
 using namespace naja::NAJA_OPT;
@@ -33,6 +36,10 @@ class MultiOutputConstantPropagationTests : public ::testing::TestWithParam<bool
       SNLDesignModeling::setTruthTable(model,
           value ? SNLTruthTable::Logic1() : SNLTruthTable::Logic0());
     }
+    auto* buffer = SNLDesign::create(primitives, SNLDesign::Type::Primitive);
+    SNLScalarTerm::create(buffer, SNLTerm::Direction::Input);
+    SNLScalarTerm::create(buffer, SNLTerm::Direction::Output);
+    SNLDesignModeling::setTruthTable(buffer, SNLTruthTable::Buf());
     NLLibraryTruthTables::construct(primitives);
     top = SNLDesign::create(NLLibrary::create(db));
     universe->setTopDesign(top);
@@ -104,6 +111,53 @@ class MultiOutputConstantPropagationTests : public ::testing::TestWithParam<bool
   std::vector<SNLScalarTerm*> outputs;
   std::vector<SNLBitNet*> freeInputs;
 };
+
+TEST_P(MultiOutputConstantPropagationTests, BitwiseMasksAndScalarReduction) {
+  // Use the word constructor, including width one, without any frontend.
+  const auto create = [&](size_t width, unsigned mask) {
+    auto* a = SNLBusNet::create(top, width - 1, 0);
+    auto* b = SNLBusNet::create(top, width - 1, 0);
+    auto* y = SNLBusNet::create(top, width - 1, 0);
+    for (size_t bit = 0; bit < width; ++bit) {
+      SNLScalarTerm::create(top, SNLTerm::Direction::Input)->setNet(a->getBit(bit));
+      freeInputs.push_back(a->getBit(bit));
+      b->getBit(bit)->setType((mask >> bit) & 1 ? SNLNet::Type::Assign1 : SNLNet::Type::Assign0);
+      auto* output = SNLScalarTerm::create(top, SNLTerm::Direction::Output);
+      output->setNet(y->getBit(bit));
+      outputs.push_back(output);
+    }
+    return SNLRTLPrimitives::createWordBitwiseGate(top, SNLRTLPrimitives::GateKind::And, {a, b}, y);
+  };
+  auto* partial = create(4, 3);
+  auto* zero = create(4, 0);
+  auto zeroID = zero->getID();
+  auto partialID = partial->getID();
+  auto* scalar = create(1, 1);
+  scalar->setName(NLName("word_scalar"));
+  auto scalarID = scalar->getID();
+  // Compare the scalar path with the legacy and_2 in the same pass.
+  auto* legacy = cell(NLDB0::getOrCreateNInputScalarGate(NLDB0::GateType::And, 2), {-1, 1});
+  legacy->setName(NLName("legacy_scalar"));
+  auto legacyID = legacy->getID();
+  const auto before = sample();
+  ConstantPropagation propagation;
+  propagation.setTruthTableEngine(true);
+  propagation.setNormalizedUniquification(GetParam());
+  propagation.run();
+  EXPECT_EQ(2u, propagation.getPartialConstantReaders().size());
+  ReductionOptimization reduction(propagation.getPartialConstantReaders());
+  reduction.setNormalizedUniquification(GetParam());
+  reduction.run();
+  LoadlessLogicRemover remover;
+  remover.setNormalizedUniquification(GetParam());
+  remover.process();
+  expectOutputs({-1, -1, 0, 0, 0, 0, 0, 0, -1, -1});
+  EXPECT_NE(nullptr, top->getInstance(partialID));
+  EXPECT_EQ(nullptr, top->getInstance(zeroID));
+  EXPECT_EQ(nullptr, top->getInstance(scalarID));
+  EXPECT_EQ(nullptr, top->getInstance(legacyID));
+  EXPECT_EQ(before, sample());
+}
 
 TEST_P(MultiOutputConstantPropagationTests, MuxConstantsAndLoadlessRemoval) {
   auto* model = NLDB0::getOrCreateMux2(4);

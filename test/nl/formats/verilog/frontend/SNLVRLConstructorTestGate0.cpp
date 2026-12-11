@@ -73,13 +73,13 @@ TEST_F(SNLVRLConstructorTestGate0, test) {
   ASSERT_NE(and0, nullptr);
   EXPECT_EQ("and0", and0->getName().getString());
   auto and2Model = and0->getModel();
-  EXPECT_TRUE(NLDB0::isNInputGate(and2Model));
+  EXPECT_TRUE(NLDB0::isNInputScalarGate(and2Model));
 
   auto not2 = instances[2];
   ASSERT_NE(not2, nullptr);
   EXPECT_EQ("not2", not2->getName().getString());
   auto not2Model = not2->getModel();
-  EXPECT_TRUE(NLDB0::isNOutputGate(not2Model));
+  EXPECT_TRUE(NLDB0::isNOutputScalarGate(not2Model));
 #if 0
   ASSERT_NE(lutModel, nullptr);
   EXPECT_EQ("LUT4", lutModel->getName().getString());

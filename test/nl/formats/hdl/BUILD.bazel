@@ -4,9 +4,13 @@ load("@rules_cc//cc:cc_test.bzl", "cc_test")
 
 cc_test(
     name = "snlRTLPrimitivesTests",
-    srcs = ["SNLRTLPrimitivesTest.cpp"],
+    size = "large",
+    srcs = ["SNLRTLPrimitivesTest.cpp", "//test/nl/formats/vhdl:VHDLTestUtils.h"],
+    defines = ['BITWISE_TEST_PATH=\\".\\"'],
     deps = [
         "//src/nl/formats/hdl:naja_snl_hdl",
+        "//src/nl/formats/systemverilog:naja_snl_systemverilog",
+        "//src/nl/formats/verilog:naja_snl_verilog",
         "@googletest//:gtest_main",
     ],
 )

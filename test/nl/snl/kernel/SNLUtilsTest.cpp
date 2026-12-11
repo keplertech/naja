@@ -230,9 +230,9 @@ TEST_F(SNLUtilsTest, mergeRepeatedMuxSelectionsPreservesPinsAndOrigins) {
   for (auto* term : select->getInstTerms())
     if (term->getDirection() == SNLTerm::Direction::Output) gate = term->getInstance();
   ASSERT_NE(nullptr, gate);
-  EXPECT_EQ("or", NLDB0::getGateName(gate->getModel()));
-  EXPECT_EQ(f.s, gate->getInstTerm(NLDB0::getGateNTerms(gate->getModel())->getBit(0))->getNet());
-  EXPECT_EQ(f.t, gate->getInstTerm(NLDB0::getGateNTerms(gate->getModel())->getBit(1))->getNet());
+  EXPECT_EQ("or", NLDB0::getScalarGateName(gate->getModel()));
+  EXPECT_EQ(f.s, gate->getInstTerm(NLDB0::getScalarGateNTerms(gate->getModel())->getBit(0))->getNet());
+  EXPECT_EQ(f.t, gate->getInstTerm(NLDB0::getScalarGateNTerms(gate->getModel())->getBit(1))->getNet());
   EXPECT_THAT(gate->getRTLInfos()->getSourceOrigins(), ElementsAre(second, first));
   EXPECT_THAT(select->getRTLInfos()->getSourceOrigins(), ElementsAre(second, first));
   EXPECT_EQ(0u, SNLUtils::mergeRepeatedMuxSelections(f.design));
@@ -307,7 +307,7 @@ TEST_F(SNLUtilsTest, mergeRepeatedMuxSelectionsHandlesCommonFalseValue) {
   for (auto* term : select->getInstTerms())
     if (term->getDirection() == SNLTerm::Direction::Output) gate = term->getInstance();
   ASSERT_NE(nullptr, gate);
-  EXPECT_EQ("and", NLDB0::getGateName(gate->getModel()));
+  EXPECT_EQ("and", NLDB0::getScalarGateName(gate->getModel()));
   for (NLID::Bit bit = 0; bit < 3; ++bit) {
     EXPECT_EQ(f.b->getBit(bit), f.outer->getInstTerm(a->getBit(bit))->getNet());
     EXPECT_EQ(f.a->getBit(bit), f.outer->getInstTerm(b->getBit(bit))->getNet());

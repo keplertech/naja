@@ -46,9 +46,9 @@ class SNLVRLDumperTestGate0: public ::testing::Test {
       auto out1Net = SNLScalarNet::create(design, NLName("out1Net"));
 
       auto and5 =
-        SNLInstance::create(design, NLDB0::getOrCreateNInputGate(NLDB0::GateType::And, 5), NLName("and5"));
-      and5->getInstTerm(NLDB0::getGateSingleTerm(and5->getModel()))->setNet(out0Net);
-      auto inputs = NLDB0::getGateNTerms(and5->getModel());
+        SNLInstance::create(design, NLDB0::getOrCreateNInputScalarGate(NLDB0::GateType::And, 5), NLName("and5"));
+      and5->getInstTerm(NLDB0::getScalarGateSingleTerm(and5->getModel()))->setNet(out0Net);
+      auto inputs = NLDB0::getScalarGateNTerms(and5->getModel());
       for (size_t i = 0; i < inputs->getWidth(); ++i) {
         auto instTerm = and5->getInstTerm(inputs->getBitAtPosition(i));
         instTerm->setNet(busNet->getBit(i));
@@ -56,9 +56,9 @@ class SNLVRLDumperTestGate0: public ::testing::Test {
 
       //anonymous gate instance
       auto xor5 =
-        SNLInstance::create(design, NLDB0::getOrCreateNInputGate(NLDB0::GateType::Xor, 5));
-      xor5->getInstTerm(NLDB0::getGateSingleTerm(xor5->getModel()))->setNet(out1Net);
-      inputs = NLDB0::getGateNTerms(xor5->getModel());
+        SNLInstance::create(design, NLDB0::getOrCreateNInputScalarGate(NLDB0::GateType::Xor, 5));
+      xor5->getInstTerm(NLDB0::getScalarGateSingleTerm(xor5->getModel()))->setNet(out1Net);
+      inputs = NLDB0::getScalarGateNTerms(xor5->getModel());
       for (size_t i = 0; i < inputs->getWidth(); ++i) {
         auto instTerm = xor5->getInstTerm(inputs->getBitAtPosition(i));
         instTerm->setNet(busNet->getBit(i));
@@ -115,12 +115,12 @@ TEST_F(SNLVRLDumperTestGate0, testGatePinsWithUnusedWiresAndAssignConstants) {
   auto gateOut = SNLScalarNet::create(top, NLName("mixedOut"));
 
   auto and5 = SNLInstance::create(
-    top, NLDB0::getOrCreateNInputGate(NLDB0::GateType::And, 5), NLName("and5mix"));
-  auto output = and5->getInstTerm(NLDB0::getGateSingleTerm(and5->getModel()));
+    top, NLDB0::getOrCreateNInputScalarGate(NLDB0::GateType::And, 5), NLName("and5mix"));
+  auto output = and5->getInstTerm(NLDB0::getScalarGateSingleTerm(and5->getModel()));
   ASSERT_TRUE(output);
   output->setNet(gateOut);
 
-  auto inputs = NLDB0::getGateNTerms(and5->getModel());
+  auto inputs = NLDB0::getScalarGateNTerms(and5->getModel());
   ASSERT_TRUE(inputs);
   auto input0 = and5->getInstTerm(inputs->getBitAtPosition(0));
   auto input1 = and5->getInstTerm(inputs->getBitAtPosition(1));
