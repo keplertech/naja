@@ -3035,6 +3035,81 @@ endmodule
   }
 }
 
+TEST_F(SNLSVConstructorTestAlwaysComb, inferredLatchesReplayBranchLocalValues) {
+  for (const bool useCase : {false, true}) {
+    const auto directory = createTestDirectory(useCase ? "latch_case_values" : "latch_if_values");
+    const auto source = directory / "top.sv";
+    std::ofstream(source) << R"(module t(input logic en, s, a, output logic held,
+      output logic [1:0] v, y);
+  always_comb begin
+    if (en) held = a;
+)" << (useCase ? "case (s) 0: begin\n" : "if (!s) begin\n") << R"(
+      v[0] = a;
+      v[1] = v[0];
+)" << (useCase ? "end default: begin\n" : "end else begin\n") << R"(
+      v[1] = ~a;
+      v[0] = v[1];
+)" << (useCase ? "end endcase\n" : "end\n") << R"(
+    y = v;
+  end
+endmodule
+)";
+    SNLSVConstructor constructor(library_);
+    constructor.construct(source);
+    auto* top = library_->getSNLDesign(NLName("t"));
+    ASSERT_NE(nullptr, top);
+    size_t latches = 0;
+    for (auto* instance : top->getInstances()) latches += NLDB0::isDLatch(instance->getModel());
+    ASSERT_EQ(1u, latches);
+    for (const bool a : {false, true}) for (const bool s : {false, true}) {
+      for (const bool en : {false, true}) for (const bool previous : {false, true}) {
+        std::unordered_map<SNLBitNet*, bool> values{
+          {top->getScalarNet(NLName("a")), a}, {top->getScalarNet(NLName("s")), s},
+          {top->getScalarNet(NLName("en")), en}, {top->getScalarNet(NLName("held")), previous}};
+        for (const auto* name : {"v", "y"}) for (int bit = 0; bit < 2; ++bit) {
+          EXPECT_EQ(a != s, evaluateLatchLogic(top->getBusNet(NLName(name))->getBit(bit), values));
+        }
+      }
+    }
+    if (!useCase) {
+      auto* db = library_->getDB();
+      library_->destroy();
+      library_ = NLLibrary::create(db, NLName("SVLIB"));
+    }
+  }
+}
+
+TEST_F(SNLSVConstructorTestAlwaysComb, inferredLatchesReplayFunctionCaseRanges) {
+  const auto directory = createTestDirectory("latch_function_ranges");
+  const auto source = directory / "top.sv";
+  std::ofstream(source) << R"(module t(input logic en, input logic [2:0] mode,
+      output logic held, output logic [1:0] y);
+  function automatic logic [1:0] classify(input logic [2:0] value);
+    case (value) inside
+      [1:3]: classify = 2;
+      [5:6]: classify = 3;
+      default: classify = 1;
+    endcase
+  endfunction
+  always_comb begin
+    if (en) held = mode[0];
+    y = classify(mode);
+  end
+endmodule
+)";
+  SNLSVConstructor(library_).construct(source);
+  auto* top = library_->getSNLDesign(NLName("t"));
+  ASSERT_NE(nullptr, top);
+  for (unsigned mode = 0; mode < 8; ++mode) {
+    std::unordered_map<SNLBitNet*, bool> values{{top->getScalarNet(NLName("en")), true}};
+    for (unsigned bit = 0; bit < 3; ++bit)
+      values[top->getBusNet(NLName("mode"))->getBit(bit)] = bool(mode & (1u << bit));
+    const unsigned expected = mode >= 1 && mode <= 3 ? 2 : mode >= 5 && mode <= 6 ? 3 : 1;
+    for (unsigned bit = 0; bit < 2; ++bit) EXPECT_EQ(bool(expected & (1u << bit)),
+      evaluateLatchLogic(top->getBusNet(NLName("y"))->getBit(bit), values));
+  }
+}
+
 TEST_F(SNLSVConstructorTestAlwaysComb, inferredLatchesReplayPureFunctionCalls) {
   const auto directory = createTestDirectory("inferred_latch_pure_calls");
   const auto source = directory / "top.sv";

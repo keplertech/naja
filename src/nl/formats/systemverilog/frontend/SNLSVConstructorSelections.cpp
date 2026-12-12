@@ -1727,14 +1727,18 @@ bool SNLSVConstructorImpl::tryApplyNestedPackedVectorUpdate(
       !collectCombinationalSelectionStepsFromTrackedLhs(assignedLHS, trackedLhs, steps) ||
       std::count_if(steps.begin(), steps.end(),
         [](const auto& step) { return step.element != nullptr; }) < 2) return true;
-  // Only packed element chains are addressed here. Unpacked arrays and
-  // range selections retain their existing lowering / diagnostics.
+  // Packed selections are rebuilt one dimension at a time so an invalid
+  // inner index cannot spill into a neighboring outer element.
   for (const auto& step : steps) {
     if (step.element) {
       const auto& type = step.element->value().type->getCanonicalType();
       if (type.isUnpackedArray() || !type.hasFixedRange()) return true;
-    } else if (step.range) {
-      return true;
+    } else if (step.range && hasDynamicSelectionInLHS(*step.range)) {
+      int32_t width = 0;
+      const auto& type = step.range->value().type->getCanonicalType();
+      if (&step != &steps.back() || type.isUnpackedArray() || !type.hasFixedRange() ||
+          step.range->getSelectionKind() == slang::ast::RangeSelectionKind::Simple ||
+          !getConstantInt32(step.range->right(), width) || width <= 0) return true;
     }
   }
   handled = true;
@@ -1750,16 +1754,23 @@ bool SNLSVConstructorImpl::tryApplyNestedPackedVectorUpdate(
   for (const auto& step : steps) {
     Frame frame;
     frame.base = selected;
-    if (step.element) {
-      const auto range = step.element->value().type->getCanonicalType().getFixedRange();
-      const auto elementWidth = getElementSelectionWidth(*step.element, selected.size());
-      if (!elementWidth || !*elementWidth ||
-          !buildPackedSelectionOffset(design, step.element->selector(), range,
-            *elementWidth, 1, false, frame.offset, frame.isSigned, source)) {
+    if (step.element || (step.range && hasDynamicSelectionInLHS(*step.range))) {
+      const auto& value = step.element ? step.element->value() : step.range->value();
+      const auto& selector = step.element ? step.element->selector() : step.range->left();
+      const auto range = value.type->getCanonicalType().getFixedRange();
+      const size_t elementWidth = selected.size() / range.width();
+      const auto selectedWidth = getRepresentableExpressionBitWidth(
+        step.element ? static_cast<const Expression&>(*step.element) : *step.range);
+      const size_t count = selectedWidth && elementWidth ? *selectedWidth / elementWidth : 0;
+      const bool indexedDown = step.range &&
+        step.range->getSelectionKind() == slang::ast::RangeSelectionKind::IndexedDown;
+      if (!elementWidth || !count ||
+          !buildPackedSelectionOffset(design, selector, range,
+            elementWidth, count, indexedDown, frame.offset, frame.isSigned, source)) {
         failureReason = "unable to resolve nested packed assignment index";
         return false;
       }
-      auto* output = SNLBusNet::create(design, *elementWidth - 1, 0);
+      auto* output = SNLBusNet::create(design, *selectedWidth - 1, 0);
       annotateSourceInfo(output, source);
       auto* instance = SNLRTLPrimitives::createVectorSelect(
         design, selected, frame.offset, frame.isSigned, output);
@@ -1769,8 +1780,8 @@ bool SNLSVConstructorImpl::tryApplyNestedPackedVectorUpdate(
       std::vector<size_t> positions;
       for (size_t bit = 0; bit < selected.size(); ++bit) positions.push_back(bit);
       if (!applyStaticCombinationalSelectionStepOffsets(step, positions, frame.positions)) {
-        // Only members remain after the range guard above. Slang validates
-        // their fixed widths and offsets within the selected packed base.
+        // Slang validates static selection widths and offsets within the
+        // selected packed base.
         // LCOV_EXCL_START
         failureReason = "unsupported static selection in nested packed assignment";
         return false;

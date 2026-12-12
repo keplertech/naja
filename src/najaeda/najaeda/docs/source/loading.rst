@@ -260,17 +260,25 @@ for each retained bit. The warning
 ``inferred_latch_in_combinational_block`` identifies the source location,
 variable and affected bits. Later blocking reads use the same retained values.
 A default assignment covering every bit avoids both the latch and this warning.
+Blocking reads within each conditional or case branch observe that branch's
+earlier writes. Branch values merge when control rejoins, avoiding false cycles
+between mutually exclusive assignments.
 Storage inference supports integral variables and fixed-size unpacked arrays,
-including supported dynamic bit and element writes. Each write's bit mask uses
-the same indexing and bounds semantics as its data update. Blocking assignments
-are replayed in statement order; nonblocking latch writes are accepted only
+including supported dynamic bit and element writes, and indexed slices within
+nested packed elements and members. Each write's bit mask uses
+the same indexing and bounds semantics as its data update. Unselected latch data
+bits do not add feedback through retained outputs; later reads still see the
+retained values. Blocking assignments are replayed in statement order;
+nonblocking latch writes are accepted only
 when scheduling analysis proves that no pending value is read later in the block,
 including through function calls. Supported combinational statements can share
 a block with retained variables, including local declarations, automatic local
 initializers and standalone increment/decrement statements. Supported value
 system functions, including constant sizing queries, use the existing expression
-lowering. Calls to supported automatic functions proven free of side effects use the same blocking
-values as other expressions, including nested calls and static loops. Unsupported
+lowering. Constant sizing helpers may use nested automatic functions and local
+values. Calls to supported automatic functions proven free of side effects use
+the same blocking values as other expressions, including nested calls, case
+ranges and static loops. Unsupported
 patterns, including unsupported selection shapes, static function storage and
 calls with output arguments or other side effects, raise an unsupported-construct
 error instead of choosing a value.

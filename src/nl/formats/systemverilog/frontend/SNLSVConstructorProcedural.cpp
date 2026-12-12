@@ -3438,6 +3438,21 @@ bool SNLSVConstructorImpl::lowerIndependentLatchWrites(
     }
     return supported;
   };
+  auto mergeReplay = [&](ProceduralReplayEnv& low, const ProceduralReplayEnv& high,
+                         SNLBitNet* select) {
+    std::unordered_set<const slang::ast::ValueSymbol*> symbols;
+    for (const auto& [symbol, bits] : low) symbols.insert(symbol);
+    for (const auto* symbol : symbolsInDeclarationOrder(symbols)) {
+      const auto found = high.find(symbol);
+      if (found == high.end()) continue;
+      auto& bits = low.at(symbol);
+      for (size_t bit = 0; bit < bits.size(); ++bit) {
+        bits[bit] = mux(select, bits[bit], found->second[bit]);
+        if (!bits[bit]) return false;
+      }
+    }
+    return true;
+  };
   std::function<bool(const Statement&, SNLBitNet*)> visit;
   visit = [&](const Statement& statement, SNLBitNet* guard) -> bool {
     const auto* current = unwrapStatement(statement);
@@ -3508,6 +3523,20 @@ bool SNLSVConstructorImpl::lowerIndependentLatchWrites(
       }
       auto* trueGuard = mux(select, const0, guard);
       auto* falseGuard = mux(select, guard, const0);
+      if (retainedBits && trueGuard && falseGuard) {
+        // Each branch observes its own blocking writes without the outer
+        // guard. Merge only when leaving the branch; otherwise unreachable
+        // retained values can create false feedback between assigned bits.
+        const auto incoming = replayEnv;
+        if (!visit(conditional.ifTrue, trueGuard)) return false;
+        const auto trueValues = std::move(replayEnv);
+        replayEnv = incoming;
+        if (conditional.ifFalse && !visit(*conditional.ifFalse, falseGuard)) return false;
+        const auto falseValues = std::move(replayEnv);
+        replayEnv = incoming;
+        return mergeReplay(replayEnv, falseValues, const1) &&
+          mergeReplay(replayEnv, trueValues, select);
+      }
       return trueGuard && falseGuard && visit(conditional.ifTrue, trueGuard) &&
         (!conditional.ifFalse || visit(*conditional.ifFalse, falseGuard));
     }
@@ -3525,14 +3554,26 @@ bool SNLSVConstructorImpl::lowerIndependentLatchWrites(
         if (!match) return false;
         matches.push_back(match);
       }
-      auto* remaining = guard;
+      const auto incoming = replayEnv;
+      auto merged = incoming;
+      auto* remaining = const1;
       size_t index = 0;
       for (const auto& item : caseStmt.items) {
         auto* selected = mux(matches[index], const0, remaining);
         remaining = mux(matches[index++], remaining, const0);
-        if (!selected || !remaining || !visit(*item.stmt, selected)) return false;
+        auto* selectedGuard = selected ? mux(selected, const0, guard) : nullptr;
+        replayEnv = incoming;
+        if (!selectedGuard || !remaining || !visit(*item.stmt, selectedGuard) ||
+            !mergeReplay(merged, replayEnv, selected)) return false;
       }
-      return !caseStmt.defaultCase || visit(*caseStmt.defaultCase, remaining);
+      if (caseStmt.defaultCase) {
+        replayEnv = incoming;
+        auto* defaultGuard = mux(remaining, const0, guard);
+        if (!defaultGuard || !visit(*caseStmt.defaultCase, defaultGuard) ||
+            !mergeReplay(merged, replayEnv, remaining)) return false;
+      }
+      replayEnv = std::move(merged);
+      return true;
     }
     const Expression* lhs = nullptr;
     AssignAction action;
@@ -3565,10 +3606,14 @@ bool SNLSVConstructorImpl::lowerIndependentLatchWrites(
       }
       scheduling[symbol] = action.scheduling;
       writtenSymbols.insert(symbol);
-      if (!isPureProceduralValue(*lhs) || !collectReads(*action.rhs)) {
-        failureReason = "unsupported expression effects in latch assignment";
+      if (!isPureProceduralValue(*lhs)) {
+        failureReason = "unsupported expression effects in latch assignment target: " + describeExpression(*lhs);
+        if (const auto info = getSourceInfo(getSourceRange(*lhs))) {
+          failureReason += " at " + info->file + ":" + std::to_string(info->line);
+        }
         return false;
       }
+      if (!collectReads(*action.rhs)) return false;
       collectProceduralLHSIndexSymbols(*lhs, readSymbols);
       const bool automatic = automaticLocals.contains(symbol);
       std::vector<SNLBitNet*> physical;
@@ -3615,10 +3660,18 @@ bool SNLSVConstructorImpl::lowerIndependentLatchWrites(
         if (handled) return true;
         if (!tryApplyCombinationalFixedSubAssignmentForLhs(
               design, *lhs, *root, write, physical, value, failureReason, handled)) return false;
-        if (!handled) failureReason = "unsupported selected latch assignment";
+        if (!handled) {
+          failureReason = "unsupported selected latch assignment: " + describeExpression(*lhs);
+          if (const auto info = getSourceInfo(getSourceRange(*lhs))) {
+            failureReason += " at " + info->file + ":" + std::to_string(info->line);
+          }
+        }
         return handled;
       };
-      auto data = replayEnv.at(symbol);
+      // Unselected D bits are unused when their write enable is low. Keep
+      // retained Q values in replay only, so plain writes do not feed Q back
+      // through a vector update into the latch data cone.
+      std::vector<SNLBitNet*> data(physical.size(), const0);
       if (!update(evaluated, data)) return false;
       // Replay the identical destination with one-valued replacement bits to
       // compute its write mask. Indexes and RHSs still observe pre-write values.
@@ -3639,7 +3692,7 @@ bool SNLSVConstructorImpl::lowerIndependentLatchWrites(
         if (enable == const0) continue;
         if (assignmentUpdatesActiveProceduralValue(action)) {
           auto& value = replayEnv.at(symbol)[bit];
-          value = mux(enable, value, data[bit]);
+          value = mux(mask[bit], value, data[bit]);
           if (!value) return false;
         }
         if (automatic) continue;
@@ -3701,7 +3754,7 @@ bool SNLSVConstructorImpl::lowerIndependentLatchWrites(
           return false;
         }
         auto& value = replayEnv.at(offset->second.first)[offset->second.second];
-        value = mux(guard, value, dataBits[bit]);
+        value = dataBits[bit];
         if (!value) return false;
       }
       auto [it, inserted] = writeIndices.emplace(lhsBits[bit], writes.size());

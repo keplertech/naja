@@ -2087,12 +2087,42 @@ bool SNLSVConstructorImpl::checkCombinationalBlockCycles(
     return true;
   }
   failureReason = "combinational cycle inside procedural block";
+  // Follow remaining predecessors in stable net order to identify a cycle.
+  // Removed vertices cannot participate, including paths through storage.
+  std::unordered_map<SNLBitNet*, SNLBitNet*> predecessor;
+  SNLBitNet* start = nullptr;
+  for (const auto& [input, outputs] : consumers) {
+    if (!indegree.at(input)) continue;
+    for (auto* output : outputs) {
+      if (!indegree.at(output)) continue;
+      auto& previous = predecessor[output];
+      if (!previous || input->getNLID() < previous->getNLID()) previous = input;
+      if (!start || output->getNLID() < start->getNLID()) start = output;
+    }
+  }
+  std::vector<SNLBitNet*> path;
+  while (start) {
+    const auto found = std::find(path.begin(), path.end(), start);
+    if (found != path.end()) {
+      failureReason += ": ";
+      size_t count = 0;
+      for (auto item = found; item != path.end() && count < 16; ++item, ++count) {
+        if (count) failureReason += " <- ";
+        failureReason += (*item)->getString();
+      }
+      failureReason += " <- " + start->getString();
+      break;
+    }
+    path.push_back(start);
+    start = predecessor.at(start);
+  }
   return false;
 }
 
 bool SNLSVConstructorImpl::isPureProceduralValue(const Expression& expression) {
   std::unordered_set<const slang::ast::SubroutineSymbol*> active;
   bool pure = true;
+  bool constantFunctionContext = false;
   std::function<void(const Expression&)> inspect;
   inspect = [&](const Expression& value) {
     auto visitor = slang::ast::makeVisitor(
@@ -2108,11 +2138,18 @@ bool SNLSVConstructorImpl::isPureProceduralValue(const Expression& expression) {
         if (call.isSystemCall()) {
           const auto& system = std::get<slang::ast::CallExpression::SystemCallInfo>(call.subroutine).subroutine;
           const auto name = call.getSubroutineName();
-          const bool runtimeValue = name == "$signed" || name == "signed" ||
-            name == "$unsigned" || name == "unsigned" || name == "$countones";
+          // Queries in a proven constant function can refer to formals or
+          // locals whose values have not been replayed by this purity walk.
+          const bool sizingQuery = name == "$clog2" || name == "$bits" || name == "$size" ||
+            name == "$dimensions" || name == "$unpacked_dimensions" ||
+            name == "$left" || name == "$right" || name == "$low" ||
+            name == "$high" || name == "$increment";
+          const bool valueOnly = name == "$signed" || name == "signed" ||
+            name == "$unsigned" || name == "unsigned" || name == "$countones" ||
+            (constantFunctionContext && sizingQuery);
           int64_t constant = 0;
           if (system->kind != slang::ast::SubroutineKind::Function || system->hasOutputArgs ||
-              system->neverReturns || (!runtimeValue &&
+              system->neverReturns || (!valueOnly &&
                 (name.empty() || name.front() != '$' || !getConstantInt64(call, constant)))) {
             pure = false;
             return;
@@ -2130,6 +2167,14 @@ bool SNLSVConstructorImpl::isPureProceduralValue(const Expression& expression) {
           return;
         }
         if (!active.insert(subroutine).second) { pure = false; return; }
+        const bool savedConstantContext = constantFunctionContext;
+        const auto* folded = call.getConstant();
+        int64_t constantValue = 0;
+        constantFunctionContext = constantFunctionContext || (folded && *folded) ||
+          getConstantInt64(call, constantValue);
+        const auto constantContextGuard = slang::ScopeGuard([&]() {
+          constantFunctionContext = savedConstantContext;
+        });
         // Prove loop termination using the same static-loop evaluator as
         // lowering, with constant actuals bound before visiting the body.
         std::vector<std::pair<const Symbol*, int64_t>> constants;
