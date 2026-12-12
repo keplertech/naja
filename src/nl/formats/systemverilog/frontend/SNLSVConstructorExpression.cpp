@@ -2813,7 +2813,10 @@ bool SNLSVConstructorImpl::canEvaluateConstantFunctionCall(const slang::ast::Cal
     auto visitor = slang::ast::makeVisitor([&](auto& visitor, const auto& node) {
       using Node = std::decay_t<decltype(node)>;
       if constexpr (std::is_base_of_v<Expression, Node>) {
-        if (!getRepresentableTypeBitWidth(*node.type)) supported = false;
+        // A case-inside range is syntax for two comparisons, not a stored
+        // value. Its endpoints still pass through this visitor independently.
+        if (node.kind != slang::ast::ExpressionKind::ValueRange &&
+            !getRepresentableTypeBitWidth(*node.type)) supported = false;
       }
       if constexpr (std::is_base_of_v<slang::ast::ValueSymbol, Node>) {
         if (!getRepresentableTypeBitWidth(node.getType())) supported = false;
@@ -3351,7 +3354,11 @@ bool SNLSVConstructorImpl::resolveSimpleProceduralReturnFunctionCallBits(
       if (expr) collectExpressionRootValueSymbols(*expr, replaySymbols);
     }
   }
-  ProceduralReplayEnv replayEnv;
+  // Nonlocal reads in the callee observe the caller's blocking values.
+  // Copy the environment so local replay cannot modify the caller's state;
+  // nested calls also retain globals absent from their explicit arguments.
+  ProceduralReplayEnv replayEnv = activeProceduralReplayEnv_
+    ? *activeProceduralReplayEnv_ : ProceduralReplayEnv{};
   for (const auto* symbol : symbolsInDeclarationOrder(replaySymbols)) {
     if (!isSymbolInSubroutineScope(*symbol, *subroutine)) continue;
     // Branch-local arrays acquire their language-default value when their

@@ -3348,7 +3348,9 @@ bool SNLSVConstructorImpl::lowerIndependentLatchWrites(
   SNLDesign* design,
   const Statement& stmt,
   const std::optional<slang::SourceRange>& sourceRange,
-  std::string& failureReason) {
+  std::string& failureReason,
+  const std::unordered_set<SNLBitNet*>* retainedBits,
+  const std::unordered_set<const slang::ast::ValueSymbol*>* ignoredSymbols) {
   struct BitWrite {
     SNLBitNet* output;
     SNLBitNet* data;
@@ -3360,6 +3362,31 @@ bool SNLSVConstructorImpl::lowerIndependentLatchWrites(
   std::unordered_set<const slang::ast::ValueSymbol*> writtenSymbols;
   std::unordered_set<const slang::ast::ValueSymbol*> loopVariables;
   std::unordered_map<const slang::ast::ValueSymbol*, ProceduralAssignmentScheduling> scheduling;
+  // The combinational storage path replays blocking values in program order.
+  // Physical nets are the incoming values; guarded writes replace only the
+  // selected bits. Pre-seeding avoids treating an absent branch as don't-care.
+  ProceduralReplayEnv replayEnv;
+  std::unordered_set<const slang::ast::ValueSymbol*> automaticLocals;
+  std::unordered_map<SNLBitNet*, std::pair<const slang::ast::ValueSymbol*, size_t>> replayOffsets;
+  if (retainedBits) {
+    std::vector<const Expression*> targets;
+    if (!collectAssignedLHSExpressions(stmt, targets, &failureReason, true, false, ignoredSymbols)) return false;
+    for (const auto* target : targets) {
+      const slang::ast::ValueSymbol* symbol = nullptr;
+      std::vector<SNLBitNet*> bits;
+      if (!tryGetRootValueSymbolReference(*target, symbol) ||
+          !getRepresentableTypeBitWidth(symbol->getType()) ||
+          !resolveAssignmentLHSBits(design, *target, bits, &failureReason, true)) {
+        failureReason = "latch replay requires fixed representable storage targets";
+        return false;
+      }
+      replayEnv[symbol] = bits;
+      for (size_t bit = 0; bit < bits.size(); ++bit) replayOffsets[bits[bit]] = {symbol, bit};
+    }
+  }
+  auto* savedEnv = activeProceduralReplayEnv_;
+  if (retainedBits) activeProceduralReplayEnv_ = &replayEnv;
+  const auto replayGuard = slang::ScopeGuard([&]() { activeProceduralReplayEnv_ = savedEnv; });
   auto* const0 = static_cast<SNLBitNet*>(getConstNet(design, false));
   auto* const1 = static_cast<SNLBitNet*>(getConstNet(design, true));
   auto mux = [&](SNLBitNet* select, SNLBitNet* low, SNLBitNet* high) -> SNLBitNet* {
@@ -3385,7 +3412,12 @@ bool SNLSVConstructorImpl::lowerIndependentLatchWrites(
       [&](auto&, const slang::ast::ValueExpressionBase& value) {
         readSymbols.insert(&value.symbol);
       },
-      [&](auto&, const slang::ast::CallExpression&) { supported = false; },
+      [&](auto& visitor, const slang::ast::CallExpression& call) {
+        // Blocking replay can reuse the normal expression lowering for pure
+        // calls. Output arguments and other effects still require scheduling.
+        if (!retainedBits || !isPureProceduralValue(call)) supported = false;
+        else visitor.visitDefault(call);
+      },
       [&](auto&, const slang::ast::AssignmentExpression&) { supported = false; },
       [&](auto& visitor, const slang::ast::UnaryExpression& unary) {
         using Op = slang::ast::UnaryOperator;
@@ -3398,9 +3430,28 @@ bool SNLSVConstructorImpl::lowerIndependentLatchWrites(
       });
     expression.visit(visitor);
     if (!supported) {
-      failureReason = "calls and expression side effects in independent latch writes are unsupported";
+      failureReason = "calls and expression side effects in independent latch writes are unsupported: " +
+        describeExpression(expression);
+      if (const auto info = getSourceInfo(getSourceRange(expression))) {
+        failureReason += " at " + info->file + ":" + std::to_string(info->line);
+      }
     }
     return supported;
+  };
+  auto mergeReplay = [&](ProceduralReplayEnv& low, const ProceduralReplayEnv& high,
+                         SNLBitNet* select) {
+    std::unordered_set<const slang::ast::ValueSymbol*> symbols;
+    for (const auto& [symbol, bits] : low) symbols.insert(symbol);
+    for (const auto* symbol : symbolsInDeclarationOrder(symbols)) {
+      const auto found = high.find(symbol);
+      if (found == high.end()) continue;
+      auto& bits = low.at(symbol);
+      for (size_t bit = 0; bit < bits.size(); ++bit) {
+        bits[bit] = mux(select, bits[bit], found->second[bit]);
+        if (!bits[bit]) return false;
+      }
+    }
+    return true;
   };
   std::function<bool(const Statement&, SNLBitNet*)> visit;
   visit = [&](const Statement& statement, SNLBitNet* guard) -> bool {
@@ -3427,8 +3478,26 @@ bool SNLSVConstructorImpl::lowerIndependentLatchWrites(
     }
     if (current->kind == slang::ast::StatementKind::VariableDeclaration) {
       const auto& variable = current->as<slang::ast::VariableDeclStatement>().symbol;
-      if (loopVariables.contains(&variable)) {
-        return true;
+      if (loopVariables.contains(&variable) ||
+          (ignoredSymbols && ignoredSymbols->contains(&variable))) return true;
+      if (retainedBits) {
+        if (variable.lifetime == slang::ast::VariableLifetime::Automatic) {
+          const auto& type = variable.getType();
+          const auto width = getRepresentableTypeBitWidth(type);
+          std::vector<SNLBitNet*> initial;
+          const auto* initializer = variable.getInitializer();
+          if (initializer && !collectReads(*initializer)) return false;
+          if (!width || (initializer
+                ? !resolveExpressionBits(design, *initializer, *width, initial)
+                : !resolveUnpackedConstantBits(design, type.getDefaultValue(), type, *width, initial))) {
+            failureReason = "unable to initialize automatic local in latch replay";
+            return false;
+          }
+          replayEnv[&variable] = std::move(initial);
+          automaticLocals.insert(&variable);
+          return true;
+        }
+        if (!variable.getInitializer()) return true;
       }
     }
     if (current->kind == slang::ast::StatementKind::ForLoop ||
@@ -3454,20 +3523,189 @@ bool SNLSVConstructorImpl::lowerIndependentLatchWrites(
       }
       auto* trueGuard = mux(select, const0, guard);
       auto* falseGuard = mux(select, guard, const0);
+      if (retainedBits && trueGuard && falseGuard) {
+        // Each branch observes its own blocking writes without the outer
+        // guard. Merge only when leaving the branch; otherwise unreachable
+        // retained values can create false feedback between assigned bits.
+        const auto incoming = replayEnv;
+        if (!visit(conditional.ifTrue, trueGuard)) return false;
+        const auto trueValues = std::move(replayEnv);
+        replayEnv = incoming;
+        if (conditional.ifFalse && !visit(*conditional.ifFalse, falseGuard)) return false;
+        const auto falseValues = std::move(replayEnv);
+        replayEnv = incoming;
+        return mergeReplay(replayEnv, falseValues, const1) &&
+          mergeReplay(replayEnv, trueValues, select);
+      }
       return trueGuard && falseGuard && visit(conditional.ifTrue, trueGuard) &&
         (!conditional.ifFalse || visit(*conditional.ifFalse, falseGuard));
+    }
+    if (retainedBits && current->kind == slang::ast::StatementKind::Case) {
+      const auto& caseStmt = current->as<slang::ast::CaseStatement>();
+      if (!collectReads(caseStmt.expr)) return false;
+      // Freeze all matches before visiting any arm: arm writes must not
+      // change the selector used for later arms of the same case.
+      std::vector<SNLBitNet*> matches;
+      for (const auto& item : caseStmt.items) {
+        for (const auto* expression : item.expressions) {
+          if (!collectReads(*expression)) return false;
+        }
+        auto* match = buildCaseItemMatchBit(design, caseStmt.expr, caseStmt, item, failureReason);
+        if (!match) return false;
+        matches.push_back(match);
+      }
+      const auto incoming = replayEnv;
+      auto merged = incoming;
+      auto* remaining = const1;
+      size_t index = 0;
+      for (const auto& item : caseStmt.items) {
+        auto* selected = mux(matches[index], const0, remaining);
+        remaining = mux(matches[index++], remaining, const0);
+        auto* selectedGuard = selected ? mux(selected, const0, guard) : nullptr;
+        replayEnv = incoming;
+        if (!selectedGuard || !remaining || !visit(*item.stmt, selectedGuard) ||
+            !mergeReplay(merged, replayEnv, selected)) return false;
+      }
+      if (caseStmt.defaultCase) {
+        replayEnv = incoming;
+        auto* defaultGuard = mux(remaining, const0, guard);
+        if (!defaultGuard || !visit(*caseStmt.defaultCase, defaultGuard) ||
+            !mergeReplay(merged, replayEnv, remaining)) return false;
+      }
+      replayEnv = std::move(merged);
+      return true;
     }
     const Expression* lhs = nullptr;
     AssignAction action;
     if (!extractAssignment(*current, lhs, action) || !action.rhs ||
-        assignmentActionRequiresCurrentBits(action)) {
-      failureReason = "unsupported statement in independent latch writes";
+        (!retainedBits && assignmentActionRequiresCurrentBits(action))) {
+      failureReason = "unsupported statement in independent latch writes: " + std::string(toString(current->kind));
+      if (const auto info = getSourceInfo(getSourceRange(*current))) {
+        failureReason += " at " + info->file + ":" + std::to_string(info->line);
+      }
       return false;
     }
+    if (shouldIgnoreTrackedLHS(lhs, ignoredSymbols)) return true;
     const auto& assignment = current->as<slang::ast::ExpressionStatement>().expr;
-    if (assignment.as<slang::ast::AssignmentExpression>().timingControl) {
+    if (assignment.kind == slang::ast::ExpressionKind::Assignment &&
+        assignment.as<slang::ast::AssignmentExpression>().timingControl) {
       failureReason = "timed independent latch writes are unsupported";
       return false;
+    }
+    if (retainedBits && !isConcatenationExpression(lhs)) {
+      const auto* root = getTrackedAlwaysCombLHS(lhs);
+      const slang::ast::ValueSymbol* symbol = nullptr;
+      if (!root || !tryGetRootValueSymbolReference(*root, symbol) ||
+          !replayEnv.contains(symbol)) {
+        failureReason = "unable to resolve latch replay storage root";
+        return false;
+      }
+      if (scheduling.contains(symbol) && scheduling.at(symbol) != action.scheduling) {
+        failureReason = "mixed blocking and nonblocking latch writes";
+        return false;
+      }
+      scheduling[symbol] = action.scheduling;
+      writtenSymbols.insert(symbol);
+      if (!isPureProceduralValue(*lhs)) {
+        failureReason = "unsupported expression effects in latch assignment target: " + describeExpression(*lhs);
+        if (const auto info = getSourceInfo(getSourceRange(*lhs))) {
+          failureReason += " at " + info->file + ":" + std::to_string(info->line);
+        }
+        return false;
+      }
+      if (!collectReads(*action.rhs)) return false;
+      collectProceduralLHSIndexSymbols(*lhs, readSymbols);
+      const bool automatic = automaticLocals.contains(symbol);
+      std::vector<SNLBitNet*> physical;
+      activeProceduralReplayEnv_ = nullptr;
+      bool resolved = true;
+      if (automatic) physical = replayEnv.at(symbol);
+      else resolved = resolveAssignmentLHSBits(design, *root, physical, &failureReason, true);
+      activeProceduralReplayEnv_ = &replayEnv;
+      const auto width = getRepresentableExpressionBitWidth(*lhs);
+      if (!resolved || !width || !*width || physical.size() != replayEnv.at(symbol).size()) {
+        failureReason = "unable to resolve latch assignment shape";
+        return false;
+      }
+      std::vector<SNLBitNet*> current;
+      if (assignmentActionRequiresCurrentBits(action) &&
+          !resolveExpressionBits(design, *lhs, *width, current)) {
+        failureReason = "unable to read latch assignment target";
+        return false;
+      }
+      std::vector<SNLBitNet*> replacement;
+      if (!buildCombinationalAssignBits(design, action, *width, replacement,
+            assignmentActionRequiresCurrentBits(action) ? &current : nullptr, failureReason)) return false;
+      auto evaluated = action;
+      evaluated.evaluatedBits = replacement;
+      evaluated.compoundOp.reset();
+      evaluated.stepDelta = 0;
+      const auto update = [&](const AssignAction& write, std::vector<SNLBitNet*>& value) {
+        if (sameLhs(lhs, root)) {
+          value = *write.evaluatedBits;
+          return true;
+        }
+        bool handled = false;
+        if (!tryApplyOutOfRangeConstantWrite(
+              design, *lhs, *root, write, physical, value, failureReason, handled)) return false;
+        if (handled) return true;
+        if (!tryApplyCombinationalDynamicElementSubAssignmentForLhs(
+              design, *lhs, *root, write, physical, value, failureReason, handled)) return false;
+        if (handled) return true;
+        if (!tryApplyCombinationalElementSelectAssignmentForLhs(
+              design, *lhs, *root, write, physical, value, failureReason, handled)) return false;
+        if (handled) return true;
+        if (!tryApplyCombinationalRangeSelectAssignmentForLhs(
+              design, *lhs, *root, write, physical, value, failureReason, handled)) return false;
+        if (handled) return true;
+        if (!tryApplyCombinationalFixedSubAssignmentForLhs(
+              design, *lhs, *root, write, physical, value, failureReason, handled)) return false;
+        if (!handled) {
+          failureReason = "unsupported selected latch assignment: " + describeExpression(*lhs);
+          if (const auto info = getSourceInfo(getSourceRange(*lhs))) {
+            failureReason += " at " + info->file + ":" + std::to_string(info->line);
+          }
+        }
+        return handled;
+      };
+      // Unselected D bits are unused when their write enable is low. Keep
+      // retained Q values in replay only, so plain writes do not feed Q back
+      // through a vector update into the latch data cone.
+      std::vector<SNLBitNet*> data(physical.size(), const0);
+      if (!update(evaluated, data)) return false;
+      // Replay the identical destination with one-valued replacement bits to
+      // compute its write mask. Indexes and RHSs still observe pre-write values.
+      // This reuses the normal bounds, layout and unknown-index semantics.
+      evaluated.evaluatedBits = std::vector<SNLBitNet*>(*width, const1);
+      std::vector<SNLBitNet*> mask(physical.size(), const0);
+      if (!update(evaluated, mask)) return false;
+      std::vector<size_t> possible;
+      if (sameLhs(lhs, root)) {
+        for (size_t bit = 0; bit < physical.size(); ++bit) possible.push_back(bit);
+      } else if (!collectProceduralAssignmentOffsets(*lhs, *root, physical.size(), possible)) {
+        failureReason = "unable to determine selected latch write bits";
+        return false;
+      }
+      for (const auto bit : possible) {
+        auto* enable = mux(mask[bit], const0, guard);
+        if (!enable) return false;
+        if (enable == const0) continue;
+        if (assignmentUpdatesActiveProceduralValue(action)) {
+          auto& value = replayEnv.at(symbol)[bit];
+          value = mux(mask[bit], value, data[bit]);
+          if (!value) return false;
+        }
+        if (automatic) continue;
+        auto [it, inserted] = writeIndices.emplace(physical[bit], writes.size());
+        if (inserted) writes.push_back({physical[bit], data[bit], enable});
+        else {
+          auto& write = writes[it->second];
+          write.data = mux(enable, write.data, data[bit]);
+          write.enable = mux(enable, write.enable, const1);
+          if (!write.data || !write.enable) return false;
+        }
+      }
+      return true;
     }
     std::vector<const Expression*> leaves;
     appendFlattenedConcatenationLHSExpressions(*lhs, leaves);
@@ -3488,17 +3726,37 @@ bool SNLSVConstructorImpl::lowerIndependentLatchWrites(
       return false;
     }
     std::vector<SNLBitNet*> lhsBits;
-    if (!resolveAssignmentLHSBits(design, *lhs, lhsBits, &failureReason, true) ||
+    // Resolve destinations as storage, not as the current procedural value.
+    if (retainedBits) activeProceduralReplayEnv_ = nullptr;
+    const bool resolvedLHS = resolveAssignmentLHSBits(design, *lhs, lhsBits, &failureReason, true);
+    if (retainedBits) activeProceduralReplayEnv_ = &replayEnv;
+    if (!resolvedLHS ||
         lhsBits.empty()) {
       return false;
     }
-    auto dataBits = buildAssignBits(design, action, resolveExpressionNet(design, *lhs),
-                                    lhsBits, nullptr, sourceRange);
+    std::vector<SNLBitNet*> dataBits;
+    if (retainedBits) {
+      if (!buildCombinationalAssignBits(
+            design, action, lhsBits.size(), dataBits, nullptr, failureReason)) return false;
+    } else {
+      dataBits = buildAssignBits(design, action, resolveExpressionNet(design, *lhs),
+                                lhsBits, nullptr, sourceRange);
+    }
     if (dataBits.size() != lhsBits.size()) {
       failureReason = "unable to resolve independent latch data";
       return false;
     }
     for (size_t bit = 0; bit < lhsBits.size(); ++bit) {
+      if (retainedBits && assignmentUpdatesActiveProceduralValue(action)) {
+        const auto offset = replayOffsets.find(lhsBits[bit]);
+        if (offset == replayOffsets.end()) {
+          failureReason = "unable to map latch replay destination";
+          return false;
+        }
+        auto& value = replayEnv.at(offset->second.first)[offset->second.second];
+        value = dataBits[bit];
+        if (!value) return false;
+      }
       auto [it, inserted] = writeIndices.emplace(lhsBits[bit], writes.size());
       if (inserted) {
         writes.push_back({lhsBits[bit], dataBits[bit], guard});
@@ -3519,16 +3777,16 @@ bool SNLSVConstructorImpl::lowerIndependentLatchWrites(
   if (!visit(stmt, const1)) {
     return false;
   }
-  // This path deliberately excludes procedural read-after-write and feedback.
-  // Such blocks need scheduling replay, not independent write accumulation.
+  // Independent always_latch writes exclude read-after-write and feedback.
+  // The combinational storage mode above carries a blocking replay environment.
   for (const auto* symbol : writtenSymbols) {
-    if (readSymbols.contains(symbol)) {
+    if (!retainedBits && readSymbols.contains(symbol)) {
       failureReason = "independent latch writes read a variable assigned in the same block";
       return false;
     }
   }
   for (const auto& write : writes) {
-    if (write.enable == const1) {
+    if (write.enable == const1 || (retainedBits && !retainedBits->contains(write.output))) {
       createAssignInstance(design, write.data, write.output, sourceRange);
     } else {
       createDLatchInstance(design, write.enable, write.data, write.output, sourceRange);
@@ -3905,6 +4163,21 @@ bool SNLSVConstructorImpl::analyzeCombinationalNonBlockingSafety(
     const Expression& expr) {
     std::unordered_set<const slang::ast::ValueSymbol*> reads;
     collectExpressionRootValueSymbols(expr, reads);
+    // Input-only calls can still read nonlocal variables. Include callee
+    // bodies when checking whether a pending NBA value would be consumed.
+    if (!pendingNonBlocking.empty()) {
+      std::unordered_set<const slang::ast::SubroutineSymbol*> visited;
+      auto visitor = slang::ast::makeVisitor(
+        [&](auto&, const slang::ast::ValueExpressionBase& value) { reads.insert(&value.symbol); },
+        [&](auto& visitor, const slang::ast::CallExpression& call) {
+          visitor.visitDefault(call);
+          if (!call.isSystemCall() && call.subroutine.index() == 0) {
+            const auto* subroutine = std::get<0>(call.subroutine);
+            if (subroutine && visited.insert(subroutine).second) subroutine->getBody().visit(visitor);
+          }
+        });
+      expr.visit(visitor);
+    }
     for (const auto* pending : symbolsInDeclarationOrder(pendingNonBlocking)) {
       if (pending && reads.contains(pending)) {
         failureReason =
@@ -3919,9 +4192,12 @@ bool SNLSVConstructorImpl::analyzeCombinationalNonBlockingSafety(
 
   const Statement* current = unwrapStatement(stmt);
   if (!current || current->kind == slang::ast::StatementKind::Empty ||
-      current->kind == slang::ast::StatementKind::VariableDeclaration ||
-      isIgnorableSequentialTimingStatement(*current)) {
-    return true;
+      isIgnorableSequentialTimingStatement(*current)) return true;
+  if (current->kind == slang::ast::StatementKind::VariableDeclaration) {
+    const auto& variable = current->as<slang::ast::VariableDeclStatement>().symbol;
+    const auto* initializer = variable.getInitializer();
+    return variable.lifetime != slang::ast::VariableLifetime::Automatic ||
+      !initializer || rejectPendingRead(*initializer);
   }
   if (current->kind == slang::ast::StatementKind::List) {
     for (const auto* item : current->as<slang::ast::StatementList>().list) {
