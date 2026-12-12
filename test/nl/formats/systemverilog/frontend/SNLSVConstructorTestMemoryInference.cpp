@@ -7834,7 +7834,7 @@ endmodule
     constructor, svPath, library_, "qd_next_indexed_commit_rhs_selector_mismatch_fallback");
 }
 
-TEST_F(SNLSVConstructorTestMemoryInference, parseQDNextDynamicIndexedCommitTargetFallback) {
+TEST_F(SNLSVConstructorTestMemoryInference, parseQDNextDynamicIndexedCommitTargetWithLatches) {
   SNLSVConstructor constructor(library_);
   std::filesystem::path outPath(SNL_SV_DUMPER_TEST_PATH);
   outPath = outPath / "qd_next_dynamic_indexed_commit_target_fallback";
@@ -7880,6 +7880,10 @@ endmodule
 
   expectGenericArrayRegisterFallback(
     constructor, svPath, library_, "qd_next_dynamic_indexed_commit_target_fallback");
+  auto* top = library_->getSNLDesign(NLName("qd_next_dynamic_indexed_commit_target_fallback"));
+  size_t latches = 0;
+  for (auto* instance : top->getInstances()) latches += NLDB0::isDLatch(instance->getModel());
+  EXPECT_EQ(32u, latches);
 }
 
 TEST_F(SNLSVConstructorTestMemoryInference, parseQDNextIfTrueIndexedCommitFailureFallback) {
@@ -8140,7 +8144,7 @@ endmodule
   EXPECT_EQ("1", wrPortsParam->getValue());
 }
 
-TEST_F(SNLSVConstructorTestMemoryInference, parseQDNextCompoundCommitBlockFallback) {
+TEST_F(SNLSVConstructorTestMemoryInference, parseQDNextCompoundCommitBlockWithLatches) {
   SNLSVConstructor constructor(library_);
   std::filesystem::path outPath(SNL_SV_DUMPER_TEST_PATH);
   outPath = outPath / "qd_next_compound_commit_block_fallback";
@@ -8183,6 +8187,10 @@ endmodule
 
   expectGenericArrayRegisterFallback(
     constructor, svPath, library_, "qd_next_compound_commit_block_fallback");
+  auto* top = library_->getSNLDesign(NLName("qd_next_compound_commit_block_fallback"));
+  size_t latches = 0;
+  for (auto* instance : top->getInstances()) latches += NLDB0::isDLatch(instance->getModel());
+  EXPECT_EQ(32u, latches);
 }
 
 TEST_F(SNLSVConstructorTestMemoryInference, parseQDNextSelfCopyCommitBlockFallback) {

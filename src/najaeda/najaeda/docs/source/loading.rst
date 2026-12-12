@@ -254,6 +254,37 @@ before the statement, including when the index is variable. Combinational cycles
 in the logic emitted for a single ``always_comb`` or ``always @*`` block are
 rejected with a ``combinational cycle inside procedural block`` diagnostic.
 
+Variables incompletely assigned in ``always_comb`` or ``always @*`` retain
+previous values through canonical D-latch primitives, with a separate enable
+for each retained bit. The warning
+``inferred_latch_in_combinational_block`` identifies the source location,
+variable and affected bits. Later blocking reads use the same retained values.
+A default assignment covering every bit avoids both the latch and this warning.
+Coverage of a constant case selector considers only its selected arm, including
+wildcard cases, case-inside ranges and constant indices in unrolled loops.
+Blocking reads within each conditional or case branch observe that branch's
+earlier writes. Branch values merge when control rejoins, avoiding false cycles
+between mutually exclusive assignments.
+Storage inference supports integral variables and fixed-size unpacked arrays,
+including supported dynamic bit and element writes, and indexed slices within
+nested packed elements and members. Each write's bit mask uses
+the same indexing and bounds semantics as its data update. Unselected latch data
+bits do not add feedback through retained outputs; later reads still see the
+retained values. Blocking assignments are replayed in statement order;
+nonblocking latch writes are accepted only
+when scheduling analysis proves that no pending value is read later in the block,
+including through function calls. Supported combinational statements can share
+a block with retained variables, including local declarations, automatic local
+initializers and standalone increment/decrement statements. Supported value
+system functions, including constant sizing queries, use the existing expression
+lowering. Constant sizing helpers may use nested automatic functions and local
+values. Calls to supported automatic functions proven free of side effects use
+the same blocking values as other expressions, including nested calls, case
+ranges and static loops. Unsupported
+patterns, including unsupported selection shapes, static function storage and
+calls with output arguments or other side effects, raise an unsupported-construct
+error instead of choosing a value.
+
 Sequential dynamic writes to packed struct fields drive only the selected
 field's bits; independent processes may drive disjoint fields. This also applies
 to fields inside dynamically selected packed array elements. Dynamic sequential

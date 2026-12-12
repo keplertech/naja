@@ -726,6 +726,101 @@ library (timing_cells) {
                 else:
                     self.assert_artifacts_equal(baseline, original)
 
+    def test_systemverilog_inferred_combinational_latches(self):
+        self.check_determinism("sv", """
+module top(input logic a, valid, input logic [1:0] select,
+           output logic y, output logic [5:3] bits);
+  typedef enum logic {LOW, HIGH} kind_t;
+  kind_t decoded;
+  always_comb begin
+    if (valid) begin
+      case (select)
+        0: decoded = a ? HIGH : LOW;
+        1: decoded = a ? LOW : HIGH;
+        default: ;
+      endcase
+    end
+    bits[3] = a;
+    if (valid) bits[5:4] = {a, ~a};
+    y = decoded;
+  end
+endmodule
+""")
+
+    def test_systemverilog_inferred_latches_with_pure_calls(self):
+        self.check_determinism("sv", """
+module top(input logic en, input logic [2:0] a, output logic [2:0] y);
+  logic [2:0] held;
+  function automatic logic [2:0] invert(input logic [2:0] x);
+    logic [2:0] value;
+    for (int k = 0; k < 3; k++) value[k] = ~x[k];
+    return value;
+  endfunction
+  function automatic logic [2:0] adjust(input logic [2:0] x);
+    return invert(x) ^ 3'b101;
+  endfunction
+  function automatic logic [2:0] read_held();
+    logic [2:0] value;
+    value = held;
+    return adjust(value);
+  endfunction
+  always_comb begin
+    if (en) held = adjust(a);
+    y = read_held();
+    if (en && a[0]) held = a;
+  end
+endmodule
+""")
+
+    def test_systemverilog_dynamic_latch_writes(self):
+        self.check_determinism("sv", """
+module top(input logic clk, en, input logic [1:0] index, data,
+           output wire [3:0] words_out, output logic [3:0] y, output wire clock_out,
+           output wire [23:0] matrix_out);
+  logic [1:0] words [1:0];
+  typedef struct packed { logic flag; logic [4:0] value; } entry_t;
+  entry_t [1:0][1:0] matrix;
+  localparam logic [79:0] MODE = 80'h10000000000000000005;
+  logic [1:0] branch_value, complete_value;
+  logic held, gate_enable;
+  function automatic int unsigned span(input int unsigned n);
+    automatic int unsigned size = n;
+    return size > 1 ? unsigned'($clog2(size)) : 1;
+  endfunction
+  function automatic logic classify(input logic [1:0] mode);
+    case (mode) inside
+      [1:2]: classify = 1;
+      default: classify = 0;
+    endcase
+  endfunction
+  always @(clk or en) if (!clk) gate_enable <= en;
+  assign clock_out = clk & gate_enable;
+  always_comb begin
+    automatic logic [1:0] temporary = $unsigned(data);
+    logic unused;
+    temporary++;
+    unused = en;
+    case (MODE)
+      0: ;
+      MODE: complete_value = data;
+      default: ;
+    endcase
+    if (en) begin words[index[span(4)-1:0]] = temporary; held = data[0]; end
+    if (en) begin
+      matrix = '0;
+      matrix[index[0]][index[1]].value[index +: 2] = temporary;
+    end
+    if (data[0]) begin branch_value[0] = held; branch_value[1] = branch_value[0]; end
+    else begin branch_value[1] = ~held; branch_value[0] = branch_value[1]; end
+    y = 4'b1010;
+    if (data[1]) y[index] = held;
+    y ^= {classify(index), branch_value, 1'b1} ^ {complete_value, complete_value};
+  end
+  assign words_out = {words[1], words[0]};
+  assign matrix_out = matrix;
+endmodule
+""")
+
     def test_systemverilog_initializers_async_blocking(self):
         self.check_determinism("sv", """
 module top(input logic clk, rst, a, b, output logic y, held,
