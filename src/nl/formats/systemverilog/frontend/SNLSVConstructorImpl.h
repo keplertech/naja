@@ -3551,6 +3551,29 @@ class SNLSVConstructorImpl {
       }
     };
 
+    // Immediate assertions of a procedural block, each with the statements
+    // around it: their conditions decide whether it is reached.
+    struct ImmediateAssertionVisitor {
+      struct Site {
+        const slang::ast::ImmediateAssertionStatement* assertion {nullptr};
+        std::vector<const Statement*> around;
+      };
+      std::vector<Site> sites;
+      std::vector<const Statement*> around;
+      template<typename T> void visit(const T& stmt) {
+        if constexpr (std::is_same_v<T, Statement>) stmt.visit(*this);
+        else {
+          if constexpr (std::is_same_v<T, slang::ast::ImmediateAssertionStatement>)
+            sites.push_back({&stmt, around});
+          if constexpr (requires { stmt.visitStmts(*this); }) {
+            around.push_back(&stmt);
+            stmt.visitStmts(*this);
+            around.pop_back();
+          }
+        }
+      }
+    };
+
     // Visit bound references without translating any property operators. Symbol
     // sets are membership-only; emitted bindings follow the AST visitation order.
     struct FormalSourceVisitor {
