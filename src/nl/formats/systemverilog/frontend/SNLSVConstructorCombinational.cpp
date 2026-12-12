@@ -1905,6 +1905,43 @@ std::vector<bool> SNLSVConstructorImpl::makeProceduralAssignedBitMask(
   }
   if (current->kind == slang::ast::StatementKind::Case) {
     const auto& caseStmt = current->as<slang::ast::CaseStatement>();
+    if (!shouldSkipRuntimeConstantEval(caseStmt.expr) && isPureProceduralValue(caseStmt.expr)) {
+      const auto* symbol = getConstantEvalSymbol(caseStmt.expr);
+      const auto* scope = symbol ? symbol->getParentScope() : nullptr;
+      if (!scope) scope = &compilation_->getRoot();
+      slang::ast::EvalContext context(slang::ast::ASTContext(*scope, slang::ast::LookupLocation::max));
+      context.pushEmptyFrame();
+      for (const auto& [loopSymbol, loopValue] : activeForLoopConstants_) {
+        const auto& variable = loopSymbol->as<slang::ast::ValueSymbol>();
+        const auto& type = variable.getType().getCanonicalType();
+        context.createLocal(&variable, slang::SVInt(
+          type.getBitWidth(), static_cast<uint64_t>(loopValue), type.isSigned()));
+      }
+      const auto selector = caseStmt.expr.eval(context);
+      if (selector && selector.isInteger() && !selector.integer().hasUnknown()) {
+        const auto [branch, known] = caseStmt.getKnownBranch(context);
+        bool stable = known;
+        // Plain case comparisons are lowered as two-state operations. Do not
+        // prune with four-state equality when a compared item contains X/Z.
+        // Items after the selected arm cannot affect ordinary case priority.
+        if (known) for (const auto& item : caseStmt.items) {
+          for (const auto* expression : item.expressions) {
+            if (!isPureProceduralValue(*expression)) stable = false;
+            if (caseStmt.condition == slang::ast::CaseStatementCondition::Normal) {
+              const auto value = expression->eval(context);
+              if (!value || !value.isInteger() || value.integer().hasUnknown()) stable = false;
+            }
+          }
+          if (item.stmt == branch) break;
+        }
+        if (stable) {
+          // Only the selected branch can write storage. This also handles
+          // wide constants, wildcard cases, ranges and unrolled loop indices.
+          if (branch) mergeStatement(*branch);
+          return assignedMask;
+        }
+      }
+    }
     if (requireDefiniteAssignment) {
       const Statement* fallback = caseStmt.defaultCase;
       if (!fallback && isExhaustiveConstantCase(caseStmt) && !caseStmt.items.empty()) {

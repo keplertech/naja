@@ -3035,6 +3035,98 @@ endmodule
   }
 }
 
+TEST_F(SNLSVConstructorTestAlwaysComb, constantCaseCoverageExcludesUnreachableArms) {
+  const std::vector<std::string> bodies{
+    "case (3'd5) 0: ; 5: v = a; default: ; endcase",
+    "case (MODE) 0: ; MODE: v = a; default: ; endcase",
+    "casez (3'd5) 3'b0??: ; 3'b1?1: v = a; default: ; endcase",
+    "casex (3'd5) 3'b0xx: ; 3'b1x1: v = a; default: ; endcase",
+    "case (3'd5) inside [0:2]: ; [4:6]: v = a; default: ; endcase",
+    "case (3'd5) 0: ; default: v = a; endcase",
+    "case (3'd1) 1: v = a; a: ; default: ; endcase",
+    "for (int k = 0; k < 2; k++) case (k) 0: v[0] = a[0]; 1: v[1] = a[1]; default: ; endcase"
+  };
+  for (size_t index = 0; index < bodies.size(); ++index) {
+    SCOPED_TRACE(index);
+    const auto name = "constant_case_coverage_" + std::to_string(index);
+    const auto directory = createTestDirectory(name.c_str());
+    const auto source = directory / "top.sv";
+    std::ofstream(source) << "module " << name << R"((input logic [1:0] a, output logic [1:0] y);
+  localparam logic [79:0] MODE = 80'h10000000000000000005;
+  logic [1:0] v;
+  always_comb begin
+)" << bodies[index] << R"(
+    y = v;
+  end
+endmodule
+)";
+    SNLSVConstructor::ConstructOptions options;
+    options.diagnosticsReportPath = directory / "report.log";
+    SNLSVConstructor(library_).construct(source, options);
+    auto* top = library_->getSNLDesign(NLName(name));
+    ASSERT_NE(nullptr, top);
+    for (auto* instance : top->getInstances()) EXPECT_FALSE(NLDB0::isDLatch(instance->getModel()));
+    EXPECT_EQ(std::string::npos, readLatchReport(*options.diagnosticsReportPath).find(
+      "inferred_latch_in_combinational_block"));
+    for (unsigned a = 0; a < 4; ++a) {
+      std::unordered_map<SNLBitNet*, bool> values;
+      for (unsigned bit = 0; bit < 2; ++bit)
+        values[top->getBusNet(NLName("a"))->getBit(bit)] = bool(a & (1u << bit));
+      for (const auto* signal : {"v", "y"}) for (unsigned bit = 0; bit < 2; ++bit)
+        EXPECT_EQ(bool(a & (1u << bit)), evaluateLatchLogic(top->getBusNet(NLName(signal))->getBit(bit), values));
+    }
+  }
+}
+
+TEST_F(SNLSVConstructorTestAlwaysComb, constantCaseCoveragePreservesSelectedRetention) {
+  const auto directory = createTestDirectory("constant_case_retention");
+  const auto source = directory / "top.sv";
+  std::ofstream(source) << R"(module t(input logic en, input logic [1:0] a, output logic [1:0] y);
+  localparam logic [2:0] MODE = 5;
+  logic [1:0] v;
+  always_comb begin
+    case (MODE)
+      0: v = '0;
+      MODE: if (en) v = a;
+      default: v = '0;
+    endcase
+    y = v;
+  end
+endmodule
+)";
+  SNLSVConstructor::ConstructOptions options;
+  options.diagnosticsReportPath = directory / "report.log";
+  SNLSVConstructor(library_).construct(source, options);
+  auto* top = library_->getSNLDesign(NLName("t"));
+  ASSERT_NE(nullptr, top);
+  std::vector<SNLInstance*> latches;
+  for (auto* instance : top->getInstances())
+    if (NLDB0::isDLatch(instance->getModel())) latches.push_back(instance);
+  ASSERT_EQ(2u, latches.size());
+  EXPECT_NE(std::string::npos, readLatchReport(*options.diagnosticsReportPath).find(
+    "inferred_latch_in_combinational_block"));
+  for (unsigned a = 0; a < 4; ++a) for (unsigned previous = 0; previous < 4; ++previous) {
+    for (bool en : {false, true}) {
+      std::unordered_map<SNLBitNet*, bool> values{{top->getScalarNet(NLName("en")), en}};
+      for (unsigned bit = 0; bit < 2; ++bit) {
+        values[top->getBusNet(NLName("a"))->getBit(bit)] = bool(a & (1u << bit));
+        values[top->getBusNet(NLName("v"))->getBit(bit)] = bool(previous & (1u << bit));
+      }
+      for (auto* latch : latches) {
+        EXPECT_EQ(en, evaluateLatchLogic(latch->getInstTerm(NLDB0::getDLatchEnable())->getNet(), values));
+        const auto bit = static_cast<SNLBusNetBit*>(latch->getInstTerm(NLDB0::getDLatchOutput())->getNet())->getBit();
+        if (en) EXPECT_EQ(bool(a & (1u << bit)),
+          evaluateLatchLogic(latch->getInstTerm(NLDB0::getDLatchData())->getNet(), values));
+      }
+      for (unsigned bit = 0; bit < 2; ++bit) {
+        values[top->getBusNet(NLName("v"))->getBit(bit)] = bool((en ? a : previous) & (1u << bit));
+        EXPECT_EQ(bool((en ? a : previous) & (1u << bit)),
+          evaluateLatchLogic(top->getBusNet(NLName("y"))->getBit(bit), values));
+      }
+    }
+  }
+}
+
 TEST_F(SNLSVConstructorTestAlwaysComb, inferredLatchesReplayBranchLocalValues) {
   for (const bool useCase : {false, true}) {
     const auto directory = createTestDirectory(useCase ? "latch_case_values" : "latch_if_values");

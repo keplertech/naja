@@ -780,7 +780,8 @@ module top(input logic clk, en, input logic [1:0] index, data,
   logic [1:0] words [1:0];
   typedef struct packed { logic flag; logic [4:0] value; } entry_t;
   entry_t [1:0][1:0] matrix;
-  logic [1:0] branch_value;
+  localparam logic [79:0] MODE = 80'h10000000000000000005;
+  logic [1:0] branch_value, complete_value;
   logic held, gate_enable;
   function automatic int unsigned span(input int unsigned n);
     automatic int unsigned size = n;
@@ -799,6 +800,11 @@ module top(input logic clk, en, input logic [1:0] index, data,
     logic unused;
     temporary++;
     unused = en;
+    case (MODE)
+      0: ;
+      MODE: complete_value = data;
+      default: ;
+    endcase
     if (en) begin words[index[span(4)-1:0]] = temporary; held = data[0]; end
     if (en) begin
       matrix = '0;
@@ -808,7 +814,7 @@ module top(input logic clk, en, input logic [1:0] index, data,
     else begin branch_value[1] = ~held; branch_value[0] = branch_value[1]; end
     y = 4'b1010;
     if (data[1]) y[index] = held;
-    y ^= {classify(index), branch_value, 1'b1};
+    y ^= {classify(index), branch_value, 1'b1} ^ {complete_value, complete_value};
   end
   assign words_out = {words[1], words[0]};
   assign matrix_out = matrix;

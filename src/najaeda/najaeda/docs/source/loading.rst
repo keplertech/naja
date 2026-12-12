@@ -260,6 +260,8 @@ for each retained bit. The warning
 ``inferred_latch_in_combinational_block`` identifies the source location,
 variable and affected bits. Later blocking reads use the same retained values.
 A default assignment covering every bit avoids both the latch and this warning.
+Coverage of a constant case selector considers only its selected arm, including
+wildcard cases, case-inside ranges and constant indices in unrolled loops.
 Blocking reads within each conditional or case branch observe that branch's
 earlier writes. Branch values merge when control rejoins, avoiding false cycles
 between mutually exclusive assignments.
