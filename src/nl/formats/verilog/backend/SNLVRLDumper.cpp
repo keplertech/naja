@@ -1951,6 +1951,20 @@ bool SNLVRLDumper::dumpInstance(
     o << ";\n";
     return true;
   }
+  if (NLDB0::isCompare(instance->getModel())) {
+    const auto* model = instance->getModel();
+    const auto width = NLDB0::getCompareWidth(instance);
+    emitNajaPrimitiveModels_ = true;
+    const auto instanceName = instance->isUnnamed() ? createInstanceName(instance, naming)
+        : instance->getName().getString();
+    dumpAttributes(instance, o, AttributeDumpSite::Instance);
+    o << (NLDB0::isEquality(model) ? "naja_eq" : "naja_lt") << " #(.WIDTH(" << width << ")";
+    if (!NLDB0::isEquality(model)) o << ", .SIGNED(" << NLDB0::isSignedCompare(model) << ")";
+    o << ") " << dumpName(instanceName);
+    dumpInstanceInterface(instance, o, naming);
+    o << ";\n";
+    return true;
+  }
   if (NLDB0::isAddSub(instance->getModel())) {
     const auto width = NLDB0::getAddSubWidth(instance);
     emitNajaPrimitiveModels_ = true;
@@ -2553,6 +2567,20 @@ module naja_sub #(parameter WIDTH = 1) (
 );
   assign Y = A - B;
 endmodule //naja_sub
+module naja_eq #(parameter WIDTH = 1) (
+  input [WIDTH-1:0] A,
+  input [WIDTH-1:0] B,
+  output Y
+);
+  assign Y = A == B;
+endmodule //naja_eq
+module naja_lt #(parameter WIDTH = 1, parameter SIGNED = 0) (
+  input [WIDTH-1:0] A,
+  input [WIDTH-1:0] B,
+  output Y
+);
+  assign Y = SIGNED ? ($signed(A) < $signed(B)) : (A < B);
+endmodule //naja_lt
 )";
 }
 

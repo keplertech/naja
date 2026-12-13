@@ -1733,3 +1733,14 @@ IDs. Source-loaded primitive libraries are reused only when their serialized
 interfaces agree with the snapshot; incompatible interfaces are rejected.
 Loading a snapshot alone retains its stored interfaces and truth tables but
 cannot restore Liberty sequential/timing modeling that was not serialized.
+
+Word comparisons
+----------------
+
+Supported binary equality and ordered comparisons are retained as word-level
+``naja_eq`` and ``naja_lt`` models by the SystemVerilog and VHDL frontends.
+Operand extension follows the source language. Verilog dumps include portable
+Verilog-2001 operator models, allowing downstream synthesis to choose the
+implementation. Formal consumers must support the corresponding comparison
+modeling metadata. Specialized wildcard and explicit nonbinary comparisons
+retain their frontend-specific handling and diagnostics.

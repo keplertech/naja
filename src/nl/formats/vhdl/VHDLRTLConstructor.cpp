@@ -4250,16 +4250,41 @@ class RTLConstructor {
   }
   SNLBitNet* equal(const Bits& a, const Bits& b) {
     if (a.size() != b.size()) fail("internal comparison width mismatch");
-    Bits matches;
-    for (size_t i = 0; i < a.size(); ++i) {
-      auto* match = gate("xnor", a[i], b[i]);
-      if (const auto value = constantValue(match)) {
-        if (!*value) return constant(false);
-      } else matches.push_back(match);
+    if (a.empty() || a == b) return constant(true);
+    if (a.size() == 1 && (constantValue(a.front()) || constantValue(b.front())))
+      return gate("xnor", a.front(), b.front());
+    const auto nonbinary = [](auto* bit) { return bit->isConstantX() || bit->isConstantZ(); };
+    if (std::any_of(a.begin(), a.end(), nonbinary) || std::any_of(b.begin(), b.end(), nonbinary)) {
+      Bits matches;
+      for (size_t bit = 0; bit < a.size(); ++bit) {
+        auto* match = gate("xnor", a[bit], b[bit]);
+        if (const auto value = constantValue(match)) {
+          if (!*value) return constant(false);
+        } else matches.push_back(match);
+      }
+      if (matches.empty()) return constant(true);
+      if (matches.size() == 1) return matches.front();
+      return cachedGate("and", std::move(matches));
     }
-    if (matches.empty()) return constant(true);
-    if (matches.size() == 1) return matches.front();
-    return cachedGate("and", std::move(matches));
+    const bool known = std::all_of(a.begin(), a.end(), [this](auto* bit) { return constantValue(bit).has_value(); }) &&
+        std::all_of(b.begin(), b.end(), [this](auto* bit) { return constantValue(bit).has_value(); });
+    if (known) {
+      for (size_t bit = 0; bit < a.size(); ++bit)
+        if (constantValue(a[bit]) != constantValue(b[bit])) return constant(false);
+      return constant(true);
+    }
+    const auto cacheKey = std::make_pair(a, b);
+    if (const auto found = equalities_.find(cacheKey); found != equalities_.end()) return reuse(found->second);
+    auto* model = NLDB0::getOrCreateCompare(a.size(), true);
+    auto* instance = origin(SNLInstance::create(design_, model));
+    for (size_t bit = 0; bit < a.size(); ++bit) {
+      instance->setTermNet(NLDB0::getCompareInputA(model)->getBit(bit), a[a.size() - 1 - bit]);
+      instance->setTermNet(NLDB0::getCompareInputB(model)->getBit(bit), b[b.size() - 1 - bit]);
+    }
+    auto* result = origin(SNLScalarNet::create(design_));
+    instance->setTermNet(NLDB0::getCompareOutput(model), result);
+    equalities_.emplace(cacheKey, result);
+    return result;
   }
   SNLBitNet* compareBits(const Bits& left, const Bits& right, const std::string& op, bool signedOperands = false) {
     if (left.size() != right.size() || left.empty()) fail("internal comparison width mismatch");
@@ -4268,18 +4293,17 @@ class RTLConstructor {
       return op == "=" ? result : gate("not", result);
     }
     const bool reverse = op == ">" || op == "<=";
-    const auto& a = reverse ? right : left;
-    const auto& b = reverse ? left : right;
-    auto* less = constant(false);
-    for (size_t i = a.size(); i; --i) {
-      auto* x = a[i-1];
-      auto* y = b[i-1];
-      if (signedOperands && i == 1) {
-        x = gate("not", x);
-        y = gate("not", y);
-      }
-      less = gate("or", gate("and", gate("not", x), y), gate("and", gate("xnor", x, y), less));
+    auto* model = NLDB0::getOrCreateCompare(left.size(), false, signedOperands);
+    auto* instance = origin(SNLInstance::create(design_, model));
+    for (size_t bit = 0; bit < left.size(); ++bit) {
+      const auto position = left.size() - 1 - bit;
+      instance->setTermNet(NLDB0::getCompareInputA(model)->getBit(bit),
+          reverse ? right[position] : left[position]);
+      instance->setTermNet(NLDB0::getCompareInputB(model)->getBit(bit),
+          reverse ? left[position] : right[position]);
     }
+    auto* less = origin(SNLScalarNet::create(design_));
+    instance->setTermNet(NLDB0::getCompareOutput(model), less);
     return op == "<=" || op == ">=" ? gate("not", less) : less;
   }
 
@@ -5538,6 +5562,18 @@ class RTLConstructor {
           } else if (a && b && *a == *b) result = a;
           else if (a && c && *a == *c) result = a;
           else if (b && c && *b == *c) result = b;
+        } else if (NLDB0::isCompare(model)) {
+          bool equal = true, less = false, known = true;
+          const auto width = NLDB0::getCompareWidth(model);
+          for (size_t bit = 0; bit < width; ++bit) {
+            auto a = read(NLDB0::getCompareInputA(model)->getBit(bit));
+            auto b = read(NLDB0::getCompareInputB(model)->getBit(bit));
+            if (!a || !b) { known = false; break; }
+            if (NLDB0::isSignedCompare(model) && bit + 1 == width) { a = !*a; b = !*b; }
+            if (*a != *b) less = !*a;
+            equal &= *a == *b;
+          }
+          if (known) result = NLDB0::isEquality(model) ? equal : less;
         } else if (NLDB0::isWordBitwiseGate(model)) {
           result = naja::NL::vhdl_detail::evaluateBitwiseGate(output, read);
         } else if (NLDB0::isScalarGate(model)) {
@@ -5576,7 +5612,7 @@ class RTLConstructor {
           const auto role = SNLDesignModeling::getTermRole(term);
           safe = role == SNLDesignModeling::SNLTermRole::DataInput || role == SNLDesignModeling::SNLTermRole::Enable;
         } else if (NLDB0::isAssign(model) || NLDB0::isScalarGate(model) || NLDB0::isWordBitwiseGate(model) || NLDB0::isFA(model) ||
-            NLDB0::isMux2(model) || NLDB0::isTableSelect(model) || NLDB0::isShift(model)) {
+            NLDB0::isMux2(model) || NLDB0::isTableSelect(model) || NLDB0::isShift(model) || NLDB0::isCompare(model)) {
           for (auto* output : term->getInstance()->getInstTerms()) if (output->getDirection() == SNLTerm::Direction::Output)
             if (output->getNet() && !self(self, output->getNet())) { safe = false; break; }
         } else safe = false;
@@ -6234,7 +6270,7 @@ class RTLConstructor {
       auto* model = output->getDesign();
       std::set<SNLBitTerm*> result;
       if (NLDB0::isAssign(model) || NLDB0::isScalarGate(model) || NLDB0::isMux2(model) ||
-          NLDB0::isFA(model) || NLDB0::isTableSelect(model) || NLDB0::isShift(model)) {
+          NLDB0::isFA(model) || NLDB0::isTableSelect(model) || NLDB0::isShift(model) || NLDB0::isCompare(model)) {
         for (auto* term : model->getBitTerms()) if (term->getDirection() == SNLTerm::Direction::Input) result.insert(term);
       } else if (NLDB0::isMemory(model) || NLDB0::isWordBitwiseGate(model)) {
         for (auto* term : SNLDesignModeling::getCombinatorialInputs(output)) result.insert(term);
@@ -6671,6 +6707,7 @@ class RTLConstructor {
   std::map<std::string, Selection> aliases_;
   std::map<std::pair<std::string, Bits>, SNLBitNet*> gates_;
   std::map<std::tuple<Bits, Bits, bool>, Bits> adders_;
+  std::map<std::pair<Bits, Bits>, SNLBitNet*> equalities_;
   std::map<std::tuple<SNLBitNet*, Bits, Bits>, Bits> muxes_;
   std::map<std::pair<SNLDesign*, Bits>, Bits> tables_;
   std::set<SNLBitNet*> drivers_, reads_;

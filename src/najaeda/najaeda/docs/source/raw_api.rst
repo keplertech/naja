@@ -1264,6 +1264,10 @@ The C++ SNL API remains the semantic source of truth.
       :meth:`isAddSub <najaeda.naja.SNLDesign.isAddSub>`,
       :meth:`isSubtract <najaeda.naja.SNLDesign.isSubtract>`.
 
+    * :meth:`isCompare <najaeda.naja.SNLDesign.isCompare>`,
+      :meth:`isEquality <najaeda.naja.SNLDesign.isEquality>`,
+      :meth:`isSignedCompare <najaeda.naja.SNLDesign.isSignedCompare>`.
+
     * :meth:`isMultiply <najaeda.naja.SNLDesign.isMultiply>`,
       :meth:`isShift <najaeda.naja.SNLDesign.isShift>`,
       :meth:`isDivMod <najaeda.naja.SNLDesign.isDivMod>`,
@@ -3142,3 +3146,20 @@ high-level setter is unnecessary for this primitive-modeling operation.
 Written functions are retained in memory only and are not stored in NajaIF
 snapshots. Load the Liberty library to obtain them again. Existing truth-table
 snapshot behavior is unchanged.
+
+Word comparisons
+----------------
+
+SV and VHDL loading retain binary equality and ordering as canonical NLDB0
+primitives: ``naja_eq`` and ``naja_lt``. Both have equally sized ``A`` and ``B``
+inputs, a scalar ``Y`` output, and a ``WIDTH`` parameter. ``naja_lt`` additionally
+has ``SIGNED`` for two's-complement ordering. Frontends apply their own operand
+sizing before creating a comparison. Other relations use operand swapping and
+inversion; SV wildcard comparisons retain their specialized handling.
+
+Expert users inspecting raw models can call ``SNLDesign.isCompare()``,
+``isEquality()`` and ``isSignedCompare()``. No high-level wrapper is required
+for loading or dumping these operators. Formal consumers use the per-output
+modeling metadata to obtain the operation, width, signedness and ordered input
+dependencies; the supplied Verilog models also preserve comparison operators
+for downstream synthesis. NajaIF snapshots preserve the canonical models.

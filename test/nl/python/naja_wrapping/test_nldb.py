@@ -6,6 +6,7 @@ import os
 import gzip
 import re
 import shutil
+import subprocess
 import tempfile
 import time
 import threading
@@ -75,6 +76,88 @@ class SNLDBTest(unittest.TestCase):
       else:
         top = db.loadVHDL([path], top="top")
     return db, top
+
+  def test_word_comparisons_models_snapshots_and_verilog_simulation(self):
+    sources = {
+      "sv": """
+module top(input clk, input [2:0] a, input [3:0] b,
+           output [2:0] y, output reg q);
+  assign y[0] = a < b;
+  assign y[1] = $signed(a) < $signed(b);
+  assign y[2] = a == b;
+  always @(posedge clk) q <= a < b;
+endmodule
+""",
+      "vhd": """
+library ieee; use ieee.std_logic_1164.all; use ieee.numeric_std.all;
+entity top is port(clk : in std_logic; a : in std_logic_vector(2 downto 0);
+  b : in std_logic_vector(3 downto 0); y : out std_logic_vector(2 downto 0);
+  q : out std_logic); end;
+architecture rtl of top is begin
+  y(0) <= '1' when unsigned(a) < unsigned(b) else '0';
+  y(1) <= '1' when signed(a) < signed(b) else '0';
+  y(2) <= '1' when unsigned(a) = unsigned(b) else '0';
+  process(clk) begin if rising_edge(clk) then
+    if unsigned(a) < unsigned(b) then q <= '1'; else q <= '0'; end if;
+  end if; end process;
+end;
+"""}
+    for language, source in sources.items():
+      with self.subTest(language=language):
+        db, top = self._load_specializations(language, source)
+        models = [instance.getModel() for instance in top.getInstances()
+                  if instance.getModel().isCompare()]
+        self.assertGreaterEqual(len(models), 3)
+        self.assertTrue(any(model.isEquality() for model in models))
+        self.assertTrue(any(model.isSignedCompare() for model in models))
+        self.assertTrue(any(not model.isEquality() and not model.isSignedCompare()
+                            for model in models))
+        with tempfile.TemporaryDirectory() as directory:
+          snapshot = os.path.join(directory, "snapshot")
+          db.dumpNajaIF(snapshot)
+          naja.NLUniverse.get().destroy()
+          naja.NLUniverse.create()
+          restored = naja.NLDB.loadNajaIF(snapshot).getTopDesign()
+          self.assertEqual(len(models), sum(instance.getModel().isCompare()
+                                           for instance in restored.getInstances()))
+          restored.dumpGateLevelVerilog(directory, "netlist.v")
+          with open(os.path.join(directory, "naja_primitives.v")) as stream:
+            definitions = stream.read()
+          self.assertIn("assign Y = A == B;", definitions)
+          self.assertIn("$signed(A) < $signed(B)", definitions)
+          if not shutil.which("iverilog") or not shutil.which("vvp"):
+            continue
+          bench = os.path.join(directory, "bench.v")
+          with open(bench, "w") as stream:
+            stream.write("""
+module bench;
+  reg clk; reg [2:0] a; reg [3:0] b;
+  wire [2:0] y; wire q;
+  integer i,j;
+  top dut(.clk(clk), .a(a), .b(b), .y(y), .q(q));
+  initial begin
+    clk=0;
+    for(i=0;i<8;i=i+1) for(j=0;j<16;j=j+1) begin
+      a=i; b=j; #2;
+      if(y !== {a==b, $signed(a)<$signed(b), a<b}) begin
+        $display("comparison mismatch %d %d %b",i,j,y); $finish(1);
+      end
+      clk=1; #2;
+      if(q !== (a<b)) begin $display("registered comparison mismatch"); $finish(1); end
+      clk=0;
+    end
+    $display("PASS"); $finish;
+  end
+endmodule
+""")
+          executable = os.path.join(directory, "simulation")
+          subprocess.run([shutil.which("iverilog"), "-g2001", "-s", "bench", "-o", executable,
+                          bench, os.path.join(directory, "netlist.v"),
+                          os.path.join(directory, "naja_primitives.v")], check=True,
+                         capture_output=True, text=True)
+          result = subprocess.run([shutil.which("vvp"), executable], check=True,
+                                  capture_output=True, text=True)
+          self.assertIn("PASS", result.stdout)
 
   def test_selected_top_retains_source_name_with_parameter_overrides(self):
     source = """

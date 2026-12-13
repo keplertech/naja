@@ -2708,3 +2708,34 @@ TEST_F(TSNLGraphConstructorTests, registeredMemoryPortsSeparateCaptureAndLaunchC
   EXPECT_NE(TGraph::kInvalidEdge, edge(graph, writeClock, id("RDATA", 3)));
   EXPECT_NE(TGraph::kInvalidEdge, edge(graph, id("RADDR", 3), id("RDATA", 3)));
 }
+
+TEST_F(TSNLGraphConstructorTests, ConstantViewWordComparisons) {
+  loadSV(R"(
+    module loaded(input [2:0] a, b, output [2:0] y);
+      assign y[0] = a == b;
+      assign y[1] = a < b;
+      assign y[2] = $signed(a) < $signed(b);
+    endmodule
+  )");
+  TSNLGraphConstructor constructor;
+  construct(constructor);
+  using V = TConstantPropagator::Value;
+  for (unsigned a = 0; a < 8; ++a) for (unsigned b = 0; b < 8; ++b) {
+    std::vector<TConstantPropagator::Seed> seeds;
+    for (const auto& operand : {std::pair{"a", a}, std::pair{"b", b}})
+      for (size_t bit = 0; bit < 3; ++bit)
+        seeds.push_back({constructor.getNode(SNLOccurrence(top_->getBusTerm(NLName(operand.first))->getBit(bit))),
+            (operand.second >> bit) & 1 ? V::One : V::Zero});
+    const auto values = TConstantPropagator::run(constructor, seeds);
+    const int x = a & 4 ? int(a) - 8 : int(a), z = b & 4 ? int(b) - 8 : int(b);
+    const bool expected[] = {a == b, a < b, x < z};
+    for (size_t bit = 0; bit < 3; ++bit)
+      EXPECT_EQ(expected[bit] ? V::One : V::Zero,
+          values[constructor.getNode(SNLOccurrence(top_->getBusTerm(NLName("y"))->getBit(bit)))]);
+  }
+  // The sign alone decides this ordering even while the remaining bits vary.
+  const auto values = TConstantPropagator::run(constructor, {
+      {constructor.getNode(SNLOccurrence(top_->getBusTerm(NLName("a"))->getBit(2))), V::One},
+      {constructor.getNode(SNLOccurrence(top_->getBusTerm(NLName("b"))->getBit(2))), V::Zero}});
+  EXPECT_EQ(V::One, values[constructor.getNode(SNLOccurrence(top_->getBusTerm(NLName("y"))->getBit(2)))]);
+}

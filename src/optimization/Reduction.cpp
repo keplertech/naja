@@ -44,6 +44,10 @@ SNLTruthTable ReductionOptimization::reduceTruthTable(
     SNLInstance* uniquifiedCandidate,
     const SNLTruthTable& truthTable,
     const std::vector<std::pair<NLID::DesignObjectID, int>>& constTerms) {
+  // Retain word comparisons when only part of an operand is constant.
+  // Bit-level reduction cannot encode their metadata in an enumerated table.
+  if (truthTable.getGenericType() == SNLTruthTable::GenericType::EQUAL ||
+      truthTable.getGenericType() == SNLTruthTable::GenericType::LESS_THAN) return SNLTruthTable();
   assert(constTerms.size() <= truthTable.size());
   std::map<size_t, size_t> termID2index;
   size_t index = 0;

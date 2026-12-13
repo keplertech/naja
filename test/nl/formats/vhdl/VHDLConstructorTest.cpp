@@ -1733,9 +1733,9 @@ end;
     }
     EXPECT_NE((NLDB0::isWordBitwiseGate(model) ? NLDB0::getWordBitwiseGateType(model).getString() : std::string{}), "xnor");
   }
-  EXPECT_EQ(inverters, 4u);
-  EXPECT_EQ(ands, 2u);
-  EXPECT_EQ(reductions, 1u);
+  EXPECT_EQ(inverters, 1u);
+  EXPECT_EQ(ands, 1u);
+  EXPECT_EQ(reductions, 0u);
   EXPECT_EQ(muxes, 1u);
   for (unsigned pattern = 0; pattern < 128; ++pattern) {
     std::unordered_map<SNLBitNet*, bool> values;
@@ -4824,7 +4824,7 @@ end;
     for (auto* instance : design->getInstances())
       EXPECT_TRUE(NLDB0::isAssign(instance->getModel()) ||
           NLDB0::isWordBitwiseGate(instance->getModel()) || NLDB0::isFA(instance->getModel()) ||
-          NLDB0::isMux2(instance->getModel()));
+          NLDB0::isCompare(instance->getModel()) || NLDB0::isMux2(instance->getModel()));
     for (unsigned pattern = 0; pattern < 64; ++pattern) {
       const auto d = pattern & 15;
       const bool en = pattern & 16, force = pattern & 32;
@@ -9269,5 +9269,73 @@ TEST_F(VHDLConstructorTest, WordBitwiseNativeReference) {
       ++rows;
     }
     EXPECT_EQ(320, rows);
+  }
+}
+
+TEST_F(VHDLConstructorTest, WordComparisonsMatchAcrossFrontends) {
+  const std::string vhdl = R"(
+    library ieee; use ieee.std_logic_1164.all; use ieee.numeric_std.all;
+    entity comparisons_v is port(a : in std_logic_vector(3 downto 0);
+      b : in std_logic_vector(2 downto 0); y : out std_logic_vector(9 downto 0)); end;
+    architecture rtl of comparisons_v is begin
+      y(0) <= '1' when unsigned(a) < unsigned(b) else '0';
+      y(1) <= '1' when unsigned(a) <= unsigned(b) else '0';
+      y(2) <= '1' when unsigned(a) > unsigned(b) else '0';
+      y(3) <= '1' when unsigned(a) >= unsigned(b) else '0';
+      process(a,b) begin
+        y(4) <= '0'; if signed(a) < signed(b) then y(4) <= '1'; end if;
+        y(5) <= '0'; if signed(a) <= signed(b) then y(5) <= '1'; end if;
+        y(6) <= '0'; if signed(a) > signed(b) then y(6) <= '1'; end if;
+        y(7) <= '0'; if signed(a) >= signed(b) then y(7) <= '1'; end if;
+      end process;
+      y(8) <= '1' when unsigned(a) = unsigned(b) else '0';
+      y(9) <= '1' when unsigned(a) /= unsigned(b) else '0';
+    end;
+  )";
+  const std::string sv = R"(
+    module comparisons_s(input logic [3:0] a, input logic [2:0] b,
+      output logic [9:0] y);
+      assign y[0] = a < b; assign y[1] = a <= b;
+      assign y[2] = a > b; assign y[3] = a >= b;
+      always_comb begin
+        y[4] = $signed(a) < $signed(b); y[5] = $signed(a) <= $signed(b);
+        y[6] = $signed(a) > $signed(b); y[7] = $signed(a) >= $signed(b);
+      end
+      assign y[8] = a == b; assign y[9] = a != b;
+    endmodule
+  )";
+  auto* vtop = VHDLConstructor(library_).construct(vhdl);
+  const auto path = std::filesystem::temp_directory_path() / "naja_word_comparisons.sv";
+  { std::ofstream source(path); source << sv; }
+  auto* svLibrary = NLLibrary::create(library_->getDB(), NLLibrary::Type::Standard);
+  SNLSVConstructor(svLibrary).construct(path);
+  auto* stop = svLibrary->getSNLDesign(NLName("comparisons_s"));
+  std::filesystem::remove(path);
+  for (auto* top : {vtop, stop}) {
+    ASSERT_NE(nullptr, top);
+    size_t comparisons = 0;
+    for (auto* instance : top->getInstances()) {
+      EXPECT_FALSE(NLDB0::isFA(instance->getModel()));
+      if (NLDB0::isCompare(instance->getModel())) {
+        ++comparisons;
+        EXPECT_EQ(4, NLDB0::getCompareWidth(instance));
+      }
+    }
+    EXPECT_EQ(9, comparisons);
+    for (unsigned a = 0; a < 16; ++a) for (unsigned b = 0; b < 8; ++b) {
+      std::unordered_map<SNLBitNet*, bool> values;
+      std::unordered_set<SNLBitNet*> visiting;
+      for (unsigned bit = 0; bit < 4; ++bit)
+        values[top->getBusTerm(NLName("a"))->getBit(bit)->getNet()] = (a >> bit) & 1;
+      for (unsigned bit = 0; bit < 3; ++bit)
+        values[top->getBusTerm(NLName("b"))->getBit(bit)->getNet()] = (b >> bit) & 1;
+      const int x = a & 8 ? int(a) - 16 : int(a);
+      const int z = b & 4 ? int(b) - 8 : int(b);
+      const bool expected[] = {a < b, a <= b, a > b, a >= b,
+          x < z, x <= z, x > z, x >= z, a == b, a != b};
+      for (size_t bit = 0; bit < 10; ++bit)
+        EXPECT_EQ(expected[bit], evaluateRTL(top->getBusTerm(NLName("y"))->getBit(bit)->getNet(), values, visiting))
+            << "a=" << a << " b=" << b << " output=" << bit;
+    }
   }
 }

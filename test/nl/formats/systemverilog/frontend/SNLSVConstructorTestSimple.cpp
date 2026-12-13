@@ -4586,10 +4586,8 @@ endmodule
     top,
     "generated_genvar_equality_uses_elaborated_index_dump");
   const auto dumpedText = readTextFile(dumpedVerilog);
-  EXPECT_NE(std::string::npos, dumpedText.find("not ("));
-  EXPECT_NE(std::string::npos, dumpedText.find("and ("));
-  EXPECT_NE(std::string::npos, dumpedText.find("addr_i[0]"));
-  EXPECT_NE(std::string::npos, dumpedText.find("addr_i[1]"));
+  EXPECT_NE(std::string::npos, dumpedText.find("naja_eq #(.WIDTH(2))"));
+  EXPECT_NE(std::string::npos, dumpedText.find(".A(addr_i)"));
 }
 
 TEST_F(SNLSVConstructorTestSimple, parseAlwaysCombForSizedCastIndexEqualitySupported) {
@@ -4629,10 +4627,8 @@ endmodule
     top,
     "always_comb_for_sized_cast_index_equality_dump");
   const auto dumpedText = readTextFile(dumpedVerilog);
-  EXPECT_NE(std::string::npos, dumpedText.find("not ("));
-  EXPECT_NE(std::string::npos, dumpedText.find("and ("));
-  EXPECT_NE(std::string::npos, dumpedText.find("addr_i[0]"));
-  EXPECT_NE(std::string::npos, dumpedText.find("addr_i[1]"));
+  EXPECT_NE(std::string::npos, dumpedText.find("naja_eq #(.WIDTH(2))"));
+  EXPECT_NE(std::string::npos, dumpedText.find(".A(addr_i)"));
 }
 
 TEST_F(
@@ -6859,6 +6855,13 @@ endmodule
 
 // Evaluate the primitive network and reject missing, cyclic, or multiple drivers.
 // The functions below use assigns, muxes, Boolean gates, and table selects.
+static size_t countEqualityPrimitiveInstances(SNLDesign* design) {
+  size_t count = 0;
+  for (const auto* instance : design->getInstances())
+    if (NLDB0::isEquality(instance->getModel())) ++count;
+  return count;
+}
+
 static bool evaluateFunctionResultBit(
     SNLDesign* top, SNLBitNet* net, unsigned input, unsigned depth = 0,
     std::unordered_map<SNLBitNet*, std::optional<bool>>* memo = nullptr) {
@@ -6956,6 +6959,18 @@ static bool evaluateFunctionResultBit(
       }
       return name == "nand" || name == "nor" || name == "xnor" || name == "not"
         ? !result : result;
+    }
+    if (NLDB0::isCompare(model)) {
+      bool equal = true, less = false;
+      const auto width = NLDB0::getCompareWidth(instance);
+      for (size_t bit = 0; bit < width; ++bit) {
+        auto a = read(NLDB0::getCompareInputA(model)->getBit(bit));
+        auto b = read(NLDB0::getCompareInputB(model)->getBit(bit));
+        if (NLDB0::isSignedCompare(model) && bit + 1 == width) { a = !a; b = !b; }
+        if (a != b) less = !a;
+        equal &= a == b;
+      }
+      return NLDB0::isEquality(model) ? equal : less;
     }
     if (NLDB0::isAddSub(model) || NLDB0::isMultiply(model)) {
       const bool multiply = NLDB0::isMultiply(model);
@@ -15651,8 +15666,9 @@ TEST_F(SNLSVConstructorTestSimple, parseContinuousEqualitySupported) {
     }
   }
 
-  EXPECT_EQ(3u, andGateCount);
-  EXPECT_EQ(5u, xnorGateCount);
+  EXPECT_EQ(0u, andGateCount);
+  EXPECT_EQ(0u, xnorGateCount);
+  EXPECT_EQ(4u, countEqualityPrimitiveInstances(top));
   EXPECT_EQ(0u, assignCount);
 
   auto dumpedVerilog = dumpTopAndGetVerilogPath(top, "continuous_eq_supported");
@@ -15703,9 +15719,10 @@ TEST_F(SNLSVConstructorTestSimple, parseContinuousInequalitySupported) {
     }
   }
 
-  EXPECT_EQ(3u, andGateCount);
-  EXPECT_EQ(5u, xnorGateCount);
-  EXPECT_EQ(5u, notGateCount);
+  EXPECT_EQ(0u, andGateCount);
+  EXPECT_EQ(0u, xnorGateCount);
+  EXPECT_EQ(4u, countEqualityPrimitiveInstances(top));
+  EXPECT_EQ(4u, notGateCount);
   EXPECT_EQ(0u, assignCount);
 
   auto dumpedVerilog = dumpTopAndGetVerilogPath(top, "continuous_ne_supported");
@@ -15760,7 +15777,8 @@ TEST_F(SNLSVConstructorTestSimple, parseContinuousEqualityMemberAccessSupported)
       ++xnorGateCount;
     }
   }
-  EXPECT_EQ(1u, andGateCount);
+  EXPECT_EQ(0u, andGateCount);
+  EXPECT_EQ(1u, countEqualityPrimitiveInstances(top));
   EXPECT_EQ(0u, xnorGateCount);
 
   auto dumpedVerilog = dumpTopAndGetVerilogPath(top, "continuous_eq_member_access_supported");
@@ -16719,7 +16737,8 @@ endmodule
     }
   }
   EXPECT_EQ(1u, andGateCount);
-  EXPECT_EQ(1u, xnorGateCount);
+  EXPECT_EQ(0u, xnorGateCount);
+  EXPECT_EQ(1u, countEqualityPrimitiveInstances(top));
 }
 
 TEST_F(SNLSVConstructorTestSimple, parseGateOperandInsideSetSupported) {
@@ -21633,7 +21652,8 @@ endmodule
       ++compareGateCount;
     }
   }
-  EXPECT_GT(compareGateCount, 0u);
+  EXPECT_EQ(0u, compareGateCount);
+  EXPECT_GT(countEqualityPrimitiveInstances(top), 0u);
 
   auto dumpedVerilog = dumpTopAndGetVerilogPath(top, "always_comb_case_supported");
   EXPECT_TRUE(std::filesystem::exists(dumpedVerilog));
@@ -24547,9 +24567,8 @@ endmodule
     dumpTopAndGetVerilogPath(top, "localparam_range_select_in_equality_supported_dump");
   const auto dumpedText = readTextFile(dumpedVerilog);
   EXPECT_EQ(std::string::npos, dumpedText.find("FifoDepth"));
-  EXPECT_NE(std::string::npos, dumpedText.find("status_cnt_q[0]"));
-  EXPECT_NE(std::string::npos, dumpedText.find("status_cnt_q[1]"));
-  EXPECT_NE(std::string::npos, dumpedText.find("status_cnt_q[2]"));
+  EXPECT_NE(std::string::npos, dumpedText.find("naja_eq #(.WIDTH(3))"));
+  EXPECT_NE(std::string::npos, dumpedText.find(".A(status_cnt_q)"));
 }
 
 TEST_F(
@@ -35003,8 +35022,9 @@ endmodule
   }
 
   EXPECT_EQ(2u, countDFFRBits(top));
-  EXPECT_EQ(1u, andGateCount);
-  EXPECT_EQ(2u, notGateCount);
+  EXPECT_EQ(0u, andGateCount);
+  EXPECT_EQ(1u, countEqualityPrimitiveInstances(top));
+  EXPECT_EQ(0u, notGateCount);
   EXPECT_EQ(0u, xnorGateCount);
 }
 
