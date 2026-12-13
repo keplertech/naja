@@ -33,7 +33,9 @@ def main():
             work, dict(os.environ, VHDL_VECTOR_REFERENCE=str(trace)))
         run([args.adapter,
              "--gtest_filter=VHDLConstructorTest.WordBitwiseNativeReference"],
-            work, dict(os.environ, HDL_WORD_REFERENCE=str(Path(work, "word_trace.txt"))))
+            work, dict(os.environ, HDL_WORD_REFERENCE=str(Path(work, "word_trace.txt"))),
+            # Compare both frontends over the full trace even in loaded Debug CI.
+            timeout=180)
     print("Ascending and descending vector mapping matches NVC.")
 
 
