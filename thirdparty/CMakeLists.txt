@@ -39,6 +39,15 @@ if(EMSCRIPTEN)
   set(SLANG_USE_THREADS OFF CACHE BOOL "Enable use of threads")
 endif()
 add_subdirectory(slang)
+if(BUILD_NAJA_PYTHON AND NOT WIN32 AND CMAKE_VERSION VERSION_GREATER_EQUAL 3.24)
+  # A native consumer of the wheel reads the elaborated design that the
+  # SystemVerilog frontend keeps on request (keepASTLink), through slang's own
+  # API. libnaja_python holds the only copy of slang, so it exports that API.
+  # Keeping the whole library needs LINK_LIBRARY_OVERRIDE (CMake 3.24).
+  set_target_properties(slang_slang PROPERTIES
+    CXX_VISIBILITY_PRESET default
+    VISIBILITY_INLINES_HIDDEN NO)
+endif()
 if(TARGET boost_unordered)
   # Slang's Boost fallback combines a vendored boost_unordered.hpp with a
   # standalone Boost.Regex checkout. If an older system Boost is also present,
