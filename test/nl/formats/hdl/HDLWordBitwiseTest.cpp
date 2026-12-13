@@ -31,9 +31,10 @@ using namespace naja::NL;
 class HDLWordBitwiseTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    library_ = NLLibrary::create(NLDB::create(NLUniverse::create()));
+    auto* universe = NLUniverse::create();
+    library_ = NLLibrary::create(NLDB::create(universe));
   }
-  void TearDown() override { NLUniverse::get()->destroy(); }
+  void TearDown() override { if (auto* universe = NLUniverse::get()) universe->destroy(); }
   SNLDesign* load(bool vhdl, const std::string& source) {
     if (vhdl) return VHDLConstructor(library_).construct(source);
     const auto name = std::string(::testing::UnitTest::GetInstance()->current_test_info()->name());

@@ -73,6 +73,10 @@ queries follow the actual lane, rather than assuming output lane zero. The test
 RTL evaluator supports combinational hierarchy so optimization checks can cover
 shared child models with both uniquification modes. Constant propagation,
 Reduction and LoadlessLogicRemover preserve frontend word-mask semantics.
+`NLDB0::registerMemoryReads()` recognizes word AND/NOT control gates using the
+driven output lane. Reset-priority proofs and no-change read inference retain
+their checks, including recognition of structural scalar gates. A different
+word lane cannot establish a control relationship.
 
 The Verilog dumper emits standard structural gate syntax for word lanes, keeping
 metadata on the emitted gate instances. Structural reload uses the retained
