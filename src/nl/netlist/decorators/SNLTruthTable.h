@@ -39,7 +39,9 @@ class SNLTruthTable {
     SHIFT,
     ROM,
     VECTOR_UPDATE,
-    VECTOR_SELECT
+    VECTOR_SELECT,
+    LESS_THAN,
+    EQUAL
   };
 
   enum class DivModResult {
@@ -47,8 +49,9 @@ class SNLTruthTable {
     REMAINDER
   };
 
-  // Metadata of one output bit of a word arithmetic primitive (ADD_SUB,
-  // MULTIPLY, SHIFT). The dependencies list the first operand's bits then
+  // Metadata of one output bit of a word primitive (ADD_SUB, MULTIPLY,
+  // SHIFT, EQUAL, LESS_THAN). Comparisons have outputBit 0; isSigned is
+  // LESS_THAN only. The dependencies list the first operand's bits then
   // the second's, most significant bit first, as the NLDB0 primitive
   // declares them; countWidth, right and arithmetic are SHIFT only.
   struct WordMetadata {
@@ -58,11 +61,12 @@ class SNLTruthTable {
     bool subtract{false};
     bool right{false};
     bool arithmetic{false};
+    bool isSigned{false};
 
     bool operator==(const WordMetadata&) const = default;
     bool operator<(const WordMetadata& o) const {
-      return std::tie(width, outputBit, countWidth, subtract, right, arithmetic) <
-             std::tie(o.width, o.outputBit, o.countWidth, o.subtract, o.right, o.arithmetic);
+      return std::tie(width, outputBit, countWidth, subtract, right, arithmetic, isSigned) <
+             std::tie(o.width, o.outputBit, o.countWidth, o.subtract, o.right, o.arithmetic, o.isSigned);
     }
   };
   
@@ -277,6 +281,12 @@ class SNLTruthTable {
     return table;
   }
 
+  static SNLTruthTable Compare(uint32_t width, bool equality, bool isSigned,
+      const std::vector<uint64_t>& dependencies) {
+    return Word(equality ? GenericType::EQUAL : GenericType::LESS_THAN,
+        {width, 0, 0, false, false, false, isSigned}, dependencies);
+  }
+
   static SNLTruthTable AddSub(
       uint32_t width,
       bool subtract,
@@ -440,6 +450,19 @@ class SNLTruthTable {
     return inputs.front();
   }
 
+  // Binary comparison inputs are A then B, each most significant bit first.
+  bool evaluateCompare(const std::vector<bool>& inputs) const {
+    if ((genericType_ != GenericType::EQUAL && genericType_ != GenericType::LESS_THAN) ||
+        inputs.size() != size_) throw NLException("Invalid comparison evaluation");
+    for (uint32_t bit = 0; bit < word_.width; ++bit) {
+      if (inputs[bit] != inputs[word_.width + bit]) {
+        if (genericType_ == GenericType::EQUAL) return false;
+        return word_.isSigned && bit == 0 ? inputs[bit] : !inputs[bit];
+      }
+    }
+    return genericType_ == GenericType::EQUAL;
+  }
+
   bool operator==(const SNLTruthTable& o) const {
     return size_ == o.size_ && bits_ == o.bits_ && dependencies_ == o.dependencies_ &&
            genericType_ == o.genericType_ &&
@@ -573,7 +596,9 @@ class SNLTruthTable {
   bool isWordArithmetic() const {
     return genericType_ == GenericType::ADD_SUB ||
            genericType_ == GenericType::MULTIPLY ||
-           genericType_ == GenericType::SHIFT;
+           genericType_ == GenericType::SHIFT ||
+           genericType_ == GenericType::EQUAL ||
+           genericType_ == GenericType::LESS_THAN;
   }
 
   const WordMetadata& getWordMetadata() const {
@@ -713,6 +738,9 @@ class SNLTruthTable {
         case GenericType::TABLE_SELECT:
           throw NLException(
               "getReducedWithConstants() does not support TABLE_SELECT");
+        case GenericType::EQUAL:
+        case GenericType::LESS_THAN:
+          throw NLException("Word comparison constant reduction requires the cofactor evaluator");
         case GenericType::DIVMOD:
           throw NLException(
               "getReducedWithConstants() does not support DIVMOD");
@@ -996,7 +1024,9 @@ class SNLTruthTable {
           (genericType_ == GenericType::SHIFT) != (word_.countWidth != 0) ||
           (genericType_ != GenericType::ADD_SUB && word_.subtract) ||
           (genericType_ != GenericType::SHIFT && (word_.right || word_.arithmetic)) ||
-          (word_.arithmetic && !word_.right)) {
+          (word_.arithmetic && !word_.right) ||
+          ((genericType_ == GenericType::EQUAL || genericType_ == GenericType::LESS_THAN) && word_.outputBit != 0) ||
+          (genericType_ != GenericType::LESS_THAN && word_.isSigned)) {
         throw NLException("Invalid word arithmetic truth table metadata");
       }
       return;

@@ -23,6 +23,7 @@
 #include "NLLibrary.h"
 #include "SNLDesign.h"
 #include "SNLBusTerm.h"
+#include "SNLScalarTerm.h"
 #include "SNLDesignModeling.h"
 #include "SNLInstance.h"
 #include "SNLInstParameter.h"
@@ -78,6 +79,10 @@ std::vector<PrimitiveCase> primitiveCases(bool wide = true) {
     if (!wide && width == 65) continue;
     for (const auto& [name, create] : sized)
       cases.push_back({name + std::to_string(width), [=] { return create(width); }});
+    cases.push_back({"equal" + std::to_string(width), [=] { return NLDB0::getOrCreateCompare(width, true); }});
+    for (bool sign : {false, true})
+      cases.push_back({std::string(sign ? "signed_less" : "unsigned_less") + std::to_string(width),
+          [=] { return NLDB0::getOrCreateCompare(width, false, sign); }});
     for (bool subtract : {false, true})
       cases.push_back({std::string(subtract ? "subtract" : "add") + std::to_string(width),
           [=] { return NLDB0::getOrCreateAddSub(width, subtract); }});
@@ -194,6 +199,13 @@ std::string state(SNLDesign* top) {
       out << truth.toString() << ' ' << truth.isGeneric() << ' '
           << truth.isAnd() << truth.isNand() << truth.isOr() << truth.isNor()
           << truth.isXor() << truth.isXnor() << truth.isMux() << '\n';
+    }
+    if (NLDB0::isCompare(model)) {
+      const auto table = Modeling::getTruthTable(model, NLDB0::getCompareOutput(model)->getOrderID());
+      out << "comparison " << NLDB0::isEquality(model) << ' ' << table.getWordMetadata().width
+          << ' ' << table.getWordMetadata().isSigned << '\n';
+      for (auto dependency : table.getDependencies()) out << dependency << ' ';
+      out << '\n';
     }
     if (NLDB0::isVectorUpdate(model)) {
       for (auto* bit : NLDB0::getVectorUpdateOutput(model)->getBusBits()) {

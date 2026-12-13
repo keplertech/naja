@@ -2923,7 +2923,7 @@ size_t SNLDesignModeling::getTruthTableCount(const SNLDesign* design) {
     if (readOnlyMemory || NLDB0::isWordBitwiseGate(design) ||
         NLDB0::isVectorSelect(design) || NLDB0::isVectorUpdate(design) || NLDB0::isMux2(design) || NLDB0::isTableSelect(design) ||
         NLDB0::isDivMod(design) || NLDB0::isShift(design) ||
-        NLDB0::isMultiply(design) || NLDB0::isAddSub(design)) {
+        NLDB0::isCompare(design) || NLDB0::isMultiply(design) || NLDB0::isAddSub(design)) {
       size_t tableCount = 0;
       for (const auto* term : design->getBitTerms()) {
         if (term->getDirection() != SNLTerm::Direction::Input) {
@@ -2987,9 +2987,11 @@ size_t SNLDesignModeling::getTruthTableCount(const SNLDesign* design) {
 
 SNLTruthTable SNLDesignModeling::getTruthTable(const SNLDesign* design) {
   if (NLDB0::isDB0Primitive(design)) {
+    if (NLDB0::isCompare(design))
+      return NLDB0::getWordTruthTable(design, NLDB0::getCompareOutput(design)->getOrderID());
     if ((NLDB0::isWordBitwiseGate(design) && NLDB0::getWordBitwiseGateSignature(design).width > 1) ||
         isDB0SequentialPrimitive(design) || NLDB0::isMemory(design) ||
-        NLDB0::isShift(design) || NLDB0::isMultiply(design) || NLDB0::isAddSub(design) ||
+        NLDB0::isShift(design) || NLDB0::isCompare(design) || NLDB0::isMultiply(design) || NLDB0::isAddSub(design) ||
         NLDB0::isDivMod(design) || NLDB0::isVectorSelect(design) || NLDB0::isVectorUpdate(design)) {
       return SNLTruthTable();
     }
@@ -3180,7 +3182,7 @@ SNLTruthTable SNLDesignModeling::getTruthTable(const SNLDesign* design,
         throw NLException(reason.str());
       }
       return NLDB0::getDivModTruthTable(design, flatTermID);
-    } else if (NLDB0::isAddSub(design) || NLDB0::isMultiply(design) ||
+    } else if (NLDB0::isCompare(design) || NLDB0::isAddSub(design) || NLDB0::isMultiply(design) ||
                NLDB0::isShift(design)) {
       if (!isOutputTerm) {
         std::ostringstream reason;
@@ -3309,6 +3311,7 @@ SNLTruthTable SNLDesignModeling::getTruthTable(
     throw NLException("SNLDesignModeling::getTruthTable: null instance");
   }
   const auto* model = instance->getModel();
+  if (NLDB0::isCompare(model)) NLDB0::getCompareWidth(instance);
   if (NLDB0::isMemory(model) &&
       NLDB0::getMemorySignature(instance).writePorts == 0) {
     return NLDB0::getRomTruthTable(instance, flatTermID);

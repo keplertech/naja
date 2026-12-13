@@ -182,7 +182,21 @@ Evaluation evaluateGeneric(const SNLTruthTable& table, const std::vector<Value>&
     auto a = word(0, m.width);
     auto b = word(m.width, kind == G::SHIFT ? m.countWidth : m.width);
     Word result(m.width, 0);
-    if (kind == G::ADD_SUB) {
+    if (kind == G::EQUAL || kind == G::LESS_THAN) {
+      auto less = size_t{0};
+      auto equal = size_t{1};
+      for (size_t bit = 0; bit < m.width; ++bit) {
+        auto x = a[bit], y = b[bit];
+        if (m.isSigned && bit + 1 == m.width) {
+          x = f.Not(x);
+          y = f.Not(y);
+        }
+        auto same = f.Not(f.Xor(x, y));
+        less = f.Or(f.And(f.Not(x), y), f.And(same, less));
+        equal = f.And(equal, same);
+      }
+      result[0] = kind == G::EQUAL ? equal : less;
+    } else if (kind == G::ADD_SUB) {
       result = f.add(a, b, m.subtract);
     } else if (kind == G::MULTIPLY) {
       for (size_t i = 0; i < m.width; ++i) {

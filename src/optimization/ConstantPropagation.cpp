@@ -19,6 +19,7 @@
 #include "SNLTruthTable.h"
 #include "NLDB0.h"
 #include "SNLBusTerm.h"
+#include "SNLScalarTerm.h"
 #include "SNLBusTermBit.h"
 #include "SNLUniquifier.h"
 
@@ -198,6 +199,10 @@ void ConstantPropagation::collectConstants() {
 unsigned ConstantPropagation::computeOutputValue(DNLID instanceID) {
   DNLInstanceFull instance = dnl_->getDNLInstanceFromID(instanceID);
   const auto* model = instance.getSNLInstance()->getModel();
+  if (NLDB0::isCompare(model)) {
+    const auto table = NLDB0::getWordTruthTable(model, NLDB0::getCompareOutput(model)->getOrderID());
+    return computeOutputBitValue(instance, table);
+  }
   if (NLDB0::isVectorSelect(model)) {
     if (NLDB0::getVectorSelectSignature(model).selectWidth != 1) return (unsigned)-1;
     std::vector<bool> inputs;
@@ -284,6 +289,10 @@ unsigned ConstantPropagation::computeOutputBitValue(
   }
 
   using Generic = SNLTruthTable::GenericType;
+  if (table.getGenericType() == Generic::EQUAL || table.getGenericType() == Generic::LESS_THAN) {
+    if (constants.size() != table.size()) return (unsigned)-1;
+    return unsigned(table.evaluateCompare(inputs));
+  }
   if (table.getGenericType() == Generic::VECTOR_SELECT) {
     if (constants.size() != table.size()) return (unsigned)-1;
     const auto value = table.evaluateVectorSelect(inputs);

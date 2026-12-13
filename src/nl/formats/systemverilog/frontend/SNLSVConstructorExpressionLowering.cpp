@@ -2855,6 +2855,53 @@ bool SNLSVConstructorImpl::createEqualityAssign(
     return false;
   }
 
+  if (!wildcardRhs) {
+    bool equal = true, known = true;
+    for (size_t bit = 0; bit < compareWidth; ++bit) {
+      auto* a = leftBits[bit];
+      auto* b = rightBits[bit];
+      if ((a->isConstant0() && b->isConstant1()) || (a->isConstant1() && b->isConstant0())) {
+        equal = false;
+        break;
+      }
+      known &= a == b;
+    }
+    if (!equal || known) {
+      createAssignInstance(design, getConstNet(design, equal), lhsBit, sourceRange);
+      return true;
+    }
+    // Elaboration can widen loop-index casts. Matching constant high bits
+    // do not contribute to equality; retain the significant operand width.
+    size_t retainedWidth = compareWidth;
+    while (retainedWidth > 1) {
+      auto* a = leftBits[retainedWidth - 1];
+      auto* b = rightBits[retainedWidth - 1];
+      if (!((a->isConstant0() && b->isConstant0()) ||
+            (a->isConstant1() && b->isConstant1()))) break;
+      --retainedWidth;
+    }
+    GateOutputCacheKey cacheKey{design, "naja_eq", {}};
+    for (size_t bit = 0; bit < retainedWidth; ++bit) cacheKey.inputs.push_back(leftBits[bit]);
+    for (size_t bit = 0; bit < retainedWidth; ++bit) cacheKey.inputs.push_back(rightBits[bit]);
+    if (const auto found = gateOutputCache_.find(cacheKey); found != gateOutputCache_.end()) {
+      createAssignInstance(design, found->second, lhsBit, sourceRange);
+      return true;
+    }
+    auto* model = NLDB0::getOrCreateCompare(retainedWidth, true);
+    auto* instance = SNLInstance::create(design, model);
+    annotateSourceInfo(instance, sourceRange);
+    for (size_t bit = 0; bit < retainedWidth; ++bit) {
+      instance->setTermNet(NLDB0::getCompareInputA(model)->getBit(bit), leftBits[bit]);
+      instance->setTermNet(NLDB0::getCompareInputB(model)->getBit(bit), rightBits[bit]);
+    }
+    auto* result = SNLScalarNet::create(design);
+    annotateSourceInfo(result, sourceRange);
+    instance->setTermNet(NLDB0::getCompareOutput(model), result);
+    gateOutputCache_.emplace(std::move(cacheKey), result);
+    createAssignInstance(design, result, lhsBit, sourceRange);
+    return true;
+  }
+
   auto* const0 = static_cast<SNLBitNet*>(getConstNet(design, false));
   auto* const1 = static_cast<SNLBitNet*>(getConstNet(design, true));
   auto makeBitEquals = [&](SNLBitNet* leftBit, SNLBitNet* rightBit) -> SNLBitNet* {
@@ -2991,167 +3038,28 @@ bool SNLSVConstructorImpl::createRelationalAssign(
     return false;
   }
 
-  auto* const0 = static_cast<SNLBitNet*>(getConstNet(design, false));
-  auto* const1 = static_cast<SNLBitNet*>(getConstNet(design, true));
-  auto makeNot = [&](SNLBitNet* inBit) -> SNLBitNet* {
-    if (!inBit) {
-      return nullptr; // LCOV_EXCL_LINE
-    }
-    if (inBit == const0) {
-      return const1;
-    }
-    if (inBit == const1) {
-      return const0;
-    }
-    return getSingleBitNet(createUnaryGate(
-      design, NLDB0::GateType(NLDB0::GateType::Not), inBit, nullptr, sourceRange));
-  };
-
-  auto makeAnd = [&](SNLBitNet* leftBit, SNLBitNet* rightBit) -> SNLBitNet* {
-    if (!leftBit || !rightBit) {
-      return nullptr; // LCOV_EXCL_LINE
-    }
-    if (leftBit == const0 || rightBit == const0) {
-      return const0;
-    }
-    if (leftBit == const1) {
-      return rightBit;
-    }
-    if (rightBit == const1) {
-      return leftBit;
-    }
-    if (leftBit == rightBit) {
-      return leftBit; // LCOV_EXCL_LINE
-    }
-    return getSingleBitNet(createBinaryGate(
-      design, NLDB0::GateType(NLDB0::GateType::And),
-      leftBit, rightBit, nullptr, sourceRange));
-  };
-
-  auto makeOr = [&](SNLBitNet* leftBit, SNLBitNet* rightBit) -> SNLBitNet* {
-    if (!leftBit || !rightBit) {
-      return nullptr; // LCOV_EXCL_LINE
-    }
-    if (leftBit == const1 || rightBit == const1) {
-      return const1;
-    }
-    if (leftBit == const0) {
-      return rightBit;
-    }
-    if (rightBit == const0) {
-      return leftBit;
-    }
-    if (leftBit == rightBit) {
-      return leftBit; // LCOV_EXCL_LINE
-    }
-    return getSingleBitNet(createBinaryGate(
-      design, NLDB0::GateType(NLDB0::GateType::Or),
-      leftBit, rightBit, nullptr, sourceRange));
-  };
-
-  auto makeXnor = [&](SNLBitNet* leftBit, SNLBitNet* rightBit) -> SNLBitNet* {
-    if (!leftBit || !rightBit) {
-      return nullptr; // LCOV_EXCL_LINE
-    }
-    if (leftBit == rightBit) {
-      return const1;
-    }
-    if (leftBit == const0) {
-      return makeNot(rightBit);
-    }
-    if (rightBit == const0) {
-      return makeNot(leftBit);
-    }
-    if (leftBit == const1) {
-      return rightBit; // LCOV_EXCL_LINE
-    }
-    if (rightBit == const1) {
-      return leftBit;
-    }
-    return getSingleBitNet(createBinaryGate(
-      design, NLDB0::GateType(NLDB0::GateType::Xnor),
-      leftBit, rightBit, nullptr, sourceRange));
-  };
-
-  const bool needsGreater = op == slang::ast::BinaryOperator::GreaterThan ||
-                            op == slang::ast::BinaryOperator::GreaterThanEqual;
-  SNLBitNet* eqBit = const1;
-  SNLBitNet* gtBit = const0;
-  SNLBitNet* ltBit = const0;
-  for (size_t bitIndex = compareWidth; bitIndex-- > 0;) {
-    auto* leftBit = leftBits[bitIndex];
-    auto* rightBit = rightBits[bitIndex];
-    auto* negatedBit = makeNot(needsGreater ? rightBit : leftBit);
-    auto* orderedBit = makeAnd(needsGreater ? leftBit : rightBit, negatedBit);
-    if (!negatedBit || !orderedBit) {
-      return false; // LCOV_EXCL_LINE
-    }
-    auto* eqAndOrdered = makeAnd(eqBit, orderedBit);
-    if (!eqAndOrdered) {
-      return false; // LCOV_EXCL_LINE
-    }
-    auto*& orderedResult = needsGreater ? gtBit : ltBit;
-    orderedResult = makeOr(orderedResult, eqAndOrdered);
-    auto* bitEq = makeXnor(leftBit, rightBit);
-    if (!gtBit || !ltBit || !bitEq) {
-      return false; // LCOV_EXCL_LINE
-    }
-    eqBit = makeAnd(eqBit, bitEq);
-    if (!eqBit) {
-      return false; // LCOV_EXCL_LINE
-    }
-  }
-
   const auto& leftType = leftExpr.type->getCanonicalType();
   const auto& rightType = rightExpr.type->getCanonicalType();
-  const bool signedCompare =
-    leftType.isIntegral() && rightType.isIntegral() &&
-    leftType.isSigned() && rightType.isSigned();
-  if (signedCompare) {
-    auto* signLeft = leftBits.back();
-    auto* signRight = rightBits.back();
-    auto* sameSign = makeXnor(signLeft, signRight);
-    auto* differentSign = makeNot(sameSign);
-    auto* nonNegativeSign = makeNot(needsGreater ? signLeft : signRight);
-    if (!sameSign || !differentSign || !nonNegativeSign) {
-      return false; // LCOV_EXCL_LINE
-    }
-    auto* signOrdered = makeAnd(nonNegativeSign, needsGreater ? signRight : signLeft);
-    auto* ifSameSign = makeAnd(sameSign, needsGreater ? gtBit : ltBit);
-    auto* ifDifferentSign = makeAnd(differentSign, signOrdered);
-    if (!signOrdered || !ifSameSign || !ifDifferentSign) {
-      return false; // LCOV_EXCL_LINE
-    }
-    (needsGreater ? gtBit : ltBit) = makeOr(ifSameSign, ifDifferentSign);
-    if (!gtBit || !ltBit) {
-      return false; // LCOV_EXCL_LINE
-    }
+  const bool signedCompare = leftType.isIntegral() && rightType.isIntegral() &&
+      leftType.isSigned() && rightType.isSigned();
+  const bool reverse = op == slang::ast::BinaryOperator::GreaterThan ||
+      op == slang::ast::BinaryOperator::LessThanEqual;
+  const bool invert = op == slang::ast::BinaryOperator::LessThanEqual ||
+      op == slang::ast::BinaryOperator::GreaterThanEqual;
+  auto* model = NLDB0::getOrCreateCompare(compareWidth, false, signedCompare);
+  auto* instance = SNLInstance::create(design, model);
+  annotateSourceInfo(instance, sourceRange);
+  for (size_t bit = 0; bit < compareWidth; ++bit) {
+    instance->setTermNet(NLDB0::getCompareInputA(model)->getBit(bit),
+        reverse ? rightBits[bit] : leftBits[bit]);
+    instance->setTermNet(NLDB0::getCompareInputB(model)->getBit(bit),
+        reverse ? leftBits[bit] : rightBits[bit]);
   }
-
-  SNLBitNet* relationBit = nullptr;
-  switch (op) {
-    case slang::ast::BinaryOperator::LessThan:
-      relationBit = ltBit;
-      break;
-    case slang::ast::BinaryOperator::LessThanEqual:
-      relationBit = makeOr(ltBit, eqBit);
-      break;
-    case slang::ast::BinaryOperator::GreaterThan:
-      relationBit = gtBit;
-      break;
-    case slang::ast::BinaryOperator::GreaterThanEqual:
-      relationBit = makeOr(gtBit, eqBit);
-      break;
-    // LCOV_EXCL_START
-    default:
-      return false;
-    // LCOV_EXCL_STOP
-  }
-  if (!relationBit) {
-    return false; // LCOV_EXCL_LINE
-  }
-
-  createAssignInstance(design, relationBit, lhsBit, sourceRange);
+  auto* result = invert ? SNLScalarNet::create(design) : lhsBit;
+  if (invert) annotateSourceInfo(result, sourceRange);
+  instance->setTermNet(NLDB0::getCompareOutput(model), result);
+  if (invert) return createUnaryGate(design, NLDB0::GateType(NLDB0::GateType::Not),
+      result, lhsBit, sourceRange);
   return true;
 }
 

@@ -57,6 +57,7 @@ module leaf(input logic [4:0] a, b, input logic [1:0] op,
     z *= second;
     z -= first;
     y >>= op;
+    if ($signed(first) >= $signed(second) && first != second) y = first;
     if (first < second) z[{3'b0, op}] = ^(first + second);
     if (a ==? 5'b1?0xz) z = first;
   end

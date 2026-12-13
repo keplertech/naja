@@ -2748,6 +2748,18 @@ bool evaluateLatchLogic(SNLBitNet* net, const std::unordered_map<SNLBitNet*, boo
   auto read = [&](SNLBitTerm* term) {
     return evaluateLatchLogic(instance->getInstTerm(term)->getNet(), values, depth + 1);
   };
+  if (NLDB0::isCompare(model)) {
+    bool equal = true, less = false;
+    const auto width = NLDB0::getCompareWidth(instance);
+    for (size_t bit = 0; bit < width; ++bit) {
+      auto a = read(NLDB0::getCompareInputA(model)->getBit(bit));
+      auto b = read(NLDB0::getCompareInputB(model)->getBit(bit));
+      if (NLDB0::isSignedCompare(model) && bit + 1 == width) { a = !a; b = !b; }
+      if (a != b) less = !a;
+      equal &= a == b;
+    }
+    return NLDB0::isEquality(model) ? equal : less;
+  }
   if (NLDB0::isAssign(model)) return read(NLDB0::getAssignInput());
   if (NLDB0::isMux2(model)) {
     auto* port = read(NLDB0::getMux2Select(model))

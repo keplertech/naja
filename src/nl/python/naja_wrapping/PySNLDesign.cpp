@@ -792,6 +792,9 @@ GetBoolAttribute(SNLDesign, isMux)
 GetBoolAttributeWithFunction(SNLDesign, isAddSub, NLDB0::isAddSub)
 GetBoolAttributeWithFunction(SNLDesign, isSubtract, NLDB0::isSubtract)
 GetBoolAttributeWithFunction(SNLDesign, isMultiply, NLDB0::isMultiply)
+GetBoolAttributeWithFunction(SNLDesign, isCompare, NLDB0::isCompare)
+GetBoolAttributeWithFunction(SNLDesign, isEquality, NLDB0::isEquality)
+GetBoolAttributeWithFunction(SNLDesign, isSignedCompare, NLDB0::isSignedCompare)
 GetBoolAttributeWithFunction(SNLDesign, isScalarGate, NLDB0::isScalarGate)
 GetBoolAttributeWithFunction(SNLDesign, isWordBitwiseGate, NLDB0::isWordBitwiseGate)
 
@@ -1115,6 +1118,12 @@ PyMethodDef PySNLDesign_Methods[] = {
     "Returns True if this design is an NLDB0 add or subtract primitive"},
   { "isSubtract", (PyCFunction)PySNLDesign_isSubtract, METH_NOARGS,
     "Returns True if this design is an NLDB0 subtract primitive"},
+  { "isCompare", (PyCFunction)PySNLDesign_isCompare, METH_NOARGS,
+    "Returns True for a word comparison primitive"},
+  { "isEquality", (PyCFunction)PySNLDesign_isEquality, METH_NOARGS,
+    "Returns True for a word equality primitive"},
+  { "isSignedCompare", (PyCFunction)PySNLDesign_isSignedCompare, METH_NOARGS,
+    "Returns True for a signed word ordering primitive"},
   { "isMultiply", (PyCFunction)PySNLDesign_isMultiply, METH_NOARGS,
     "Returns True if this design is an NLDB0 multiply primitive"},
   { "isScalarGate", (PyCFunction)PySNLDesign_isScalarGate, METH_NOARGS, "Is a canonical scalar gate."},

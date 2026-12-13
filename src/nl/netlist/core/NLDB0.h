@@ -39,7 +39,7 @@ class NLDB0 {
   friend class NLUniverse;
   public:
     // Snapshot compatibility version for canonical primitive library identities.
-    static constexpr unsigned LibraryIDVersion = 9;
+    static constexpr unsigned LibraryIDVersion = 10;
 
     /// Opaque verification-source capture. This primitive does not interpret
     /// source text or define a Boolean / temporal execution model. Bindings
@@ -221,6 +221,18 @@ class NLDB0 {
     static SNLBusTerm* getAddSubInputA(const SNLDesign* design);
     static SNLBusTerm* getAddSubInputB(const SNLDesign* design);
     static SNLBusTerm* getAddSubOutput(const SNLDesign* design);
+
+    /// Compare equally sized bit vectors. Signed ordering uses two's complement;
+    /// equality ignores signedness. Frontends own sizing and value-domain rules.
+    static SNLDesign* getOrCreateCompare(size_t width, bool equality, bool isSigned = false);
+    static bool isCompare(const SNLDesign* design);
+    static bool isEquality(const SNLDesign* design);
+    static bool isSignedCompare(const SNLDesign* design);
+    static size_t getCompareWidth(const SNLDesign* design);
+    static size_t getCompareWidth(const SNLInstance* instance);
+    static SNLBusTerm* getCompareInputA(const SNLDesign* design);
+    static SNLBusTerm* getCompareInputB(const SNLDesign* design);
+    static SNLScalarTerm* getCompareOutput(const SNLDesign* design);
 
     struct TableSelectSignature {
       size_t width {0};

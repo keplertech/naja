@@ -2529,7 +2529,10 @@ TEST_F(NLDB0Test, CanonicalLibraryGroupsEndWithGateFamilies) {
     NLDB0::getOrCreateVectorSelect({4, 2, 3, true}),
     NLDB0::getOrCreateFormalProperty(4),
     NLDB0::getOrCreateALDFF(4),
-    NLDB0::getOrCreateWordBitwiseGate(NLDB0::GateType::And, 2, 4)
+    NLDB0::getOrCreateWordBitwiseGate(NLDB0::GateType::And, 2, 4),
+    NLDB0::getOrCreateCompare(4, true),
+    NLDB0::getOrCreateCompare(4, false),
+    NLDB0::getOrCreateCompare(4, false, true)
   };
   for (size_t id = 0; id < fixedFamilies.size(); ++id) {
     if (auto* model = fixedFamilies[id]) {
@@ -3137,4 +3140,68 @@ TEST(NLDB0BitwiseGateTest, ModelingAndCanonicalIdentity) {
   EXPECT_THROW(NLDB0::getWordBitwiseGateSignature(instance), NLException);
   universe->destroy();
   EXPECT_EQ(nullptr, NLDB0::getOrCreateWordBitwiseGate(G::And, 2, 4));
+}
+
+TEST_F(NLDB0Test, CanonicalComparisonsAndFormalDependencies) {
+  NLUniverse::create();
+  for (size_t width : {1u, 5u, 97u}) {
+    for (int mode = 0; mode < 3; ++mode) {
+      auto* model = NLDB0::getOrCreateCompare(width, mode == 0, mode == 2);
+      EXPECT_EQ(model, NLDB0::getOrCreateCompare(width, mode == 0, mode == 2));
+      EXPECT_TRUE(NLDB0::isCompare(model));
+      EXPECT_EQ(mode == 0, NLDB0::isEquality(model));
+      EXPECT_EQ(mode == 2, NLDB0::isSignedCompare(model));
+      EXPECT_EQ(width, NLDB0::getCompareWidth(model));
+      auto* output = NLDB0::getCompareOutput(model);
+      EXPECT_EQ(1, SNLDesignModeling::getTruthTableCount(model));
+      const auto table = SNLDesignModeling::getTruthTable(model, output->getOrderID());
+      EXPECT_EQ(mode == 0 ? SNLTruthTable::GenericType::EQUAL : SNLTruthTable::GenericType::LESS_THAN,
+          table.getGenericType());
+      EXPECT_EQ(width * 2, table.size());
+      EXPECT_EQ(width, table.getWordMetadata().width);
+      EXPECT_EQ(mode == 2, table.getWordMetadata().isSigned);
+      EXPECT_EQ(0, table.getWordMetadata().outputBit);
+      std::vector<size_t> inputs;
+      for (auto* operand : {NLDB0::getCompareInputA(model), NLDB0::getCompareInputB(model)})
+        for (auto* bit : operand->getBits()) inputs.push_back(bit->getOrderID());
+      EXPECT_EQ(NLBitDependencies::encodeBits(inputs), table.getDependencies());
+      EXPECT_THROW(NLDB0::getWordTruthTable(model, inputs.front()), NLException);
+    }
+  }
+  EXPECT_THROW(NLDB0::getOrCreateCompare(0, true), NLException);
+  EXPECT_THROW(NLDB0::getOrCreateCompare(std::numeric_limits<size_t>::max(), false), NLException);
+  EXPECT_THROW(NLDB0::getOrCreateCompare(4, true, true), NLException);
+  EXPECT_THROW(NLDB0::getCompareWidth(static_cast<SNLDesign*>(nullptr)), NLException);
+  EXPECT_THROW(NLDB0::getCompareWidth(static_cast<SNLInstance*>(nullptr)), NLException);
+}
+
+TEST_F(NLDB0Test, ComparisonModelEvaluationAndParameterValidation) {
+  auto* universe = NLUniverse::create();
+  auto* db = NLDB::create(universe);
+  auto* library = NLLibrary::create(db, NLLibrary::Type::Standard);
+  auto* top = SNLDesign::create(library, NLName("top"));
+  for (int mode = 0; mode < 3; ++mode) {
+    auto* model = NLDB0::getOrCreateCompare(4, mode == 0, mode == 2);
+    auto* instance = SNLInstance::create(top, model);
+    const auto table = SNLDesignModeling::getTruthTable(instance,
+        NLDB0::getCompareOutput(model)->getOrderID());
+    EXPECT_THROW(table.evaluateCompare({}), NLException);
+    for (unsigned a = 0; a < 16; ++a) for (unsigned b = 0; b < 16; ++b) {
+      std::vector<bool> inputs;
+      for (unsigned value : {a, b}) for (int bit = 3; bit >= 0; --bit)
+        inputs.push_back((value >> bit) & 1);
+      const int x = a & 8 ? int(a) - 16 : int(a);
+      const int y = b & 8 ? int(b) - 16 : int(b);
+      EXPECT_EQ(mode == 0 ? a == b : mode == 1 ? a < b : x < y, table.evaluateCompare(inputs));
+    }
+    auto* parameter = SNLInstParameter::create(instance, model->getParameter(NLName("WIDTH")), "5");
+    EXPECT_THROW(NLDB0::getCompareWidth(instance), NLException);
+    EXPECT_THROW(SNLDesignModeling::getTruthTable(instance,
+        NLDB0::getCompareOutput(model)->getOrderID()), NLException);
+    parameter->destroy();
+    if (mode != 0) {
+      SNLInstParameter::create(instance, model->getParameter(NLName("SIGNED")), mode == 2 ? "0" : "1");
+      EXPECT_THROW(NLDB0::getCompareWidth(instance), NLException);
+    }
+  }
 }

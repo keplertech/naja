@@ -102,6 +102,17 @@ inline bool evaluateRTL(SNLBitNet* net, std::unordered_map<SNLBitNet*, bool>& va
     inputs.push_back(read(NLDB0::getVectorUpdateEnable(model)));
     value = NLDB0::getVectorUpdateTruthTable(model,
         output->getOrderID()).evaluateVectorUpdate(inputs);
+  } else if (NLDB0::isCompare(model)) {
+    bool equal = true, less = false;
+    const auto width = NLDB0::getCompareWidth(driver);
+    for (size_t bit = 0; bit < width; ++bit) {
+      auto a = read(NLDB0::getCompareInputA(model)->getBit(bit));
+      auto b = read(NLDB0::getCompareInputB(model)->getBit(bit));
+      if (NLDB0::isSignedCompare(model) && bit + 1 == width) { a = !a; b = !b; }
+      if (a != b) less = !a;
+      equal &= a == b;
+    }
+    value = NLDB0::isEquality(model) ? equal : less;
   } else if (NLDB0::isFA(model)) {
     const auto a = read(NLDB0::getFAInputA());
     const auto b = read(NLDB0::getFAInputB());

@@ -80,6 +80,10 @@ namespace {
     ALDFFLibraryID,
     WordBitwiseGateLibraryID,
 
+    EqualLibraryID,
+    LessUnsignedLibraryID,
+    LessSignedLibraryID,
+
     // One ID per GateType; designID carries fan-in or fan-out.
     // Add fixed families above this final enumerator.
     ScalarGateLibraryIDBase
@@ -1734,6 +1738,82 @@ SNLDesign* NLDB0::getOrCreateMultiply(size_t width) {
   return model;
 }
 
+bool NLDB0::isCompare(const SNLDesign* design) {
+  return design && design->isPrimitive() &&
+      (design->getLibrary() == getPrimitiveLibrary(EqualLibraryID) ||
+       design->getLibrary() == getPrimitiveLibrary(LessUnsignedLibraryID) ||
+       design->getLibrary() == getPrimitiveLibrary(LessSignedLibraryID));
+}
+
+bool NLDB0::isEquality(const SNLDesign* design) {
+  return isCompare(design) && design->getLibrary()->getID() == EqualLibraryID;
+}
+
+bool NLDB0::isSignedCompare(const SNLDesign* design) {
+  return isCompare(design) && design->getLibrary()->getID() == LessSignedLibraryID;
+}
+
+size_t NLDB0::getCompareWidth(const SNLDesign* design) {
+  if (!isCompare(design)) throw NLException("Design is not a comparison primitive");
+  return getMemoryDecimalParameter(design, "WIDTH");
+}
+
+size_t NLDB0::getCompareWidth(const SNLInstance* instance) {
+  if (!instance || !isCompare(instance->getModel()))
+    throw NLException("Instance is not a comparison primitive");
+  const auto* model = instance->getModel();
+  const auto width = getCompareWidth(model);
+  for (const auto* name : {"WIDTH", "SIGNED"}) {
+    if (auto* parameter = instance->getInstParameter(NLName(name));
+        parameter && (!model->getParameter(NLName(name)) ||
+            parameter->getValue() != model->getParameter(NLName(name))->getValue()))
+      throw NLException("Comparison instance parameters differ from its model");
+  }
+  return width;
+}
+
+SNLBusTerm* NLDB0::getCompareInputA(const SNLDesign* design) {
+  getCompareWidth(design);
+  return design->getBusTerm(Term0ID);
+}
+
+SNLBusTerm* NLDB0::getCompareInputB(const SNLDesign* design) {
+  getCompareWidth(design);
+  return design->getBusTerm(Term1ID);
+}
+
+SNLScalarTerm* NLDB0::getCompareOutput(const SNLDesign* design) {
+  getCompareWidth(design);
+  return design->getScalarTerm(Term2ID);
+}
+
+SNLDesign* NLDB0::getOrCreateCompare(size_t width, bool equality, bool isSigned) {
+  if (!width || width - 1 > static_cast<size_t>(std::numeric_limits<NLID::Bit>::max()) ||
+      width > static_cast<size_t>(std::numeric_limits<NLID::DesignID>::max()))
+    throw NLException("Invalid comparison width");
+  if (equality && isSigned) throw NLException("Equality has no signed variant");
+  const auto name = equality ? "naja_eq" : "naja_lt";
+  const auto family = equality ? EqualLibraryID : isSigned ? LessSignedLibraryID : LessUnsignedLibraryID;
+  auto* library = getOrCreatePrimitiveLibrary(family,
+      equality ? name : isSigned ? "naja_lt_signed" : "naja_lt_unsigned");
+  if (!library) return nullptr;
+  const auto id = static_cast<NLID::DesignID>(width);
+  if (auto* existing = library->getSNLDesign(id)) return existing;
+  auto* model = SNLDesign::create(library, id, SNLDesign::Type::Primitive,
+      NLName(std::string(name) + "__w" + std::to_string(width) + (isSigned ? "_s" : "")));
+  SNLParameter::create(model, NLName("WIDTH"), SNLParameter::Type::Decimal, std::to_string(width));
+  if (!equality)
+    SNLParameter::create(model, NLName("SIGNED"), SNLParameter::Type::Decimal, isSigned ? "1" : "0");
+  auto* a = SNLBusTerm::create(model, Term0ID, SNLTerm::Direction::Input, width - 1, 0, NLName("A"));
+  auto* b = SNLBusTerm::create(model, Term1ID, SNLTerm::Direction::Input, width - 1, 0, NLName("B"));
+  auto* y = SNLScalarTerm::create(model, Term2ID, SNLTerm::Direction::Output, NLName("Y"));
+  auto inputs = collectBitTerms(*a);
+  const auto bBits = collectBitTerms(*b);
+  inputs.insert(inputs.end(), bBits.begin(), bBits.end());
+  SNLDesignModeling::addCombinatorialArcs(inputs, {y});
+  return model;
+}
+
 bool NLDB0::isAddSub(const SNLDesign* design) {
   return design && design->isPrimitive() &&
       (design->getLibrary() == getPrimitiveLibrary(AddLibraryID) ||
@@ -2541,15 +2621,18 @@ SNLTruthTable NLDB0::getWordTruthTable(
   const bool addSub = isAddSub(design);
   const bool multiply = isMultiply(design);
   const bool shift = isShift(design);
-  if (!addSub && !multiply && !shift) {
+  const bool compare = isCompare(design);
+  if (!addSub && !multiply && !shift && !compare) {
     throw NLException(
         "NLDB0::getWordTruthTable: design is not a word arithmetic primitive");
   }
   const SNLBusTerm* first = shift ? getShiftData(design)
+      : compare ? getCompareInputA(design)
       : addSub ? getAddSubInputA(design) : getMultiplyInputA(design);
   const SNLBusTerm* second = shift ? getShiftCount(design)
+      : compare ? getCompareInputB(design)
       : addSub ? getAddSubInputB(design) : getMultiplyInputB(design);
-  const SNLBusTerm* output = shift ? getShiftOutput(design)
+  const SNLTerm* output = compare ? static_cast<SNLTerm*>(getCompareOutput(design)) : shift ? getShiftOutput(design)
       : addSub ? getAddSubOutput(design) : getMultiplyOutput(design);
   const SNLBitTerm* outputTerm = nullptr;
   for (const auto* term : design->getBitTerms()) {
@@ -2581,8 +2664,12 @@ SNLTruthTable NLDB0::getWordTruthTable(
       dependencies.push_back(bit->getOrderID());
     }
   }
-  const auto outputBit = static_cast<uint32_t>(outputTerm->getBit());
+  const auto outputBit = compare ? 0u : static_cast<uint32_t>(outputTerm->getBit());
   const auto encoded = NLBitDependencies::encodeBits(dependencies);
+  if (compare) {
+    return SNLTruthTable::Compare(static_cast<uint32_t>(width), isEquality(design),
+        isSignedCompare(design), encoded);
+  }
   if (shift) {
     const auto signature = getShiftSignature(design);
     return SNLTruthTable::Shift(
@@ -2602,6 +2689,7 @@ SNLTruthTable NLDB0::getPrimitiveTruthTable(const SNLDesign* design) {
       throw NLException("Bitwise gate requires an output-bit truth table");
     return getWordBitwiseGateTruthTable(design, getWordBitwiseGateOutput(design)->getBit(0)->getOrderID());
   }
+  if (isCompare(design)) return getWordTruthTable(design, getCompareOutput(design)->getOrderID());
   if (isAddSub(design)) {
     throw NLException("NLDB0::getPrimitiveTruthTable: add/subtract primitive has no truth table");
   }
@@ -4303,6 +4391,12 @@ SNLDesign* NLDB0::getOrCreatePrimitive(
           getBooleanParameter(parameters, "SIGNED")});
     case TableSelectLibraryID:
       return getOrCreateTableSelect(tableSelectSignatureFromParameters(parameters));
+    case EqualLibraryID:
+      return getOrCreateCompare(size_t(designID), true);
+    case LessUnsignedLibraryID:
+      return getOrCreateCompare(size_t(designID), false);
+    case LessSignedLibraryID:
+      return getOrCreateCompare(size_t(designID), false, true);
     case AddLibraryID:
       return getOrCreateAddSub(size_t(designID), false);
     case SubtractLibraryID:
