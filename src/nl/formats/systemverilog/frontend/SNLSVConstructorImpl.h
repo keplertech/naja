@@ -1577,6 +1577,17 @@ class SNLSVConstructorImpl {
                                     const std::vector<SNLNet*>& inputNets, SNLNet*& outNet,
                                     const std::optional<slang::SourceRange>& sourceRange = std::nullopt);
 
+    SNLInstance* createWordGateInstance(
+      SNLDesign* design, const NLDB0::GateType& type,
+      const std::vector<std::vector<SNLBitNet*>>& operands,
+      const std::vector<SNLBitNet*>& output,
+      const std::optional<slang::SourceRange>& sourceRange);
+
+    std::vector<SNLBitNet*> createWordGateResult(
+      SNLDesign* design, const NLDB0::GateType& type,
+      const std::vector<std::vector<SNLBitNet*>>& operands,
+      const std::optional<slang::SourceRange>& sourceRange);
+
     bool hasNonTransferableAliasMetadata(const SNLDesignObject* object) const;
 
     void retainAliasSourceLocation(

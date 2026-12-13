@@ -9,68 +9,106 @@ namespace naja::NL::svconstructor {
 SNLInstance* SNLSVConstructorImpl::createGateInstance(SNLDesign* design, const NLDB0::GateType& type,
                                 const std::vector<SNLNet*>& inputNets, SNLNet*& outNet,
                                 const std::optional<slang::SourceRange>& sourceRange) {
-  if (inputNets.empty()) {
-    return nullptr; // LCOV_EXCL_LINE
+  if (inputNets.empty()) return nullptr;
+  if (!outNet) {
+    outNet = SNLScalarNet::create(design);
+    annotateSourceInfo(outNet, sourceRange);
   }
-  if (type.isNInput()) {
-    auto gate = NLDB0::getOrCreateNInputScalarGate(type, inputNets.size());
-    auto inst = SNLInstance::create(design, gate);
-    annotateSourceInfo(inst, sourceRange);
-    auto inputs = NLDB0::getScalarGateNTerms(gate);
-    auto output = NLDB0::getScalarGateSingleTerm(gate);
-    if (!inputs || !output) {
-      return nullptr; // LCOV_EXCL_LINE
-    }
-    for (size_t i = 0; i < inputNets.size(); ++i) {
-      auto bit = inputs->getBitAtPosition(i);
-      if (!bit) {
-        continue; // LCOV_EXCL_LINE
-      }
-      auto instTerm = inst->getInstTerm(bit);
-      if (instTerm) {
-        instTerm->setNet(inputNets[i]);
-      }
-    }
-    if (!outNet) {
-      // LCOV_EXCL_START
-      outNet = SNLScalarNet::create(design);
-      annotateSourceInfo(outNet, sourceRange);
-      // LCOV_EXCL_STOP
-    }
-    if (auto outTerm = inst->getInstTerm(output)) {
-      outTerm->setNet(outNet);
-    }
-    return inst;
+  std::vector<std::vector<SNLBitNet*>> operands;
+  for (auto* input : inputNets) operands.push_back(collectBits(input));
+  return createWordGateInstance(design, type, operands, collectBits(outNet), sourceRange);
+}
+
+SNLInstance* SNLSVConstructorImpl::createWordGateInstance(
+  SNLDesign* design, const NLDB0::GateType& type,
+  const std::vector<std::vector<SNLBitNet*>>& operands,
+  const std::vector<SNLBitNet*>& output,
+  const std::optional<slang::SourceRange>& sourceRange) {
+  using K = SNLRTLPrimitives::GateKind;
+  K kind;
+  switch (type) {
+    case NLDB0::GateType::And: kind = K::And; break;
+    case NLDB0::GateType::Nand: kind = K::Nand; break;
+    case NLDB0::GateType::Or: kind = K::Or; break;
+    case NLDB0::GateType::Nor: kind = K::Nor; break;
+    case NLDB0::GateType::Xor: kind = K::Xor; break;
+    case NLDB0::GateType::Xnor: kind = K::Xnor; break;
+    case NLDB0::GateType::Buf: kind = K::Buf; break;
+    case NLDB0::GateType::Not: kind = K::Not; break;
+    default: return nullptr;
   }
-  if (type.isNOutput()) {
-    if (inputNets.size() != 1) {
-      return nullptr; // LCOV_EXCL_LINE
-    }
-    auto gate = NLDB0::getOrCreateNOutputScalarGate(type, 1);
-    auto inst = SNLInstance::create(design, gate);
-    annotateSourceInfo(inst, sourceRange);
-    auto input = NLDB0::getScalarGateSingleTerm(gate);
-    auto outputs = NLDB0::getScalarGateNTerms(gate);
-    if (!input || !outputs) {
-      return nullptr; // LCOV_EXCL_LINE
-    }
-    if (auto instTerm = inst->getInstTerm(input)) {
-      instTerm->setNet(inputNets[0]);
-    }
-    if (!outNet) {
-      // LCOV_EXCL_START
-      outNet = SNLScalarNet::create(design);
-      annotateSourceInfo(outNet, sourceRange);
-      // LCOV_EXCL_STOP
-    }
-    if (auto outBit = outputs->getBitAtPosition(0)) {
-      if (auto outTerm = inst->getInstTerm(outBit)) {
-        outTerm->setNet(outNet);
+  // A reduction with one lane is a unary operation, not a lane-wise reduction.
+  if (operands.size() == 1 && type.isNInput())
+    kind = (kind == K::Nand || kind == K::Nor || kind == K::Xnor) ? K::Not : K::Buf;
+  auto* instance = SNLRTLPrimitives::createWordBitwiseGate(design, kind, operands, output);
+  annotateSourceInfo(instance, sourceRange);
+  return instance;
+}
+
+std::vector<SNLBitNet*> SNLSVConstructorImpl::createWordGateResult(
+  SNLDesign* design, const NLDB0::GateType& type,
+  const std::vector<std::vector<SNLBitNet*>>& operands,
+  const std::optional<slang::SourceRange>& sourceRange) {
+  const auto width = operands.front().size();
+  std::vector<SNLBitNet*> result(width, nullptr);
+  std::vector<size_t> pending;
+  std::vector<size_t> laneResult(width);
+  std::unordered_map<GateOutputCacheKey, size_t, GateOutputCacheKeyHash> pendingResults;
+  std::vector<std::vector<SNLBitNet*>> normalized(operands.size());
+  for (size_t lane = 0; lane < width; ++lane) {
+    auto*& value = result[lane];
+    auto* a = operands[0][lane];
+    if (operands.size() == 1 && type == NLDB0::GateType::Not && a->isConstant()) {
+      value = a->isConstant0() ? getConstNet(design, true) : a->isConstant1() ?
+          getConstNet(design, false) : getConstNet(design, slang::logic_t::x);
+    } else if (operands.size() == 2) {
+      auto* b = operands[1][lane];
+      if (type == NLDB0::GateType::And) {
+        if (a->isConstant0() || b->isConstant0()) value = getConstNet(design, false);
+        else if (a->isConstant1()) value = b;
+        else if (b->isConstant1()) value = a;
+      } else if (type == NLDB0::GateType::Or) {
+        if (a->isConstant1() || b->isConstant1()) value = getConstNet(design, true);
+        else if (a->isConstant0()) value = b;
+        else if (b->isConstant0()) value = a;
+      } else if (type == NLDB0::GateType::Xor) {
+        if (a->isConstant0()) value = b;
+        else if (b->isConstant0()) value = a;
       }
     }
-    return inst;
+    if (value) {
+      if (value->isConstantZ()) value = getConstNet(design, slang::logic_t::x);
+      continue;
+    }
+    // Share existing lane results, including width-one control expressions.
+    // Lookup only: pointer hashing never drives observable traversal order.
+    GateOutputCacheKey key{design, type.getString(), {}};
+    for (const auto& operand : operands) key.inputs.push_back(operand[lane]);
+    if (const auto found = gateOutputCache_.find(key); found != gateOutputCache_.end()) {
+      value = getSingleBitNet(found->second);
+      continue;
+    }
+    const auto [found, inserted] = pendingResults.emplace(std::move(key), pending.size());
+    laneResult[lane] = found->second;
+    if (!inserted) continue;
+    pending.push_back(lane);
+    for (size_t operand = 0; operand < operands.size(); ++operand)
+      normalized[operand].push_back(operands[operand][lane]);
   }
-  return nullptr; // LCOV_EXCL_LINE
+  if (pending.empty()) return result;
+  auto* output = pending.size() == 1 ? static_cast<SNLNet*>(SNLScalarNet::create(design)) :
+      SNLBusNet::create(design, pending.size() - 1, 0);
+  annotateSourceInfo(output, sourceRange);
+  auto bits = collectBits(output);
+  createWordGateInstance(design, type, normalized, bits, sourceRange);
+  for (size_t index = 0; index < pending.size(); ++index) {
+    GateOutputCacheKey key{design, type.getString(), {}};
+    for (const auto& operand : normalized) key.inputs.push_back(operand[index]);
+    gateOutputCache_.emplace(std::move(key), bits[index]);
+  }
+  for (size_t lane = 0; lane < width; ++lane)
+    if (!result[lane]) result[lane] = bits[laneResult[lane]];
+  return result;
 }
 
 bool SNLSVConstructorImpl::hasNonTransferableAliasMetadata(const SNLDesignObject* object) const {

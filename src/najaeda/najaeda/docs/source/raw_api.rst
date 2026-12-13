@@ -633,6 +633,16 @@ Sampled asynchronous loads
 ~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 Gate terminology distinguishes the representation from the Boolean operation:
+SystemVerilog and VHDL RTL loading creates word-level bitwise primitives,
+including width-one control logic. A normalized vector operation shares one
+word gate across its lanes; constant folding and reuse of existing lane results
+may reduce the width of newly created hardware. Logical operators and reductions
+first form Boolean conditions, then use width-one word gates. Scalar gate
+primitives remain available through direct construction and structural Verilog
+loading. Gate-level Verilog export emits structural gates per lane, so a
+structural Verilog reload can contain scalar gates. Code inspecting RTL instances should use ``isWordBitwiseGate()`` and
+``getWordBitwiseGateSignature()`` instead of relying on scalar gate shapes.
+
 ``design.isScalarGate()`` identifies the existing one-bit gate family. An
 ``and_4`` reduces four individual bits to one bit; ``buf_4`` and ``not_4``
 replicate one input bit to four outputs. The bus term in this family groups

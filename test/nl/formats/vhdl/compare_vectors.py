@@ -19,7 +19,7 @@ def main():
     run([args.nvc, "--version"], fixtures)
     with tempfile.TemporaryDirectory(prefix="naja-vhdl-vectors-") as work:
         run([args.nvc, "--std=2008", "-a", str(fixtures / "vectors.vhd"),
-             str(fixtures / "vectors_tb.vhd")], work)
+             str(fixtures / "word_bits.vhd"), str(fixtures / "vectors_tb.vhd")], work)
         run([args.nvc, "--std=2008", "-e", "vectors_tb"], work)
         output = run([args.nvc, "--std=2008", "-r", "vectors_tb",
                       "--stop-time=10ns"], work)
@@ -31,6 +31,9 @@ def main():
         run([args.adapter,
              "--gtest_filter=VHDLConstructorTest.PreservesVectorRangesAndPositionalMuxMapping"],
             work, dict(os.environ, VHDL_VECTOR_REFERENCE=str(trace)))
+        run([args.adapter,
+             "--gtest_filter=VHDLConstructorTest.WordBitwiseNativeReference"],
+            work, dict(os.environ, HDL_WORD_REFERENCE=str(Path(work, "word_trace.txt"))))
     print("Ascending and descending vector mapping matches NVC.")
 
 

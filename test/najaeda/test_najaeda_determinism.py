@@ -510,6 +510,11 @@ def worker(kind, source, output, run):
     else:
         raise ValueError(kind)
     output = Path(output)
+    if kind in ("sv", "vhd"):
+        for library in db.getLibraries():
+            for design in library.getSNLDesigns():
+                for instance in design.getInstances():
+                    assert not instance.getModel().isScalarGate()
     dump_state(output / "original", timing=kind in ("sv_timing", "sv_resets", "liberty_timing"), resets=kind == "sv_resets", graphs=kind == "v_graph", cones=kind == "liberty_cones", partial=kind == "liberty_timing")
     universe.destroy()
     if kind in ("sv_liberty", "vhd_liberty"):
@@ -623,6 +628,26 @@ library (binary) {
 
     def test_word_bitwise_primitives(self):
         self.check_determinism("bitwise", "")
+
+    def test_frontend_word_bitwise_gates(self):
+        for width in (1, 4, 33):
+            with self.subTest(width=width, language="sv"):
+                self.check_determinism("sv", f"""
+module top(input [{width-1}:0] a,b,c, input select,
+           output [{width-1}:0] y, output flag);
+  assign y = select ? ~(a & b & c) : (a ~^ b ~^ c) | c;
+  assign flag = (|a) && (&b) || (^c);
+endmodule
+""")
+            with self.subTest(width=width, language="vhd"):
+                self.check_determinism("vhd", f"""
+entity top is port(a,b,c : in bit_vector(7 to {width+6}); select_value : in bit;
+ y : out bit_vector({width+3} downto 4); flag : out bit); end;
+architecture rtl of top is begin
+ y <= not (a and b and c) when select_value = '1' else (a xnor b xnor c) or c;
+ flag <= ((or a) and (and b)) or (xor c);
+end;
+""")
 
     def test_logic_cone_mixed_timing(self):
         self.check_determinism("liberty_cones", """

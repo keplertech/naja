@@ -30,6 +30,8 @@ cc_test(
     ],
     deps = [
         "//src/nl/formats/hdl:naja_snl_hdl",
+        "//src/nl/formats/systemverilog:naja_snl_systemverilog",
+        "//src/nl/formats/vhdl:naja_snl_vhdl",
         "//src/nl/formats/liberty:naja_snl_liberty",
         "//src/nl/netlist:naja_snl_visual",
         "//src/optimization:naja_opt",

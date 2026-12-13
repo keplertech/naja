@@ -2237,22 +2237,22 @@ void SNLSVConstructorImpl::createContinuousAssigns(SNLDesign* design, const Inst
           continue;
         }
         collectBinaryOperands(*rhs, binaryExpr.op, operands);
+        // A chain of binary XNORs inverts once per binary operator, whereas
+        // the word primitive inverts parity once for its entire operand list.
+        if (binaryExpr.op == slang::ast::BinaryOperator::BinaryXnor && operands.size() % 2 == 1)
+          gateType = NLDB0::GateType(NLDB0::GateType::Xor);
       }
     } else if (rhs->kind == slang::ast::ExpressionKind::UnaryOp) {
       const auto& unaryExpr = rhs->as<slang::ast::UnaryExpression>();
-      const auto* operandExpr = stripConversions(unaryExpr.operand());
+      const auto* operandExpr = &unaryExpr.operand();
       if (unaryExpr.op == slang::ast::UnaryOperator::BitwiseNot && operandExpr &&
           operandExpr->kind == slang::ast::ExpressionKind::BinaryOp) {
         const auto& binaryExpr = operandExpr->as<slang::ast::BinaryExpression>();
         switch (binaryExpr.op) {
           case slang::ast::BinaryOperator::BinaryAnd:
-          // ~(a && b) on 1-bit operands is equivalent to ~(a & b) = Nand
-          case slang::ast::BinaryOperator::LogicalAnd:
             gateType = NLDB0::GateType(NLDB0::GateType::Nand);
             break;
           case slang::ast::BinaryOperator::BinaryOr:
-          // ~(a || b) on 1-bit operands is equivalent to ~(a | b) = Nor
-          case slang::ast::BinaryOperator::LogicalOr:
             gateType = NLDB0::GateType(NLDB0::GateType::Nor);
             break;
           case slang::ast::BinaryOperator::BinaryXor:

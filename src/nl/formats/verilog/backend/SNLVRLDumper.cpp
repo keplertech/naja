@@ -2059,11 +2059,6 @@ bool SNLVRLDumper::dumpInstance(
   }
   if (auto* model = instance->getModel(); NLDB0::isWordBitwiseGate(model)) {
     const auto signature = NLDB0::getWordBitwiseGateSignature(instance);
-    using G = NLDB0::GateType;
-    const auto type = signature.type;
-    const bool invert = type == G::Nand || type == G::Nor || type == G::Xnor || type == G::Not;
-    const char* op = (type == G::And || type == G::Nand) ? " & " :
-        (type == G::Or || type == G::Nor) ? " | " : " ^ ";
     const auto pin = [&](SNLBitTerm* term) {
       auto* instTerm = instance->getInstTerm(term);
       return instTerm->getNet() ? getBitNetString(instTerm->getNet(), naming) :
@@ -2071,13 +2066,10 @@ bool SNLVRLDumper::dumpInstance(
     };
     for (size_t bit = 0; bit < signature.width; ++bit) {
       dumpAttributes(instance, o, AttributeDumpSite::Instance);
-      o << "assign " << pin(NLDB0::getWordBitwiseGateOutput(model)->getBit(bit)) << " = ";
-      if (invert) o << "~";
-      o << "(";
-      for (size_t operand = 0; operand < signature.nbOperands; ++operand) {
-        if (operand) o << op;
-        o << pin(NLDB0::getWordBitwiseGateOperand(model, operand)->getBit(bit));
-      }
+      o << signature.type.getString() << " ("
+        << pin(NLDB0::getWordBitwiseGateOutput(model)->getBit(bit));
+      for (size_t operand = 0; operand < signature.nbOperands; ++operand)
+        o << ", " << pin(NLDB0::getWordBitwiseGateOperand(model, operand)->getBit(bit));
       o << ");\n";
     }
     return true;

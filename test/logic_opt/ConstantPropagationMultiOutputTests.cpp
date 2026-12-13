@@ -2,6 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "gtest/gtest.h"
+#include "SNLSVConstructor.h"
+#include "VHDLConstructor.h"
+#include <filesystem>
+#include <fstream>
 
 #include "../nl/formats/vhdl/VHDLTestUtils.h"
 
@@ -359,3 +363,73 @@ TEST_P(MultiOutputConstantPropagationTests, MultiChunkTablesReducePerOutput) {
 INSTANTIATE_TEST_SUITE_P(Uniquification, MultiOutputConstantPropagationTests, ::testing::Bool());
 
 }  // namespace
+
+TEST_P(MultiOutputConstantPropagationTests, FrontendWordMasksReductionAndLoadlessLogic) {
+  for (bool vhdl : {false, true}) {
+    SCOPED_TRACE(vhdl);
+    top->destroy();
+    auto* library = NLLibrary::create(primitives->getDB());
+    if (vhdl) {
+      top = VHDLConstructor(library).construct(R"(
+entity leaf is port(a : in bit_vector(3 downto 0); y : out bit_vector(3 downto 0)); end;
+architecture rtl of leaf is signal unused_value : bit_vector(3 downto 0); begin
+ y <= a and "0011"; unused_value <= a xor "0101"; end;
+entity top is port(a : in bit_vector(3 downto 0); y,z : out bit_vector(3 downto 0)); end;
+architecture rtl of top is begin
+ first : entity work.leaf port map(a,y); second : entity work.leaf port map(a,z); end;
+)", "top");
+    } else {
+      const auto path = std::filesystem::path("word_propagation_" + std::to_string(GetParam()) + ".sv");
+      { std::ofstream out(path); out << R"(
+module leaf(input [3:0] a, output [3:0] y);
+ wire [3:0] unused_value;
+ assign y = a & 4'b0011; assign unused_value = a ^ 4'b0101;
+endmodule
+module top(input [3:0] a, output [3:0] y,z);
+ leaf first(a,y), second(a,z);
+endmodule
+)"; }
+      SNLSVConstructor(library).construct(path);
+      std::filesystem::remove(path);
+      top = library->getSNLDesign(NLName("top"));
+    }
+    NLUniverse::get()->setTopDesign(top);
+    const auto assertWordGates = [&](const auto& self, SNLDesign* design) -> void {
+      for (auto* instance : design->getInstances()) {
+        EXPECT_FALSE(NLDB0::isScalarGate(instance->getModel()));
+        if (!instance->getModel()->isPrimitive()) self(self, instance->getModel());
+      }
+    };
+    assertWordGates(assertWordGates, top);
+    const auto sampleTop = [&] {
+      std::vector<std::vector<bool>> result;
+      for (unsigned sample = 0; sample < 16; ++sample) {
+        std::unordered_map<SNLBitNet*, bool> values;
+        std::unordered_set<SNLBitNet*> visiting;
+        for (size_t bit = 0; bit < 4; ++bit)
+          values[top->getBusTerm(NLName("a"))->getBit(bit)->getNet()] = (sample >> bit) & 1;
+        std::vector<bool> row;
+        for (const auto* name : {"y", "z"}) for (size_t bit = 0; bit < 4; ++bit) {
+          const bool value = test::evaluateRTL(top->getBusTerm(NLName(name))->getBit(bit)->getNet(), values, visiting);
+          EXPECT_EQ(bit < 2 && ((sample >> bit) & 1), value);
+          row.push_back(value);
+        }
+        result.push_back(row);
+      }
+      return result;
+    };
+    const auto before = sampleTop();
+    ConstantPropagation propagation;
+    propagation.setTruthTableEngine(true);
+    propagation.setNormalizedUniquification(GetParam());
+    propagation.run();
+    ReductionOptimization reduction(propagation.getPartialConstantReaders());
+    reduction.setNormalizedUniquification(GetParam());
+    reduction.run();
+    LoadlessLogicRemover remover;
+    remover.setNormalizedUniquification(GetParam());
+    remover.process();
+    EXPECT_EQ(before, sampleTop());
+    assertWordGates(assertWordGates, top);
+  }
+}

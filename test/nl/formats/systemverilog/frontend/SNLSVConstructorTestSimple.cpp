@@ -1325,8 +1325,8 @@ TEST_F(SNLSVConstructorTestSimple, parseSimpleModule) {
   for (auto inst : top->getInstances()) {
     if (NLDB0::isAssign(inst->getModel())) {
       assignInst = inst;
-    } else if (NLDB0::isScalarGate(inst->getModel()) &&
-               NLDB0::getScalarGateName(inst->getModel()) == "and") {
+    } else if (NLDB0::isWordBitwiseGate(inst->getModel()) &&
+               NLDB0::getWordBitwiseGateType(inst->getModel()).getString() == "and") {
       andInst = inst;
     }
   }
@@ -1349,13 +1349,9 @@ TEST_F(SNLSVConstructorTestSimple, parseSimpleModule) {
   ASSERT_NE(yBitNet, nullptr);
   EXPECT_EQ(assignOutTerm->getNet(), yBitNet);
 
-  auto andInputs = NLDB0::getScalarGateNTerms(andInst->getModel());
-  auto andOutput = NLDB0::getScalarGateSingleTerm(andInst->getModel());
-  ASSERT_NE(andInputs, nullptr);
-  ASSERT_NE(andOutput, nullptr);
-  auto andIn0 = andInst->getInstTerm(andInputs->getBitAtPosition(0));
-  auto andIn1 = andInst->getInstTerm(andInputs->getBitAtPosition(1));
-  auto andOut = andInst->getInstTerm(andOutput);
+  auto andIn0 = andInst->getInstTerm(NLDB0::getWordBitwiseGateOperand(andInst->getModel(), 0)->getBit(0));
+  auto andIn1 = andInst->getInstTerm(NLDB0::getWordBitwiseGateOperand(andInst->getModel(), 1)->getBit(0));
+  auto andOut = andInst->getInstTerm(NLDB0::getWordBitwiseGateOutput(andInst->getModel())->getBit(0));
   ASSERT_NE(andIn0, nullptr);
   ASSERT_NE(andIn1, nullptr);
   ASSERT_NE(andOut, nullptr);
@@ -1428,7 +1424,7 @@ endmodule
   ASSERT_NE(nullptr, wDecl);
   ASSERT_NE(nullptr, wAssign);
   EXPECT_TRUE(haveEquivalentFanIn(wDecl, wAssign));
-  EXPECT_EQ(2u, countPrimitiveInstances(top, NLDB0::isScalarGate));
+  EXPECT_EQ(2u, countPrimitiveInstances(top, NLDB0::isWordBitwiseGate));
 }
 
 TEST_F(SNLSVConstructorTestSimple, parseGeneratedPackedNetInitializerMatchesAssign) {
@@ -1462,7 +1458,7 @@ endmodule
   for (int bit = 0; bit < 4; ++bit) {
     EXPECT_TRUE(haveEquivalentFanIn(yDecl->getBit(bit), yAssign->getBit(bit))) << bit;
   }
-  EXPECT_EQ(8u, countPrimitiveInstances(top, NLDB0::isScalarGate));
+  EXPECT_EQ(2u, countPrimitiveInstances(top, NLDB0::isWordBitwiseGate));
 }
 
 TEST_F(SNLSVConstructorTestSimple, parseNetDeclarationSubtractionInitializerMatchesAssign) {
@@ -1556,7 +1552,7 @@ endmodule
   for (int bit = 0; bit < 3; ++bit) {
     EXPECT_TRUE(haveEquivalentFanIn(yDecl->getBit(bit), yAssign->getBit(bit))) << bit;
   }
-  EXPECT_EQ(6u, countPrimitiveInstances(top, NLDB0::isScalarGate));
+  EXPECT_EQ(6u, countPrimitiveInstances(top, NLDB0::isWordBitwiseGate));
 }
 
 TEST_F(SNLSVConstructorTestSimple, parseUnsupportedNetInitializerIsReported) {
@@ -4151,10 +4147,10 @@ endmodule
 
   size_t orGateCount = 0;
   for (auto inst : top->getInstances()) {
-    if (!NLDB0::isScalarGate(inst->getModel())) {
+    if (!NLDB0::isWordBitwiseGate(inst->getModel())) {
       continue;
     }
-    if (NLDB0::getScalarGateName(inst->getModel()) == "or") {
+    if ((NLDB0::isWordBitwiseGate(inst->getModel()) ? NLDB0::getWordBitwiseGateType(inst->getModel()).getString() : std::string{}) == "or") {
       ++orGateCount;
     }
   }
@@ -4191,8 +4187,8 @@ endmodule
 
   size_t xnorGateCount = 0;
   for (auto inst : top->getInstances()) {
-    if (NLDB0::isScalarGate(inst->getModel()) &&
-        NLDB0::getScalarGateName(inst->getModel()) == "xnor") {
+    if (NLDB0::isWordBitwiseGate(inst->getModel()) &&
+        NLDB0::getWordBitwiseGateType(inst->getModel()).getString() == "xnor") {
       ++xnorGateCount;
     }
   }
@@ -4279,10 +4275,10 @@ endmodule
 
   size_t orGateCount = 0;
   for (auto inst : top->getInstances()) {
-    if (!NLDB0::isScalarGate(inst->getModel())) {
+    if (!NLDB0::isWordBitwiseGate(inst->getModel())) {
       continue;
     }
-    if (NLDB0::getScalarGateName(inst->getModel()) == "or") {
+    if ((NLDB0::isWordBitwiseGate(inst->getModel()) ? NLDB0::getWordBitwiseGateType(inst->getModel()).getString() : std::string{}) == "or") {
       ++orGateCount;
     }
   }
@@ -5252,7 +5248,7 @@ endmodule
 
   size_t orGateCount = 0;
   for (auto inst : top->getInstances()) {
-    if (NLDB0::getScalarGateName(inst->getModel()) == "or") {
+    if ((NLDB0::isWordBitwiseGate(inst->getModel()) ? NLDB0::getWordBitwiseGateType(inst->getModel()).getString() : std::string{}) == "or") {
       ++orGateCount;
     }
   }
@@ -6944,14 +6940,11 @@ static bool evaluateFunctionResultBit(
         ? NLDB0::getMux2InputB(model) : NLDB0::getMux2InputA(model);
       return read(term->getBit(driver->getBitTerm()->getBit()));
     }
-    if (NLDB0::isScalarGate(model)) {
-      const auto name = NLDB0::getScalarGateName(model);
+    if (NLDB0::isWordBitwiseGate(model)) {
+      const auto name = (NLDB0::isWordBitwiseGate(model) ? NLDB0::getWordBitwiseGateType(model).getString() : std::string{});
       bool result = name == "and" || name == "nand";
-      for (auto* term : model->getBitTerms()) {
-        if (term->getDirection() != SNLTerm::Direction::Input) {
-          continue;
-        }
-        const bool value = read(term);
+      for (size_t operand = 0; operand < NLDB0::getWordBitwiseGateSignature(model).nbOperands; ++operand) {
+        const bool value = read(NLDB0::getWordBitwiseGateOperand(model, operand)->getBit(driver->getBitTerm()->getBit()));
         if (name == "and" || name == "nand") result &= value;
         else if (name == "or" || name == "nor") result |= value;
         else if (name == "xor" || name == "xnor") result ^= value;
@@ -8241,8 +8234,8 @@ TEST_F(SNLSVConstructorTestSimple, constantMatrixFunctionAndInlineSizeAndTruthTa
     ASSERT_NE(nullptr, top);
     EXPECT_LE(top->getInstances().size(), 17);
     for (auto* instance : top->getInstances()) {
-      ASSERT_TRUE(NLDB0::isScalarGate(instance->getModel()));
-      EXPECT_EQ("xor", NLDB0::getScalarGateName(instance->getModel()));
+      ASSERT_TRUE(NLDB0::isWordBitwiseGate(instance->getModel()));
+      EXPECT_EQ("xor", (NLDB0::isWordBitwiseGate(instance->getModel()) ? NLDB0::getWordBitwiseGateType(instance->getModel()).getString() : std::string{}));
     }
     constexpr std::array<unsigned, 8> matrix {0x58,0x2d,0x9e,0x0b,0xdc,0x04,0x03,0x24};
     for (unsigned input = 0; input < 256; ++input) {
@@ -11085,10 +11078,10 @@ endmodule
     bool foundInverter = false;
     for (auto* term : result->getInstTerms()) {
       if (term->getDirection() == SNLTerm::Direction::Output &&
-          NLDB0::isScalarGate(term->getInstance()->getModel()) &&
-          NLDB0::getScalarGateName(term->getInstance()->getModel()) == "not") {
+          NLDB0::isWordBitwiseGate(term->getInstance()->getModel()) &&
+          NLDB0::getWordBitwiseGateType(term->getInstance()->getModel()).getString() == "not") {
         auto* input = term->getInstance()->getInstTerm(
-          NLDB0::getScalarGateSingleTerm(term->getInstance()->getModel()));
+          NLDB0::getWordBitwiseGateOperand(term->getInstance()->getModel(), 0)->getBit(term->getBitTerm()->getBit()));
         ASSERT_NE(input, nullptr);
         EXPECT_EQ(data->getBit(bit), traceAssignments(input->getNet()));
         foundInverter = true;
@@ -13925,10 +13918,10 @@ TEST_F(SNLSVConstructorTestSimple, parseBinaryOperatorsSupported) {
       ++assignCount;
       continue;
     }
-    if (!NLDB0::isScalarGate(inst->getModel())) {
+    if (!NLDB0::isWordBitwiseGate(inst->getModel())) {
       continue;
     }
-    auto gateName = NLDB0::getScalarGateName(inst->getModel());
+    auto gateName = (NLDB0::isWordBitwiseGate(inst->getModel()) ? NLDB0::getWordBitwiseGateType(inst->getModel()).getString() : std::string{});
     if (gateName == "and") {
       ++andGateCount;
     } else if (gateName == "or") {
@@ -14399,10 +14392,10 @@ TEST_F(SNLSVConstructorTestSimple, parseContinuousSubSupported) {
       ++addSubCount;
       continue;
     }
-    if (!NLDB0::isScalarGate(inst->getModel())) {
+    if (!NLDB0::isWordBitwiseGate(inst->getModel())) {
       continue;
     }
-    const auto gateName = NLDB0::getScalarGateName(inst->getModel());
+    const auto gateName = (NLDB0::isWordBitwiseGate(inst->getModel()) ? NLDB0::getWordBitwiseGateType(inst->getModel()).getString() : std::string{});
     if (gateName == "not") {
       ++notGateCount;
     }
@@ -14436,10 +14429,10 @@ TEST_F(SNLSVConstructorTestSimple, parseContinuousSubUnknownOperandSupported) {
       ++addSubCount;
       continue;
     }
-    if (!NLDB0::isScalarGate(inst->getModel())) {
+    if (!NLDB0::isWordBitwiseGate(inst->getModel())) {
       continue;
     }
-    if (NLDB0::getScalarGateName(inst->getModel()) == "not") {
+    if ((NLDB0::isWordBitwiseGate(inst->getModel()) ? NLDB0::getWordBitwiseGateType(inst->getModel()).getString() : std::string{}) == "not") {
       ++notGateCount;
     }
   }
@@ -15647,10 +15640,10 @@ TEST_F(SNLSVConstructorTestSimple, parseContinuousEqualitySupported) {
       ++assignCount;
       continue;
     }
-    if (!NLDB0::isScalarGate(inst->getModel())) {
+    if (!NLDB0::isWordBitwiseGate(inst->getModel())) {
       continue;
     }
-    const auto gateName = NLDB0::getScalarGateName(inst->getModel());
+    const auto gateName = (NLDB0::isWordBitwiseGate(inst->getModel()) ? NLDB0::getWordBitwiseGateType(inst->getModel()).getString() : std::string{});
     if (gateName == "and") {
       ++andGateCount;
     } else if (gateName == "xnor") {
@@ -15697,10 +15690,10 @@ TEST_F(SNLSVConstructorTestSimple, parseContinuousInequalitySupported) {
       ++assignCount;
       continue;
     }
-    if (!NLDB0::isScalarGate(inst->getModel())) {
+    if (!NLDB0::isWordBitwiseGate(inst->getModel())) {
       continue;
     }
-    const auto gateName = NLDB0::getScalarGateName(inst->getModel());
+    const auto gateName = (NLDB0::isWordBitwiseGate(inst->getModel()) ? NLDB0::getWordBitwiseGateType(inst->getModel()).getString() : std::string{});
     if (gateName == "and") {
       ++andGateCount;
     } else if (gateName == "xnor") {
@@ -15757,10 +15750,10 @@ TEST_F(SNLSVConstructorTestSimple, parseContinuousEqualityMemberAccessSupported)
   size_t andGateCount = 0;
   size_t xnorGateCount = 0;
   for (auto inst : top->getInstances()) {
-    if (!NLDB0::isScalarGate(inst->getModel())) {
+    if (!NLDB0::isWordBitwiseGate(inst->getModel())) {
       continue;
     }
-    const auto gateName = NLDB0::getScalarGateName(inst->getModel());
+    const auto gateName = (NLDB0::isWordBitwiseGate(inst->getModel()) ? NLDB0::getWordBitwiseGateType(inst->getModel()).getString() : std::string{});
     if (gateName == "and") {
       ++andGateCount;
     } else if (gateName == "xnor") {
@@ -15880,12 +15873,12 @@ TEST_F(SNLSVConstructorTestSimple, parseGateOnBusLHSSupported) {
 
   size_t andGateCount = 0;
   for (auto inst : top->getInstances()) {
-    if (NLDB0::isScalarGate(inst->getModel()) &&
-        NLDB0::getScalarGateName(inst->getModel()) == "and") {
+    if (NLDB0::isWordBitwiseGate(inst->getModel()) &&
+        NLDB0::getWordBitwiseGateType(inst->getModel()).getString() == "and") {
       ++andGateCount;
     }
   }
-  EXPECT_EQ(2u, andGateCount);
+  EXPECT_EQ(1u, andGateCount);
 }
 
 TEST_F(SNLSVConstructorTestSimple, parseGateOnBusLHSUnaryOperandSupported) {
@@ -15918,19 +15911,22 @@ endmodule
 
   size_t andGateCount = 0;
   size_t notGateCount = 0;
+  size_t notLaneCount = 0;
   for (auto inst : top->getInstances()) {
-    if (!NLDB0::isScalarGate(inst->getModel())) {
+    if (!NLDB0::isWordBitwiseGate(inst->getModel())) {
       continue;
     }
-    const auto gateName = NLDB0::getScalarGateName(inst->getModel());
+    const auto gateName = (NLDB0::isWordBitwiseGate(inst->getModel()) ? NLDB0::getWordBitwiseGateType(inst->getModel()).getString() : std::string{});
     if (gateName == "and") {
       ++andGateCount;
     } else if (gateName == "not") {
       ++notGateCount;
+      notLaneCount += NLDB0::getWordBitwiseGateSignature(inst).width;
     }
   }
-  EXPECT_EQ(4u, andGateCount);
-  EXPECT_EQ(4u, notGateCount);
+  EXPECT_EQ(1u, andGateCount);
+  EXPECT_EQ(1u, notGateCount);
+  EXPECT_EQ(4u, notLaneCount);
 }
 
 TEST_F(SNLSVConstructorTestSimple, parseGateOnBusLHSUnaryOperandConstShortcutsSupported) {
@@ -15963,19 +15959,22 @@ endmodule
 
   size_t andGateCount = 0;
   size_t notGateCount = 0;
+  size_t notLaneCount = 0;
   for (auto inst : top->getInstances()) {
-    if (!NLDB0::isScalarGate(inst->getModel())) {
+    if (!NLDB0::isWordBitwiseGate(inst->getModel())) {
       continue;
     }
-    const auto gateName = NLDB0::getScalarGateName(inst->getModel());
+    const auto gateName = (NLDB0::isWordBitwiseGate(inst->getModel()) ? NLDB0::getWordBitwiseGateType(inst->getModel()).getString() : std::string{});
     if (gateName == "and") {
       ++andGateCount;
     } else if (gateName == "not") {
       ++notGateCount;
+      notLaneCount += NLDB0::getWordBitwiseGateSignature(inst).width;
     }
   }
-  EXPECT_EQ(4u, andGateCount);
-  EXPECT_EQ(2u, notGateCount);
+  EXPECT_EQ(1u, andGateCount);
+  EXPECT_EQ(1u, notGateCount);
+  EXPECT_EQ(2u, notLaneCount);
 }
 
 TEST_F(
@@ -16050,10 +16049,10 @@ endmodule
 
   size_t notGateCount = 0;
   for (auto inst : top->getInstances()) {
-    if (!NLDB0::isScalarGate(inst->getModel())) {
+    if (!NLDB0::isWordBitwiseGate(inst->getModel())) {
       continue;
     }
-    if (NLDB0::getScalarGateName(inst->getModel()) == "not") {
+    if ((NLDB0::isWordBitwiseGate(inst->getModel()) ? NLDB0::getWordBitwiseGateType(inst->getModel()).getString() : std::string{}) == "not") {
       ++notGateCount;
     }
   }
@@ -16106,8 +16105,8 @@ TEST_F(SNLSVConstructorTestSimple, parseGateOperandLiteralSupported) {
 
   size_t andGateCount = 0;
   for (auto inst : top->getInstances()) {
-    if (NLDB0::isScalarGate(inst->getModel()) &&
-        NLDB0::getScalarGateName(inst->getModel()) == "and") {
+    if (NLDB0::isWordBitwiseGate(inst->getModel()) &&
+        NLDB0::getWordBitwiseGateType(inst->getModel()).getString() == "and") {
       ++andGateCount;
     }
   }
@@ -16126,10 +16125,10 @@ TEST_F(SNLSVConstructorTestSimple, parseGateMixedBinaryTreeSupported) {
   size_t andGateCount = 0;
   size_t orGateCount = 0;
   for (auto inst : top->getInstances()) {
-    if (!NLDB0::isScalarGate(inst->getModel())) {
+    if (!NLDB0::isWordBitwiseGate(inst->getModel())) {
       continue;
     }
-    const auto gateName = NLDB0::getScalarGateName(inst->getModel());
+    const auto gateName = (NLDB0::isWordBitwiseGate(inst->getModel()) ? NLDB0::getWordBitwiseGateType(inst->getModel()).getString() : std::string{});
     if (gateName == "and") {
       ++andGateCount;
     } else if (gateName == "or") {
@@ -16174,10 +16173,10 @@ endmodule
   size_t orGateCount = 0;
   size_t notGateCount = 0;
   for (auto inst : top->getInstances()) {
-    if (!NLDB0::isScalarGate(inst->getModel())) {
+    if (!NLDB0::isWordBitwiseGate(inst->getModel())) {
       continue;
     }
-    const auto gateName = NLDB0::getScalarGateName(inst->getModel());
+    const auto gateName = (NLDB0::isWordBitwiseGate(inst->getModel()) ? NLDB0::getWordBitwiseGateType(inst->getModel()).getString() : std::string{});
     if (gateName == "and") {
       ++andGateCount;
     } else if (gateName == "or") {
@@ -16275,10 +16274,10 @@ endmodule
   size_t orGateCount = 0;
   size_t notGateCount = 0;
   for (auto inst : top->getInstances()) {
-    if (!NLDB0::isScalarGate(inst->getModel())) {
+    if (!NLDB0::isWordBitwiseGate(inst->getModel())) {
       continue;
     }
-    const auto gateName = NLDB0::getScalarGateName(inst->getModel());
+    const auto gateName = (NLDB0::isWordBitwiseGate(inst->getModel()) ? NLDB0::getWordBitwiseGateType(inst->getModel()).getString() : std::string{});
     if (gateName == "and") {
       ++andGateCount;
     } else if (gateName == "or") {
@@ -16321,10 +16320,10 @@ endmodule
 
   size_t orGateCount = 0;
   for (auto inst : top->getInstances()) {
-    if (!NLDB0::isScalarGate(inst->getModel())) {
+    if (!NLDB0::isWordBitwiseGate(inst->getModel())) {
       continue;
     }
-    if (NLDB0::getScalarGateName(inst->getModel()) == "or") {
+    if ((NLDB0::isWordBitwiseGate(inst->getModel()) ? NLDB0::getWordBitwiseGateType(inst->getModel()).getString() : std::string{}) == "or") {
       ++orGateCount;
     }
   }
@@ -16498,10 +16497,10 @@ endmodule
   size_t xorGateCount = 0;
   size_t notGateCount = 0;
   for (auto inst : top->getInstances()) {
-    if (!NLDB0::isScalarGate(inst->getModel())) {
+    if (!NLDB0::isWordBitwiseGate(inst->getModel())) {
       continue;
     }
-    const auto gateName = NLDB0::getScalarGateName(inst->getModel());
+    const auto gateName = (NLDB0::isWordBitwiseGate(inst->getModel()) ? NLDB0::getWordBitwiseGateType(inst->getModel()).getString() : std::string{});
     if (gateName == "xor") {
       ++xorGateCount;
     } else if (gateName == "not") {
@@ -16580,10 +16579,10 @@ endmodule
   size_t orGateCount = 0;
   size_t notGateCount = 0;
   for (auto inst : top->getInstances()) {
-    if (!NLDB0::isScalarGate(inst->getModel())) {
+    if (!NLDB0::isWordBitwiseGate(inst->getModel())) {
       continue;
     }
-    const auto gateName = NLDB0::getScalarGateName(inst->getModel());
+    const auto gateName = (NLDB0::isWordBitwiseGate(inst->getModel()) ? NLDB0::getWordBitwiseGateType(inst->getModel()).getString() : std::string{});
     if (gateName == "or") {
       ++orGateCount;
     } else if (gateName == "not") {
@@ -16709,10 +16708,10 @@ endmodule
   size_t andGateCount = 0;
   size_t xnorGateCount = 0;
   for (auto inst : top->getInstances()) {
-    if (!NLDB0::isScalarGate(inst->getModel())) {
+    if (!NLDB0::isWordBitwiseGate(inst->getModel())) {
       continue;
     }
-    const auto gateName = NLDB0::getScalarGateName(inst->getModel());
+    const auto gateName = (NLDB0::isWordBitwiseGate(inst->getModel()) ? NLDB0::getWordBitwiseGateType(inst->getModel()).getString() : std::string{});
     if (gateName == "and") {
       ++andGateCount;
     } else if (gateName == "xnor") {
@@ -16962,10 +16961,10 @@ TEST_F(SNLSVConstructorTestSimple, parseAlwaysCombSupported) {
 
   size_t andGateCount = 0;
   for (auto inst : top->getInstances()) {
-    if (!NLDB0::isScalarGate(inst->getModel())) {
+    if (!NLDB0::isWordBitwiseGate(inst->getModel())) {
       continue;
     }
-    if (NLDB0::getScalarGateName(inst->getModel()) == "and") {
+    if ((NLDB0::isWordBitwiseGate(inst->getModel()) ? NLDB0::getWordBitwiseGateType(inst->getModel()).getString() : std::string{}) == "and") {
       ++andGateCount;
     }
   }
@@ -17091,10 +17090,10 @@ endmodule
 
   size_t andGateCount = 0;
   for (auto inst : top->getInstances()) {
-    if (!NLDB0::isScalarGate(inst->getModel())) {
+    if (!NLDB0::isWordBitwiseGate(inst->getModel())) {
       continue;
     }
-    if (NLDB0::getScalarGateName(inst->getModel()) == "and") {
+    if ((NLDB0::isWordBitwiseGate(inst->getModel()) ? NLDB0::getWordBitwiseGateType(inst->getModel()).getString() : std::string{}) == "and") {
       ++andGateCount;
     }
   }
@@ -21626,10 +21625,10 @@ endmodule
 
   size_t compareGateCount = 0;
   for (auto inst : top->getInstances()) {
-    if (!NLDB0::isScalarGate(inst->getModel())) {
+    if (!NLDB0::isWordBitwiseGate(inst->getModel())) {
       continue;
     }
-    const auto gateName = NLDB0::getScalarGateName(inst->getModel());
+    const auto gateName = (NLDB0::isWordBitwiseGate(inst->getModel()) ? NLDB0::getWordBitwiseGateType(inst->getModel()).getString() : std::string{});
     if (gateName == "xnor" || gateName == "and" || gateName == "not") {
       ++compareGateCount;
     }
@@ -21843,9 +21842,11 @@ endmodule
   std::set<SNLNet*> invertedInputs;
   for (auto* instance : top->getInstances()) {
     auto* model = instance->getModel();
-    if (!NLDB0::isScalarGate(model) || NLDB0::getScalarGateName(model) != "not") continue;
-    auto* input = instance->getInstTerm(NLDB0::getScalarGateSingleTerm(model))->getNet();
-    EXPECT_TRUE(invertedInputs.insert(input).second) << input->getString();
+    if (!NLDB0::isWordBitwiseGate(model) || (NLDB0::isWordBitwiseGate(model) ? NLDB0::getWordBitwiseGateType(model).getString() : std::string{}) != "not") continue;
+    for (size_t lane = 0; lane < NLDB0::getWordBitwiseGateSignature(model).width; ++lane) {
+      auto* input = instance->getInstTerm(NLDB0::getWordBitwiseGateOperand(model, 0)->getBit(lane))->getNet();
+      EXPECT_TRUE(invertedInputs.insert(input).second) << input->getString();
+    }
   }
   EXPECT_EQ(4u, invertedInputs.size());
   for (unsigned a = 0; a < 16; ++a) {
@@ -22901,10 +22902,10 @@ endmodule
 
   size_t orGateCount = 0;
   for (auto inst : top->getInstances()) {
-    if (!NLDB0::isScalarGate(inst->getModel())) {
+    if (!NLDB0::isWordBitwiseGate(inst->getModel())) {
       continue;
     }
-    if (NLDB0::getScalarGateName(inst->getModel()) == "or") {
+    if ((NLDB0::isWordBitwiseGate(inst->getModel()) ? NLDB0::getWordBitwiseGateType(inst->getModel()).getString() : std::string{}) == "or") {
       ++orGateCount;
     }
   }
@@ -23316,10 +23317,10 @@ endmodule
       ++addSubCount;
       continue;
     }
-    if (!NLDB0::isScalarGate(inst->getModel())) {
+    if (!NLDB0::isWordBitwiseGate(inst->getModel())) {
       continue;
     }
-    if (NLDB0::getScalarGateName(inst->getModel()) == "not") {
+    if ((NLDB0::isWordBitwiseGate(inst->getModel()) ? NLDB0::getWordBitwiseGateType(inst->getModel()).getString() : std::string{}) == "not") {
       ++notGateCount;
     }
   }
@@ -27101,8 +27102,8 @@ TEST_F(SNLSVConstructorTestSimple, parseUnaryNotCreatesNOutputGate) {
       ++assignCount;
       continue;
     }
-    if (NLDB0::isScalarGate(inst->getModel()) &&
-        NLDB0::getScalarGateName(inst->getModel()) == "not") {
+    if (NLDB0::isWordBitwiseGate(inst->getModel()) &&
+        NLDB0::getWordBitwiseGateType(inst->getModel()).getString() == "not") {
       ++notGateCount;
     }
   }
@@ -27144,10 +27145,10 @@ TEST_F(SNLSVConstructorTestSimple, parseUnaryNotOnBinaryOperatorsSupported) {
       ++assignCount;
       continue;
     }
-    if (!NLDB0::isScalarGate(inst->getModel())) {
+    if (!NLDB0::isWordBitwiseGate(inst->getModel())) {
       continue;
     }
-    auto gateName = NLDB0::getScalarGateName(inst->getModel());
+    auto gateName = (NLDB0::isWordBitwiseGate(inst->getModel()) ? NLDB0::getWordBitwiseGateType(inst->getModel()).getString() : std::string{});
     if (gateName == "nand") {
       ++nandGateCount;
     } else if (gateName == "nor") {
@@ -29252,7 +29253,7 @@ TEST_F(SNLSVConstructorTestSimple, parseUpCounter) {
       }
       continue;
     }
-    if (NLDB0::isScalarGate(model) || NLDB0::isFA(model)) {
+    if (NLDB0::isWordBitwiseGate(model) || NLDB0::isFA(model)) {
       ++gateCount;
     }
   }
@@ -31961,8 +31962,8 @@ TEST_F(SNLSVConstructorTestSimple, parseSequentialEnableBus2Supported) {
     if (isSequentialDFFPrimitive(inst->getModel())) {
       dffCount += getPrimitiveWidth(inst);
     }
-    if (NLDB0::isScalarGate(inst->getModel()) &&
-        NLDB0::getScalarGateName(inst->getModel()) == "or") {
+    if (NLDB0::isWordBitwiseGate(inst->getModel()) &&
+        NLDB0::getWordBitwiseGateType(inst->getModel()).getString() == "or") {
       ++orGateCount;
     }
   }
@@ -32707,8 +32708,8 @@ TEST_F(SNLSVConstructorTestSimple, parseSequentialEnableCondBinarySupported) {
     if (isSequentialDFFPrimitive(inst->getModel())) {
       dffCount += getPrimitiveWidth(inst);
     }
-    if (NLDB0::isScalarGate(inst->getModel()) &&
-        NLDB0::getScalarGateName(inst->getModel()) == "xor") {
+    if (NLDB0::isWordBitwiseGate(inst->getModel()) &&
+        NLDB0::getWordBitwiseGateType(inst->getModel()).getString() == "xor") {
       ++xorGateCount;
     }
   }
@@ -33006,10 +33007,10 @@ endmodule
 
   size_t andGateCount = 0;
   for (auto inst : top->getInstances()) {
-    if (!NLDB0::isScalarGate(inst->getModel())) {
+    if (!NLDB0::isWordBitwiseGate(inst->getModel())) {
       continue;
     }
-    if (NLDB0::getScalarGateName(inst->getModel()) == "and") {
+    if ((NLDB0::isWordBitwiseGate(inst->getModel()) ? NLDB0::getWordBitwiseGateType(inst->getModel()).getString() : std::string{}) == "and") {
       ++andGateCount;
     }
   }
@@ -33056,10 +33057,10 @@ endmodule
 
   size_t orGateCount = 0;
   for (auto inst : top->getInstances()) {
-    if (!NLDB0::isScalarGate(inst->getModel())) {
+    if (!NLDB0::isWordBitwiseGate(inst->getModel())) {
       continue;
     }
-    if (NLDB0::getScalarGateName(inst->getModel()) == "or") {
+    if ((NLDB0::isWordBitwiseGate(inst->getModel()) ? NLDB0::getWordBitwiseGateType(inst->getModel()).getString() : std::string{}) == "or") {
       ++orGateCount;
     }
   }
@@ -33225,7 +33226,7 @@ endmodule
     if (NLDB0::isDFFRN(inst->getModel())) {
       dffrnCount += getPrimitiveWidth(inst);
     }
-    if (NLDB0::isScalarGate(inst->getModel()) && NLDB0::getScalarGateName(inst->getModel()) == "or") {
+    if (NLDB0::isWordBitwiseGate(inst->getModel()) && NLDB0::getWordBitwiseGateType(inst->getModel()).getString() == "or") {
       ++orGateCount;
     }
   }
@@ -33281,10 +33282,10 @@ endmodule
 
   size_t orGateCount = 0;
   for (auto inst : top->getInstances()) {
-    if (!NLDB0::isScalarGate(inst->getModel())) {
+    if (!NLDB0::isWordBitwiseGate(inst->getModel())) {
       continue;
     }
-    if (NLDB0::getScalarGateName(inst->getModel()) == "or") {
+    if ((NLDB0::isWordBitwiseGate(inst->getModel()) ? NLDB0::getWordBitwiseGateType(inst->getModel()).getString() : std::string{}) == "or") {
       ++orGateCount;
     }
   }
@@ -33639,8 +33640,8 @@ TEST_F(SNLSVConstructorTestSimple, parseSequentialEnableCondUnaryNotSupported) {
   for (auto inst : top->getInstances()) {
     if (isSequentialDFFPrimitive(inst->getModel())) {
       dffCount += getPrimitiveWidth(inst);
-    } else if (NLDB0::isScalarGate(inst->getModel()) &&
-               NLDB0::getScalarGateName(inst->getModel()) == "not") {
+    } else if (NLDB0::isWordBitwiseGate(inst->getModel()) &&
+               NLDB0::getWordBitwiseGateType(inst->getModel()).getString() == "not") {
       ++notGateCount;
     }
   }
@@ -33814,8 +33815,8 @@ TEST_F(SNLSVConstructorTestSimple, parseSequentialResetCondBus2Supported) {
     if (NLDB0::isDFF(inst->getModel())) {
       dffCount += getPrimitiveWidth(inst);
     }
-    if (NLDB0::isScalarGate(inst->getModel()) &&
-        NLDB0::getScalarGateName(inst->getModel()) == "or") {
+    if (NLDB0::isWordBitwiseGate(inst->getModel()) &&
+        NLDB0::getWordBitwiseGateType(inst->getModel()).getString() == "or") {
       ++orGateCount;
     }
   }
@@ -34988,10 +34989,10 @@ endmodule
   size_t xnorGateCount = 0;
   for (auto* inst : top->getInstances()) {
     auto* model = inst ? inst->getModel() : nullptr;
-    if (!model || !NLDB0::isScalarGate(model)) {
+    if (!model || !NLDB0::isWordBitwiseGate(model)) {
       continue;
     }
-    const auto gateName = NLDB0::getScalarGateName(model);
+    const auto gateName = (NLDB0::isWordBitwiseGate(model) ? NLDB0::getWordBitwiseGateType(model).getString() : std::string{});
     if (gateName == "and") {
       ++andGateCount;
     } else if (gateName == "not") {
@@ -35789,8 +35790,8 @@ endmodule
 
   size_t notGateCount = 0;
   for (auto* inst : top->getInstances()) {
-    if (NLDB0::isScalarGate(inst->getModel()) &&
-        NLDB0::getScalarGateName(inst->getModel()) == "not") {
+    if (NLDB0::isWordBitwiseGate(inst->getModel()) &&
+        NLDB0::getWordBitwiseGateType(inst->getModel()).getString() == "not") {
       ++notGateCount;
     }
   }
@@ -39767,8 +39768,8 @@ endmodule
 
   size_t orGateCount = 0;
   for (auto* inst : top->getInstances()) {
-    if (NLDB0::isScalarGate(inst->getModel()) &&
-        NLDB0::getScalarGateName(inst->getModel()) == "or") {
+    if (NLDB0::isWordBitwiseGate(inst->getModel()) &&
+        NLDB0::getWordBitwiseGateType(inst->getModel()).getString() == "or") {
       ++orGateCount;
     }
   }
@@ -40215,8 +40216,8 @@ endmodule
     if (NLDB0::isDLatch(inst->getModel())) {
       ++dlatchCount;
     }
-    if (NLDB0::isScalarGate(inst->getModel()) &&
-        NLDB0::getScalarGateName(inst->getModel()) == "xor") {
+    if (NLDB0::isWordBitwiseGate(inst->getModel()) &&
+        NLDB0::getWordBitwiseGateType(inst->getModel()).getString() == "xor") {
       ++xorGateCount;
     }
   }
