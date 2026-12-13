@@ -113,3 +113,42 @@ image name. Publishing an image does not silently change the tested toolset.
 The HDL archive does not pin OS build packages such as GCC, CMake, or ccache, nor
 Python packages or RISC-V firmware toolchains. Those are separate toolchains;
 this change controls the HDL validation binaries.
+
+## Pinned NVC reference simulator
+
+The shared `setup-hdl-tools` action also builds **NVC 1.23.1** from the
+[upstream release archive](https://github.com/nickg/nvc/releases/tag/r1.23.1),
+independently of OSS CAD Suite. `ci/setup_nvc.py` verifies its
+SHA-256 (`6e3d1551a3fce8087c96daf9bb8a5514be68850f1c4a30a5e05b8ee2be03acdd`)
+before extraction. No moving branch or package-manager NVC version is used.
+The source release is identical on Linux and macOS. VITAL and the optional Tcl
+shell are disabled; the LLVM code generator and standard VHDL libraries are
+included.
+
+Linux installs the host build dependencies `flex`, `llvm-dev`, `pkg-config`,
+`zlib1g-dev`, `libffi-dev`, `libzstd-dev`, and `libdw-dev`. macOS uses Homebrew
+`flex`, `llvm@21`, `pkgconf`, `zlib`, `libffi`, and `zstd`. These are build/runtime
+dependencies, not unpinned HDL simulators. Their identities, compiler settings,
+platform, and installation prefix participate in the separate NVC cache key.
+The action exposes only NVC's bin directory and does not change the project's
+compiler or global library environment.
+
+Every installation and cache restore checks the NVC version, analyzes and
+elaborates a VHDL-2008 design using IEEE packages, runs it, and checks its output
+file. A failed simulation fails setup rather than enabling a test skip. This
+makes the CMake NVC reference wrappers and the initialized-memory Python
+reference check available in all jobs using the shared action. The standalone
+`WordBitwiseNativeReference` GTest helper still skips without its reference-file
+environment variable; `VHDLVectorReference` supplies that file and runs the
+helper with NVC-generated data.
+
+For local use, install the build dependencies and select an LLVM installation:
+
+```sh
+python3 ci/setup_nvc.py --install-dir /tmp/naja-nvc --llvm-config /path/to/llvm-config
+export PATH="/tmp/naja-nvc/bin:$PATH"
+```
+
+`--archive /path/to/nvc-1.23.1.tar.gz` enables the same build offline, with checksum
+verification. Use a fresh install directory after changing the pin or build
+environment. NVC installs remain local test tools, outside Naja packages.
