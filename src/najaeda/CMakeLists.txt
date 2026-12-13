@@ -31,10 +31,11 @@ if(BUILD_NAJA_PYTHON)
       ${slang_source_dir}/../external/expected.hpp
       ${slang_source_dir}/../external/BS_thread_pool.hpp
       DESTINATION najaeda/sdk/slang/include)
-    file(GENERATE OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/slang_definitions.txt
+    # One file per configuration: the definitions differ between them.
+    file(GENERATE OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/slang_definitions_$<CONFIG>.txt
       CONTENT "$<JOIN:$<TARGET_PROPERTY:slang_slang,INTERFACE_COMPILE_DEFINITIONS>,\n>\n")
-    install(FILES ${CMAKE_CURRENT_BINARY_DIR}/slang_definitions.txt
-      DESTINATION najaeda/sdk/slang)
+    install(FILES ${CMAKE_CURRENT_BINARY_DIR}/slang_definitions_$<CONFIG>.txt
+      DESTINATION najaeda/sdk/slang RENAME slang_definitions.txt)
   endif()
   if(WIN32)
     foreach(runtime IN ITEMS naja_nl naja_dnl naja_bne naja_opt naja_metrics naja_python)
