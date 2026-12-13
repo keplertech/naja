@@ -475,6 +475,9 @@ TEST_F(SNLRTLPrimitivesTest, WordBitwiseDumpHandlesDisconnectedPins) {
   instance->getInstTerm(NLDB0::getWordBitwiseGateOutput(model)->getBit(1))->setNet(nullptr);
   std::ostringstream stream;
   SNLVRLDumper dumper;
+  std::ostringstream rejected;
+  EXPECT_THROW(dumper.dumpDesign(design_, rejected), SNLVRLDumperException);
+  instance->getInstTerm(NLDB0::getWordBitwiseGateOperand(model, 0)->getBit(2))->setNet(a->getBit(2));
   ASSERT_NO_THROW(dumper.dumpDesign(design_, stream));
   EXPECT_NE(std::string::npos, stream.str().find("and ("));
   EXPECT_NE(std::string::npos, stream.str().find("wire "));
