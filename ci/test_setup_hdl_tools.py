@@ -136,5 +136,80 @@ esac
         setup.smoke_test_ghdl(tool_bin)
 
 
+class NVCToolSetupTest(unittest.TestCase):
+    def setUp(self):
+        import setup_nvc
+        self.nvc = setup_nvc
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name)
+        self.destination = self.root / 'nvc installation'
+        self.archive = self.root / 'nvc.tar.gz'
+        self.archive.write_bytes(b'archive bytes')
+
+    def test_checksum_is_checked_before_extraction_or_build(self):
+        with patch.object(self.nvc.subprocess, 'run') as command:
+            with self.assertRaisesRegex(RuntimeError, 'SHA-256 mismatch'):
+                self.nvc.install(self.destination, 'llvm-config', 'pin', self.archive)
+            command.assert_not_called()
+            self.assertFalse(self.destination.exists())
+
+    def test_cache_restore_still_runs_simulation(self):
+        self.destination.mkdir()
+        (self.destination / '.naja-nvc-pin').write_text('pin\n')
+        with patch.object(self.nvc, 'verify', side_effect=RuntimeError('simulation failed')) as verify, \
+             patch.object(self.nvc.subprocess, 'run') as build:
+            with self.assertRaisesRegex(RuntimeError, 'simulation failed'):
+                self.nvc.install(self.destination, 'llvm-config', 'pin', self.archive)
+            verify.assert_called_once_with(self.destination.resolve())
+            build.assert_not_called()
+
+    def test_failed_install_is_not_marked_as_cached(self):
+        def command(args, **kwargs):
+            if args[:2] == ['make', 'install']:
+                self.destination.mkdir()
+        digest = hashlib.sha256(self.archive.read_bytes()).hexdigest()
+        with patch.object(self.nvc, 'SHA256', digest), \
+             patch.object(self.nvc.subprocess, 'run', side_effect=command), \
+             patch.object(self.nvc, 'verify', side_effect=RuntimeError('simulation failed')):
+            with self.assertRaisesRegex(RuntimeError, 'simulation failed'):
+                self.nvc.install(self.destination, 'llvm-config', 'pin', self.archive)
+            self.assertFalse((self.destination / '.naja-nvc-pin').exists())
+
+    def test_successful_install_is_cached_without_rebuilding(self):
+        def command(args, **kwargs):
+            if args[:2] == ['make', 'install']:
+                self.destination.mkdir()
+        digest = hashlib.sha256(self.archive.read_bytes()).hexdigest()
+        with patch.object(self.nvc, 'SHA256', digest), \
+             patch.object(self.nvc.subprocess, 'run', side_effect=command) as build, \
+             patch.object(self.nvc, 'verify') as verify:
+            self.nvc.install(self.destination, '/llvm config', 'pin', self.archive)
+            self.assertEqual('pin\n', (self.destination / '.naja-nvc-pin').read_text())
+            self.assertEqual(4, build.call_count)
+            self.assertIn('--with-llvm=/llvm config', build.call_args_list[1].args[0])
+            self.nvc.install(self.destination, '/llvm config', 'pin', self.root / 'absent')
+            self.assertEqual(4, build.call_count)
+            self.assertEqual(2, verify.call_count)
+
+    def test_cache_key_distinguishes_build_environment_and_prefix(self):
+        with patch.object(self.nvc, 'output', return_value='dependency identity'):
+            original = self.nvc.cache_key(self.destination, 'llvm-config')
+            self.assertNotEqual(original, self.nvc.cache_key(self.root / 'another prefix', 'llvm-config'))
+            with patch.dict(os.environ, {'CFLAGS': '-O0'}):
+                self.assertNotEqual(original, self.nvc.cache_key(self.destination, 'llvm-config'))
+        with patch.object(self.nvc, 'output', return_value='updated dependency'):
+            self.assertNotEqual(original, self.nvc.cache_key(self.destination, 'llvm-config'))
+
+    def test_version_banner_does_not_replace_simulation(self):
+        with patch.object(self.nvc, 'output', return_value=f'nvc {self.nvc.VERSION} (LLVM)'), \
+             patch.object(self.nvc.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0)):
+            with self.assertRaisesRegex(RuntimeError, 'expected simulation output'):
+                self.nvc.verify(self.destination)
+        with patch.object(self.nvc, 'output', return_value='nvc 0.0 (LLVM)'):
+            with self.assertRaisesRegex(RuntimeError, 'Unexpected NVC version'):
+                self.nvc.verify(self.destination)
+
+
 if __name__ == '__main__':
     unittest.main()

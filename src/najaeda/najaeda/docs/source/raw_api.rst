@@ -1556,6 +1556,13 @@ RTL subset. The normal high-level equivalents are :func:`netlist.load_gate_level
 :meth:`SNLDesign.dumpGateLevelVerilog <najaeda.naja.SNLDesign.dumpGateLevelVerilog>` export structural netlists rather than reconstructing
 the original behavioral RTL.
 
+Generated flop and memory read-register models omit initialization when the
+initial value is entirely unknown. Explicit known and partially unknown initial
+values are preserved. Unused memory control inputs receive neutral constants.
+A missing required input on an NLDB0 primitive raises an error identifying the
+instance and pin; connect those inputs before exporting. Unconnected outputs
+and unused ports on user modules remain permitted.
+
 :meth:`NLDB.loadSystemVerilog(..., preserve_assertions=False) <najaeda.naja.NLDB.loadSystemVerilog>` ignores concurrent
 assertions during netlist construction by default and reports discarded
 assertions with code ``ignored_concurrent_assertion``. Set

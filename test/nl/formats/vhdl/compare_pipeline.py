@@ -8,10 +8,10 @@ import subprocess
 import tempfile
 
 
-def run(command, cwd, env=None):
+def run(command, cwd, env=None, *, timeout=60):
     result = subprocess.run(command, cwd=cwd, env=env, text=True,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                            timeout=60)
+                            timeout=timeout)
     print(result.stdout, end="")
     result.check_returncode()
     return result.stdout

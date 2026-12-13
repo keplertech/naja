@@ -2,10 +2,43 @@
 # SPDX-License-Identifier: Apache-2.0
 
 name: Set up controlled HDL tools
-description: Install and verify Naja's checksum-pinned OSS CAD Suite snapshot.
+description: Install and verify Naja's checksum-pinned OSS CAD Suite and NVC release.
 runs:
   using: composite
   steps:
+    - name: Install NVC build dependencies
+      shell: bash
+      run: |
+        if [[ "${RUNNER_OS}" == "Linux" ]]; then
+          sudo apt-get update
+          sudo apt-get install -y flex llvm-dev pkg-config zlib1g-dev libffi-dev libzstd-dev libdw-dev
+          echo "NVC_LLVM_CONFIG=$(command -v llvm-config)" >> "${GITHUB_ENV}"
+          echo "NVC_PKG_CONFIG_PATH=" >> "${GITHUB_ENV}"
+        elif [[ "${RUNNER_OS}" == "macOS" ]]; then
+          brew install flex llvm@21 pkgconf zlib libffi zstd
+          echo "$(brew --prefix flex)/bin" >> "${GITHUB_PATH}"
+          echo "NVC_LLVM_CONFIG=$(brew --prefix llvm@21)/bin/llvm-config" >> "${GITHUB_ENV}"
+          echo "NVC_PKG_CONFIG_PATH=$(brew --prefix zlib)/lib/pkgconfig:$(brew --prefix libffi)/lib/pkgconfig:$(brew --prefix zstd)/lib/pkgconfig" >> "${GITHUB_ENV}"
+        else
+          echo "Unsupported NVC runner: ${RUNNER_OS}" >&2
+          exit 1
+        fi
+    - name: Identify NVC pin and build environment
+      id: nvc-pin
+      shell: bash
+      run: |
+        export PKG_CONFIG_PATH="${NVC_PKG_CONFIG_PATH}${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+        echo "key=$(python3 ci/setup_nvc.py --install-dir "${RUNNER_TEMP}/naja-nvc" --llvm-config "${NVC_LLVM_CONFIG}" --cache-key)" >> "${GITHUB_OUTPUT}"
+    - name: Cache pinned NVC
+      uses: actions/cache@v6
+      with:
+        path: ${{ runner.temp }}/naja-nvc
+        key: ${{ steps.nvc-pin.outputs.key }}
+    - name: Install and verify NVC
+      shell: bash
+      run: |
+        export PKG_CONFIG_PATH="${NVC_PKG_CONFIG_PATH}${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+        python3 ci/setup_nvc.py --install-dir "${RUNNER_TEMP}/naja-nvc" --llvm-config "${NVC_LLVM_CONFIG}" --github-actions
     - name: Identify HDL tool pin
       id: pin
       shell: bash

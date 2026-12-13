@@ -1465,6 +1465,13 @@ payloads.
 Verilog output
 --------------
 
+Generated flop and memory read-register models omit initialization when the
+initial value is entirely unknown. Explicit known and partially unknown initial
+values are preserved. Unused memory control inputs receive neutral constants.
+A missing required input on an NLDB0 primitive raises an error identifying the
+instance and pin; connect those inputs before exporting. Unconnected outputs
+and unused ports on user modules remain permitted.
+
 Use native dump methods when you need Verilog output from the underlying SNL
 database.  The high-level package currently exposes Naja interchange directly;
 for raw Verilog dump control, see :doc:`raw_api`.

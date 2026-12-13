@@ -148,6 +148,9 @@ TEST_F(SNLVRLDumperTestGate0, testGatePinsWithUnusedWiresAndAssignConstants) {
   SNLVRLDumper dumper;
   dumper.setTopFileName(top->getName().getString() + ".v");
   dumper.setSingleFile(true);
+  EXPECT_THROW(dumper.dumpDesign(top, outPath), SNLVRLDumperException);
+  input4->setNet(assign0);
+  output->setNet(nullptr);
   dumper.dumpDesign(top, outPath);
 
   std::ifstream dumped(outPath / "top.v");
