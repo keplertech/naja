@@ -1536,12 +1536,57 @@ void SNLVRLDumper::dumpNets(const SNLDesign* design, std::ostream& o, DesignInsi
   }
 }
 
+namespace {
+// Return a neutral value only for inputs unused by this memory configuration.
+char getUnusedMemoryInputValue(const naja::NL::SNLInstTerm* term) {
+  using namespace naja::NL;
+  const auto* instance = term->getInstance();
+  if (term->getDirection() != SNLTerm::Direction::Input ||
+      !NLDB0::isMemory(instance->getModel())) return '\0';
+  const auto signature = NLDB0::getMemorySignature(instance);
+  const auto* bit = term->getBitTerm();
+  if (const auto* busBit = dynamic_cast<const SNLBusTermBit*>(bit)) {
+    const auto name = busBit->getBus()->getName().getString();
+    const auto index = busBit->getBit();
+    if (name == "RCLK" || name == "REN" || name == "RRST") {
+      const auto& config = signature.readConfigs.at(index);
+      if (name == "RCLK" && (!config.clocked || config.sharedWriteClock)) return '0';
+      if (name == "REN" && (!config.clocked || !config.enabled))
+        return config.enableActiveLow ? '0' : '1';
+      if (name == "RRST" && (!config.clocked || config.resetMode == NLDB0::MemoryResetMode::None))
+        return '0';
+    }
+  } else {
+    const auto name = bit->getName().getString();
+    if (name == "RST" && signature.resetMode == NLDB0::MemoryResetMode::None) return '0';
+    if (name == "CLK" && signature.independentWriteClocks &&
+        std::none_of(signature.readConfigs.begin(), signature.readConfigs.end(),
+          [](const auto& config) { return config.clocked && config.sharedWriteClock; })) return '0';
+  }
+  return '\0';
+}
+} // namespace
+
 void SNLVRLDumper::collectUnusedWireNames(
   const SNLDesign* design,
   DesignInsideAnonymousNaming& naming) {
   for (auto instance: design->getInstances()) {
     if (NLDB0::isAssign(instance->getModel())) {
       continue;
+    }
+    if (NLDB0::isDB0Primitive(instance->getModel())) {
+      for (auto* instTerm : instance->getInstTerms()) {
+        if (instTerm->getDirection() == SNLTerm::Direction::Input &&
+            !instTerm->getNet() && !getUnusedMemoryInputValue(instTerm)) {
+          const auto* bit = instTerm->getBitTerm();
+          auto pin = bit->getString();
+          if (const auto* busBit = dynamic_cast<const SNLBusTermBit*>(bit)) {
+            pin = busBit->getBus()->getString() + "[" + std::to_string(busBit->getBit()) + "]";
+          }
+          throw SNLVRLDumperException("Unconnected required primitive input " +
+            pin + " on instance " + instance->getString());
+        }
+      }
     }
     if (NLDB0::isScalarGate(instance->getModel()) || NLDB0::isWordBitwiseGate(instance->getModel())) {
       for (auto instTerm: instance->getInstTerms()) {
@@ -1571,7 +1616,7 @@ void SNLVRLDumper::collectUnusedWireNames(
             [](const SNLInstTerm* term) { return term->getNet() != nullptr; });
           if (hasConnected) {
             for (auto previousInstTerm: instTerms) {
-              if (not previousInstTerm->getNet()) {
+              if (not previousInstTerm->getNet() && !getUnusedMemoryInputValue(previousInstTerm)) {
                 createUnusedWireName(previousInstTerm, naming);
               }
             }
@@ -1589,7 +1634,7 @@ void SNLVRLDumper::collectUnusedWireNames(
         [](const SNLInstTerm* term) { return term->getNet() != nullptr; });
       if (hasConnected) {
         for (auto instTerm: instTerms) {
-          if (not instTerm->getNet()) {
+          if (not instTerm->getNet() && !getUnusedMemoryInputValue(instTerm)) {
             createUnusedWireName(instTerm, naming);
           }
         }
@@ -1617,7 +1662,10 @@ void SNLVRLDumper::dumpInsTermConnectivity(
   std::ostream& o,
   const DesignInsideAnonymousNaming& naming) {
   assert(termNets.size() == instTerms.size());
-  if (std::any_of(termNets.begin(), termNets.end(), [](const SNLBitNet* n){ return n != nullptr; })) {
+  if (std::any_of(termNets.begin(), termNets.end(), [](const SNLBitNet* n){ return n != nullptr; }) ||
+      std::any_of(instTerms.begin(), instTerms.end(), [](const SNLInstTerm* t) {
+        return getUnusedMemoryInputValue(t) != '\0';
+      })) {
     assert(not termNets.empty());
     bool concatenation = false;
     bool firstElement = true;
@@ -1732,7 +1780,11 @@ void SNLVRLDumper::dumpInsTermConnectivity(
         } else {
           firstElement = false;
         }
-        connectionStr += dumpName(getUnusedWireName(instTerms[i], naming).getString());
+        if (const auto value = getUnusedMemoryInputValue(instTerms[i])) {
+          connectionStr += std::string("1'b") + value;
+        } else {
+          connectionStr += dumpName(getUnusedWireName(instTerms[i], naming).getString());
+        }
       }
     }
     if (not contiguousBits.empty()) {
@@ -2684,7 +2736,9 @@ void SNLVRLDumper::dumpNajaALDFFModel(std::ostream& o) {
   o << "  input [WIDTH-1:0] D, AD,\n";
   o << "  output reg [WIDTH-1:0] Q\n";
   o << ");\n";
-  o << "  initial Q = INIT;\n";
+  o << "  generate if (INIT !== {WIDTH{1'bx}}) begin : g_init\n";
+  o << "    initial Q = INIT;\n";
+  o << "  end endgenerate\n";
   o << "  always @(posedge C or posedge L) begin\n";
   o << "    if (L) Q <= AD;\n";
   o << "    else Q <= D;\n";
@@ -2701,7 +2755,9 @@ void SNLVRLDumper::dumpNajaDFFModel(std::ostream& o) {
   o << "  input [WIDTH-1:0] D,\n";
   o << "  output reg [WIDTH-1:0] Q\n";
   o << ");\n";
-  o << "  initial Q = INIT;\n";
+  o << "  generate if (INIT !== {WIDTH{1'bx}}) begin : g_init\n";
+  o << "    initial Q = INIT;\n";
+  o << "  end endgenerate\n";
   o << "  always @(posedge C) begin\n";
   o << "    Q <= D;\n";
   o << "  end\n";
@@ -2734,7 +2790,9 @@ void SNLVRLDumper::dumpNajaDFFNModel(std::ostream& o) {
   o << "  input [WIDTH-1:0] D,\n";
   o << "  output reg [WIDTH-1:0] Q\n";
   o << ");\n";
-  o << "  initial Q = INIT;\n";
+  o << "  generate if (INIT !== {WIDTH{1'bx}}) begin : g_init\n";
+  o << "    initial Q = INIT;\n";
+  o << "  end endgenerate\n";
   o << "  always @(negedge C) begin\n";
   o << "    Q <= D;\n";
   o << "  end\n";
@@ -2751,7 +2809,9 @@ void SNLVRLDumper::dumpNajaDFFRNModel(std::ostream& o) {
   o << "  input RN,\n";
   o << "  output reg [WIDTH-1:0] Q\n";
   o << ");\n";
-  o << "  initial Q = INIT;\n";
+  o << "  generate if (INIT !== {WIDTH{1'bx}}) begin : g_init\n";
+  o << "    initial Q = INIT;\n";
+  o << "  end endgenerate\n";
   o << "  always @(posedge C or negedge RN) begin\n";
   o << "    if (!RN) Q <= {WIDTH{1'b0}};\n";
   o << "    else Q <= D;\n";
@@ -2769,7 +2829,9 @@ void SNLVRLDumper::dumpNajaDFFRModel(std::ostream& o) {
   o << "  input R,\n";
   o << "  output reg [WIDTH-1:0] Q\n";
   o << ");\n";
-  o << "  initial Q = INIT;\n";
+  o << "  generate if (INIT !== {WIDTH{1'bx}}) begin : g_init\n";
+  o << "    initial Q = INIT;\n";
+  o << "  end endgenerate\n";
   o << "  always @(posedge C or posedge R) begin\n";
   o << "    if (R) Q <= {WIDTH{1'b0}};\n";
   o << "    else Q <= D;\n";
@@ -2787,7 +2849,9 @@ void SNLVRLDumper::dumpNajaDFFSModel(std::ostream& o) {
   o << "  input S,\n";
   o << "  output reg [WIDTH-1:0] Q\n";
   o << ");\n";
-  o << "  initial Q = INIT;\n";
+  o << "  generate if (INIT !== {WIDTH{1'bx}}) begin : g_init\n";
+  o << "    initial Q = INIT;\n";
+  o << "  end endgenerate\n";
   o << "  always @(posedge C or posedge S) begin\n";
   o << "    if (S) Q <= {WIDTH{1'b1}};\n";
   o << "    else Q <= D;\n";
@@ -2805,7 +2869,9 @@ void SNLVRLDumper::dumpNajaDFFEModel(std::ostream& o) {
   o << "  input E,\n";
   o << "  output reg [WIDTH-1:0] Q\n";
   o << ");\n";
-  o << "  initial Q = INIT;\n";
+  o << "  generate if (INIT !== {WIDTH{1'bx}}) begin : g_init\n";
+  o << "    initial Q = INIT;\n";
+  o << "  end endgenerate\n";
   o << "  always @(posedge C) begin\n";
   o << "    if (E) Q <= D;\n";
   o << "  end\n";
@@ -2823,7 +2889,9 @@ void SNLVRLDumper::dumpNajaDFFREModel(std::ostream& o) {
   o << "  input R,\n";
   o << "  output reg [WIDTH-1:0] Q\n";
   o << ");\n";
-  o << "  initial Q = INIT;\n";
+  o << "  generate if (INIT !== {WIDTH{1'bx}}) begin : g_init\n";
+  o << "    initial Q = INIT;\n";
+  o << "  end endgenerate\n";
   o << "  always @(posedge C or posedge R) begin\n";
   o << "    if (R) Q <= {WIDTH{1'b0}};\n";
   o << "    else if (E) Q <= D;\n";
@@ -2842,7 +2910,9 @@ void SNLVRLDumper::dumpNajaDFFSEModel(std::ostream& o) {
   o << "  input S,\n";
   o << "  output reg [WIDTH-1:0] Q\n";
   o << ");\n";
-  o << "  initial Q = INIT;\n";
+  o << "  generate if (INIT !== {WIDTH{1'bx}}) begin : g_init\n";
+  o << "    initial Q = INIT;\n";
+  o << "  end endgenerate\n";
   o << "  always @(posedge C or posedge S) begin\n";
   o << "    if (S) Q <= {WIDTH{1'b1}};\n";
   o << "    else if (E) Q <= D;\n";
@@ -2870,7 +2940,9 @@ void dumpNajaSyncDFFModel(
   o << "  input " << controlName << ",\n";
   o << "  output reg [WIDTH-1:0] Q\n";
   o << ");\n";
-  o << "  initial Q = INIT;\n";
+  o << "  generate if (INIT !== {WIDTH{1'bx}}) begin : g_init\n";
+  o << "    initial Q = INIT;\n";
+  o << "  end endgenerate\n";
   o << "  always @(posedge C) begin\n";
   o << "    if (" << (controlActiveLow ? "!" : "") << controlName << ") Q <= {WIDTH{1'b"
     << (controlSets ? "1" : "0") << "}};\n";
@@ -3028,7 +3100,10 @@ void SNLVRLDumper::dumpSpecializedMemoryModels(std::ostream& o) {
       const auto read = "(" + inRange(addr) + ") ? mem[" + addr + "] : " +
         std::to_string(s.width) + (s.writePorts ? "'b0" : "'bx");
       if (!config.clocked) { o << "  always @* " << data << " = " << read << ";\n"; continue; }
-      o << "  initial " << data << " = " << slice("READ_INIT", p, s.width) << ";\n"
+      o << "  generate if (" << slice("READ_INIT", p, s.width) << " !== {" << s.width
+        << "{1'bx}}) begin : g_read_init_" << p << "\n"
+        << "    initial " << data << " = " << slice("READ_INIT", p, s.width) << ";\n"
+        << "  end endgenerate\n"
         << "  always @(posedge " << (config.sharedWriteClock ? "CLK" : "RCLK[" + std::to_string(p) + "]");
       if (config.resetMode == Reset::AsyncLow) o << " or negedge RRST[" << p << "]";
       if (config.resetMode == Reset::AsyncHigh) o << " or posedge RRST[" << p << "]";
