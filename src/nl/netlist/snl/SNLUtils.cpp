@@ -120,11 +120,11 @@ size_t SNLUtils::mergeRepeatedMuxSelections(SNLDesign* design) {
         auto* combinedSelect = select->getNet();
         if (combinedSelect != innerSelect) {
           combinedSelect = SNLScalarNet::create(design);
-          auto* gate = NLDB0::getOrCreateNInputScalarGate(trueBranch ? NLDB0::GateType::And : NLDB0::GateType::Or, 2);
+          auto* gate = NLDB0::getOrCreateWordBitwiseGate(trueBranch ? NLDB0::GateType::And : NLDB0::GateType::Or, 2, 1);
           auto* instance = SNLInstance::create(design, gate);
-          instance->setTermNet(NLDB0::getScalarGateNTerms(gate)->getBit(0), innerSelect);
-          instance->setTermNet(NLDB0::getScalarGateNTerms(gate)->getBit(1), select->getNet());
-          instance->setTermNet(NLDB0::getScalarGateSingleTerm(gate), combinedSelect);
+          instance->setTermNet(NLDB0::getWordBitwiseGateOperand(gate, 0)->getBit(0), innerSelect);
+          instance->setTermNet(NLDB0::getWordBitwiseGateOperand(gate, 1)->getBit(0), select->getNet());
+          instance->setTermNet(NLDB0::getWordBitwiseGateOutput(gate)->getBit(0), combinedSelect);
           annotate(instance);
           annotate(combinedSelect);
         }

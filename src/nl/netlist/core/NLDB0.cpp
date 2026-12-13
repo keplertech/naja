@@ -2757,6 +2757,26 @@ void NLDB0::registerMemoryReads(SNLDesign* design,
   if (memories.empty()) return;
 
   using Bits = std::vector<SNLBitNet*>;
+  // Inspect the driven lane only: other lanes of a word gate cannot prove
+  // anything about this control signal. Retain scalar gate-level recognition.
+  const auto gateInputs = [](SNLInstTerm* output, const GateType& type) {
+    Bits inputs;
+    if (output->getDirection() != SNLTerm::Direction::Output) return inputs;
+    auto* instance = output->getInstance();
+    auto* model = instance->getModel();
+    if (isWordBitwiseGate(model)) {
+      const auto signature = getWordBitwiseGateSignature(model);
+      if (signature.type != type) return inputs;
+      const auto lane = static_cast<SNLBusTermBit*>(output->getBitTerm())->getBit();
+      for (size_t operand = 0; operand < signature.nbOperands; ++operand)
+        inputs.push_back(instance->getInstTerm(getWordBitwiseGateOperand(model, operand)->getBit(lane))->getNet());
+    } else if (isScalarGate(model) && getScalarGateName(model) == type.getString()) {
+      if (type.isNOutput()) inputs.push_back(instance->getInstTerm(getScalarGateSingleTerm(model))->getNet());
+      else for (auto* term : getScalarGateNTerms(model)->getBits())
+        inputs.push_back(instance->getInstTerm(term)->getNet());
+    }
+    return inputs;
+  };
   const auto nets = [](SNLInstance* instance, const char* name) {
     Bits result;
     auto* term = instance->getModel()->getTerm(NLName(name));
@@ -2939,14 +2959,10 @@ void NLDB0::registerMemoryReads(SNLDesign* design,
                 guard = source(guard, true);
                 if (low && guard == reset) return true;
                 for (auto* pin : guard->getInstTerms()) {
-                  if (pin->getDirection() != SNLTerm::Direction::Output) continue;
-                  auto* gate = pin->getInstance();
-                  if (!isScalarGate(gate->getModel())) continue;
-                  const auto name = getScalarGateName(gate->getModel());
-                  if (name == "not" && !low && source(gate->getInstTerm(getScalarGateSingleTerm(gate->getModel()))->getNet(), true) == reset) return true;
-                  if (name == "and")
-                    for (auto* input : getScalarGateNTerms(gate->getModel())->getBits())
-                      if (excludesReset(gate->getInstTerm(input)->getNet(), depth+1)) return true;
+                  const auto inverted = gateInputs(pin, GateType::Not);
+                  if (!low && inverted.size() == 1 && source(inverted.front(), true) == reset) return true;
+                  for (auto* input : gateInputs(pin, GateType::And))
+                    if (excludesReset(input, depth+1)) return true;
                 }
                 return false;
               };
@@ -2981,11 +2997,9 @@ void NLDB0::registerMemoryReads(SNLDesign* design,
       if (reg.config.enabled && !reg.config.enableActiveLow && enable) {
         auto* enableSource = source(enable, true);
         for (auto* pin : enableSource->getInstTerms()) {
-          auto* gate = pin->getInstance();
-          if (pin->getDirection() == SNLTerm::Direction::Output && isScalarGate(gate->getModel()) &&
-              getScalarGateName(gate->getModel()) == "not" &&
-              source(gate->getInstTerm(getScalarGateSingleTerm(gate->getModel()))->getNet(), true) ==
-                source(control(memory, "WE"), true)) holdsOnWrite = true;
+          const auto inverted = gateInputs(pin, GateType::Not);
+          if (inverted.size() == 1 && source(inverted.front(), true) ==
+              source(control(memory, "WE"), true)) holdsOnWrite = true;
         }
       }
       if (reg.config.enabled && holdsOnWrite && signature.writePorts == 1 &&

@@ -375,23 +375,7 @@ bool SNLSVConstructorImpl::resolveExpressionBits(
           operandBits.size() != targetWidth) {
         return false;
       }
-      bits.clear();
-      bits.reserve(targetWidth);
-      for (auto* operandBit : operandBits) {
-        if (operandBit == const0) {
-          bits.push_back(const1);
-          continue;
-        }
-        if (operandBit == const1) {
-          bits.push_back(const0);
-          continue;
-        }
-        auto* notBit = createNotBitGate(design, operandBit, unarySourceRange);
-        if (!notBit) {
-          return false; // LCOV_EXCL_LINE
-        }
-        bits.push_back(notBit);
-      }
+      bits = createWordGateResult(design, NLDB0::GateType::Not, {operandBits}, unarySourceRange);
       return true;
     }
 
@@ -1233,22 +1217,7 @@ bool SNLSVConstructorImpl::resolveExpressionBits(
           !resolveExpressionBits(design, binaryExpr.right(), targetWidth, rightBits)) {
         return false;
       }
-      bits.clear();
-      bits.reserve(targetWidth);
-      auto binarySourceRange = getSourceRange(*stripped);
-      for (size_t bitIndex = 0; bitIndex < targetWidth; ++bitIndex) {
-        auto* outBit = getSingleBitNet(createBinaryGate(
-          design,
-          *gateType,
-          leftBits[bitIndex],
-          rightBits[bitIndex],
-          nullptr,
-          binarySourceRange));
-        if (!outBit) {
-          return false; // LCOV_EXCL_LINE
-        }
-        bits.push_back(outBit);
-      }
+      bits = createWordGateResult(design, *gateType, {leftBits, rightBits}, getSourceRange(*stripped));
       return true;
     }
   } // LCOV_EXCL_LINE
@@ -2094,7 +2063,7 @@ bool SNLSVConstructorImpl::resolveGateOperandBits(
     return false;
     // LCOV_EXCL_STOP
   }
-  if (stripped->kind == slang::ast::ExpressionKind::UnaryOp) {
+  if (stripped == &expr && stripped->kind == slang::ast::ExpressionKind::UnaryOp) {
     const auto& unary = stripped->as<slang::ast::UnaryExpression>();
     if (unary.op == slang::ast::UnaryOperator::BitwiseNot) {
       std::vector<SNLBitNet*> operandBits;
@@ -2107,36 +2076,12 @@ bool SNLSVConstructorImpl::resolveGateOperandBits(
         return false;
       }
 
-      auto* const0 = static_cast<SNLBitNet*>(getConstNet(design, false));
-      auto* const1 = static_cast<SNLBitNet*>(getConstNet(design, true));
-      bits.clear();
-      bits.reserve(targetWidth);
-      for (auto* operandBit : operandBits) {
-        if (operandBit == const0) {
-          bits.push_back(const1);
-          continue;
-        }
-        if (operandBit == const1) {
-          bits.push_back(const0);
-          continue;
-        }
-        auto* notBit = createNotBitGate(design, operandBit, sourceRange);
-        if (!notBit) {
-          // LCOV_EXCL_START
-          std::ostringstream reason;
-          reason << "failed to create NOT gate for bitwise-not operand at bit "
-                 << bits.size();
-          setFailureReason(reason.str());
-          return false;
-        } // LCOV_EXCL_LINE
-        // LCOV_EXCL_STOP
-        bits.push_back(notBit);
-      }
+      bits = createWordGateResult(design, NLDB0::GateType::Not, {operandBits}, sourceRange);
       return true;
     }
   }
 
-  if (!resolveExpressionBits(design, *stripped, targetWidth, bits)) {
+  if (!resolveExpressionBits(design, expr, targetWidth, bits)) {
     std::ostringstream reason;
     reason << "failed to resolve operand bits (" << describeExpression(*stripped)
            << ", target_width=" << targetWidth << ")";
@@ -2413,28 +2358,9 @@ bool SNLSVConstructorImpl::createBitwiseGateAssign(
     ++operandIndex;
   }
 
-  for (size_t bitIndex = 0; bitIndex < bitWidth; ++bitIndex) {
-    std::vector<SNLNet*> inputs;
-    inputs.reserve(operandBitsByOperand.size());
-    for (const auto& operandBits : operandBitsByOperand) {
-      inputs.push_back(operandBits[bitIndex]);
-    }
-    SNLNet* gateOut = lhsBits[bitIndex];
-    if (!createGateInstance(
-          design,
-          gateType,
-          inputs,
-          gateOut,
-          sourceRange) ||
-        !gateOut) {
-      // LCOV_EXCL_START
-      std::ostringstream reason;
-      reason << "failed to create gate '" << gateType.getString() << "' at bit "
-             << bitIndex << " with " << inputs.size() << " inputs";
-      setFailureReason(reason.str());
-      return false;
-    } // LCOV_EXCL_LINE
-    // LCOV_EXCL_STOP
+  if (!createWordGateInstance(design, gateType, operandBitsByOperand, lhsBits, sourceRange)) {
+    setFailureReason("failed to create word bitwise gate");
+    return false;
   }
   return true;
 }

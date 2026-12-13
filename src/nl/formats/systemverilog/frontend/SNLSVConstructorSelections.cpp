@@ -275,7 +275,8 @@ SNLBitNet* SNLSVConstructorImpl::resolveCombinationalConditionNet(
     if (stripped->kind == slang::ast::ExpressionKind::UnaryOp) {
       const auto& unaryExpr = stripped->as<slang::ast::UnaryExpression>();
       if (unaryExpr.op == slang::ast::UnaryOperator::LogicalNot ||
-          unaryExpr.op == slang::ast::UnaryOperator::BitwiseNot) {
+          (unaryExpr.op == slang::ast::UnaryOperator::BitwiseNot &&
+           getIntegralExpressionBitWidth(conditionExpr) == 1)) {
         auto* operandBit =
           resolveCombinationalConditionNet(design, unaryExpr.operand(), failureReason);
         if (!operandBit) {
@@ -397,16 +398,18 @@ SNLBitNet* SNLSVConstructorImpl::resolveCombinationalConditionNet(
     }
   }
 
+  const auto width = getIntegralExpressionBitWidth(conditionExpr);
   std::vector<SNLBitNet*> conditionBits;
-  if (!resolveExpressionBits(design, conditionExpr, 1, conditionBits) ||
-      conditionBits.size() != 1) {
+  if (!width || !*width ||
+      !resolveExpressionBits(design, conditionExpr, *width, conditionBits) ||
+      conditionBits.size() != *width) {
     std::ostringstream reason;
     reason << "unable to resolve always_comb condition bit for "
            << describeExpression(conditionExpr);
     setFailureReason(reason.str());
     return nullptr;
   }
-  return conditionBits.front();
+  return reduceBitsToTruthBit(design, conditionBits, getSourceRange(conditionExpr));
 }
 
 SNLBitNet* SNLSVConstructorImpl::buildCaseItemMatchBit(

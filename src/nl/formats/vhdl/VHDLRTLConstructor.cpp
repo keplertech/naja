@@ -4105,7 +4105,7 @@ class RTLConstructor {
         {"xor", Gate::Xor}, {"nand", Gate::Nand}, {"nor", Gate::Nor},
         {"xnor", Gate::Xnor}, {"not", Gate::Not}};
     auto* output = origin(SNLScalarNet::create(design_));
-    origin(SNLRTLPrimitives::createScalarGate(design_, kinds.at(op),
+    origin(SNLRTLPrimitives::createWordBitwiseGate(design_, kinds.at(op),
         std::vector<SNLNet*>(inputs.begin(), inputs.end()), output));
     gates_.emplace(cacheKey, output);
     return output;
@@ -4138,6 +4138,30 @@ class RTLConstructor {
       return (value == (op == "xor")) ? gate("not", other) : other;
     }
     return cachedGate(op, b ? Bits{a, b} : Bits{a});
+  }
+
+  Bits wordGate(const std::string& op, const Bits& left, const Bits& right = {}) {
+    if (left.empty()) return {};
+    if (left.size() == 1) return {gate(op, left.front(), right.empty() ? nullptr : right.front())};
+    if (std::all_of(left.begin(), left.end(), [this](auto* bit) { return constantValue(bit).has_value(); }) &&
+        std::all_of(right.begin(), right.end(), [this](auto* bit) { return constantValue(bit).has_value(); })) {
+      Bits result;
+      for (size_t i = 0; i < left.size(); ++i)
+        result.push_back(gate(op, left[i], right.empty() ? nullptr : right[i]));
+      return result;
+    }
+    using K = SNLRTLPrimitives::GateKind;
+    static const std::map<std::string, K> kinds{{"and", K::And}, {"or", K::Or},
+        {"xor", K::Xor}, {"nand", K::Nand}, {"nor", K::Nor}, {"xnor", K::Xnor}, {"not", K::Not}};
+    auto* output = origin(SNLBusNet::create(design_, left.size() - 1, 0));
+    Bits result;
+    for (auto* bit : output->getBusBits()) result.push_back(bit);
+    // VHDL values use declaration order. Convert positions explicitly to LSB first.
+    std::vector<Bits> operands{Bits(left.rbegin(), left.rend())};
+    if (!right.empty()) operands.emplace_back(right.rbegin(), right.rend());
+    origin(SNLRTLPrimitives::createWordBitwiseGate(design_, kinds.at(op), operands,
+        Bits(result.rbegin(), result.rend())));
+    return result;
   }
 
   Bits add(const Bits& left, const Bits& right, bool subtract) {
@@ -5243,8 +5267,9 @@ class RTLConstructor {
       } else {
         if (expr.text != "not" || value.shape.integerWidth || value.shape.enumeration || !value.shape.fields.empty())
           fail("unsupported hardware unary operator");
-        for (size_t i = value.bits.size() - std::min(usedWidth, value.bits.size()); i < value.bits.size(); ++i)
-          value.bits[i] = gate("not", value.bits[i]);
+        const auto first = value.bits.size() - std::min(usedWidth, value.bits.size());
+        const auto result = wordGate("not", Bits(value.bits.begin() + first, value.bits.end()));
+        std::copy(result.begin(), result.end(), value.bits.begin() + first);
       }
     } else if (expr.kind == Expr::Kind::Binary) {
       const bool ordering = expr.text == "<" || expr.text == "<=" || expr.text == ">" || expr.text == ">=";
@@ -5461,8 +5486,10 @@ class RTLConstructor {
             fail("bitwise operators require scalar logic, boolean or logic vectors");
           value.shape = left.shape;
           value.bits = Bits(left.bits.size(), constant(false));
-          for (size_t i = left.bits.size() - std::min(usedWidth, left.bits.size()); i < left.bits.size(); ++i)
-            value.bits[i] = gate(expr.text, left.bits[i], right.bits[i]);
+          const auto first = left.bits.size() - std::min(usedWidth, left.bits.size());
+          const auto result = wordGate(expr.text, Bits(left.bits.begin() + first, left.bits.end()),
+              Bits(right.bits.begin() + first, right.bits.end()));
+          std::copy(result.begin(), result.end(), value.bits.begin() + first);
         }
       }
     } else fail("unsupported RTL expression");

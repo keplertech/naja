@@ -77,7 +77,14 @@ inline bool evaluateRTL(SNLBitNet* net, std::unordered_map<SNLBitNet*, bool>& va
     return evaluateRTL(driver->getInstTerm(term)->getNet(), values, visiting, memories);
   };
   bool value;
-  if (NLDB0::isAssign(model)) {
+  if (!model->isPrimitive() && !model->getInstances().empty()) {
+    std::unordered_map<SNLBitNet*, bool> childValues;
+    std::unordered_set<SNLBitNet*> childVisiting;
+    for (auto* term : model->getBitTerms())
+      if (term->getDirection() == SNLTerm::Direction::Input && term->getNet())
+        childValues[term->getNet()] = read(term);
+    value = evaluateRTL(output->getNet(), childValues, childVisiting, memories);
+  } else if (NLDB0::isAssign(model)) {
     value = read(NLDB0::getAssignInput());
   } else if (NLDB0::isVectorSelect(model)) {
     std::vector<bool> inputs;
@@ -274,7 +281,7 @@ inline std::vector<unsigned> simulateFIR(SNLDesign* top, const std::vector<unsig
   if (!input || !output) throw std::runtime_error("missing FIR ports");
   for (auto* instance : top->getInstances()) {
     if (NLDB0::isAssign(instance->getModel()) ||
-        NLDB0::isScalarGate(instance->getModel()) || NLDB0::isFA(instance->getModel()) ||
+        NLDB0::isScalarGate(instance->getModel()) || NLDB0::isWordBitwiseGate(instance->getModel()) || NLDB0::isFA(instance->getModel()) ||
         NLDB0::isMux2(instance->getModel())) continue;
     auto& state = states[instance];
     for (auto* flop : instance->getModel()->getInstances()) if (NLDB0::isDFF(flop->getModel()))

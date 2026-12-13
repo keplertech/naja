@@ -2923,6 +2923,63 @@ TEST_F(NLDB0Test, RegisterMemoryReadsFindsEarlierRegisters) {
   EXPECT_EQ(clock, registered->getInstTerm(registeredModel->getBusTerm(NLName("RCLK"))->getBit(0))->getNet());
 }
 
+TEST_F(NLDB0Test, RegisterMemoryReadNoChangeUsesEnableLane) {
+  auto* universe = NLUniverse::create();
+  auto* library = NLLibrary::create(NLDB::create(universe));
+  for (size_t width : {0u, 1u, 4u}) for (bool matchingLane : {false, true}) {
+    SCOPED_TRACE(std::to_string(width) + ":" + std::to_string(matchingLane));
+    auto* top = SNLDesign::create(library);
+    auto* clock = SNLScalarNet::create(top);
+    auto* writeEnable = SNLScalarNet::create(top);
+    auto* unrelated = SNLScalarNet::create(top);
+    auto* enable = SNLScalarNet::create(top);
+    auto* data = SNLScalarNet::create(top);
+    auto* output = SNLScalarNet::create(top);
+    auto* memoryModel = NLDB0::getOrCreateMemory({1, 4, 2, 1, 1});
+    auto* memory = SNLInstance::create(top, memoryModel, NLName("storage"));
+    memory->getInstTerm(NLDB0::getMemoryClock(memoryModel))->setNet(clock);
+    memory->getInstTerm(NLDB0::getMemoryWriteEnable(memoryModel)->getBit(0))->setNet(writeEnable);
+    memory->getInstTerm(NLDB0::getMemoryReadData(memoryModel)->getBit(0))->setNet(data);
+    for (size_t bit = 0; bit < 2; ++bit) {
+      auto* address = SNLScalarNet::create(top);
+      memory->getInstTerm(NLDB0::getMemoryReadAddress(memoryModel)->getBit(bit))->setNet(address);
+      memory->getInstTerm(NLDB0::getMemoryWriteAddress(memoryModel)->getBit(bit))->setNet(address);
+    }
+    auto* capture = SNLInstance::create(top, NLDB0::getDFFE());
+    capture->getInstTerm(NLDB0::getDFFEClock())->setNet(clock);
+    capture->getInstTerm(NLDB0::getDFFEData())->setNet(data);
+    capture->getInstTerm(NLDB0::getDFFEOutput())->setNet(output);
+    capture->getInstTerm(NLDB0::getDFFEEnable())->setNet(enable);
+    if (width) {
+      auto* model = NLDB0::getOrCreateWordBitwiseGate(NLDB0::GateType::Not, 1, width);
+      auto* gate = SNLInstance::create(top, model);
+      for (size_t lane = 0; lane < width; ++lane) {
+        // A match on a different lane must not classify the read as no-change.
+        auto* input = lane == width - 1 ? (matchingLane ? writeEnable : unrelated) : writeEnable;
+        gate->getInstTerm(NLDB0::getWordBitwiseGateOperand(model, 0)->getBit(lane))->setNet(input);
+        gate->getInstTerm(NLDB0::getWordBitwiseGateOutput(model)->getBit(lane))->setNet(
+          lane == width - 1 ? enable : SNLScalarNet::create(top));
+      }
+    } else {
+      auto* model = NLDB0::getOrCreateNOutputScalarGate(NLDB0::GateType::Not, 1);
+      auto* gate = SNLInstance::create(top, model);
+      gate->getInstTerm(NLDB0::getScalarGateSingleTerm(model))->setNet(matchingLane ? writeEnable : unrelated);
+      gate->getInstTerm(NLDB0::getScalarGateNTerms(model)->getBit(0))->setNet(enable);
+    }
+    NLDB0::registerMemoryReads(top);
+    memory = top->getInstance(NLName("storage"));
+    ASSERT_NE(nullptr, memory);
+    const auto signature = NLDB0::getMemorySignature(memory);
+    ASSERT_EQ(1u, signature.readConfigs.size());
+    const auto config = signature.readConfigs.front();
+    EXPECT_TRUE(config.clocked);
+    EXPECT_EQ(matchingLane ? NLDB0::MemoryReadMode::NoChange : NLDB0::MemoryReadMode::ReadFirst, config.mode);
+    EXPECT_EQ(!matchingLane, config.enabled);
+    EXPECT_EQ(output, memory->getInstTerm(NLDB0::getMemoryReadData(memory->getModel())->getBit(0))->getNet());
+    top->destroy();
+  }
+}
+
 TEST_F(NLDB0Test, RegisterMemoryReadsWithSharedResetFanout) {
   auto* universe = NLUniverse::create();
   auto* top = SNLDesign::create(NLLibrary::create(NLDB::create(universe)));

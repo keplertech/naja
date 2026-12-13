@@ -302,7 +302,7 @@ void collectBinaryOperands(const Expression& expr, slang::ast::BinaryOperator op
       "Internal error: null expression while collecting binary operands");
     // LCOV_EXCL_STOP
   }
-  if (current->kind == slang::ast::ExpressionKind::BinaryOp) {
+  if (current == &expr && current->kind == slang::ast::ExpressionKind::BinaryOp) {
     const auto& binaryExpr = current->as<slang::ast::BinaryExpression>();
     if (binaryExpr.op == op) {
       collectBinaryOperands(binaryExpr.left(), op, operands);
@@ -310,7 +310,8 @@ void collectBinaryOperands(const Expression& expr, slang::ast::BinaryOperator op
       return;
     }
   }
-  operands.push_back(current);
+  // Keep conversion nodes: they carry language sizing and signedness.
+  operands.push_back(&expr);
 }
 
 std::optional<NLDB0::GateType> gateTypeFromBinary(slang::ast::BinaryOperator op) {

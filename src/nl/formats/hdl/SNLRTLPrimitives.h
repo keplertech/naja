@@ -68,30 +68,24 @@ class SNLRTLPrimitives {
       SNLDesign* design, SNLNet* clock, SNLNet* data,
       SNLNet* enable, SNLNet* reset, SNLNet* output);
 
-    /// Create a canonical scalar logic gate. Buf and Not take exactly one input;
-    /// all other kinds take at least one. Every net must have width one and belong
-    /// to design. Invalid inputs throw before an instance is created.
-    static SNLInstance* createScalarGate(
-      SNLDesign* design, GateKind kind,
-      const std::vector<SNLNet*>& inputs, SNLNet* output);
-
     /// Create one word-level gate. All operand and output nets must have the
     /// same nonzero width and belong to design. Hardware position zero is LSB.
     static SNLInstance* createWordBitwiseGate(
       SNLDesign* design, GateKind kind,
       const std::vector<SNLNet*>& operands, SNLNet* output);
 
+    /// Already normalized hardware positions, LSB first. Supports slices and
+    /// concatenations without introducing alias nets. Every vector has the same
+    /// nonzero width; all bits belong to design. Operand order is preserved.
+    static SNLInstance* createWordBitwiseGate(
+      SNLDesign* design, GateKind kind,
+      const std::vector<Bits>& operands, const Bits& output);
+
     /// Connect matching hardware bit positions through canonical DB0 Assigns.
     /// Input and output must belong to design and have the same nonzero width.
     static std::vector<SNLInstance*> createAssign(
       SNLDesign* design, SNLNet* input, SNLNet* output);
 
-    /// Apply a canonical gate independently at every hardware bit position.
-    /// Vector position zero is the rightmost declared source bit. Inputs and
-    /// output must have the same nonzero width.
-    static std::vector<SNLInstance*> createScalarBitwiseGates(
-      SNLDesign* design, GateKind kind,
-      const std::vector<SNLNet*>& inputs, SNLNet* output);
 };
 
 }  // namespace naja::NL
