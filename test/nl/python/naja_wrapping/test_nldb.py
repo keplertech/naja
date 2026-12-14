@@ -854,13 +854,13 @@ endmodule
 module top(input logic x, output logic y);
   function automatic logic choose(input logic v);
     for (int i=0; i<3; ++i) begin
-      if (v == i) return v;
+      if (v == i) return $urandom_range(v);
     end
     return 0;
   endfunction
   assign y = choose(x);
 endmodule
-"""}, [("loop.sv", 4, 19, "choose", "return inside a for loop",
+"""}, [("loop.sv", 4, 26, "choose", "$urandom_range",
         [[("loop.sv", 8, 14, "top", "continuous assign")]])])
 
   def testPackageFunctionDiagnostics(self):

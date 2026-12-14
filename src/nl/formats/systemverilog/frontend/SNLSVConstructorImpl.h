@@ -1842,6 +1842,15 @@ class SNLSVConstructorImpl {
       std::vector<SNLBitNet*>& bits,
       std::string& failureReason);
 
+    bool replayFunctionLoopTransfers(
+      SNLDesign* design,
+      const Statement& body,
+      const Expression& trackedLhs,
+      const std::vector<SNLBitNet*>& lhsBits,
+      std::vector<SNLBitNet*>& dataBits,
+      const std::unordered_set<const slang::ast::ValueSymbol*>& replaySymbols,
+      bool implicitResult);
+
     bool resolveSimpleProceduralReturnFunctionCallBits(
       SNLDesign* design,
       const slang::ast::CallExpression& callExpr,
@@ -1849,12 +1858,6 @@ class SNLSVConstructorImpl {
       std::vector<SNLBitNet*>& bits);
 
     bool resolveSimpleCaseReturnFunctionCallBits(
-      SNLDesign* design,
-      const slang::ast::CallExpression& callExpr,
-      size_t targetWidth,
-      std::vector<SNLBitNet*>& bits);
-
-    bool resolvePriorityForLoopReturnFunctionCallBits(
       SNLDesign* design,
       const slang::ast::CallExpression& callExpr,
       size_t targetWidth,
@@ -2685,7 +2688,8 @@ class SNLSVConstructorImpl {
       const slang::ast::ForLoopStatement& forStmt,
       const std::function<bool()>& bodyCallback,
       std::string& failureReason,
-      const std::function<void(const Symbol&, int64_t)>& normalExitCallback = {}) const;
+      const std::function<void(const Symbol&, int64_t)>& normalExitCallback = {},
+      const Expression* staticStop = nullptr) const;
 
     void updateProceduralReplayLoopSymbolFinalValue(
       SNLDesign* design,

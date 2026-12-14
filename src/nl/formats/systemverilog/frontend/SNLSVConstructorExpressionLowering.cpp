@@ -12,7 +12,7 @@ bool SNLSVConstructorImpl::resolveExpressionBits(
   size_t targetWidth,
   std::vector<SNLBitNet*>& bits) {
   // A failed probe is provisional. A later strategy (in particular the
-  // priority-loop recognizer) can still lower the enclosing expression.
+  // specialized function recognizers) can still lower the enclosing expression.
   const auto mark = functionFailures_.size();
   if (tryResolveExpressionBits(design, expr, targetWidth, bits)) {
     functionFailures_.resize(mark);
@@ -376,7 +376,6 @@ bool SNLSVConstructorImpl::tryResolveExpressionBits(
       return true;
     }
 
-    const auto callMark = functionFailures_.size();
     SNLBitNet* callBit = nullptr;
     if (resolveSimpleCaseInsideFunctionCallBit(
           design,
@@ -422,21 +421,6 @@ bool SNLSVConstructorImpl::tryResolveExpressionBits(
           targetWidth,
           bits)) {
       return true;
-    }
-
-    const auto priorityMark = functionFailures_.size();
-    if (resolvePriorityForLoopReturnFunctionCallBits(
-          design,
-          callExpr,
-          targetWidth,
-          bits)) {
-      return true;
-    }
-    if (functionFailures_.size() > priorityMark) {
-      // The priority recognizer reached the condition or return value.
-      // Its failure is more precise than the general replay's loop rejection.
-      functionFailures_.erase(functionFailures_.begin() + callMark,
-                              functionFailures_.begin() + priorityMark);
     }
   } // LCOV_EXCL_LINE
 

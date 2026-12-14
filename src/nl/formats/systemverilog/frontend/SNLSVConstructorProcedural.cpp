@@ -2006,10 +2006,36 @@ bool SNLSVConstructorImpl::evaluateForLoopStopCondition(
     return false;
   }
 
+  const auto& boundExpr = leftIsLoopVar ? binaryExpr.right() : binaryExpr.left();
+  const auto constantField = [&](int64_t& value) {
+    const auto* stripped = stripConversions(boundExpr);
+    // A packed field of a copied input can be constant even when other
+    // fields are signals. Use only the selected bits for loop bounds.
+    if (stripped && activeProceduralReplayEnv_ && !activeInlinedCallSubroutines_.empty() &&
+        stripped->kind == slang::ast::ExpressionKind::MemberAccess) {
+      const auto& member = stripped->as<slang::ast::MemberAccessExpression>();
+      const auto width = getRepresentableExpressionBitWidth(member);
+      const auto baseWidth = getRepresentableExpressionBitWidth(member.value());
+      std::vector<SNLBitNet*> base;
+      if (member.member.kind == SymbolKind::Field && member.value().type->isIntegral() &&
+          width && *width && *width <= 64 && baseWidth &&
+          resolveProceduralReplayEnvBits(member.value(), *baseWidth, base)) {
+        const auto offset = member.member.as<slang::ast::FieldSymbol>().bitOffset;
+        if (offset + *width > base.size()) return false;
+        uint64_t raw = 0;
+        for (size_t i = 0; i < *width; ++i) {
+          const auto* bit = base[offset + i];
+          if (bit && bit->isConstant1()) raw |= uint64_t{1} << i;
+          else if (!bit || !bit->isConstant0()) return false;
+        }
+        return tryGetInt64FromSVInt(slang::SVInt(*width, raw, member.type->isSigned()), value);
+      }
+    }
+    return false;
+  };
   int64_t otherValue = 0;
-  if (!getConstantInt64(leftIsLoopVar ? binaryExpr.right() : binaryExpr.left(), otherValue)) {
+  if (!getConstantInt64(boundExpr, otherValue) && !constantField(otherValue)) {
     uint64_t unsignedValue = 0;
-    const auto& boundExpr = leftIsLoopVar ? binaryExpr.right() : binaryExpr.left();
     if (!getConstantUnsigned(boundExpr, unsignedValue) ||
         unsignedValue > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
       failureReason = "unsupported non-constant for-loop bound expression";
@@ -2340,14 +2366,16 @@ bool SNLSVConstructorImpl::unrollForLoopStatement(
   const slang::ast::ForLoopStatement& forStmt,
   const std::function<bool()>& bodyCallback,
   std::string& failureReason,
-  const std::function<void(const Symbol&, int64_t)>& normalExitCallback) const {
+  const std::function<void(const Symbol&, int64_t)>& normalExitCallback,
+  const Expression* staticStop) const {
   const Symbol* loopSymbol = nullptr;
   int64_t loopValue = 0;
   if (!extractForLoopControl(forStmt, loopSymbol, loopValue, failureReason)) {
     return false;
   }
 
-  if (!forStmt.stopExpr) {
+  if (!staticStop) staticStop = forStmt.stopExpr;
+  if (!staticStop) {
     failureReason = "unsupported for-loop without stop condition";
     return false;
   }
@@ -2371,11 +2399,16 @@ bool SNLSVConstructorImpl::unrollForLoopStatement(
     bool shouldExecuteBody = false;
     std::string stopFailureReason;
     if (!evaluateForLoopStopCondition(
-          *forStmt.stopExpr,
+          *staticStop,
           *loopSymbol,
           loopValue,
           shouldExecuteBody,
           stopFailureReason)) {
+      if (!activeInlinedCallSubroutines_.empty()) {
+        failureReason = stopFailureReason;
+        popBreakContext();
+        return false;
+      }
       // The loop bound is not statically evaluable (e.g. it depends on a
       // runtime signal like a counter).  Treat the loop as zero iterations:
       // the LHS signals retain whatever values they had before the loop.

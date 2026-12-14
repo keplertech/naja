@@ -5487,6 +5487,7 @@ endmodule
   auto top = library_->getSNLDesign(
     NLName("always_comb_procedural_function_named_args_and_local_temps_supported"));
   ASSERT_NE(top, nullptr);
+  EXPECT_EQ(48u, top->getInstances().size());
   EXPECT_FALSE(top->isBlackBox());
   EXPECT_NE(top->getNet(NLName("instr_o")), nullptr);
 }
@@ -5564,6 +5565,7 @@ endmodule
   auto top = library_->getSNLDesign(
     NLName("always_comb_function_direct_return_call_supported"));
   ASSERT_NE(top, nullptr);
+  EXPECT_EQ(46u, top->getInstances().size());
   EXPECT_FALSE(top->isBlackBox());
   EXPECT_NE(top->getNet(NLName("instr_o")), nullptr);
 }
@@ -9602,8 +9604,8 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"Unsupported RHS in continuous assign in module "
-     "'continuous_assign_config_range_check_function_wrong_arity_unsupported'"});
+    {"unsupported non-constant for-loop bound expression",
+     "is not supported in function \'cfg_pkg::is_inside_nonidempotent_regions\'"});
 }
 
 TEST_F(
@@ -9873,8 +9875,8 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"Unsupported RHS in continuous assign in module "
-     "'continuous_assign_config_range_check_function_non_binary_stop_expr_unsupported'"});
+    {"unsupported for-loop stop expression (expected binary comparison)",
+     "is not supported in function \'cfg_pkg::is_inside_nonidempotent_regions\'"});
 }
 
 TEST_F(
@@ -9936,8 +9938,8 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"Unsupported RHS in continuous assign in module "
-     "'continuous_assign_config_range_check_function_non_less_than_stop_expr_unsupported'"});
+    {"unsupported non-constant for-loop bound expression",
+     "is not supported in function \'cfg_pkg::is_inside_nonidempotent_regions\'"});
 }
 
 TEST_F(
@@ -9999,8 +10001,8 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"Unsupported RHS in continuous assign in module "
-     "'continuous_assign_config_range_check_function_non_isolated_loop_index_unsupported'"});
+    {"unsupported for-loop stop expression (control variable not isolated)",
+     "is not supported in function \'cfg_pkg::is_inside_nonidempotent_regions\'"});
 }
 
 TEST_F(
@@ -10061,8 +10063,8 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"Unsupported RHS in continuous assign in module "
-     "'continuous_assign_config_range_check_function_no_range_check_in_loop_unsupported'"});
+    {"unsupported non-constant for-loop bound expression",
+     "is not supported in function \'cfg_pkg::is_inside_nonidempotent_regions\'"});
 }
 
 TEST_F(
@@ -10123,8 +10125,8 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"Unsupported RHS in continuous assign in module "
-     "'continuous_assign_config_range_check_function_unknown_rule_count_unsupported'"});
+    {"unsupported non-constant for-loop bound expression",
+     "is not supported in function \'cfg_pkg::is_inside_nonidempotent_regions\'"});
 }
 
 TEST_F(
@@ -10185,8 +10187,8 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"Unsupported RHS in continuous assign in module "
-     "'continuous_assign_config_range_check_function_oversized_rule_count_unsupported'"});
+    {"unsupported non-constant for-loop bound expression",
+     "is not supported in function \'cfg_pkg::is_inside_nonidempotent_regions\'"});
 }
 
 TEST_F(
@@ -10311,8 +10313,8 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"Unsupported RHS in continuous assign in module "
-     "'continuous_assign_config_range_check_function_unknown_length_unsupported'"});
+    {"unsupported non-constant for-loop bound expression",
+     "is not supported in function \'cfg_pkg::is_inside_nonidempotent_regions\'"});
 }
 
 TEST_F(
@@ -10373,8 +10375,8 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"Unsupported RHS in continuous assign in module "
-     "'continuous_assign_config_range_check_function_oversized_base_unsupported'"});
+    {"unsupported non-constant for-loop bound expression",
+     "is not supported in function \'cfg_pkg::is_inside_nonidempotent_regions\'"});
 }
 
 TEST_F(
@@ -10434,8 +10436,8 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"Unsupported RHS in continuous assign in module "
-     "'continuous_assign_config_range_check_function_literal_config_unsupported'"});
+    {"unsupported non-constant for-loop bound expression",
+     "is not supported in function \'cfg_pkg::is_inside_nonidempotent_regions\'"});
 }
 
 TEST_F(
@@ -10495,8 +10497,8 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"Unsupported RHS in continuous assign in module "
-     "'continuous_assign_config_range_check_function_contextual_literal_config_probe'"});
+    {"unsupported non-constant for-loop bound expression",
+     "is not supported in function \'cfg_pkg::is_inside_nonidempotent_regions\'"});
 }
 
 TEST_F(
@@ -10631,8 +10633,8 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"Unsupported RHS in continuous assign in module "
-     "'continuous_assign_config_range_check_function_conditional_config_unsupported'"});
+    {"unsupported non-constant for-loop bound expression",
+     "is not supported in function \'cfg_pkg::is_inside_nonidempotent_regions\'"});
 }
 
 TEST_F(SNLSVConstructorTestSimple, parseContinuousAssignConfigExecuteRegionsFunctionSupported) {
