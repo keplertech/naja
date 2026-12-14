@@ -619,11 +619,12 @@ Accordingly, :meth:`SNLInstance.create(owner, model, name) <najaeda.naja.SNLInst
 ``model`` remains the normal way to instantiate that primitive in a
 non-primitive design.
 
-SystemVerilog loading can produce canonical ``naja_add__w...``,
+VHDL and SystemVerilog loading can produce canonical ``naja_add__w...``,
 ``naja_sub__w...``, ``naja_mul__w...`` and ``naja_shift__...`` models.
 Addition, subtraction and multiplication retain the low ``WIDTH`` result
-bits after frontend operand sizing. Add/subtract models have width-bit ``A``,
-``B`` and ``Y`` ports; their operation is fixed by their canonical family. These word-level models expose conservative
+bits after frontend operand sizing. All three have ``WIDTH``-bit ``A``,
+``B`` and ``Y`` ports. The model family identifies the operation.
+These word-level models expose conservative
 combinational dependencies through :meth:`SNLDesign.getCombinatorialInputs <najaeda.naja.SNLDesign.getCombinatorialInputs>` and
 :meth:`getCombinatorialOutputs <najaeda.naja.SNLDesign.getCombinatorialOutputs>`; they do not expose Boolean truth tables. Inspect
 these models through the raw API when working on primitive-level analysis;
@@ -1274,7 +1275,8 @@ The C++ SNL API remains the semantic source of truth.
       :meth:`isShiftRight <najaeda.naja.SNLDesign.isShiftRight>`,
       :meth:`isShiftArithmetic <najaeda.naja.SNLDesign.isShiftArithmetic>`.
 
-    * :meth:`dumpGateLevelVerilog <najaeda.naja.SNLDesign.dumpGateLevelVerilog>`,
+    * :meth:`lowerArithmetic <najaeda.naja.SNLDesign.lowerArithmetic>`,
+      :meth:`dumpGateLevelVerilog <najaeda.naja.SNLDesign.dumpGateLevelVerilog>`,
       :meth:`dumpFullDotFile <najaeda.naja.SNLDesign.dumpFullDotFile>`,
       :meth:`dumpContextDotFile <najaeda.naja.SNLDesign.dumpContextDotFile>`,
       :meth:`getClocks <najaeda.naja.SNLDesign.getClocks>`.
@@ -2887,6 +2889,24 @@ Use the raw predicates when a viewer needs shift direction or arithmetic mode.
 For instance classification, the high-level API provides :meth:`Instance.is_add() <najaeda.netlist.Instance.is_add>`,
 :meth:`is_sub() <najaeda.netlist.Instance.is_sub>`, :meth:`is_mul() <najaeda.netlist.Instance.is_mul>`, :meth:`is_shift() <najaeda.netlist.Instance.is_shift>`, and :meth:`is_divmod() <najaeda.netlist.Instance.is_divmod>`.
 :meth:`is_add() <najaeda.netlist.Instance.is_add>` excludes subtraction.
+
+Explicit arithmetic lowering
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Use the raw :meth:`SNLDesign.lowerArithmetic() <najaeda.naja.SNLDesign.lowerArithmetic>`
+method when a binary analysis requires individual carry nets or partial
+products. Call it after loading and before creating a DNL view. For example,
+``replaced = top.lowerArithmetic()`` replaces reachable DB0 add, subtract
+and multiply instances with full adders, single-bit gates and wiring. It
+returns the number of instances replaced. A second call returns zero.
+
+This is an in-place edit to each reachable design, including models shared
+with other hierarchies. Handles to replaced instances and their pins become
+invalid. Save a snapshot first if you need both representations. The pass
+assumes binary signals and rejects disconnected inputs and explicit X/Z
+operands before making changes. It does not preserve four-state propagation.
+The high-level instance API provides operator queries. Use the raw design
+for this hierarchy-wide edit.
 
 Gate predicates and truth-table errors
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

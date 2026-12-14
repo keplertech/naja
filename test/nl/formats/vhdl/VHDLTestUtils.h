@@ -293,6 +293,7 @@ inline std::vector<unsigned> simulateFIR(SNLDesign* top, const std::vector<unsig
   for (auto* instance : top->getInstances()) {
     if (NLDB0::isAssign(instance->getModel()) ||
         NLDB0::isScalarGate(instance->getModel()) || NLDB0::isWordBitwiseGate(instance->getModel()) || NLDB0::isFA(instance->getModel()) ||
+        NLDB0::isAddSub(instance->getModel()) || NLDB0::isMultiply(instance->getModel()) ||
         NLDB0::isMux2(instance->getModel())) continue;
     auto& state = states[instance];
     for (auto* flop : instance->getModel()->getInstances()) if (NLDB0::isDFF(flop->getModel()))

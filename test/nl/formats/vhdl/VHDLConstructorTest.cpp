@@ -1785,7 +1785,7 @@ TEST_F(VHDLConstructorTest, IndexedTablePrimitivesAndSharing) {
       ++constantTables;
     } else if (NLDB0::isMux2(model)) ++muxes;
     else if (NLDB0::isDFF(model)) ++flops;
-    else if (NLDB0::isWordBitwiseGate(model) || NLDB0::isFA(model)) ++gates;
+    else if (NLDB0::isWordBitwiseGate(model) || NLDB0::isAddSub(model)) ++gates;
     else if (NLDB0::isAssign(model)) continue;
     else FAIL() << "unexpected primitive: " << model->getName().getString();
   }
@@ -1955,6 +1955,7 @@ architecture rtl of product is begin y <= resize(to_unsigned()") +
 )";
     auto* design = VHDLConstructor(library_).construct(source);
     ASSERT_NE(design, nullptr);
+    EXPECT_EQ(1u, SNLRTLPrimitives::lowerArithmetic(design));
     for (unsigned input = 0; input < 16; ++input) {
       std::unordered_map<SNLBitNet*, bool> values;
       std::unordered_set<SNLBitNet*> visiting;
@@ -2329,7 +2330,7 @@ TEST_F(VHDLConstructorTest, EquivalentSystemVerilogPreservesArithmeticResults) {
       unsigned fullAdders = 0, wordArithmetic = 0;
       for (auto* instance : design->getInstances()) {
         auto* model = instance->getModel();
-        if (design == sv && (NLDB0::isAddSub(model) || NLDB0::isMultiply(model))) {
+        if (NLDB0::isAddSub(model) || NLDB0::isMultiply(model)) {
           ++wordArithmetic;
           if (name == "add4" || name == "sub4") {
             ASSERT_TRUE(NLDB0::isAddSub(model));
@@ -2346,9 +2347,17 @@ TEST_F(VHDLConstructorTest, EquivalentSystemVerilogPreservesArithmeticResults) {
           EXPECT_NE(NLDB0::GateType::Or, NLDB0::getWordBitwiseGateType(model));
         }
       }
-      EXPECT_EQ(fullAdders, design == vhdl ? count : 0u);
-      EXPECT_EQ(wordArithmetic, design == sv ? 1u : 0u);
-      if (design == vhdl && name == "add4") {
+      EXPECT_EQ(fullAdders, 0u);
+      EXPECT_EQ(wordArithmetic, 1u);
+      EXPECT_EQ(SNLRTLPrimitives::lowerArithmetic(design), 1u);
+      EXPECT_EQ(SNLRTLPrimitives::lowerArithmetic(design), 0u);
+      for (auto* instance : design->getInstances()) {
+        auto* model = instance->getModel();
+        EXPECT_FALSE(NLDB0::isAddSub(model) || NLDB0::isMultiply(model));
+        if (NLDB0::isFA(model)) ++fullAdders;
+      }
+      EXPECT_EQ(fullAdders, count);
+      if (name == "add4") {
         // Follow each sum through optional VHDL wiring Assigns and verify
         // the LSB-first carry chain and operand connections.
         SNLBitNet* carry = nullptr;
@@ -2389,27 +2398,56 @@ TEST_F(VHDLConstructorTest, EquivalentSystemVerilogPreservesArithmeticResults) {
   }
 }
 
+TEST_F(VHDLConstructorTest, ArithmeticLoweringValidatesSharedHierarchyBeforeEditing) {
+  auto* top = SNLDesign::create(library_, NLName("root"));
+  auto* child = SNLDesign::create(library_, NLName("shared"));
+  SNLInstance::create(top, child);
+  SNLInstance::create(top, child);
+  using Kind = SNLRTLPrimitives::ArithmeticKind;
+  auto* input = SNLScalarNet::create(top);
+  auto* output = SNLScalarNet::create(top);
+  auto* operand = SNLScalarNet::create(child);
+  auto* result = SNLScalarNet::create(child);
+  EXPECT_THROW(SNLRTLPrimitives::createArithmetic(top, Kind::Add, {input}, {operand}, {output}), NLException);
+  auto* sum = SNLRTLPrimitives::createArithmetic(top, Kind::Add, {input}, {input}, {output});
+  auto* product = SNLRTLPrimitives::createArithmetic(child, Kind::Multiply, {operand}, {operand}, {result});
+  auto* pin = product->getInstTerm(NLDB0::getMultiplyInputA(product->getModel())->getBit(0));
+  pin->setNet(nullptr);
+  EXPECT_THROW(SNLRTLPrimitives::lowerArithmetic(top), NLException);
+  pin->setNet(operand);
+  operand->setType(SNLNet::Type::AssignX);
+  EXPECT_THROW(SNLRTLPrimitives::lowerArithmetic(top), NLException);
+  ASSERT_TRUE(NLDB0::isAddSub(sum->getModel()));
+  operand->setType(SNLNet::Type::Standard);
+  EXPECT_EQ(2u, SNLRTLPrimitives::lowerArithmetic(top));
+  EXPECT_EQ(0u, SNLRTLPrimitives::lowerArithmetic(top));
+  for (auto* instance : child->getInstances())
+    EXPECT_FALSE(NLDB0::isMultiply(instance->getModel()));
+}
+
 TEST_F(VHDLConstructorTest, TruncatedArithmeticHasNoUnreadGateOutputs) {
-  for (const auto& [name, operation, expectedAdders] :
+  for (const auto& [name, operation, expectedWords] :
        std::vector<std::tuple<std::string, std::string, unsigned>>{
-           {"add4", "a + b", 4}, {"sub4", "a - b", 4},
-           {"mul4", "resize(a * b, 4)", 12},
-           {"slice4", "resize(a * b, 8)(3 downto 0)", 12},
-           {"sum4", "resize(a + b, 4)", 4},
-           {"diff4", "resize(a - b, 4)", 4},
-           {"nested4", "resize((a * b) + (a * b), 4)", 16},
-           {"convert4", "unsigned(std_logic_vector(resize(a * b, 4)))", 12}}) {
+           {"add4", "a + b", 1}, {"sub4", "a - b", 1},
+           {"mul4", "resize(a * b, 4)", 1},
+           {"slice4", "resize(a * b, 8)(3 downto 0)", 1},
+           {"sum4", "resize(a + b, 4)", 1},
+           {"diff4", "resize(a - b, 4)", 1},
+           {"nested4", "resize((a * b) + (a * b), 4)", 2},
+           {"convert4", "unsigned(std_logic_vector(resize(a * b, 4)))", 1}}) {
     SCOPED_TRACE(name);
     auto* design = VHDLConstructor(library_).construct(
         "library ieee; use ieee.std_logic_1164.all; use ieee.numeric_std.all; "
         "entity " + name + " is port(a, b : in unsigned(3 downto 0); "
         "s : out unsigned(3 downto 0)); end; architecture rtl of " + name +
         " is begin s <= " + operation + "; end;");
-    unsigned adders = 0;
+    unsigned words = 0;
     for (auto* instance : design->getInstances()) {
-      if (NLDB0::isFA(instance->getModel())) {
-        ++adders;
-        continue; // Unused full-adder output pins are intentional.
+      auto* model = instance->getModel();
+      EXPECT_FALSE(NLDB0::isFA(model));
+      if (NLDB0::isAddSub(model) || NLDB0::isMultiply(model)) {
+        ++words;
+        EXPECT_EQ(4u, NLDB0::isMultiply(model) ? NLDB0::getMultiplyWidth(model) : NLDB0::getAddSubWidth(model));
       }
       for (auto* term : instance->getInstTerms()) {
         if (term->getDirection() != SNLTerm::Direction::Output) continue;
@@ -2423,7 +2461,7 @@ TEST_F(VHDLConstructorTest, TruncatedArithmeticHasNoUnreadGateOutputs) {
         EXPECT_TRUE(reader) << instance->getModel()->getName().getString();
       }
     }
-    EXPECT_EQ(adders, expectedAdders);
+    EXPECT_EQ(words, expectedWords);
     for (unsigned a = 0; a < 16; ++a) for (unsigned b = 0; b < 16; ++b) {
       std::unordered_map<SNLBitNet*, bool> values;
       std::unordered_set<SNLBitNet*> visiting;
@@ -2481,7 +2519,7 @@ TEST_F(VHDLConstructorTest, InvalidResizePublishesNoDesign) {
   }
 }
 
-TEST_F(VHDLConstructorTest, LegacyUnsignedArithmeticUsesFullAdders) {
+TEST_F(VHDLConstructorTest, LegacyUnsignedArithmeticUsesWordOperators) {
   for (const auto* imports : {"use ieee.std_logic_unsigned.all;",
       "use ieee.std_logic_unsigned.all; use ieee.std_logic_arith.all;"}) {
     SCOPED_TRACE(imports);
@@ -2490,14 +2528,13 @@ TEST_F(VHDLConstructorTest, LegacyUnsignedArithmeticUsesFullAdders) {
         " entity legacy_math is port(a, b : in std_logic_vector(3 downto 0); "
         "s, d : out std_logic_vector(3 downto 0)); end; "
         "architecture rtl of legacy_math is begin s <= a + b; d <= a - b; end;");
-    unsigned fullAdders = 0;
+    unsigned words = 0;
     for (auto* instance : design->getInstances()) {
       auto* model = instance->getModel();
-      if (NLDB0::isFA(model)) ++fullAdders;
-      else EXPECT_TRUE(model->isAssign() ||
-          model == NLDB0::getOrCreateWordBitwiseGate(NLDB0::GateType::Not, 1, 1));
+      if (NLDB0::isAddSub(model)) ++words;
+      else EXPECT_TRUE(model->isAssign());
     }
-    EXPECT_EQ(fullAdders, 8);
+    EXPECT_EQ(words, 2u);
     for (unsigned a = 0; a < 16; ++a) for (unsigned b = 0; b < 16; ++b) {
       std::unordered_map<SNLBitNet*, bool> values;
       std::unordered_set<SNLBitNet*> visiting;
@@ -3058,10 +3095,13 @@ entity signed_math is port(a : in std_logic_vector(3 downto 0);
 architecture rtl of signed_math is
 begin sum <= a + b; diff <= a - b; eq <= '1' when a = b else '0'; end;
 )");
-  unsigned fullAdders = 0;
-  for (auto* instance : design->getInstances())
-    if (NLDB0::isFA(instance->getModel())) ++fullAdders;
-  EXPECT_EQ(fullAdders, 8);
+  unsigned words = 0;
+  for (auto* instance : design->getInstances()) {
+    auto* model = instance->getModel();
+    EXPECT_FALSE(NLDB0::isFA(model));
+    if (NLDB0::isAddSub(model) || NLDB0::isMultiply(model)) ++words;
+  }
+  EXPECT_EQ(words, 2u);
   for (unsigned a = 0; a < 16; ++a) for (unsigned b = 0; b < 8; ++b) {
     std::unordered_map<SNLBitNet*, bool> values;
     std::unordered_set<SNLBitNet*> visiting;
@@ -3250,10 +3290,13 @@ begin
   eq <= '1' when a = b else '0';
 end;
 )");
-  unsigned fullAdders = 0;
-  for (auto* instance : design->getInstances())
-    if (NLDB0::isFA(instance->getModel())) ++fullAdders;
-  EXPECT_EQ(fullAdders, 50); // Two 4-bit chains and six 7-bit product accumulations.
+  unsigned words = 0;
+  for (auto* instance : design->getInstances()) {
+    auto* model = instance->getModel();
+    EXPECT_FALSE(NLDB0::isFA(model));
+    if (NLDB0::isAddSub(model) || NLDB0::isMultiply(model)) ++words;
+  }
+  EXPECT_EQ(words, 3u);
   for (unsigned a = 0; a < 16; ++a) for (unsigned b = 0; b < 8; ++b) {
     std::unordered_map<SNLBitNet*, bool> values;
     std::unordered_set<SNLBitNet*> visiting;

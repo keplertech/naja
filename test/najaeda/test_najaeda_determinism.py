@@ -496,8 +496,12 @@ def worker(kind, source, output, run):
             obj.addAttribute(naja.SNLAttribute("tag", "23"))
             obj.addAttribute(naja.SNLAttribute("tag", 23))
             obj.addAttribute(naja.SNLAttribute("marker"))
-    elif kind in ("vhd", "vhd_intent"):
+    elif kind in ("vhd", "vhd_intent", "vhd_lowered"):
         db.loadVHDL(source, top="top", diagnostics_report_path=None, keep_ast_link=kind == "vhd_intent")
+        if kind == "vhd_lowered":
+            top = universe.getTopDesign()
+            assert top.lowerArithmetic() == 3
+            assert top.lowerArithmetic() == 0
         if kind == "vhd_intent":
             catalogue = []
             for library in db.getLibraries():
@@ -612,6 +616,19 @@ class NajaEDADeterminismTest(unittest.TestCase):
                 else:
                     with self.subTest(language=kind, run=run, phase="fresh process"):
                         self.assert_artifacts_equal(baseline, original)
+
+    def test_word_arithmetic_and_explicit_lowering(self):
+        source = """
+library ieee; use ieee.std_logic_1164.all; use ieee.numeric_std.all;
+entity top is port (p: in signed(2 downto 0); q: in signed(4 downto 0);
+                    y: out signed(7 downto 0)); end;
+architecture rtl of top is begin
+  y <= (p * q) - resize(q + 2, 8);
+end;
+"""
+        for kind in ("vhd", "vhd_lowered"):
+            with self.subTest(kind=kind):
+                self.check_determinism(kind, source)
 
     def test_multi_output_constant_propagation(self):
         self.check_determinism("liberty_cp", """

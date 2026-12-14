@@ -548,7 +548,7 @@ iteration for multiple indices and support for omitted indices. Named blocks
 and compound assignments use the same lowering as in ``for`` loops. Dynamically
 sized iterated dimensions are rejected; the unroll limit is 4096 body executions.
 
-SystemVerilog addition, subtraction, variable multiplication and dynamic shifts
+SystemVerilog addition, subtraction, multiplication and dynamic shifts
 use compact canonical NLDB0 primitives. Arithmetic operands are sized and
 sign-extended according to SystemVerilog before the primitive retains the low
 result-width bits. Addition and subtraction compute modulo ``2**WIDTH``; their
@@ -584,8 +584,13 @@ bit, including windows wider than one bit; invalid bits remain dynamic.
 Vector updates likewise fold each output whose dependent inputs are fully known.
 Partially known vector operations remain conservative.
 
-VHDL arithmetic currently retains its scalar full-adder lowering; the compact
-add/subtract lowering described here applies to SystemVerilog.
+Both SystemVerilog and VHDL preserve word arithmetic in combinational and
+clocked logic, including counter updates. The Verilog dump uses ``naja_add``,
+``naja_sub`` and ``naja_mul`` with a ``WIDTH`` parameter and Verilog-2001
+operator models in ``naja_primitives.v``. For binary bit-level analysis, call
+:meth:`SNLDesign.lowerArithmetic() <najaeda.naja.SNLDesign.lowerArithmetic>`
+on the loaded design before building a flattened view. This changes the
+netlist in place.
 
 Combinational procedural lowering supports compound shifts (``<<=``, ``>>=``,
 ``<<<=``, ``>>>=``), preserving the full shift-count width and signed arithmetic
@@ -1189,17 +1194,16 @@ and ``std_logic_vector`` are supported. ``to_unsigned`` also accepts dynamic int
 representation, including enum positions. Signed arithmetic extends the sign bit.
 ``std_logic_signed`` vector addition, subtraction, multiplication and
 equality/inequality are also supported.
-Addition and subtraction use canonical ``naja_fa`` full adders, as in the
-SystemVerilog frontend. Multiplication forms partial products and accumulates
-them with the same full adders; zero partial products and the first accumulation
-need no adder. Supported ``std_logic_unsigned`` addition and subtraction use
-full adders too, including sources that also import ``std_logic_arith``.
+The loader extends each operand to the result width before creating a word
+operator. This also applies to ranged integer expressions and supported
+``std_logic_unsigned`` addition and subtraction, including sources that
+also import ``std_logic_arith``.
 Static ``resize(vector, size)`` calls support unsigned zero extension and
 truncation, and signed sign extension and sign-preserving truncation. Unsigned
 resize and static selections of expression results propagate the required width
 through arithmetic, conversions and nested expressions, so discarded high
 arithmetic bits are not elaborated. Signed resize retains the original sign bit,
-which may require the full arithmetic carry chain. Assignment alone does not
+which may require the full arithmetic result width. Assignment alone does not
 implicitly truncate numeric vectors: use ``resize`` or an explicit slice to
 match the target length.
 Loading preserves unused RTL signals and registers, and slicing an intermediate

@@ -611,17 +611,10 @@ bool SNLSVConstructorImpl::applySequentialStatementForLhs(
         lhsNet,
         statementSourceRange);
       auto incBits = collectBits(incNet);
-      auto incCarryNet = getOrCreateNamedNet(
-        design,
-        joinName("inc_carry", baseName),
-        lhsNet,
-        statementSourceRange);
-      auto carryBits = collectBits(incCarryNet);
       incrementerBits = buildIncrementer(
         design,
         lhsBits,
         incBits,
-        carryBits,
         statementSourceRange);
     }
 
@@ -981,17 +974,10 @@ bool SNLSVConstructorImpl::buildSequentialIncrementerBitsIfNeeded(
     lhsNet,
     sourceRange);
   auto incBits = collectBits(incNet);
-  auto incCarryNet = getOrCreateNamedNet(
-    design,
-    joinName("inc_carry", baseName),
-    lhsNet,
-    sourceRange);
-  auto carryBits = collectBits(incCarryNet);
   incrementerBits = buildIncrementer(
     design,
     lhsBits,
     incBits,
-    carryBits,
     sourceRange);
   return !incrementerBits.empty(); // LCOV_EXCL_LINE: Direct assignment table collection rejects self-increments before this helper is called.
 }
