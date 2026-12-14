@@ -3403,11 +3403,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {
-      "Unsupported operand in continuous gate assign",
-      "gate=and",
-      "failed to resolve operand bits"
-    });
+    {"case inside bound without a known constant value is not supported in function 'bad_fn'"});
 }
 
 TEST_F(
@@ -3444,7 +3440,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"Unsupported RHS in continuous assign"});
+    {"incomplete assignment to a static function result is not supported in function 'is_amo'"});
 }
 
 TEST_F(
@@ -3527,7 +3523,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"Unsupported RHS in continuous assign"});
+    {"case inside bound without a known constant value is not supported in function 'is_amo'"});
 }
 
 TEST_F(
@@ -3565,7 +3561,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"Unsupported RHS in continuous assign"});
+    {"case inside bound without a known constant value is not supported in function 'is_amo'"});
 }
 
 TEST_F(
@@ -3603,8 +3599,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"Unsupported RHS in continuous assign in module "
-     "'continuous_assign_bit_slice_resolve_expression_bits_failure_unsupported'"});
+    {"case inside bound without a known constant value is not supported in function 'bad_fn'"});
 }
 
 TEST_F(
@@ -3643,8 +3638,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"Unsupported RHS in continuous assign in module "
-     "'continuous_assign_conditional_resolve_expression_bits_failure_unsupported'"});
+    {"case inside bound without a known constant value is not supported in function 'bad_fn'"});
 }
 
 TEST_F(SNLSVConstructorTestSimple, parseContinuousAssignConditionalShortcutSupported) {
@@ -4320,8 +4314,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"Unsupported RHS in continuous assign in module "
-     "'continuous_assign_conditional_condition_resolve_failure_unsupported'"});
+    {"case inside bound without a known constant value is not supported in function 'bad_cond'"});
 }
 
 TEST_F(SNLSVConstructorTestSimple, parseContinuousAssignInsideItemResolveFailureUnsupported) {
@@ -4355,8 +4348,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"Unsupported RHS in continuous assign in module "
-     "'continuous_assign_inside_item_resolve_failure_unsupported'"});
+    {"case inside bound without a known constant value is not supported in function 'bad_fn'"});
 }
 
 TEST_F(
@@ -4395,8 +4387,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"Unsupported RHS in continuous assign in module "
-     "'continuous_assign_bitwise_not_resolve_expression_bits_failure_unsupported'"});
+    {"case inside bound without a known constant value is not supported in function 'bad_fn'"});
 }
 
 TEST_F(SNLSVConstructorTestSimple,
@@ -4420,7 +4411,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"Unsupported binary operator under bitwise not"});
+    {"case inside bound without a known constant value is not supported in function 'bad_fn'"});
 }
 
 TEST_F(
@@ -4459,8 +4450,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"Unsupported RHS in continuous assign in module "
-     "'continuous_assign_unary_plus_resolve_expression_bits_failure_unsupported'"});
+    {"case inside bound without a known constant value is not supported in function 'bad_fn'"});
 }
 
 TEST_F(
@@ -4498,9 +4488,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"Unsupported RHS in continuous assign in module "
-     "'continuous_assign_element_select_unsupported_reports_details'",
-     "ElementSelect"});
+    {"case inside bound without a known constant value is not supported in function 'bad_fn'"});
 }
 
 TEST_F(
@@ -5319,8 +5307,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"Unsupported RHS in continuous assign in module "
-     "'continuous_assign_simple_return_function_recursive_unsupported'"});
+    {"recursive call to 'recurse' is not supported in function 'recurse'"});
 }
 
 TEST_F(
@@ -6146,8 +6133,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"Unsupported RHS in continuous assign in module "
-     "'continuous_assign_procedural_return_function_unsupported_statement_kind_unsupported'"});
+    {"while loop is not supported in function 'passthrough'"});
 }
 
 TEST_F(
@@ -6292,8 +6278,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"Unsupported RHS in continuous assign in module "
-     "'continuous_assign_procedural_return_function_named_result_no_return_unsupported'"});
+    {"function body without a result assignment is not supported in function 'passthrough'"});
 }
 
 TEST_F(
@@ -6569,7 +6554,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"Unsupported RHS in continuous assign"});
+    {"case statement with a path that does not return is not supported in function 'is_amo'"});
 }
 
 TEST_F(
@@ -6605,8 +6590,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"Unsupported RHS in continuous assign in module "
-     "'continuous_assign_function_case_return_no_default_unsupported'"});
+    {"case statement with a path that does not return is not supported in function 'decode'"});
 }
 
 TEST_F(
@@ -8455,7 +8439,9 @@ TEST_F(SNLSVConstructorTestSimple, rejectStaticArrayFunctionState) {
     library_->destroy();
     library_ = NLLibrary::create(db, NLName("SVLIB"));
     SNLSVConstructor constructor(library_);
-    expectUnsupportedConstruct(constructor, path, {"Unsupported RHS in continuous assign", "Call"});
+    expectUnsupportedConstruct(constructor, path, {
+      staticFunction ? "Unsupported RHS in continuous assign in module 'top': Call" :
+                       "static local variable is not supported in function 'retain'"});
   }
 }
 
@@ -8473,7 +8459,10 @@ TEST_F(SNLSVConstructorTestSimple, rejectConstantFunctionUnsupportedSignatures) 
     library_->destroy();
     library_ = NLLibrary::create(db, NLName("SVLIB"));
     SNLSVConstructor constructor(library_);
-    expectUnsupportedConstruct(constructor, path, {"Unsupported RHS in continuous assign", "Call"});
+    expectUnsupportedConstruct(constructor, path, {
+      body.find("inner") != std::string::npos ?
+        "call to 'inner' is not supported in function 'outer'" :
+        "Unsupported RHS in continuous assign in module 'top': Call"});
   }
 }
 
@@ -8495,7 +8484,8 @@ TEST_F(SNLSVConstructorTestSimple, rejectRepeatedUninitializedArrayFunctionLocal
     assign y={values[1],values[0]};
   endmodule)");
   SNLSVConstructor constructor(library_);
-  expectUnsupportedConstruct(constructor, path, {"Unsupported RHS in continuous assign", "Call"});
+  expectUnsupportedConstruct(constructor, path,
+    {"uninitialized block-local variable is not supported in function 'compute'"});
 }
 
 TEST_F(SNLSVConstructorTestSimple, functionUnpackedArrayArguments) {
@@ -9111,7 +9101,8 @@ module wildcard_function_no_default(input [1:0] s, input d, output y);
 endmodule
 )");
   SNLSVConstructor constructor(library_);
-  expectUnsupportedConstruct(constructor, path, {"Unsupported RHS in continuous assign"});
+  expectUnsupportedConstruct(constructor, path,
+    {"incomplete assignment to a static function result is not supported in function 'f'"});
 }
 
 TEST_F(SNLSVConstructorTestSimple, parseContinuousAssignConditionalWithFunctionReturnExprSupported) {
@@ -10910,7 +10901,7 @@ TEST_F(SNLSVConstructorTestSimple, rejectEarlyReturnStatementReplayCoverage) {
     assign y = f(a);
   endmodule)";
   SNLSVConstructor constructor(library_);
-  expectUnsupportedConstruct(constructor, path, {"Unsupported RHS in continuous assign", "Call width=8"});
+  expectUnsupportedConstruct(constructor, path, {"binary operator '**' is not supported in function 'f'"});
 }
 
 TEST_F(SNLSVConstructorTestSimple, parseNestedEarlyReturnFunctionPriority) {
@@ -11766,7 +11757,7 @@ endmodule
     const std::string reason = e.what();
     EXPECT_NE(
       std::string::npos,
-      reason.find("Unsupported instance connection expression for port 'a_i'"))
+      reason.find("case inside bound without a known constant value is not supported in function 'bad_fn'"))
       << reason;
   }
 }
@@ -12114,7 +12105,7 @@ endmodule
     const std::string reason = e.what();
     EXPECT_NE(
       std::string::npos,
-      reason.find("Unsupported instance connection net/term compatibility for port 'a_i'"))
+      reason.find("case inside bound without a known constant value is not supported in function 'bad_fn'"))
       << reason;
   }
 }
@@ -15529,7 +15520,7 @@ endmodule
     expectUnsupportedConstruct(
       constructor,
       svPath,
-      {"Unsupported binary expression in continuous assign"});
+      {"case inside bound without a known constant value is not supported in function 'bad_amount'"});
   }
 }
 
@@ -15556,7 +15547,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"Unsupported binary expression in continuous assign: -"});
+    {"case inside bound without a known constant value is not supported in function 'bad_rhs'"});
 }
 
 TEST_F(SNLSVConstructorTestSimple, parseCoverage3ContinuousMultiplyResolveFailureUnsupported) {
@@ -15582,7 +15573,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"Unsupported binary expression in continuous assign: *"});
+    {"case inside bound without a known constant value is not supported in function 'bad_rhs'"});
 }
 
 TEST_F(SNLSVConstructorTestSimple, parseCoverage3ContinuousConcatDivSupported) {
@@ -16427,8 +16418,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"Unsupported RHS in continuous assign in module "
-     "'continuous_reduction_operand_resolve_bits_failure_unsupported'"});
+    {"case inside bound without a known constant value is not supported in function 'bad_fn'"});
 }
 
 TEST_F(
@@ -16465,8 +16455,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"Unsupported RHS in continuous assign in module "
-     "'continuous_logical_not_resolve_bits_failure_unsupported'"});
+    {"case inside bound without a known constant value is not supported in function 'bad_fn'"});
 }
 
 TEST_F(SNLSVConstructorTestSimple, parseContinuousReductionXorXnorMixedRHSSupported) {
@@ -16810,7 +16799,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"unable to resolve always_comb RHS bits"});
+    {"case inside bound without a known constant value is not supported in function 'bad_fn'"});
 }
 
 TEST_F(SNLSVConstructorTestSimple, parseDirectAssignMismatchSupported) {
@@ -17382,8 +17371,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"sequential procedural scheduling replay failed",
-     "unable to resolve procedural initializer bits for local 'd'"});
+    {"incomplete assignment to a static function result is not supported in function 'bad_fn'"});
 }
 
 TEST_F(
@@ -17840,7 +17828,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"unable to resolve procedural initializer bits for local 'tmp'"});
+    {"incomplete assignment to a static function result is not supported in function 'bad_fn'"});
 }
 
 TEST_F(
@@ -18284,7 +18272,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"unable to resolve always_comb RHS bits for StructuredAssignmentPattern"});
+    {"case inside bound without a known constant value is not supported in function 'bad_cond'"});
 }
 
 TEST_F(
@@ -19073,7 +19061,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"unable to resolve always_comb compound assignment RHS bits"});
+    {"case inside bound without a known constant value is not supported in function 'bad_fn'"});
 }
 
 TEST_F(
@@ -19115,7 +19103,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"unable to resolve always_comb compound assignment RHS bits"});
+    {"case inside bound without a known constant value is not supported in function 'bad_fn'"});
 }
 
 TEST_F(
@@ -19194,7 +19182,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"unable to resolve always_comb condition bit"});
+    {"case inside bound without a known constant value is not supported in function 'bad_cond'"});
 }
 
 TEST_F(
@@ -19239,7 +19227,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"unable to resolve always_comb condition bit"});
+    {"case inside bound without a known constant value is not supported in function 'bad_cond'"});
 }
 
 TEST_F(
@@ -19284,7 +19272,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"unable to resolve always_comb condition bit"});
+    {"case inside bound without a known constant value is not supported in function 'bad_cond'"});
 }
 
 TEST_F(
@@ -19329,7 +19317,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"unable to resolve always_comb condition bit"});
+    {"case inside bound without a known constant value is not supported in function 'bad_cond'"});
 }
 
 TEST_F(
@@ -19394,7 +19382,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"unable to resolve always_comb condition bit"});
+    {"case inside bound without a known constant value is not supported in function 'bad_cond'"});
 }
 
 TEST_F(
@@ -19670,9 +19658,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"Unsupported sequential block in module "
-     "'seq_enable_cond_ternary_selector_resolve_failure_unsupported': "
-     "unable to resolve enable condition net"});
+    {"case inside bound without a known constant value is not supported in function 'bad_cond'"});
 }
 
 TEST_F(
@@ -19721,9 +19707,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"Unsupported sequential block in module "
-     "'seq_enable_cond_ternary_branch_resolve_failure_unsupported': "
-     "unable to resolve enable condition net"});
+    {"case inside bound without a known constant value is not supported in function 'bad_cond'"});
 }
 
 TEST_F(
@@ -22594,7 +22578,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"unable to resolve always_comb RHS bits for Replication"});
+    {"case inside bound without a known constant value is not supported in function 'bad_fn'"});
 }
 
 TEST_F(SNLSVConstructorTestSimple, parseAlwaysCombReplicationUnknownLiteralSupported) {
@@ -25967,7 +25951,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"unable to resolve always_comb RHS bits for"});
+    {"case inside bound without a known constant value is not supported in function 'bad_data'"});
 }
 
 TEST_F(
@@ -28243,7 +28227,7 @@ TEST_F(SNLSVConstructorTestSimple, automaticFunctionNonIntegralArrayDefaultCover
   endmodule)");
   SNLSVConstructor constructor(library_);
   expectUnsupportedConstruct(constructor, path,
-    {"Unsupported RHS in continuous assign", "Call width=4"});
+    {"default initialization of this automatic array is not supported in function 'value'"});
 }
 
 TEST_F(SNLSVConstructorTestSimple, tableReadSharingPreservesInputsAndContents) {
@@ -28350,7 +28334,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"Unsupported binary operator in continuous assign: ->"});
+    {"case inside bound without a known constant value is not supported in function 'bad_cond'"});
 }
 
 TEST_F(SNLSVConstructorTestSimple, parseContinuousPowerResolveFailurePathsUnsupported) {
@@ -28376,7 +28360,7 @@ endmodule
     expectUnsupportedConstruct(
       constructor,
       svPath,
-      {"Unsupported binary operator in continuous assign: **"});
+      {"case inside bound without a known constant value is not supported in function 'bad_base'"});
   }
 
   {
@@ -28422,7 +28406,7 @@ endmodule
     expectUnsupportedConstruct(
       constructor,
       svPath,
-      {"Unsupported binary operator in continuous assign: **"});
+      {"case inside bound without a known constant value is not supported in function 'bad_exp'"});
   }
 }
 
@@ -28755,7 +28739,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"Unsupported binary expression in continuous assign: /"});
+    {"case inside bound without a known constant value is not supported in function 'bad_divisor'"});
 }
 
 TEST_F(SNLSVConstructorTestSimple, parseContinuousRelationalOpsSupported) {
@@ -31586,7 +31570,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"unable to resolve sequential element-select RHS bits"});
+    {"case inside bound without a known constant value is not supported in function 'bad_fn'"});
 }
 
 TEST_F(
@@ -32982,9 +32966,7 @@ endmodule
     const std::string reason = e.what();
     EXPECT_NE(
       std::string::npos,
-      reason.find("Unsupported sequential block in module "
-                  "'seq_enable_cond_inequality_resolve_failure_unsupported': "
-                  "unable to resolve enable condition net"));
+      reason.find("case inside bound without a known constant value is not supported in function 'bad_cond'"));
   }
 }
 
@@ -33635,8 +33617,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"Unsupported sequential block in module "
-     "'seq_enable_cond_implication_resolve_failure_unsupported'"});
+    {"case inside bound without a known constant value is not supported in function 'bad_idx'"});
 }
 
 TEST_F(SNLSVConstructorTestSimple, parseSequentialEnableCondCallBitsSupported) {
@@ -33879,9 +33860,7 @@ endmodule
     const std::string reason = e.what();
     EXPECT_NE(
       std::string::npos,
-      reason.find("Unsupported sequential block in module "
-                  "'seq_enable_cond_unary_range_select_unknown_index_unsupported': "
-                  "unable to resolve enable condition net"));
+      reason.find("case inside bound without a known constant value is not supported in function 'bad_idx'"));
   }
 }
 
@@ -33966,9 +33945,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"Unsupported sequential block in module "
-     "'seq_reset_cond_inequality_resolve_failure_unsupported': "
-     "unable to resolve reset condition net"});
+    {"case inside bound without a known constant value is not supported in function 'bad_cond'"});
 }
 
 TEST_F(SNLSVConstructorTestSimple, parseSequentialListSingleWrapperSupported) {
@@ -38957,7 +38934,8 @@ endmodule
 )";
   svFile.close();
   expectUnsupportedConstruct(
-    constructor, svPath, {"unable to resolve always_comb RHS bits", "target_width=2"});
+    constructor, svPath,
+    {"case inside bound without a known constant value is not supported in function 'value'"});
 }
 
 TEST_F(SNLSVConstructorTestSimple, parseSequentialNestedDynamicRangeSupported) {
@@ -40822,9 +40800,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"Unsupported latch block in module "
-     "'coverage2_always_latch_unknown_lhs_unsupported'",
-     "unable to resolve latch assignment LHS bits"});
+    {"case inside bound without a known constant value is not supported in function 'bad_idx'"});
 }
 
 TEST_F(SNLSVConstructorTestSimple, parseCoverage2AlwaysLatchElseIncrementerSupported) {
@@ -40920,9 +40896,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"Unsupported latch block in module "
-     "'coverage3_always_latch_else_action_lhs_failure_unsupported'",
-     "unable to resolve latch assignment LHS bits"});
+    {"case inside bound without a known constant value is not supported in function 'bad_idx'"});
 }
 
 TEST_F(SNLSVConstructorTestSimple, parseCoverage3AlwaysLatchDataFailureShortCircuitsUnsupported) {
@@ -42089,9 +42063,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"Unsupported RHS in continuous assign in module "
-     "'countones_operand_resolve_failure_unsupported'",
-     "Call width=3"});
+    {"case inside bound without a known constant value is not supported in function 'bad_fn'"});
 }
 
 TEST_F(SNLSVConstructorTestSimple, parseSequentialFallbackNegedgePartialAssignments) {
@@ -42521,7 +42493,7 @@ module top(input logic [3:0] a, output wire [3:0] y);
 endmodule
 )sv";
   SNLSVConstructor constructor(library_);
-  expectUnsupportedConstruct(constructor, path, {"Unsupported RHS"});
+  expectUnsupportedConstruct(constructor, path, {"$countbits is not supported in function 'f'"});
 }
 
 TEST_F(SNLSVConstructorTestSimple, rejectContinuousStreamingRHSCoverage) {
@@ -45154,7 +45126,8 @@ module top(input clk, input [3:0] data, output reg [3:0] result);
   endfunction
   always @(posedge clk) result <= )") + rhs + ";\nendmodule\n");
     SNLSVConstructor constructor(testLibrary);
-    expectUnsupportedConstruct(constructor, path, {"Unsupported RHS in sequential assignment"});
+    expectUnsupportedConstruct(constructor, path,
+    {"incomplete assignment to a static function result is not supported in function 'incomplete'"});
   }
 }
 
@@ -45294,7 +45267,8 @@ module top(input [1:0] data, output y);
 endmodule
 )");
   SNLSVConstructor constructor(library_);
-  expectUnsupportedConstruct(constructor, path, {"Unsupported RHS"});
+  expectUnsupportedConstruct(constructor, path,
+    {"incomplete assignment to a static function result is not supported in function 'f'"});
 }
 
 TEST_F(SNLSVConstructorTestSimple, blockLocalInoutCallRetainsIncomingValue) {
@@ -45340,7 +45314,7 @@ module top(input [3:0] a, output reg [3:0] y);
 endmodule
 )");
   SNLSVConstructor constructor(library_);
-  expectUnsupportedConstruct(constructor, path, {"Unsupported combinational block"});
+  expectUnsupportedConstruct(constructor, path, {"while loop is not supported in function 'compute'"});
 }
 
 TEST_F(SNLSVConstructorTestSimple, readMemoryRejectsConflictingInitialization) {
@@ -45619,7 +45593,7 @@ endmodule
 )");
   SNLSVConstructor constructor(library_);
   expectUnsupportedConstruct(constructor, path,
-    {"unsupported compound assignment operator in always_comb: /"});
+    {"compound assignment operator '/=' is not supported in function 'copy'"});
 }
 
 TEST_F(SNLSVConstructorTestSimple, outputFunctionRejectsOutOfRangeActual) {
@@ -45955,7 +45929,7 @@ module top(input [3:0] a, output logic [3:0] y);
 endmodule
 )");
   SNLSVConstructor constructor(library_);
-  expectUnsupportedConstruct(constructor, path, {"Unsupported combinational block"});
+  expectUnsupportedConstruct(constructor, path, {"for-loop unroll iteration limit exceeded"});
 }
 
 TEST_F(SNLSVConstructorTestSimple, repeatedContinuousConnectionReusesAssign) {

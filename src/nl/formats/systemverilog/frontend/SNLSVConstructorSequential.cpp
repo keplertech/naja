@@ -947,6 +947,11 @@ bool SNLSVConstructorImpl::collectAssignedLHSExpressions(
   }
 
   std::ostringstream reason;
+  if (!activeCallSites_.empty()) {
+    noteFunctionFailure(current->sourceRange,
+      current->kind == slang::ast::StatementKind::WhileLoop ?
+        "while loop" : std::string(toString(current->kind)));
+  }
   reason << "unsupported statement kind while collecting assignments"
          << " (kind=" << current->kind << ")";
   if (auto sourceInfo = getSourceInfo(getSourceRange(*current))) {

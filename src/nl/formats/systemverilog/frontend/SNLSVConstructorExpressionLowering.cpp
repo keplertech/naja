@@ -11,6 +11,40 @@ bool SNLSVConstructorImpl::resolveExpressionBits(
   const Expression& expr,
   size_t targetWidth,
   std::vector<SNLBitNet*>& bits) {
+  // A failed probe is provisional. A later strategy (in particular the
+  // priority-loop recognizer) can still lower the enclosing expression.
+  const auto mark = functionFailures_.size();
+  if (tryResolveExpressionBits(design, expr, targetWidth, bits)) {
+    functionFailures_.resize(mark);
+    return true;
+  }
+  if (!activeCallSites_.empty() && functionFailures_.size() == mark) {
+    const auto* inner = stripConversions(expr);
+    if (inner->kind == slang::ast::ExpressionKind::Call) {
+      const auto& call = inner->as<slang::ast::CallExpression>();
+      std::string name(call.getSubroutineName());
+      if (!call.isSystemCall()) {
+        const auto* callee = std::get<0>(call.subroutine);
+        const bool recursive = std::find(activeInlinedCallSubroutines_.begin(),
+          activeInlinedCallSubroutines_.end(), callee) != activeInlinedCallSubroutines_.end();
+        name = (recursive ? "recursive call to '" : "call to '") + name + "'";
+      }
+      noteFunctionFailure(inner->sourceRange, name);
+    } else if (inner->kind == slang::ast::ExpressionKind::BinaryOp) {
+      noteFunctionFailure(inner->sourceRange, "binary operator '" +
+        std::string(slang::ast::OpInfo::getText(inner->as<slang::ast::BinaryExpression>().op)) + "'");
+    } else {
+      noteFunctionFailure(inner->sourceRange, std::string(toString(inner->kind)) + " expression");
+    }
+  }
+  return false;
+}
+
+bool SNLSVConstructorImpl::tryResolveExpressionBits(
+  SNLDesign* design,
+  const Expression& expr,
+  size_t targetWidth,
+  std::vector<SNLBitNet*>& bits) {
   bits.clear();
   if (!targetWidth) {
     return false; // LCOV_EXCL_LINE
@@ -342,6 +376,7 @@ bool SNLSVConstructorImpl::resolveExpressionBits(
       return true;
     }
 
+    const auto callMark = functionFailures_.size();
     SNLBitNet* callBit = nullptr;
     if (resolveSimpleCaseInsideFunctionCallBit(
           design,
@@ -389,12 +424,19 @@ bool SNLSVConstructorImpl::resolveExpressionBits(
       return true;
     }
 
+    const auto priorityMark = functionFailures_.size();
     if (resolvePriorityForLoopReturnFunctionCallBits(
           design,
           callExpr,
           targetWidth,
           bits)) {
       return true;
+    }
+    if (functionFailures_.size() > priorityMark) {
+      // The priority recognizer reached the condition or return value.
+      // Its failure is more precise than the general replay's loop rejection.
+      functionFailures_.erase(functionFailures_.begin() + callMark,
+                              functionFailures_.begin() + priorityMark);
     }
   } // LCOV_EXCL_LINE
 

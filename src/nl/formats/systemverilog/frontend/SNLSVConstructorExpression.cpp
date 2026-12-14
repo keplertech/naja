@@ -2129,8 +2129,9 @@ bool SNLSVConstructorImpl::buildCaseInsideMatchBit(
       // LCOV_EXCL_STOP
       slang::ConstantValue converted;
       convertConstantToIntegerIfNeeded(constant, converted);
-      return constant && constant->isInteger() &&
-        !constant->integer().hasUnknown();
+      if (constant && constant->isInteger() && !constant->integer().hasUnknown()) return true;
+      noteFunctionFailure(strippedBound->sourceRange, "case inside bound without a known constant value");
+      return false;
     };
     if (!isBinaryConstantBound(valueRangeExpr.left()) ||
         !isBinaryConstantBound(valueRangeExpr.right())) {
@@ -2897,11 +2898,13 @@ bool SNLSVConstructorImpl::resolveSimpleReturnFunctionCallBits(
   }
   activeFunctionArgumentNets_.push_back(std::move(argumentNets));
   activeInlinedCallSubroutines_.push_back(subroutine);
+  activeCallSites_.push_back(&callExpr);
   activeFunctionLocalNets_.emplace_back();
   activeFunctionLocalSuffixes_.push_back(makeActiveFunctionLocalSuffix());
   const auto guard = slang::ScopeGuard([&]() {
     activeFunctionLocalSuffixes_.pop_back();
     activeFunctionLocalNets_.pop_back();
+    activeCallSites_.pop_back();
     activeInlinedCallSubroutines_.pop_back();
     activeFunctionArgumentNets_.pop_back();
   });
@@ -3008,8 +3011,11 @@ bool SNLSVConstructorImpl::replayFunctionUntilReturn(
           return replayBranch(condition == const1 ? &conditional.ifTrue : conditional.ifFalse, bits);
         }
         std::vector<SNLBitNet*> trueBits, falseBits;
-        if (!replayBranch(&conditional.ifTrue, trueBits) ||
-            !replayBranch(conditional.ifFalse, falseBits)) return false;
+        // Each branch has its own replay environment. Diagnose both paths
+        // even if the first one cannot produce a value.
+        const bool trueOK = replayBranch(&conditional.ifTrue, trueBits);
+        const bool falseOK = replayBranch(conditional.ifFalse, falseBits);
+        if (!trueOK || !falseOK) return false;
         return createMux2Instance(design, condition, falseBits, trueBits, bits,
           getSourceRange(*current), nullptr, true);
       }
@@ -3032,17 +3038,41 @@ bool SNLSVConstructorImpl::replayFunctionUntilReturn(
           }
           branches.emplace_back(match, item.stmt);
         }
-        if (!replayBranch(fallback, bits)) return false;
+        bool complete = fallback || !pending.empty();
+        if (!complete) {
+          noteFunctionFailure(current->sourceRange, "case statement with a path that does not return");
+        } else {
+          complete = replayBranch(fallback, bits);
+        }
         for (auto it = branches.rbegin(); it != branches.rend(); ++it) {
           std::vector<SNLBitNet*> candidate, merged;
-          if (!replayBranch(it->second, candidate) ||
-              !createMux2Instance(design, it->first, bits, candidate, merged,
+          if (!replayBranch(it->second, candidate)) complete = false;
+          // Even after a failure, visit independent case arms for diagnostics.
+          if (!complete) continue;
+          if (!createMux2Instance(design, it->first, bits, candidate, merged,
                 getSourceRange(*it->second), nullptr, true)) return false;
           bits = std::move(merged);
         }
-        return true;
+        return complete;
       }
       // Loop returns retain the dedicated priority-loop lowering path.
+      // Keep every return location in case that strategy also fails.
+      const auto noteLoopReturns = [&](const Statement& loop) {
+        auto visitor = slang::ast::makeVisitor(
+          [&](auto&, const slang::ast::ReturnStatement& ret) {
+            noteFunctionFailure(ret.sourceRange,
+              loop.kind == slang::ast::StatementKind::ForLoop ?
+                "return inside a for loop" : "return inside a foreach loop");
+          });
+        loop.visit(visitor);
+      };
+      noteLoopReturns(*current);
+      auto siblingLoops = slang::ast::makeVisitor(
+        [&](auto&, const slang::ast::ForLoopStatement& loop) { noteLoopReturns(loop); },
+        [&](auto&, const slang::ast::ForeachLoopStatement& loop) { noteLoopReturns(loop); });
+      for (const auto* item : pending) {
+        if (item) item->visit(siblingLoops);
+      }
       return false;
     }
     if (!applyCombinationalStatementForLhs(design, *current, trackedLhs,
@@ -3074,18 +3104,25 @@ bool SNLSVConstructorImpl::resolveSimpleProceduralReturnFunctionCallBits(
   if (arrayReturn && subroutine->defaultLifetime != slang::ast::VariableLifetime::Automatic) {
     return false;
   }
-  if (arrayReturn) {
-    bool automaticLocals = true;
+  const auto validateLocals = [&](bool requireInitialization) {
+    activeCallSites_.push_back(&callExpr);
+    const auto guard = slang::ScopeGuard([&]() { activeCallSites_.pop_back(); });
+    bool valid = true;
     auto visitor = slang::ast::makeVisitor(
       [&](auto&, const slang::ast::VariableDeclStatement& declaration) {
-        automaticLocals = automaticLocals &&
-          declaration.symbol.lifetime == slang::ast::VariableLifetime::Automatic &&
-          (declaration.symbol.getInitializer() ||
-           declaration.symbol.getParentScope() == static_cast<const slang::ast::Scope*>(subroutine));
+        if (declaration.symbol.lifetime != slang::ast::VariableLifetime::Automatic) {
+          noteFunctionFailure(declaration.sourceRange, "static local variable");
+          valid = false;
+        } else if (requireInitialization && !declaration.symbol.getInitializer() &&
+                   declaration.symbol.getParentScope() != static_cast<const slang::ast::Scope*>(subroutine)) {
+          noteFunctionFailure(declaration.sourceRange, "uninitialized block-local variable");
+          valid = false;
+        }
       });
     subroutine->getBody().visit(visitor);
-    if (!automaticLocals) return false;
-  }
+    return valid;
+  };
+  if (arrayReturn && !validateLocals(true)) return false;
   for (auto* activeSubroutine : activeInlinedCallSubroutines_) {
     if (activeSubroutine == subroutine) {
       return false;
@@ -3169,14 +3206,7 @@ bool SNLSVConstructorImpl::resolveSimpleProceduralReturnFunctionCallBits(
   // Replay those branch-local writes with a synthetic tracked result; the
   // continuation walker still rejects any path which falls through.
   if (terminalIsImplicitReturn && hasEarlyReturns) {
-    bool automaticLocals = true;
-    auto visitor = slang::ast::makeVisitor(
-      [&](auto&, const slang::ast::VariableDeclStatement& declaration) {
-        automaticLocals = automaticLocals &&
-          declaration.symbol.lifetime == slang::ast::VariableLifetime::Automatic;
-      });
-    subroutine->getBody().visit(visitor);
-    if (!automaticLocals) return false;
+    if (!validateLocals(false)) return false;
     terminalIsDirectReturnExpression = true;
   }
 
@@ -3230,11 +3260,13 @@ bool SNLSVConstructorImpl::resolveSimpleProceduralReturnFunctionCallBits(
   }
   activeFunctionArgumentNets_.push_back(std::move(argumentNets));
   activeInlinedCallSubroutines_.push_back(subroutine);
+  activeCallSites_.push_back(&callExpr);
   activeFunctionLocalNets_.emplace_back();
   activeFunctionLocalSuffixes_.push_back(makeActiveFunctionLocalSuffix());
   const auto guard = slang::ScopeGuard([&]() {
     activeFunctionLocalSuffixes_.pop_back();
     activeFunctionLocalNets_.pop_back();
+    activeCallSites_.pop_back();
     activeInlinedCallSubroutines_.pop_back();
     activeFunctionArgumentNets_.pop_back();
   });
@@ -3260,6 +3292,7 @@ bool SNLSVConstructorImpl::resolveSimpleProceduralReturnFunctionCallBits(
       }
     }
     if (!resultLhs) {
+      noteFunctionFailure(bodyStmt->sourceRange, "function body without a result assignment");
       return false;
     }
     const auto assignedMask = makeProceduralAssignedBitMask(
@@ -3269,6 +3302,7 @@ bool SNLSVConstructorImpl::resolveSimpleProceduralReturnFunctionCallBits(
     if (!arrayReturn && subroutine->defaultLifetime != slang::ast::VariableLifetime::Automatic &&
         !std::all_of(assignedMask.begin(), assignedMask.end(),
                      [](bool assigned) { return assigned; })) {
+      noteFunctionFailure(bodyStmt->sourceRange, "incomplete assignment to a static function result");
       return false;
     }
     trackedLhsExpr = resultLhs;
@@ -3398,11 +3432,13 @@ bool SNLSVConstructorImpl::resolveSimpleProceduralReturnFunctionCallBits(
   }
   const size_t statementsToApply =
     terminalIsImplicitReturn ? terminalStmtIndex : terminalStmtIndex - 1;
+  bool replayFailed = false;
   for (size_t i = 0; i < statementsToApply; ++i) {
     const auto* item = stmts[i];
     if (!item) {
       continue; // LCOV_EXCL_LINE
     }
+    const auto mark = functionFailures_.size();
     if (!applyCombinationalStatementForLhs(
           design,
           *item,
@@ -3414,10 +3450,14 @@ bool SNLSVConstructorImpl::resolveSimpleProceduralReturnFunctionCallBits(
           nullptr,
           &subtreeSummaryCache,
           &replaySymbols)) {
-      return false;
+      // Keep checking sibling statements for independent diagnostics.
+      // Never use a partial replay as the function result.
+      if (mark == functionFailures_.size()) return false;
+      replayFailed = true;
     }
   }
 
+  if (replayFailed) return false;
   if (dataBits.size() != lhsBits.size()) {
     return false; // LCOV_EXCL_LINE
   }
@@ -3520,11 +3560,13 @@ bool SNLSVConstructorImpl::resolveSimpleCaseReturnFunctionCallBits(
   }
   activeFunctionArgumentNets_.push_back(std::move(argumentNets));
   activeInlinedCallSubroutines_.push_back(subroutine);
+  activeCallSites_.push_back(&callExpr);
   activeFunctionLocalNets_.emplace_back();
   activeFunctionLocalSuffixes_.push_back(makeActiveFunctionLocalSuffix());
   const auto guard = slang::ScopeGuard([&]() {
     activeFunctionLocalSuffixes_.pop_back();
     activeFunctionLocalNets_.pop_back();
+    activeCallSites_.pop_back();
     activeInlinedCallSubroutines_.pop_back();
     activeFunctionArgumentNets_.pop_back();
   });
@@ -3989,11 +4031,13 @@ bool SNLSVConstructorImpl::resolvePriorityForLoopReturnFunctionCallBits(
   }
   activeFunctionArgumentNets_.push_back(std::move(argumentNets));
   activeInlinedCallSubroutines_.push_back(subroutine);
+  activeCallSites_.push_back(&callExpr);
   activeFunctionLocalNets_.emplace_back();
   activeFunctionLocalSuffixes_.push_back(makeActiveFunctionLocalSuffix());
   const auto guard = slang::ScopeGuard([&]() {
     activeFunctionLocalSuffixes_.pop_back();
     activeFunctionLocalNets_.pop_back();
+    activeCallSites_.pop_back();
     activeInlinedCallSubroutines_.pop_back();
     activeFunctionArgumentNets_.pop_back();
   });
