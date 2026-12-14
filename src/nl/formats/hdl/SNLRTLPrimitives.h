@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <cstddef>
 #include <vector>
 
 namespace naja::NL {
@@ -19,6 +20,17 @@ class SNLRTLPrimitives {
   public:
     using Bits = std::vector<SNLBitNet*>;
     enum class GateKind { And, Nand, Or, Nor, Xor, Xnor, Buf, Not };
+
+    enum class ArithmeticKind { Add, Subtract, Multiply };
+
+    /// Equal-width LSB-first vectors, with extension performed by the caller.
+    /// The result is modulo 2^width for both unsigned and two's complement.
+    static SNLInstance* createArithmetic(
+      SNLDesign* design, ArithmeticKind kind, const Bits& a, const Bits& b, const Bits& output);
+
+    /// Replace arithmetic throughout the reachable hierarchy in place, once
+    /// per design. Returns the number of word instances replaced.
+    static std::size_t lowerArithmetic(SNLDesign* design);
 
     /// Clipped combinational update. Bits are LSB first; unknown offset or
     /// enable other than 1 leaves BASE unchanged. Caller normalizes language

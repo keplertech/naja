@@ -1291,7 +1291,7 @@ class RTLConstructor {
     };
     auto* valid = lessThan(uint64_t(high) + 1);
     if (low) valid = gate("and", gate("not", lessThan(low)), valid);
-    if (low) address = add(address, number(low, {{"integer"}, {}, address.size()}).bits, true);
+    if (low) address = arithmeticBits(address, number(low, {{"integer"}, {}, address.size()}).bits, ArithmeticKind::Subtract);
     return {resize(std::move(address), memories_.at(name).signature.abits), valid};
   }
 
@@ -4164,26 +4164,20 @@ class RTLConstructor {
     return result;
   }
 
-  Bits add(const Bits& left, const Bits& right, bool subtract) {
-    const auto cacheKey = std::make_tuple(left, right, subtract);
-    if (const auto found = adders_.find(cacheKey); found != adders_.end()) return found->second;
-    Bits result(left.size());
-    auto* carry = constant(subtract);
-    for (size_t i = left.size(); i; --i) {
-      auto* a = left[i - 1];
-      auto* b = subtract ? gate("not", right[i - 1]) : right[i - 1];
-      auto* sum = origin(SNLScalarNet::create(design_));
-      auto* carryOut = i > 1 ? origin(SNLScalarNet::create(design_)) : nullptr;
-      auto* instance = origin(SNLInstance::create(design_, NLDB0::getFA()));
-      instance->getInstTerm(NLDB0::getFAInputA())->setNet(a);
-      instance->getInstTerm(NLDB0::getFAInputB())->setNet(b);
-      instance->getInstTerm(NLDB0::getFAInputCI())->setNet(carry);
-      instance->getInstTerm(NLDB0::getFAOutputS())->setNet(sum);
-      instance->getInstTerm(NLDB0::getFAOutputCO())->setNet(carryOut);
-      result[i - 1] = sum;
-      carry = carryOut;
-    }
-    adders_.emplace(cacheKey, result);
+  using ArithmeticKind = SNLRTLPrimitives::ArithmeticKind;
+
+  Bits arithmeticBits(const Bits& left, const Bits& right, ArithmeticKind kind) {
+    if (left.empty()) return {}; // Type-only evaluation or no demanded bits.
+    const auto cacheKey = std::make_tuple(left, right, kind);
+    if (const auto found = arithmetic_.find(cacheKey); found != arithmetic_.end()) return found->second;
+    auto* output = origin(SNLBusNet::create(design_, left.size() - 1, 0));
+    Bits result;
+    for (auto* bit : output->getBusBits()) result.push_back(bit);
+    // VHDL values follow declaration order, with the rightmost bit least significant.
+    origin(SNLRTLPrimitives::createArithmetic(design_, kind,
+        Bits(left.rbegin(), left.rend()), Bits(right.rbegin(), right.rend()),
+        Bits(result.rbegin(), result.rend())));
+    arithmetic_.emplace(cacheKey, result);
     return result;
   }
 
@@ -4510,7 +4504,7 @@ class RTLConstructor {
         !std::all_of(value.bits.begin(), value.bits.end(), [](auto* bit) { return bit->isConstant(); })) {
       auto offset = resize(address.bits, width + 1);
       if (bounds.ascending)
-        offset = add(number(bounds.right, {{"integer"}, {}, width + 1}).bits, offset, true);
+        offset = arithmeticBits(number(bounds.right, {{"integer"}, {}, width + 1}).bits, offset, ArithmeticKind::Subtract);
       Bits data(value.bits.rbegin(), value.bits.rend());
       std::reverse(offset.begin(), offset.end());
       auto* output = origin(SNLBusNet::create(design_, 0, 0));
@@ -4518,7 +4512,7 @@ class RTLConstructor {
       value.bits = {output->getBit(0)};
       return value;
     }
-    if (low) address.bits = add(address.bits, number(low, {{"integer"}, {}, width}).bits, true);
+    if (low) address.bits = arithmeticBits(address.bits, number(low, {{"integer"}, {}, width}).bits, ArithmeticKind::Subtract);
     Bits data;
     for (size_t entry = 0; entry < bounds.size(); ++entry) {
       const auto position = bounds.ascending ? entry : bounds.size() - 1 - entry;
@@ -4608,27 +4602,6 @@ class RTLConstructor {
         !sliceRange(*expr.right, objects_.at(memoryName).value.shape.ranges.front()))
       return readMemory(memoryName, *expr.right, state);
     return readIndex(readSelected(*expr.left, state), *expr.right, state);
-  }
-
-  // Operands are extended to the result width before multiplying. Modulo
-  // 2**width multiplication then serves both unsigned and two's-complement bits.
-  Bits multiply(const Bits& left, const Bits& right) {
-    const auto width = left.size();
-    Bits result(width, constant(false));
-    bool accumulated = false;
-    for (size_t shift = 0; shift < width; ++shift) {
-      if (constantValue(right[width - 1 - shift]) == false) continue;
-      Bits row(width, constant(false));
-      for (size_t i = shift; i < width; ++i)
-        row[width - 1 - i] = gate("and", left[width - 1 - i + shift], right[width - 1 - shift]);
-      if (std::all_of(row.begin(), row.end(), [&](auto* bit) {
-            return constantValue(bit) == false;
-          })) continue;
-      // Match SV: the first nonzero partial product needs no addition.
-      result = accumulated ? add(result, row, false) : std::move(row);
-      accumulated = true;
-    }
-    return result;
   }
 
   Shape concatenatedAggregateShape(const Expr& aggregate, const Shape& context) {
@@ -5285,7 +5258,7 @@ class RTLConstructor {
         for (auto* bit : value.bits) if (bit->isConstantX() || bit->isConstantZ())
           fail("explicit X/Z operands in arithmetic are unsupported");
         if (expr.text != "+" && usedWidth) {
-          const auto negated = add(Bits(value.bits.size(), constant(false)), value.bits, true);
+          const auto negated = arithmeticBits(Bits(value.bits.size(), constant(false)), value.bits, ArithmeticKind::Subtract);
           value.bits = expr.text == "abs" ? mux(value.bits.front(), negated, value.bits) : negated;
         }
       } else {
@@ -5427,6 +5400,8 @@ class RTLConstructor {
               std::any_of(right.bits.begin(), right.bits.end(), nonbinary))
             fail("explicit X/Z operands in arithmetic and comparisons are unsupported");
         }
+        const auto arithmeticKind = expr.text == "*" ? ArithmeticKind::Multiply :
+            expr.text == "-" ? ArithmeticKind::Subtract : ArithmeticKind::Add;
         const bool unsignedOperands = numeric_ && left.shape.types.front() == "unsigned";
         const bool numericSigned = numeric_ && left.shape.types.front() == "signed";
         const bool signedOperands = numericSigned || (signed_ && left.shape.types.front() == "std_logic_vector");
@@ -5448,9 +5423,7 @@ class RTLConstructor {
           if (comparison) {
             auto* result = usedWidth ? compareBits(left.bits, right.bits, expr.text, true) : constant(false);
             value = {{{"boolean"}, {}}, {result}};
-          } else if (expr.text == "*") {
-            value.bits = multiply(left.bits, right.bits);
-          } else value.bits = add(left.bits, right.bits, expr.text == "-");
+          } else value.bits = arithmeticBits(left.bits, right.bits, arithmeticKind);
           if (!comparison) value.bits = resize(std::move(value.bits), width);
           if (expected && !compatible(value.shape, *expected)) fail("assignment or expression type/length mismatch");
           return value;
@@ -5471,9 +5444,7 @@ class RTLConstructor {
           if (comparison) {
             auto* result = usedWidth ? compareBits(left.bits, right.bits, expr.text) : constant(false);
             value = {{{"boolean"}, {}}, {result}};
-          } else if (expr.text == "*") {
-            value.bits = multiply(left.bits, right.bits);
-          } else value.bits = add(left.bits, right.bits, expr.text == "-");
+          } else value.bits = arithmeticBits(left.bits, right.bits, arithmeticKind);
           if (!comparison) value.bits = resize(std::move(value.bits), width);
           if (expected && !compatible(value.shape, *expected))
             fail("assignment or expression type/length mismatch");
@@ -5501,10 +5472,9 @@ class RTLConstructor {
           const auto resultWidth = left.shape.integerWidth ?
               (expected && expected->integerWidth ? expected->integerWidth : size_t(32)) : left.bits.size();
           if (left.shape.integerWidth) { value.shape.integerWidth = resultWidth; value.shape.signedInteger = true; }
-          const auto width = std::min(usedWidth,
-              resultWidth);
-          value.bits = resize(expr.text == "*" ? multiply(integerBits(left, width), integerBits(right, width)) :
-              add(integerBits(left, width), integerBits(right, width), expr.text == "-"), resultWidth);
+          const auto width = std::min(usedWidth, resultWidth);
+          value.bits = resize(arithmeticBits(integerBits(left, width),
+              integerBits(right, width), arithmeticKind), resultWidth);
         } else {
           if (left.shape.ranges.size() > 1 || left.shape.integerWidth || !left.shape.fields.empty())
             fail("bitwise operators require scalar logic, boolean or logic vectors");
@@ -6706,7 +6676,7 @@ class RTLConstructor {
   std::map<std::string, std::optional<std::string>> lines_;
   std::map<std::string, Selection> aliases_;
   std::map<std::pair<std::string, Bits>, SNLBitNet*> gates_;
-  std::map<std::tuple<Bits, Bits, bool>, Bits> adders_;
+  std::map<std::tuple<Bits, Bits, ArithmeticKind>, Bits> arithmetic_;
   std::map<std::pair<Bits, Bits>, SNLBitNet*> equalities_;
   std::map<std::tuple<SNLBitNet*, Bits, Bits>, Bits> muxes_;
   std::map<std::pair<SNLDesign*, Bits>, Bits> tables_;

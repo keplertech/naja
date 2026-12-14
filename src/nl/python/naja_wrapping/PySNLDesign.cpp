@@ -43,6 +43,7 @@
 #include "NLDB0.h"
 #include "SNLDesignModeling.h"
 #include "SNLRTLInfos.h"
+#include "SNLRTLPrimitives.h"
 #include "PySNLSourceReference.h"
 #include "NLBitDependencies.h"
 #include "SNLTruthTable.h"
@@ -972,6 +973,13 @@ static PyObject* PySNLDesign_setRolesFromParameters(
   Py_RETURN_NONE;
 }
 
+static PyObject* PySNLDesign_lowerArithmetic(PySNLDesign* self) {
+  METHOD_HEAD("SNLDesign.lowerArithmetic()")
+  TRY
+  return PyLong_FromSize_t(SNLRTLPrimitives::lowerArithmetic(selfObject));
+  NLCATCH
+}
+
 static PyObject* PySNLDesign_getContentHash(PySNLDesign* self) {
   METHOD_HEAD("SNLDesign.getContentHash()")
   TRY
@@ -1010,6 +1018,8 @@ PyMethodDef PySNLDesign_Methods[] = {
   {"getEndpoints", (PyCFunction)PySNLDesign_getEndpoints, METH_VARARGS|METH_KEYWORDS, "getEndpoints(check=None): setup data pins, recovery async pins, or both; excludes clock-gate controls."},
   {"getClockDomains", (PyCFunction)PySNLDesign_getClockDomains, METH_NOARGS, "Read the cached timing analysis (raises when missing or stale)."},
   {"getTimingDiagnostics", (PyCFunction)PySNLDesign_getTimingDiagnostics, METH_NOARGS, "Read the cached timing analysis (raises when missing or stale)."},
+  { "lowerArithmetic", (PyCFunction)PySNLDesign_lowerArithmetic, METH_NOARGS,
+    "Replace word arithmetic in the hierarchy with bit logic and return the number of replacements."},
   { "getContentHash", (PyCFunction)PySNLDesign_getContentHash, METH_NOARGS,
     "Return the versioned content SHA-256 as lowercase hex."},
 

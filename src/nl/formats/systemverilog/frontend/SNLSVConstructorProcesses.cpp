@@ -359,17 +359,10 @@ void SNLSVConstructorImpl::createSequentialLogic(SNLDesign* design, const Instan
             actionLhsNet,
             latchSourceRange);
           auto incBits = collectBits(incNet);
-          auto* incCarryNet = getOrCreateNamedNet(
-            design,
-            joinName("inc_carry", actionBaseName),
-            actionLhsNet,
-            latchSourceRange);
-          auto carryBits = collectBits(incCarryNet);
           actionIncrementerBits = buildIncrementer(
             design,
             actionLhsBits,
             incBits,
-            carryBits,
             latchSourceRange);
         }
 
@@ -464,17 +457,10 @@ void SNLSVConstructorImpl::createSequentialLogic(SNLDesign* design, const Instan
             lhsNet,
             latchSourceRange);
           auto incBits = collectBits(incNet);
-          auto* incCarryNet = getOrCreateNamedNet(
-            design,
-            joinName("inc_carry", baseName),
-            lhsNet,
-            latchSourceRange);
-          auto carryBits = collectBits(incCarryNet);
           incrementerBits = buildIncrementer(
             design,
             lhsBits,
             incBits,
-            carryBits,
             latchSourceRange);
         }
 
@@ -658,17 +644,10 @@ void SNLSVConstructorImpl::createSequentialLogic(SNLDesign* design, const Instan
           lhsNet,
           latchSourceRange);
         auto incBits = collectBits(incNet);
-        auto* incCarryNet = getOrCreateNamedNet(
-          design,
-          joinName("inc_carry", baseName),
-          lhsNet,
-          latchSourceRange);
-        auto carryBits = collectBits(incCarryNet);
         incrementerBits = buildIncrementer(
           design,
           lhsBits,
           incBits,
-          carryBits,
           latchSourceRange);
       }
 
@@ -1147,17 +1126,10 @@ void SNLSVConstructorImpl::createSequentialLogic(SNLDesign* design, const Instan
           lhsNet,
           statementSourceRange);
         auto incBits = collectBits(incNet);
-        auto incCarryNet = getOrCreateNamedNet(
-          design,
-          joinName("inc_carry", baseName),
-          lhsNet,
-          statementSourceRange);
-        auto carryBits = collectBits(incCarryNet);
         incrementerBits = buildIncrementer(
           design,
           lhsBits,
           incBits,
-          carryBits,
           statementSourceRange);
       }
     }

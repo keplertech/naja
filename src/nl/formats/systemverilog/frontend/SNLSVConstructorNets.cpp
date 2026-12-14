@@ -1816,82 +1816,29 @@ bool SNLSVConstructorImpl::createTableSelectInstance(
   return outBits.size() == elementWidth;
 }
 
-bool SNLSVConstructorImpl::createFAInstance(
-  SNLDesign* design,
-  SNLBitNet* inA,
-  SNLBitNet* inB,
-  SNLBitNet* inCI,
-  SNLBitNet* outS,
-  SNLBitNet* outCO,
-  const std::optional<slang::SourceRange>& sourceRange) {
-  auto fa = NLDB0::getFA();
-  if (!fa) { return false; }
-  if (!outS || !outCO) {
-    return false; // LCOV_EXCL_LINE
-  }
-  auto inst = SNLInstance::create(design, fa);
-  annotateSourceInfo(inst, sourceRange);
-  if (auto t = NLDB0::getFAInputA())  { if (auto it = inst->getInstTerm(t)) it->setNet(inA); }
-  if (auto t = NLDB0::getFAInputB())  { if (auto it = inst->getInstTerm(t)) it->setNet(inB); }
-  if (auto t = NLDB0::getFAInputCI()) { if (auto it = inst->getInstTerm(t)) it->setNet(inCI); }
-  if (auto t = NLDB0::getFAOutputS())  { if (auto it = inst->getInstTerm(t)) it->setNet(outS); }
-  if (auto t = NLDB0::getFAOutputCO()) { if (auto it = inst->getInstTerm(t)) it->setNet(outCO); }
-  return true;
-}
-
 bool SNLSVConstructorImpl::buildStepByOneBits(
   SNLDesign* design,
   const std::vector<SNLBitNet*>& inBits,
   int8_t stepDelta,
   std::vector<SNLBitNet*>& stepBits,
   const std::optional<slang::SourceRange>& sourceRange,
-  const std::vector<SNLBitNet*>* sumOutBits,
-  const std::vector<SNLBitNet*>* carryOutBits) {
-  if (stepDelta != 1 && stepDelta != -1) {
+  const std::vector<SNLBitNet*>* sumOutBits) {
+  if (inBits.empty() || (stepDelta != 1 && stepDelta != -1)) {
     return false; // LCOV_EXCL_LINE
   }
-  if ((sumOutBits && sumOutBits->size() != inBits.size()) ||
-      (carryOutBits && carryOutBits->size() != inBits.size())) {
-    throw SNLSVInternalError("Internal error: invalid step-by-one scratch nets"); // LCOV_EXCL_LINE
+  std::vector<SNLBitNet*> one(inBits.size(), getConstNet(design, false));
+  one.front() = getConstNet(design, true);
+  if (!sumOutBits) {
+    return buildAddSubBits(design, inBits, one, stepBits, stepDelta < 0, sourceRange);
   }
-
-  auto* const0 = static_cast<SNLBitNet*>(getConstNet(design, false));
-  auto* const1 = static_cast<SNLBitNet*>(getConstNet(design, true));
-  auto* addendBit = stepDelta > 0 ? const0 : const1;
-  auto* carry = stepDelta > 0 ? const1 : const0;
-
-  stepBits.clear();
-  stepBits.reserve(inBits.size());
-  for (size_t i = 0; i < inBits.size(); ++i) {
-    auto* sumNet = sumOutBits ? (*sumOutBits)[i] : SNLScalarNet::create(design);
-    auto* carryNet = carryOutBits ? (*carryOutBits)[i] : SNLScalarNet::create(design);
-    if (!sumOutBits) {
-      annotateSourceInfo(sumNet, sourceRange);
-    }
-    if (!carryOutBits) {
-      annotateSourceInfo(carryNet, sourceRange);
-    }
-    if (!createFAInstance(
-          design,
-          inBits[i],
-          addendBit,
-          carry,
-          sumNet,
-          carryNet,
-          sourceRange)) {
-      return false; // LCOV_EXCL_LINE
-    }
-    stepBits.push_back(sumNet);
-    carry = carryNet;
-  }
-  return true;
+  stepBits = *sumOutBits;
+  return createAddSubInstance(design, inBits, one, stepBits, stepDelta < 0, sourceRange);
 }
 
 std::vector<SNLBitNet*> SNLSVConstructorImpl::buildIncrementer(
   SNLDesign* design,
   const std::vector<SNLBitNet*>& inBits,
   const std::vector<SNLBitNet*>& sumOutBits,
-  const std::vector<SNLBitNet*>& carryOutBits,
   const std::optional<slang::SourceRange>& sourceRange) {
   std::vector<SNLBitNet*> sumBits;
   if (!buildStepByOneBits(
@@ -1900,8 +1847,7 @@ std::vector<SNLBitNet*> SNLSVConstructorImpl::buildIncrementer(
         1,
         sumBits,
         sourceRange,
-        &sumOutBits,
-        &carryOutBits)) {
+        &sumOutBits)) {
     throw SNLSVInternalError("Internal error: failed to build incrementer"); // LCOV_EXCL_LINE
   }
   return sumBits;

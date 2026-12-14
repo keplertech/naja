@@ -176,6 +176,7 @@ class SNLDesignTruthTablesTest(unittest.TestCase):
       source.write_text("module top(input [1:0] a, output logic [1:0] y); "
                         "always_comb begin y = a; y++; end endmodule")
       top = self.designs.getDB().loadSystemVerilog([str(source)])
+    self.assertEqual(1, top.lowerArithmetic())
     instances = [instance for instance in top.getInstances()
                  if instance.getModel().getName() == "naja_fa"]
     self.assertEqual(2, len(instances))

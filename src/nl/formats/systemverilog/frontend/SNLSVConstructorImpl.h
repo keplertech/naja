@@ -2318,29 +2318,18 @@ class SNLSVConstructorImpl {
       std::vector<SNLBitNet*>& outBits,
       const std::optional<slang::SourceRange>& sourceRange = std::nullopt);
 
-    bool createFAInstance(
-      SNLDesign* design,
-      SNLBitNet* inA,
-      SNLBitNet* inB,
-      SNLBitNet* inCI,
-      SNLBitNet* outS,
-      SNLBitNet* outCO,
-      const std::optional<slang::SourceRange>& sourceRange = std::nullopt);
-
     bool buildStepByOneBits(
       SNLDesign* design,
       const std::vector<SNLBitNet*>& inBits,
       int8_t stepDelta,
       std::vector<SNLBitNet*>& stepBits,
       const std::optional<slang::SourceRange>& sourceRange = std::nullopt,
-      const std::vector<SNLBitNet*>* sumOutBits = nullptr,
-      const std::vector<SNLBitNet*>* carryOutBits = nullptr);
+      const std::vector<SNLBitNet*>* sumOutBits = nullptr);
 
     std::vector<SNLBitNet*> buildIncrementer(
       SNLDesign* design,
       const std::vector<SNLBitNet*>& inBits,
       const std::vector<SNLBitNet*>& sumOutBits,
-      const std::vector<SNLBitNet*>& carryOutBits,
       const std::optional<slang::SourceRange>& sourceRange = std::nullopt);
 
     enum class ProceduralAssignmentScheduling { Blocking, NonBlocking, Unknown };

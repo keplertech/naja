@@ -918,50 +918,6 @@ bool SNLSVConstructorImpl::resolveExpressionBits(
             factor > std::numeric_limits<uint64_t>::max() / scaledConst) {
           return false;
         }
-        auto* const0 = static_cast<SNLBitNet*>(getConstNet(design, false));
-        if (factor == 0) {
-          bits.assign(targetWidth, const0); // LCOV_EXCL_LINE
-          return true; // LCOV_EXCL_LINE
-        }
-        std::vector<SNLBitNet*> scaledBits;
-        if (!resolveExpressionBits(design, *scaledExpr, targetWidth, scaledBits) ||
-            scaledBits.size() != targetWidth) {
-          return false; // LCOV_EXCL_LINE
-        }
-
-        if (factor == 1) {
-          bits = std::move(scaledBits);
-          return true;
-        }
-
-        bits.assign(targetWidth, const0);
-        bool hasAccumulated = false;
-        const auto sourceRange = getSourceRange(*stripped);
-        for (size_t shiftAmount = 0;
-             factor && shiftAmount < targetWidth;
-             ++shiftAmount, factor >>= 1) {
-          if (!(factor & 1ULL)) {
-            continue;
-          }
-
-          std::vector<SNLBitNet*> partialBits(targetWidth, const0);
-          for (size_t bit = shiftAmount; bit < targetWidth; ++bit) {
-            partialBits[bit] = scaledBits[bit - shiftAmount];
-          }
-
-          if (!hasAccumulated) {
-            bits = std::move(partialBits);
-            hasAccumulated = true;
-            continue;
-          }
-
-          std::vector<SNLBitNet*> sumBits;
-          if (!addBitVectors(design, bits, partialBits, sumBits, sourceRange)) {
-            return false; // LCOV_EXCL_LINE
-          }
-          bits = std::move(sumBits);
-        }
-        return true;
       }
 
       SNLNet* productNet = nullptr;
@@ -2400,12 +2356,10 @@ bool SNLSVConstructorImpl::createAddSubInstance(
       leftBits.size() != outputBits.size()) {
     return false; // LCOV_EXCL_LINE
   }
-  auto* model = NLDB0::getOrCreateAddSub(leftBits.size(), subtract);
-  auto* instance = SNLInstance::create(design, model);
+  using Kind = SNLRTLPrimitives::ArithmeticKind;
+  auto* instance = SNLRTLPrimitives::createArithmetic(
+    design, subtract ? Kind::Subtract : Kind::Add, leftBits, rightBits, outputBits);
   annotateSourceInfo(instance, sourceRange);
-  connectInstanceTermBits(instance, NLDB0::getAddSubInputA(model), leftBits);
-  connectInstanceTermBits(instance, NLDB0::getAddSubInputB(model), rightBits);
-  connectInstanceTermBits(instance, NLDB0::getAddSubOutput(model), outputBits);
   return true;
 }
 
@@ -2592,27 +2546,15 @@ bool SNLSVConstructorImpl::multiplyBitVectors(
     return false; // LCOV_EXCL_LINE
   }
 
-  auto* const0 = static_cast<SNLBitNet*>(getConstNet(design, false));
-  const auto isZero = [&](const std::vector<SNLBitNet*>& operand) {
-    return std::all_of(operand.begin(), operand.end(),
-      [&](auto* bit) { return bit == const0; });
-  };
-  if (isZero(leftBits) || isZero(rightBits)) {
-    productBits.assign(leftBits.size(), const0);
-    return true;
-  }
   const auto width = leftBits.size();
-  auto* model = NLDB0::getOrCreateMultiply(width);
   auto* output = width == 1
     ? static_cast<SNLNet*>(SNLScalarNet::create(design))
     : SNLBusNet::create(design, static_cast<NLID::Bit>(width - 1), 0);
   annotateSourceInfo(output, sourceRange);
-  auto* instance = SNLInstance::create(design, model);
-  annotateSourceInfo(instance, sourceRange);
-  connectInstanceTermBits(instance, NLDB0::getMultiplyInputA(model), leftBits);
-  connectInstanceTermBits(instance, NLDB0::getMultiplyInputB(model), rightBits);
   productBits = collectBits(output);
-  connectInstanceTermBits(instance, NLDB0::getMultiplyOutput(model), productBits);
+  auto* instance = SNLRTLPrimitives::createArithmetic(
+    design, SNLRTLPrimitives::ArithmeticKind::Multiply, leftBits, rightBits, productBits);
+  annotateSourceInfo(instance, sourceRange);
   return true;
 }
 

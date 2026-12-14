@@ -14085,13 +14085,18 @@ TEST_F(SNLSVConstructorTestSimple, parseContinuousMultiplyZeroSupported) {
   ASSERT_NE(y, nullptr);
   EXPECT_EQ(4, y->getWidth());
 
-  size_t assignCount = 0;
-  for (auto inst : top->getInstances()) {
-    if (NLDB0::isAssign(inst->getModel())) {
-      ++assignCount;
+  EXPECT_EQ(1u, countMultiplyInstances(top));
+  EXPECT_EQ(0u, countFAInstances(top));
+  for (auto* instance : top->getInstances()) {
+    auto* model = instance->getModel();
+    if (!NLDB0::isMultiply(model)) continue;
+    EXPECT_EQ(4u, NLDB0::getMultiplyWidth(instance));
+    for (auto* bit : NLDB0::getMultiplyInputB(model)->getBusBits()) {
+      auto* operandBit = instance->getInstTerm(bit)->getNet();
+      ASSERT_NE(nullptr, operandBit);
+      EXPECT_TRUE(operandBit->isConstant0());
     }
   }
-  EXPECT_EQ(4u, assignCount);
 
   auto dumpedVerilog = dumpTopAndGetVerilogPath(top, "continuous_mul_zero_supported");
   EXPECT_TRUE(std::filesystem::exists(dumpedVerilog));
@@ -29272,7 +29277,7 @@ TEST_F(SNLSVConstructorTestSimple, parseUpCounter) {
       }
       continue;
     }
-    if (NLDB0::isWordBitwiseGate(model) || NLDB0::isFA(model)) {
+    if (NLDB0::isWordBitwiseGate(model) || NLDB0::isAddSub(model)) {
       ++gateCount;
     }
   }
@@ -29302,19 +29307,17 @@ TEST_F(SNLSVConstructorTestSimple, parseSequentialAddOutPlusOne) {
   auto top = library_->getSNLDesign(NLName("seq_add_out_plus_one"));
   ASSERT_NE(top, nullptr);
 
-  size_t faCount = 0;
   size_t dffCount = 0;
   auto dffModel = NLDB0::getDFF();
   ASSERT_NE(dffModel, nullptr);
   for (auto inst : top->getInstances()) {
-    if (NLDB0::isFA(inst->getModel())) {
-      ++faCount;
-    }
     if (isSequentialDFFPrimitive(inst->getModel())) {
       dffCount += getPrimitiveWidth(inst);
     }
   }
-  EXPECT_GT(faCount, 0u);
+  EXPECT_EQ(0u, countFAInstances(top));
+  EXPECT_EQ(1u, countAddSubInstances(top));
+  EXPECT_EQ(0u, countPrimitiveInstances(top, NLDB0::isSubtract));
   EXPECT_EQ(8u, dffCount);
 
   auto dumpedVerilog = dumpTopAndGetVerilogPath(top, "seq_add_out_plus_one");
@@ -29330,13 +29333,9 @@ TEST_F(SNLSVConstructorTestSimple, parseSequentialAddOnePlusOut) {
   auto top = library_->getSNLDesign(NLName("seq_add_one_plus_out"));
   ASSERT_NE(top, nullptr);
 
-  size_t faCount = 0;
-  for (auto inst : top->getInstances()) {
-    if (NLDB0::isFA(inst->getModel())) {
-      ++faCount;
-    }
-  }
-  EXPECT_GT(faCount, 0u);
+  EXPECT_EQ(0u, countFAInstances(top));
+  EXPECT_EQ(1u, countAddSubInstances(top));
+  EXPECT_EQ(0u, countPrimitiveInstances(top, NLDB0::isSubtract));
 
   auto dumpedVerilog = dumpTopAndGetVerilogPath(top, "seq_add_one_plus_out");
   EXPECT_TRUE(std::filesystem::exists(dumpedVerilog));
@@ -29384,17 +29383,14 @@ endmodule
   auto dffModel = NLDB0::getDFF();
   ASSERT_NE(dffModel, nullptr);
   size_t dffCount = 0;
-  size_t faCount = 0;
   for (auto inst : top->getInstances()) {
     if (NLDB0::isDFF(inst->getModel())) {
       dffCount += getPrimitiveWidth(inst);
     }
-    if (NLDB0::isFA(inst->getModel())) {
-      ++faCount;
-    }
   }
   EXPECT_EQ(16u, dffCount);
-  EXPECT_GT(faCount, 0u);
+  EXPECT_EQ(0u, countFAInstances(top));
+  EXPECT_GT(countAddSubInstances(top), 0u);
 
   auto dumpedVerilog =
     dumpTopAndGetVerilogPath(top, "seq_multi_reset_add_increment_fallback_supported");
@@ -29443,17 +29439,14 @@ endmodule
   auto dffModel = NLDB0::getDFF();
   ASSERT_NE(dffModel, nullptr);
   size_t dffCount = 0;
-  size_t faCount = 0;
   for (auto inst : top->getInstances()) {
     if (NLDB0::isDFF(inst->getModel())) {
       dffCount += getPrimitiveWidth(inst);
     }
-    if (NLDB0::isFA(inst->getModel())) {
-      ++faCount;
-    }
   }
   EXPECT_EQ(16u, dffCount);
-  EXPECT_GT(faCount, 0u);
+  EXPECT_EQ(0u, countFAInstances(top));
+  EXPECT_GT(countAddSubInstances(top), 0u);
 
   auto dumpedVerilog =
     dumpTopAndGetVerilogPath(top, "seq_multi_reset_unary_increment_fallback_supported");
@@ -29504,18 +29497,15 @@ endmodule
   auto dffreModel = NLDB0::getDFFRE();
   ASSERT_NE(dffModel, nullptr);
   ASSERT_NE(dffreModel, nullptr);
-  size_t faCount = 0;
   size_t flopCount = 0;
   for (auto inst : top->getInstances()) {
     if (NLDB0::isDFF(inst->getModel()) || NLDB0::isDFFRE(inst->getModel())) {
       flopCount += getPrimitiveWidth(inst);
     }
-    if (NLDB0::isFA(inst->getModel())) {
-      ++faCount;
-    }
   }
   EXPECT_EQ(16u, flopCount);
-  EXPECT_GT(faCount, 0u);
+  EXPECT_EQ(0u, countFAInstances(top));
+  EXPECT_GT(countAddSubInstances(top), 0u);
 }
 
 TEST_F(
@@ -29646,17 +29636,14 @@ TEST_F(SNLSVConstructorTestSimple, parseSequentialEnableElseDefaultSupported) {
   auto dffModel = NLDB0::getDFF();
   ASSERT_NE(dffModel, nullptr);
   size_t dffCount = 0;
-  size_t faCount = 0;
   for (auto inst : top->getInstances()) {
     if (isSequentialDFFPrimitive(inst->getModel())) {
       dffCount += getPrimitiveWidth(inst);
     }
-    if (NLDB0::isFA(inst->getModel())) {
-      ++faCount;
-    }
   }
   EXPECT_EQ(8u, dffCount);
-  EXPECT_GT(faCount, 0u);
+  EXPECT_EQ(0u, countFAInstances(top));
+  EXPECT_GT(countAddSubInstances(top), 0u);
 
   auto dumpedVerilog = dumpTopAndGetVerilogPath(top, "seq_enable_else_default");
   EXPECT_TRUE(std::filesystem::exists(dumpedVerilog));
@@ -32100,17 +32087,15 @@ TEST_F(SNLSVConstructorTestSimple, parseSequentialPreincrementSupported) {
   auto dffModel = NLDB0::getDFF();
   ASSERT_NE(dffModel, nullptr);
   size_t dffCount = 0;
-  size_t faCount = 0;
   for (auto inst : top->getInstances()) {
     if (isSequentialDFFPrimitive(inst->getModel())) {
       dffCount += getPrimitiveWidth(inst);
     }
-    if (NLDB0::isFA(inst->getModel())) {
-      ++faCount;
-    }
   }
   EXPECT_EQ(8u, dffCount);
-  EXPECT_GT(faCount, 0u);
+  EXPECT_EQ(0u, countFAInstances(top));
+  EXPECT_EQ(1u, countAddSubInstances(top));
+  EXPECT_EQ(0u, countPrimitiveInstances(top, NLDB0::isSubtract));
 
   auto dumpedVerilog = dumpTopAndGetVerilogPath(top, "seq_preincrement_supported");
   EXPECT_TRUE(std::filesystem::exists(dumpedVerilog));
@@ -32128,17 +32113,15 @@ TEST_F(SNLSVConstructorTestSimple, parseSequentialDecrementSupported) {
   auto dffModel = NLDB0::getDFF();
   ASSERT_NE(dffModel, nullptr);
   size_t dffCount = 0;
-  size_t faCount = 0;
   for (auto inst : top->getInstances()) {
     if (isSequentialDFFPrimitive(inst->getModel())) {
       dffCount += getPrimitiveWidth(inst);
     }
-    if (NLDB0::isFA(inst->getModel())) {
-      ++faCount;
-    }
   }
   EXPECT_EQ(8u, dffCount);
-  EXPECT_GT(faCount, 0u);
+  EXPECT_EQ(0u, countFAInstances(top));
+  EXPECT_EQ(1u, countAddSubInstances(top));
+  EXPECT_EQ(1u, countPrimitiveInstances(top, NLDB0::isSubtract));
 }
 
 TEST_F(SNLSVConstructorTestSimple, parseSequentialModuloSupportedWithDivModPrimitive) {
@@ -38578,18 +38561,15 @@ endmodule
   auto dffModel = NLDB0::getDFF();
   ASSERT_NE(dffModel, nullptr);
   size_t dffCount = 0;
-  size_t faCount = 0;
   for (auto inst : top->getInstances()) {
     if (NLDB0::isDFF(inst->getModel())) {
       dffCount += getPrimitiveWidth(inst);
     }
-    if (NLDB0::isFA(inst->getModel())) {
-      ++faCount;
-    }
   }
   EXPECT_EQ(4u, dffCount);
   EXPECT_GE(countMux2Instances(top), 3u);
-  EXPECT_GT(faCount, 0u);
+  EXPECT_EQ(0u, countFAInstances(top));
+  EXPECT_GT(countAddSubInstances(top), 0u);
 }
 
 TEST_F(
@@ -40047,7 +40027,8 @@ endmodule
     NLName("always_latch_priority_increment_and_hold_supported"));
   ASSERT_NE(nullptr, top);
   EXPECT_EQ(1u, countPrimitiveInstances(top, NLDB0::isDLatch));
-  EXPECT_GT(countFAInstances(top), 0u);
+  EXPECT_EQ(0u, countFAInstances(top));
+  EXPECT_GT(countAddSubInstances(top), 0u);
 }
 
 TEST_F(SNLSVConstructorTestSimple,
@@ -40242,7 +40223,8 @@ endmodule
     }
   }
   EXPECT_EQ(1u, dlatchCount);
-  EXPECT_GT(countFAInstances(top), 0u);
+  EXPECT_EQ(0u, countFAInstances(top));
+  EXPECT_GT(countAddSubInstances(top), 0u);
 }
 
 TEST_F(SNLSVConstructorTestSimple, parseAlwaysLatchElseAssignmentSupported) {
@@ -40773,7 +40755,9 @@ endmodule
     }
   }
   EXPECT_EQ(1u, dlatchCount);
-  EXPECT_GT(countAddSubInstances(top), 0u);
+  EXPECT_EQ(1u, countMultiplyInstances(top));
+  EXPECT_EQ(0u, countAddSubInstances(top));
+  EXPECT_EQ(0u, countFAInstances(top));
 }
 
 TEST_F(SNLSVConstructorTestSimple, parseAlwaysLatchDefaultMultiplyUnsupported) {
@@ -40876,7 +40860,8 @@ endmodule
     }
   }
   EXPECT_EQ(2u, dlatchCount);
-  EXPECT_GT(countFAInstances(top), 0u);
+  EXPECT_EQ(0u, countFAInstances(top));
+  EXPECT_GT(countAddSubInstances(top), 0u);
 }
 
 TEST_F(SNLSVConstructorTestSimple, parseCoverage2AlwaysLatchElseDataFailureUnsupported) {

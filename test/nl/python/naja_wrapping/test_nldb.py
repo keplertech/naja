@@ -1074,12 +1074,128 @@ architecture rtl of add4 is begin s <= a + b; end;
           else:
             top = db.loadSystemVerilog([hdl.name], diagnostics_report_path=None)
         arithmetic = [i for i in top.getInstances() if not i.getModel().isAssign()]
-        expected = ["naja_add__w4"] if suffix == ".v" else ["naja_fa"] * 4
+        expected = ["naja_add__w4"]
         self.assertEqual([i.getModel().getName() for i in arithmetic], expected)
         db.destroy()
 
+  def testWordArithmeticAndExplicitLowering(self):
+    sources = {
+      "vhd": """
+library ieee; use ieee.std_logic_1164.all; use ieee.numeric_std.all;
+entity sample is port (clk: in std_logic; x: in unsigned(4 downto 0);
+  z: in unsigned(2 downto 0); value: out unsigned(7 downto 0);
+  total: out unsigned(5 downto 0); delta: out signed(4 downto 0);
+  scaled: out signed(7 downto 0); lanes: out unsigned(9 downto 0)); end;
+architecture rtl of sample is
+  signal phase: integer range 0 to 255 := 0;
+begin
+  process(clk) begin
+    if rising_edge(clk) then
+      if phase = 255 then phase <= 0; else phase <= phase + 1; end if;
+    end if;
+  end process;
+  value <= to_unsigned(phase, 8);
+  total <= resize(z, 6) + x;
+  delta <= signed(z) - signed(x);
+  scaled <= signed(x) * signed(z);
+  process(all) begin
+    for k in 1 to 2 loop
+      lanes(5*k-1 downto 5*k-5) <= x + k;
+    end loop;
+  end process;
+end;
+""",
+      "sv": """
+module sample(input logic clk, input logic [4:0] x, input logic [2:0] z,
+  output logic [7:0] value, output logic [5:0] total,
+  output logic signed [4:0] delta, output logic signed [7:0] scaled,
+  output logic [9:0] lanes);
+  initial value = 0;
+  always_ff @(posedge clk) value <= value + 1'b1;
+  always_comb begin
+    total = x + z;
+    delta = $signed(z) - $signed(x);
+    scaled = $signed(x) * $signed(z);
+    lanes[4:0] = x;
+    lanes[4:0]++;
+    lanes[9:5] = x + 5'd2;
+  end
+endmodule
+"""
+    }
+    bench = """
+module bench;
+  reg clk;
+  reg [4:0] x;
+  reg [2:0] z;
+  wire [7:0] value;
+  wire [5:0] total;
+  wire signed [4:0] delta;
+  wire signed [7:0] scaled;
+  wire [9:0] lanes;
+  integer i;
+  sample dut(clk, x, z, value, total, delta, scaled, lanes);
+  initial begin
+    clk = 0;
+    for (i = 0; i < 512; i = i+1) begin
+      {x,z} = i;
+      #1 clk = 1;
+      #1 clk = 0;
+      if (value !== (i+1)%256 || total !== x+z ||
+          delta !== $signed(z)-$signed(x) || scaled !== $signed(x)*$signed(z) ||
+          lanes !== {x+5'd2, x+5'd1}) begin
+        $display("mismatch at %d", i);
+        $finish;
+      end
+    end
+    $display("PASS");
+  end
+endmodule
+"""
+    expected = ["add__w8", "add__w6", "add__w5", "add__w5", "sub__w5", "mul__w8"]
+    for language, source in sources.items():
+      with self.subTest(language=language), tempfile.TemporaryDirectory() as directory:
+        path = os.path.join(directory, "sample." + language)
+        with open(path, "w") as stream:
+          stream.write(source)
+        db = naja.NLDB.create(naja.NLUniverse.get())
+        if language == "vhd":
+          with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            top = db.loadVHDL(path, diagnostics_report_path=None)
+        else:
+          top = db.loadSystemVerilog([path], diagnostics_report_path=None)
+        models = [i.getModel().getName() for i in top.getInstances()]
+        self.assertNotIn("naja_fa", models)
+        self.assertCountEqual([m for m in models if m.startswith(("naja_add", "naja_sub", "naja_mul"))],
+                              ["naja_" + m for m in expected])
+        for lowered in (False, True):
+          if lowered:
+            self.assertEqual(len(expected), top.lowerArithmetic())
+            self.assertEqual(0, top.lowerArithmetic())
+          top.dumpGateLevelVerilog(directory, "design.v")
+          with open(os.path.join(directory, "design.v")) as stream:
+            text = stream.read()
+          ops = re.findall(r"naja_(add|sub|mul) #\(\.WIDTH\((\d+)\)\)", text)
+          if lowered:
+            self.assertFalse(ops)
+            self.assertIn("naja_fa", text)
+          else:
+            self.assertCountEqual([op + "__w" + width for op, width in ops], expected)
+            self.assertNotIn("naja_fa", text)
+            self.assertIn(".B(8'h01)", text)
+            self.assertIn(".B(5'h02)", text)
+          if shutil.which("iverilog") and shutil.which("vvp"):
+            with open(os.path.join(directory, "bench.v"), "w") as stream:
+              stream.write(bench)
+            subprocess.run(["iverilog", "-g2001", "-s", "bench", "-o", "sim", "bench.v",
+                            "design.v", "naja_primitives.v"], cwd=directory, check=True)
+            result = subprocess.run(["vvp", "sim"], cwd=directory, check=True, capture_output=True, text=True)
+            self.assertIn("PASS", result.stdout)
+        db.destroy()
+
   def testVHDLTruncatedArithmetic(self):
-    for operation, adders in [("a + b", 4), ("resize(a * b, 4)", 12)]:
+    for operation, model in [("a + b", "naja_add__w4"), ("resize(a * b, 4)", "naja_mul__w4")]:
       with self.subTest(operation=operation):
         db = naja.NLDB.create(naja.NLUniverse.get())
         source = ("library ieee; use ieee.std_logic_1164.all; use ieee.numeric_std.all; "
@@ -1093,10 +1209,8 @@ architecture rtl of add4 is begin s <= a + b; end;
             warnings.simplefilter("ignore", RuntimeWarning)
             top = db.loadVHDL(hdl.name, diagnostics_report_path=None)
         instances = list(top.getInstances())
-        self.assertEqual(sum(i.getModel().getName() == "naja_fa" for i in instances), adders)
+        self.assertEqual([i.getModel().getName() for i in instances if not i.getModel().isAssign()], [model])
         for instance in instances:
-          if instance.getModel().getName() == "naja_fa":
-            continue
           for term in instance.getInstTerms():
             if term.getDirection() != naja.SNLTerm.Direction.Output:
               continue
