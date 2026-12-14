@@ -473,6 +473,13 @@ blocking targets retain storage. A register omitted from the reset branch holds
 its value while reset is asserted; only reset-branch assignments acquire the
 asynchronous control. Existing mixed-scheduling diagnostics still apply.
 
+When a clocked block consists entirely of ``for`` loops that provably execute
+zero times, including in both reset and update branches, Naja emits
+``zero_iteration_sequential_loops`` and creates no storage for the block.
+Targets with no other driver remain undriven. This requires loop counters
+whose initialization has no observable effect outside the block. A runtime
+bound alone cannot establish that a loop is empty.
+
 Constant out-of-range element writes in clocked and combinational blocks are
 ignored. Partially out-of-range constant slices update only their valid bits,
 retaining the original RHS bit positions. The warning

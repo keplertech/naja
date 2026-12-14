@@ -30521,6 +30521,104 @@ endmodule
   EXPECT_EQ(9u, ffCount);
 }
 
+TEST_F(SNLSVConstructorTestSimple, sequentialZeroIterationResetAndUpdate) {
+  const auto source = writeSVTestFile("empty_updates", R"(
+module empty_updates #(parameter int LIMIT = -3)(input logic clk, clear, output logic y);
+  logic flags [-4:1];
+  integer k;
+  always @(posedge clk or posedge clear)
+    if (clear)
+      for (k = 0; k < LIMIT; k = k + 1) flags[k] <= 0;
+    else
+      for (k = 0; k < LIMIT; k = k + 1) flags[k] <= 1;
+  assign y = flags[-3];
+endmodule
+)");
+  SNLSVConstructor constructor(library_);
+  SNLSVConstructor::ConstructOptions options;
+  options.diagnosticsReportPath = source.parent_path() / "diagnostics.log";
+  constructor.construct(source, options);
+  EXPECT_NE(std::string::npos, readTextFile(*options.diagnosticsReportPath).find(
+    "zero_iteration_sequential_loops"));
+  auto* top = library_->getSNLDesign(NLName("empty_updates"));
+  ASSERT_NE(nullptr, top);
+  auto* flags = top->getBusNet(NLName("flags"));
+  ASSERT_NE(nullptr, flags);
+  auto* y = top->getScalarNet(NLName("y"));
+  ASSERT_NE(nullptr, y);
+  ASSERT_EQ(1u, top->getInstances().size());
+  auto* assign = *top->getInstances().begin();
+  ASSERT_TRUE(NLDB0::isAssign(assign->getModel()));
+  EXPECT_EQ(y, assign->getInstTerm(NLDB0::getAssignOutput())->getNet());
+  EXPECT_EQ(flags->getBit(4), assign->getInstTerm(NLDB0::getAssignInput())->getNet());
+}
+
+TEST_F(SNLSVConstructorTestSimple, sequentialZeroIterationDirectLoop) {
+  const auto source = writeSVTestFile("empty_direct", R"(
+module empty_direct(input logic clk, output logic q);
+  always_ff @(posedge clk)
+    for (int j = 2; j > 2; --j) q <= 1;
+endmodule
+)");
+  SNLSVConstructor constructor(library_);
+  constructor.construct(source);
+  auto* top = library_->getSNLDesign(NLName("empty_direct"));
+  ASSERT_NE(nullptr, top);
+  EXPECT_TRUE(top->getInstances().empty());
+}
+
+TEST_F(SNLSVConstructorTestSimple, sequentialZeroIterationResetCannotHideUpdate) {
+  const auto source = writeSVTestFile("nonempty_update", R"(
+module nonempty_update(input logic clk, clear, d, output logic q);
+  always_ff @(posedge clk or posedge clear)
+    if (clear)
+      for (int k = 0; k < 0; ++k) q <= 0;
+    else q <= d;
+endmodule
+)");
+  SNLSVConstructor constructor(library_);
+  expectUnsupportedConstruct(constructor, source, {"reset branch does not contain assignments"});
+}
+
+TEST_F(SNLSVConstructorTestSimple, sequentialRuntimeBoundIsNotZeroIterations) {
+  const auto source = writeSVTestFile("runtime_bound", R"(
+module runtime_bound(input logic clk, input int limit, output logic q);
+  always_ff @(posedge clk)
+    for (int k = 0; k < limit; ++k) q <= 1;
+endmodule
+)");
+  SNLSVConstructor constructor(library_);
+  expectUnsupportedConstruct(constructor, source, {"statement does not contain assignments"});
+}
+
+TEST_F(SNLSVConstructorTestSimple, sequentialZeroIterationCounterInitializerHasSideEffects) {
+  const auto source = writeSVTestFile("counter_side_effect", R"(
+module counter_side_effect(input logic clk, d, output logic q, z);
+  function automatic int start();
+    z = d;
+    return 3;
+  endfunction
+  always @(posedge clk) begin
+    automatic int i = start();
+    for (i = 0; i < 0; ++i) q <= d;
+  end
+endmodule
+)");
+  SNLSVConstructor constructor(library_);
+  expectUnsupportedConstruct(constructor, source, {"statement does not contain assignments"});
+}
+
+TEST_F(SNLSVConstructorTestSimple, sequentialZeroIterationObservableCounter) {
+  const auto source = writeSVTestFile("observed_counter", R"(
+module observed_counter(input logic clk, output integer count, output logic q);
+  always @(posedge clk)
+    for (count = 0; count < 0; count = count + 1) q <= 1;
+endmodule
+)");
+  SNLSVConstructor constructor(library_);
+  expectUnsupportedConstruct(constructor, source, {"statement does not contain assignments"});
+}
+
 TEST_F(
   SNLSVConstructorTestSimple,
   parseSequentialMultiAssignmentResetForLoopElementSelectSupported) {
