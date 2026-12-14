@@ -59,7 +59,7 @@ class NajaEDASystemVerilogTest(unittest.TestCase):
         rtl = "".join(packages) + f"""
           module dut(input logic clk, input logic [15:0] x,
                      output logic [6:0] sizes, output logic [2:0] acc,
-                     output logic [2:0] comb, registered, output logic [27:0] y);
+                     output logic [2:0] comb, registered, output logic [35:0] y);
             function automatic logic [2:0] accumulate(input logic [15:0] v);
               logic [2:0] r;
               r = 0;
@@ -124,6 +124,26 @@ class NajaEDASystemVerilogTest(unittest.TestCase):
               end
               return n + 1;
             endfunction
+            function logic [3:0] guarded(input logic [5:0] v);
+              integer i;
+              logic found;
+              logic [3:0] value;
+              begin
+                found = 0;
+                value = 0;
+                for (i = 5; i >= 0 && found == 0; i = i - 1) begin
+                  if (v[i]) found = 1;
+                  value = value + 1;
+                end
+                guarded = value;
+              end
+            endfunction
+            function automatic logic [3:0] prefix(input logic [5:0] v);
+              int i;
+              for (i = 0; v[i] && (4 > i && v[5]); ++i)
+                if (v[4] && i == 2) return 9;
+              return i;
+            endfunction
             function automatic logic [2:0] position(input logic [3:0] v);
               int i;
               for (i = 0; i < 4; ++i) if (v[i]) break;
@@ -142,7 +162,8 @@ class NajaEDASystemVerilogTest(unittest.TestCase):
             always_ff @(posedge clk) registered <= p128::measure(x);
             wire signed [4:0] extended = change(x[3:0]);
             wire signed [4:0] loop_extended = signed_pick(x[3:0]);
-            assign y = {{loop_extended, extended, first(x[3:0]), nested(x[3:0]), stop(x[3:0]),
+            assign y = {{guarded(x[5:0]), prefix(x[5:0]), loop_extended, extended,
+                         first(x[3:0]), nested(x[3:0]), stop(x[3:0]),
                          skip(x[3:0]), position(x[3:0]), mixed(x[5:0])}};
           endmodule
         """
@@ -160,7 +181,7 @@ class NajaEDASystemVerilogTest(unittest.TestCase):
                 logic [15:0] x;
                 wire [6:0] sizes, rs;
                 wire [2:0] acc, comb, q, ra, rc, rq;
-                wire [27:0] y, ry;
+                wire [35:0] y, ry;
                 dut netlist(clk, x, sizes, acc, comb, q, y);
                 reference_dut original(clk, x, rs, ra, rc, rq, ry);
                 initial begin
@@ -180,6 +201,7 @@ class NajaEDASystemVerilogTest(unittest.TestCase):
         for statement, reason in (
             ("for (int i = 0; i < v; ++i) if (v[i]) return i;", "non-constant"),
             ("for (int i = 0; i < v; ++i) n = i;", "non-constant"),
+            ("for (int i = 0; i < v && v[0]; ++i) n = i;", "non-constant"),
             ("while (v[n]) n++;", "unsupported function loop"),
             ("do n++; while (v[n]);", "unsupported function loop"),
             ("forever if (v[n]) return n;", "unsupported function loop"),

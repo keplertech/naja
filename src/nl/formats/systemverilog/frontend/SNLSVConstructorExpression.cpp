@@ -3055,6 +3055,11 @@ bool SNLSVConstructorImpl::replayFunctionUntilReturn(
   return false;
 }
 
+static bool isLoopConjunction(const Expression* expr) {
+  return expr && expr->kind == slang::ast::ExpressionKind::BinaryOp &&
+    expr->as<slang::ast::BinaryExpression>().op == slang::ast::BinaryOperator::LogicalAnd;
+}
+
 bool SNLSVConstructorImpl::replayFunctionLoopTransfers(
   SNLDesign* design,
   const Statement& body,
@@ -3180,17 +3185,59 @@ bool SNLSVConstructorImpl::replayFunctionLoopTransfers(
             previous[i] = select(stopped, next[i], previous[i], *current);
           }
         };
-        if (!unrollStaticLoopStatement(*current, [&]() {
-              if (externalIndex) {
-                const auto& [symbol, value] = activeForLoopConstants_.back();
-                updateIndex(*symbol, value);
-              }
-              state.continued = zero;
-              if (!advance(loopBody)) return false;
-              failed = current;
-              if (state.broken == one || state.returned == one) requestCurrentForLoopBreak();
-              return true;
-            }, reason, updateIndex)) return false;
+        const auto* loop = current->kind == Kind::ForLoop ?
+          &current->as<slang::ast::ForLoopStatement>() : nullptr;
+        const Expression* bound = nullptr;
+        std::vector<const Expression*> guards;
+        if (loop && loop->stopExpr && isLoopConjunction(stripConversions(*loop->stopExpr))) {
+          // A conjunct can bound the entire loop. Keep every other operand
+          // as an ordered test of the current iteration's blocking values.
+          const Symbol* index = nullptr;
+          int64_t initial = 0;
+          if (!extractForLoopControl(*loop, index, initial, reason)) return false;
+          const auto split = [&](auto& self, const Expression& expr) -> void {
+            const auto* term = stripConversions(expr);
+            if (isLoopConjunction(term)) {
+              const auto& binary = term->as<slang::ast::BinaryExpression>();
+              self(self, binary.left());
+              self(self, binary.right());
+              return;
+            }
+            bool ignored = false;
+            std::string unused;
+            if (!bound && evaluateForLoopStopCondition(expr, *index, initial, ignored, unused)) {
+              bound = &expr;
+            } else {
+              guards.push_back(&expr);
+            }
+          };
+          split(split, *loop->stopExpr);
+          if (!bound) {
+            reason = "unsupported non-constant for-loop bound in conjunction";
+            return false;
+          }
+        }
+        const auto iteration = [&]() {
+          if (externalIndex) {
+            const auto& [symbol, value] = activeForLoopConstants_.back();
+            updateIndex(*symbol, value);
+          }
+          state.continued = zero;
+          for (const auto* guard : guards) {
+            auto* test = resolveCombinationalConditionNet(design, *guard, &reason);
+            if (!test) return false;
+            // A failed guard exits permanently, even if a later index
+            // would make it true again.
+            state.broken = select(test, one, state.broken, *current);
+            if (state.broken == one) break;
+          }
+          if (!advance(loopBody)) return false;
+          failed = current;
+          if (state.broken == one || state.returned == one) requestCurrentForLoopBreak();
+          return true;
+        };
+        if (loop ? !unrollForLoopStatement(*loop, iteration, reason, updateIndex, bound) :
+                   !unrollStaticLoopStatement(*current, iteration, reason, updateIndex)) return false;
         state.broken = state.continued = zero;
         return true;
       }
@@ -3365,7 +3412,10 @@ bool SNLSVConstructorImpl::resolveSimpleProceduralReturnFunctionCallBits(
   };
   const Statement* unsupportedLoop = nullptr;
   auto transfers = slang::ast::makeVisitor(
-    [&](auto& visitor, const slang::ast::ForLoopStatement& loop) { visitLoop(visitor, loop); },
+    [&](auto& visitor, const slang::ast::ForLoopStatement& loop) {
+      if (loop.stopExpr && isLoopConjunction(stripConversions(*loop.stopExpr))) loopTransfer = true;
+      visitLoop(visitor, loop);
+    },
     [&](auto& visitor, const slang::ast::ForeachLoopStatement& loop) { visitLoop(visitor, loop); },
     [&](auto&, const slang::ast::ReturnStatement& ret) {
       if (loopDepth) loopTransfer = true;
@@ -3385,7 +3435,7 @@ bool SNLSVConstructorImpl::resolveSimpleProceduralReturnFunctionCallBits(
   const bool hasEarlyReturns = !earlyReturnExpressions.empty();
   const bool replayTransfers = hasEarlyReturns || loopTransfer;
   if (loopTransfer) terminalIsDirectReturnExpression = true;
-  if (terminalIsImplicitReturn && replayTransfers) {
+  if (terminalIsImplicitReturn && hasEarlyReturns) {
     bool automaticLocals = true;
     auto visitor = slang::ast::makeVisitor(
       [&](auto&, const slang::ast::VariableDeclStatement& declaration) {
@@ -3562,6 +3612,27 @@ bool SNLSVConstructorImpl::resolveSimpleProceduralReturnFunctionCallBits(
                                       values.size(), values);
   };
   if (!initializeAutomaticLocal(*resultSymbol, dataBits)) return false;
+  if (terminalIsImplicitReturn && loopTransfer &&
+      subroutine->defaultLifetime != slang::ast::VariableLifetime::Automatic) {
+    // A static result may not retain bits from a previous call. Require
+    // an unconditional whole-result assignment outside the loop.
+    const auto writesResult = [&](auto& self, const Statement& statement) -> bool {
+      const auto* stmt = unwrapStatement(statement);
+      if (!stmt) return false;
+      if (stmt->kind == slang::ast::StatementKind::List) {
+        for (auto* item : stmt->as<slang::ast::StatementList>().list) {
+          if (item && self(self, *item)) return true;
+        }
+        return false;
+      }
+      const Expression* lhs = nullptr;
+      AssignAction action;
+      return extractAssignment(*stmt, lhs, action) && lhs && action.rhs && !action.compoundOp &&
+        slang::ast::ValueExpressionBase::isKind(lhs->kind) &&
+        &lhs->as<slang::ast::ValueExpressionBase>().symbol == resultSymbol;
+    };
+    if (!writesResult(writesResult, *bodyStmt)) return false;
+  }
   const bool implicitResult = terminalIsImplicitReturn &&
     dependencies.contains(subroutine->returnValVar);
   if (terminalIsDirectReturnExpression && finalValueExpr) {

@@ -2652,7 +2652,8 @@ class SNLSVConstructorImpl {
       const slang::ast::ForLoopStatement& forStmt,
       const std::function<bool()>& bodyCallback,
       std::string& failureReason,
-      const std::function<void(const Symbol&, int64_t)>& normalExitCallback = {}) const;
+      const std::function<void(const Symbol&, int64_t)>& normalExitCallback = {},
+      const Expression* staticStop = nullptr) const;
 
     void updateProceduralReplayLoopSymbolFinalValue(
       SNLDesign* design,

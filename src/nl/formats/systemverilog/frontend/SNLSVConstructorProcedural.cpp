@@ -2366,14 +2366,16 @@ bool SNLSVConstructorImpl::unrollForLoopStatement(
   const slang::ast::ForLoopStatement& forStmt,
   const std::function<bool()>& bodyCallback,
   std::string& failureReason,
-  const std::function<void(const Symbol&, int64_t)>& normalExitCallback) const {
+  const std::function<void(const Symbol&, int64_t)>& normalExitCallback,
+  const Expression* staticStop) const {
   const Symbol* loopSymbol = nullptr;
   int64_t loopValue = 0;
   if (!extractForLoopControl(forStmt, loopSymbol, loopValue, failureReason)) {
     return false;
   }
 
-  if (!forStmt.stopExpr) {
+  if (!staticStop) staticStop = forStmt.stopExpr;
+  if (!staticStop) {
     failureReason = "unsupported for-loop without stop condition";
     return false;
   }
@@ -2397,7 +2399,7 @@ bool SNLSVConstructorImpl::unrollForLoopStatement(
     bool shouldExecuteBody = false;
     std::string stopFailureReason;
     if (!evaluateForLoopStopCondition(
-          *forStmt.stopExpr,
+          *staticStop,
           *loopSymbol,
           loopValue,
           shouldExecuteBody,
