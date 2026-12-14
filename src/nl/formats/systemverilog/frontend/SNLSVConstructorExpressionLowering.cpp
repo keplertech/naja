@@ -269,11 +269,7 @@ bool SNLSVConstructorImpl::resolveExpressionBits(
       return true;
     }
 
-    if (subroutineName == "$countones") {
-      // $countones(x): population count = sum of x's bits. Lower to an
-      // adder-fold over the resolved operand bits. Sum width is bit_width(N)
-      // (2^w - 1 >= N, so no overflow); addBitVectors keeps operand width
-      // and drops the carry, hence the pre-sized accumulator.
+    if (subroutineName == "$countones" || subroutineName == "$clog2") {
       auto args = callExpr.arguments();
       if (args.size() != 1 || !args[0]) {
         return false; // LCOV_EXCL_LINE
@@ -288,10 +284,49 @@ bool SNLSVConstructorImpl::resolveExpressionBits(
         return false;
       }
       auto* const0 = static_cast<SNLBitNet*>(getConstNet(design, false));
-      size_t sumWidth = 1;
-      for (size_t t = argBits.size(), w = 0; t; t >>= 1) {
-        sumWidth = ++w;
+      if (subroutineName == "$clog2") {
+        // Ignore zero extension (notably for an int holding $countones).
+        while (!argBits.empty() && argBits.back() == const0) {
+          argBits.pop_back();
+        }
+        if (argBits.size() <= 1) {
+          bits.assign(targetWidth, const0);
+          return true;
+        }
+
+        // Unsigned x - 1 with one extra bit to detect underflow at zero.
+        const auto source = getSourceRange(*stripped);
+        const auto width = std::bit_width(argBits.size());
+        argBits.push_back(const0);
+        std::vector<SNLBitNet*> one(argBits.size(), const0);
+        one.front() = getConstNet(design, true);
+        std::vector<SNLBitNet*> difference;
+        if (!subtractBitVectors(design, argBits, one, difference, source)) {
+          return false;
+        }
+
+        // Higher set bits override lower ones. The final (borrow) bit
+        // overrides the entire result with zero, and x == 1 selects nothing.
+        std::vector<SNLBitNet*> encoded(width, const0);
+        for (size_t i = 0; i < difference.size(); ++i) {
+          const size_t value = i + 1 == difference.size() ? 0 : i + 1;
+          std::vector<SNLBitNet*> candidate(width);
+          for (size_t j = 0; j < width; ++j) {
+            candidate[j] = getConstNet(design, (value >> j) & 1);
+          }
+          std::vector<SNLBitNet*> next;
+          if (!createMux2Instance(design, difference[i], encoded, candidate, next, source)) {
+            return false;
+          }
+          encoded = std::move(next);
+        }
+        bits = std::move(encoded);
+        resizeBitsToWidth(bits, targetWidth, const0);
+        return true;
       }
+
+      // $countones needs just enough bits to represent the operand width.
+      const auto sumWidth = std::bit_width(argBits.size());
       std::vector<SNLBitNet*> accBits(sumWidth, const0);
       for (auto* argBit : argBits) {
         std::vector<SNLBitNet*> addendBits(sumWidth, const0);

@@ -2177,13 +2177,13 @@ bool SNLSVConstructorImpl::isPureProceduralValue(const Expression& expression) {
           const auto name = call.getSubroutineName();
           // Queries in a proven constant function can refer to formals or
           // locals whose values have not been replayed by this purity walk.
-          const bool sizingQuery = name == "$clog2" || name == "$bits" || name == "$size" ||
+          const bool sizingQuery = name == "$bits" || name == "$size" ||
             name == "$dimensions" || name == "$unpacked_dimensions" ||
             name == "$left" || name == "$right" || name == "$low" ||
             name == "$high" || name == "$increment";
           const bool valueOnly = name == "$signed" || name == "signed" ||
             name == "$unsigned" || name == "unsigned" || name == "$countones" ||
-            (constantFunctionContext && sizingQuery);
+            name == "$clog2" || (constantFunctionContext && sizingQuery);
           int64_t constant = 0;
           if (system->kind != slang::ast::SubroutineKind::Function || system->hasOutputArgs ||
               system->neverReturns || (!valueOnly &&

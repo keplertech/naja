@@ -12615,9 +12615,9 @@ TEST_F(SNLSVConstructorTestMemoryInference, independentMemoryResolutionFailuresC
   for (const auto& variant : {"address", "clock", "data"}) {
     SCOPED_TRACE(variant);
     const auto source = directory / "source.sv";
-    const auto address = std::string(variant) == "address" ? "$clog2(addr)" : "addr";
-    const auto clock = std::string(variant) == "clock" ? "$clog2(clk_b)" : "clk_b";
-    const auto data = std::string(variant) == "data" ? "$clog2(d)" : "d";
+    const auto address = std::string(variant) == "address" ? "$countbits(addr, 1'b0)" : "addr";
+    const auto clock = std::string(variant) == "clock" ? "$countbits(clk_b, 1'b0)" : "clk_b";
+    const auto data = std::string(variant) == "data" ? "$countbits(d, 1'b0)" : "d";
     std::ofstream(source)
       << "module top(input logic clk_a, clk_b, we, input logic [2:0] addr,\n"
       << "input logic [7:0] d, output logic [7:0] q); logic [7:0] mem[8];\n"
