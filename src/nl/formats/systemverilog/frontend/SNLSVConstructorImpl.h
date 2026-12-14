@@ -3242,6 +3242,8 @@ class SNLSVConstructorImpl {
     bool isSequentialBlockingTemporary(
       const Statement& statement, const slang::ast::ValueSymbol& symbol);
 
+    bool tryLowerZeroIterationSequentialLoops(const Statement& statement);
+
     DirectSequentialConditionalLowering lowerSequentialProceduralScheduling(
       SNLDesign* design,
       const Statement& stmt,
