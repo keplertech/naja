@@ -56,6 +56,7 @@ module leaf(input logic [4:0] a, b, input logic [1:0] op,
     for (int k = 0; k < 5; k++) z[k] = third[k] ^ first[k];
     z *= second;
     z -= first;
+    z ^= 5'($clog2(b));
     y >>= op;
     if ($signed(first) >= $signed(second) && first != second) y = first;
     if (first < second) z[{3'b0, op}] = ^(first + second);

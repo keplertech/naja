@@ -42323,7 +42323,7 @@ TEST_F(SNLSVConstructorTestSimple, priorityLoopReturnUnsupportedArgumentsAndBoun
       "for (int i = 0; i < " +
       (std::string(variant) == "dynamic_bound" ? "n" : "4") +
       "; i++) if (v[i]) return " +
-      (std::string(variant) == "unsupported_return" ? "$clog2(v)" : "1'b1") + ";\n"
+      (std::string(variant) == "unsupported_return" ? "$countbits(v, 1'b0)" : "1'b1") + ";\n"
       "return 1'b0; endfunction\nassign y = f(" +
       (std::string(variant) == "unresolved_argument" ? "a ** a" : "a") +
       (std::string(variant) == "const_ref" ? "" :
@@ -42515,7 +42515,7 @@ TEST_F(SNLSVConstructorTestSimple, rejectReturnOnlyFunctionExpressionCoverage) {
 module top(input logic [3:0] a, output wire [3:0] y);
   function automatic logic [3:0] f(input logic [3:0] v);
     if (v[0]) return 4'b0011;
-    return $clog2(v);
+    return $countbits(v, 1'b0);
   endfunction
   assign y = f(a);
 endmodule
@@ -42531,7 +42531,7 @@ TEST_F(SNLSVConstructorTestSimple, rejectContinuousStreamingRHSCoverage) {
   const auto path = directory / "top.sv";
   std::ofstream(path) << R"sv(
 module top(input logic [3:0] a, output wire [3:0] y);
-  assign {>>{y}} = $clog2(a);
+  assign {>>{y}} = $countbits(a, 1'b0);
 endmodule
 )sv";
   SNLSVConstructor constructor(library_);
@@ -42704,11 +42704,11 @@ INSTANTIATE_TEST_SUITE_P(
 
 TEST_F(SNLSVConstructorTestSimple, proceduralConcatResolutionFailuresCoverage) {
   const std::vector<std::pair<std::string, std::string>> cases {
-    {"rhs", "hi=0; lo=0; {hi,lo}=$clog2(a);"},
-    {"selector", "hi=0; lo=0; {hi[$clog2(a)],lo[0]}=a[1:0];"},
+    {"rhs", "hi=0; lo=0; {hi,lo}=$countbits(a, 1'b0);"},
+    {"selector", "hi=0; lo=0; {hi[$countbits(a, 1'b0)],lo[0]}=a[1:0];"},
     // Track lo first, then reach the failing hi selector while replaying lo's
     // dependency, before lowering hi as its own tracked target.
-    {"replay_selector", "lo=0; hi=0; {hi[$clog2(a)],lo[0]}=a[1:0]; lo=hi;"}
+    {"replay_selector", "lo=0; hi=0; {hi[$countbits(a, 1'b0)],lo[0]}=a[1:0]; lo=hi;"}
   };
   for (const auto& [name, body] : cases) {
     SCOPED_TRACE(name);
@@ -43264,8 +43264,8 @@ endmodule
 
 TEST_F(SNLSVConstructorTestSimple, nestedPackedWriteFailuresCoverage) {
   const std::vector<std::pair<std::string, std::string>> cases {
-    {"outer_index", "q[$clog2(row)][col] <= data;"},
-    {"inner_index", "q[row][$clog2(col)] <= data;"}
+    {"outer_index", "q[$countbits(row, 1'b0)][col] <= data;"},
+    {"inner_index", "q[row][$countbits(col, 1'b0)] <= data;"}
   };
   for (const auto& [name, assignment] : cases) {
     SCOPED_TRACE(name);
@@ -45737,7 +45737,7 @@ TEST_F(SNLSVConstructorTestSimple, unreadLocalDoesNotHideUnsupportedSystemCall) 
 module top(input [3:0] a, output logic [3:0] y);
   always_comb begin
     logic [3:0] temporary;
-    temporary = $clog2(a);
+    temporary = $countbits(a, 1'b0);
     y = a;
   end
 endmodule
@@ -45754,7 +45754,7 @@ module top(input [3:0] a, output logic [3:0] y);
   endfunction
   always_comb begin
     y = '0;
-    copy(a[0], y[$clog2(a)]);
+    copy(a[0], y[$countbits(a, 1'b0)]);
   end
 endmodule
 )");
@@ -45823,7 +45823,7 @@ module top(input [3:0] a, output logic [3:0] y);
   endfunction
   always_comb begin
     y = '0;
-    copy(a[0], y[$clog2(a)]);
+    copy(a[0], y[$countbits(a, 1'b0)]);
   end
 endmodule
 )");

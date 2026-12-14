@@ -2710,7 +2710,7 @@ TEST_F(SNLSVConstructorTestAlwaysComb, parsePriorityReturnFunctionNestedStatemen
     std::ofstream(source)
       << "module top(input logic [3:0] a, output logic y);\n"
       << "function automatic logic f(input logic [3:0] a);\n"
-      << body << "\nreturn " << (std::string(body) == "logic t; ;" ? "$clog2(a)" : "1'b0")
+      << body << "\nreturn " << (std::string(body) == "logic t; ;" ? "$countbits(a, 1'b0)" : "1'b0")
       << "; endfunction\n"
       << "assign y = f(a); endmodule\n";
     SNLSVConstructor constructor(library_);

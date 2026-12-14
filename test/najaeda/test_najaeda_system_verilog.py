@@ -3,6 +3,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import os
+import shutil
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -25,6 +27,98 @@ if not najaeda_test_path:
 class NajaEDASystemVerilogTest(unittest.TestCase):
     def tearDown(self):
         netlist.reset()
+
+    def test_constant_clog2(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "constant.sv"
+            path.write_text("""module top(output logic [$clog2(13)-1:0] y);
+              localparam int K = $clog2(29);
+              assign y = K;
+            endmodule""")
+            top = netlist.load_system_verilog(str(path))
+            self.assertEqual(4, top.get_term("y").get_width())
+            self.assertEqual([], [i for i in top.get_child_instances() if not i.is_assign()])
+            dump = path.with_suffix(".v")
+            top.dump_gate_level_verilog(str(dump))
+            self.assertIn("assign y = 4'b0101;", dump.read_text())
+
+    def test_runtime_clog2(self):
+        # Share a stimulus bus and one Verilator build across all widths.
+        widths = (1, 2, 3, 4, 5, 8)
+        direct = ", ".join(f"$clog2(x[{w-1}:0])" for w in widths)
+        functions = []
+        calls = []
+        result_width = 32 * len(widths)
+        for width in (4, 8, 16):
+            size = (width.bit_length() - 1).bit_length()
+            result_width += size
+            functions.append(f"""
+              function automatic logic [{size-1}:0] measure{width}(input logic [{width-1}:0] v);
+                int n;
+                n = $countones(v);
+                if (!n || (n & (n - 1)) != 0) return '0;
+                return {size}'($clog2(n));
+              endfunction""")
+            calls.append(f"measure{width}(x[{width-1}:0])")
+        rtl = f"""
+            module dut(input logic clk, input logic [64:0] x, input int i,
+                       output logic [{result_width - 1}:0] y,
+                       output logic [31:0] a, b, output logic [1:0] c,
+                       output logic [1:0] d, e, output logic [31:0] q, nested);
+              {''.join(functions)}
+              assign y = {{{direct}, {', '.join(calls)}}};
+              assign a = $clog2(i);
+              assign nested = $clog2($countones(x[7:0]));
+              always_comb b = $clog2(x);
+              assign c = 2'($clog2(x[3:0]));
+              always_comb d = measure8(x[7:0]);
+              always_ff @(posedge clk) e <= measure4(x[3:0]);
+              always_ff @(posedge clk) q <= $clog2(i);
+            endmodule
+        """
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "source.sv"
+            path.write_text(rtl)
+            top = netlist.load_system_verilog(str(path))
+            with self.assertWarns(FutureWarning):
+                top.dump_verilog(str(path.with_suffix(".v")))
+            if not shutil.which("verilator"):
+                self.skipTest("Verilator is required for RTL comparison")
+            bench = Path(directory) / "bench.sv"
+            bench.write_text(rtl.replace("module dut", "module reference_dut") + f"""
+                module bench;
+                  logic clk;
+                  logic [64:0] x;
+                  wire [{result_width - 1}:0] y, ry;
+                  wire [31:0] a, b, q, ra, rb, rq;
+                  wire [1:0] c, rc;
+                  wire [1:0] d, e, rd, re;
+                  wire [31:0] nested, rn;
+                  dut netlist(clk, x, x[31:0], y, a, b, c, d, e, q, nested);
+                  reference_dut original(clk, x, x[31:0], ry, ra, rb, rc, rd, re, rq, rn);
+                  task automatic check(input logic [64:0] value);
+                    clk = 0; x = value; #1; clk = 1; #1;
+                    if ({{y,a,b,c,d,e,q,nested}} !== {{ry,ra,rb,rc,rd,re,rq,rn}})
+                      $fatal(1, "clog2 mismatch for %h", x);
+                  endtask
+                  initial begin
+                    for (int j = 0; j < 65536; ++j) check(65'(j));
+                    for (int k = 0; k < 65; ++k) begin
+                      check((65'd1 << k) - 1);
+                      check(65'd1 << k);
+                      check((65'd1 << k) + 1);
+                    end
+                    check('1);
+                    $finish;
+                  end
+                endmodule
+            """)
+            for command in (["verilator", "--binary", "--timing", "-Wno-fatal",
+                             "--top-module", "bench", "source.v", "naja_primitives.v", "bench.sv"],
+                            ["obj_dir/Vbench"]):
+                result = subprocess.run(command, cwd=directory, text=True,
+                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                self.assertEqual(0, result.returncode, result.stdout)
 
     def test_assertion_preservation_is_opt_in(self):
         self.assertFalse(netlist.SystemVerilogConfig().preserve_assertions)
