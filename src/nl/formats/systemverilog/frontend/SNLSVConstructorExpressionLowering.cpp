@@ -388,14 +388,6 @@ bool SNLSVConstructorImpl::resolveExpressionBits(
           bits)) {
       return true;
     }
-
-    if (resolvePriorityForLoopReturnFunctionCallBits(
-          design,
-          callExpr,
-          targetWidth,
-          bits)) {
-      return true;
-    }
   } // LCOV_EXCL_LINE
 
   if (stripped->kind == slang::ast::ExpressionKind::UnaryOp) {

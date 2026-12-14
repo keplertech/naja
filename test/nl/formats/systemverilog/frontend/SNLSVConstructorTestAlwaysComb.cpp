@@ -2714,7 +2714,11 @@ TEST_F(SNLSVConstructorTestAlwaysComb, parsePriorityReturnFunctionNestedStatemen
       << "; endfunction\n"
       << "assign y = f(a); endmodule\n";
     SNLSVConstructor constructor(library_);
-    expectUnsupportedConstruct(constructor, source, {});
+    if (std::string(body) == "logic t; ;") {
+      expectUnsupportedConstruct(constructor, source, {});
+    } else {
+      ASSERT_NO_THROW(constructor.construct(source));
+    }
     auto* top = library_->getSNLDesign(NLName("top"));
     ASSERT_NE(nullptr, top);
     top->destroy();

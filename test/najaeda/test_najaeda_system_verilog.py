@@ -28,6 +28,179 @@ class NajaEDASystemVerilogTest(unittest.TestCase):
     def tearDown(self):
         netlist.reset()
 
+    def run_verilator(self, directory):
+        for command in (["verilator", "--binary", "--timing", "-Wno-fatal",
+                         "--top-module", "bench", "source.v", "naja_primitives.v", "bench.sv"],
+                        ["obj_dir/Vbench"]):
+            result = subprocess.run(command, cwd=directory, text=True,
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            self.assertEqual(0, result.returncode, result.stdout)
+
+    def test_function_loop_transfers(self):
+        # Exercise every input to all three package specializations in one run.
+        packages = []
+        calls = []
+        for width in (32, 64, 128):
+            packages.append(f"""
+              package p{width};
+                localparam int N = {width}/8;
+                localparam int K = $clog2(N);
+                localparam int W = $clog2(K+1);
+                function automatic logic [W-1:0] measure(input logic [N-1:0] v);
+                  int unsigned count;
+                  count = $countones(v);
+                  for (int unsigned k = 0; k <= K; ++k)
+                    if (count == (1 << k)) return W'(k);
+                  return '0;
+                endfunction
+              endpackage
+            """)
+            calls.append(f"p{width}::measure(x[{width//8-1}:0])")
+        rtl = "".join(packages) + f"""
+          module dut(input logic clk, input logic [15:0] x,
+                     output logic [6:0] sizes, output logic [2:0] acc,
+                     output logic [2:0] comb, registered, output logic [27:0] y);
+            function automatic logic [2:0] accumulate(input logic [15:0] v);
+              logic [2:0] r;
+              r = 0;
+              for (int k = 0; k <= 4; ++k)
+                if ($countones(v) == (1 << k)) r = 3'(k);
+              return r;
+            endfunction
+            function automatic logic [2:0] first(input logic [3:0] v);
+              for (int k = 0; k < 4; ++k) if (v[k]) return k;
+              return 4;
+            endfunction
+            function automatic logic signed [2:0] change(input logic [3:0] v);
+              logic signed [1:0] t;
+              t = v[2:1];
+              if (v[0]) return t;
+              t = ~t;
+              return t;
+            endfunction
+            function automatic logic signed [2:0] signed_pick(input logic [3:0] v);
+              logic signed [1:0] t;
+              t = v[3:2];
+              for (int i = 0; i < 2; ++i) begin
+                if (v[i]) return t;
+                t = ~t;
+              end
+              return -1;
+            endfunction
+            function automatic logic [2:0] pick(input logic [3:0] v);
+              case (v[1:0])
+                0: return 6;
+                1: return first(v);
+                default: v = ~v;
+              endcase
+              return v[2:0];
+            endfunction
+            function automatic logic [2:0] nested(input logic [3:0] v);
+              for (int i = 0; i < 2; ++i)
+                for (int j = 0; j < 2; ++j)
+                  if (v[2*i+j]) return 2*i+j;
+              return 4;
+            endfunction
+            function automatic logic [2:0] stop(input logic [3:0] v);
+              int n;
+              n = 0;
+              for (int i = 0; i < 4; ++i) begin
+                if (v[i]) break;
+                n = i + 1;
+              end
+              return n;
+            endfunction
+            function automatic logic [2:0] mixed(input logic [5:0] v);
+              logic [2:0] n;
+              n = 0;
+              for (int i = 0; i < 3; ++i) begin
+                case (v[2*i+:2])
+                  0: continue;
+                  1: break;
+                  2: return n;
+                  default: n = n + 1;
+                endcase
+                n = n + 1;
+              end
+              return n + 1;
+            endfunction
+            function automatic logic [2:0] position(input logic [3:0] v);
+              int i;
+              for (i = 0; i < 4; ++i) if (v[i]) break;
+              return i;
+            endfunction
+            function automatic logic [2:0] skip(input logic [3:0] v);
+              skip = 0;
+              for (int i = 0; i < 4; ++i) begin
+                if (v[i]) continue;
+                skip = i + 1;
+              end
+            endfunction
+            assign sizes = {{{', '.join(calls)}}};
+            assign acc = accumulate(x);
+            always_comb comb = pick(x[3:0]);
+            always_ff @(posedge clk) registered <= p128::measure(x);
+            wire signed [4:0] extended = change(x[3:0]);
+            wire signed [4:0] loop_extended = signed_pick(x[3:0]);
+            assign y = {{loop_extended, extended, first(x[3:0]), nested(x[3:0]), stop(x[3:0]),
+                         skip(x[3:0]), position(x[3:0]), mixed(x[5:0])}};
+          endmodule
+        """
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "source.sv"
+            path.write_text(rtl)
+            top = netlist.load_system_verilog(str(path))
+            with self.assertWarns(FutureWarning):
+                top.dump_verilog(str(path.with_suffix(".v")))
+            if not shutil.which("verilator"):
+                self.skipTest("Verilator is required for RTL comparison")
+            (path.parent / "bench.sv").write_text(rtl.replace("module dut", "module reference_dut") + """
+              module bench;
+                logic clk;
+                logic [15:0] x;
+                wire [6:0] sizes, rs;
+                wire [2:0] acc, comb, q, ra, rc, rq;
+                wire [27:0] y, ry;
+                dut netlist(clk, x, sizes, acc, comb, q, y);
+                reference_dut original(clk, x, rs, ra, rc, rq, ry);
+                initial begin
+                  for (int i = 0; i < 65536; ++i) begin
+                    clk = 0; x = 16'(i); #1; clk = 1; #1;
+                    if ({sizes,acc,comb,q,y} !== {rs,ra,rc,rq,ry} || sizes[2:0] !== acc)
+                      $fatal(1, "x=%h got %h expected %h", x,
+                             {sizes,acc,comb,q,y}, {rs,ra,rc,rq,ry});
+                  end
+                  $finish;
+                end
+              endmodule
+            """)
+            self.run_verilator(directory)
+
+    def test_function_loop_diagnostics(self):
+        for statement, reason in (
+            ("for (int i = 0; i < v; ++i) if (v[i]) return i;", "non-constant"),
+            ("for (int i = 0; i < v; ++i) n = i;", "non-constant"),
+            ("while (v[n]) n++;", "unsupported function loop"),
+            ("do n++; while (v[n]);", "unsupported function loop"),
+            ("forever if (v[n]) return n;", "unsupported function loop"),
+            ("for (int i = 0; i < 4; ++i) if (v[i]) return $countbits(v, 1'b0);",
+             "unsupported function return expression"),
+        ):
+            with self.subTest(statement=statement), tempfile.TemporaryDirectory() as directory:
+                netlist.reset()
+                path = Path(directory) / "failure.sv"
+                path.write_text(f"""module top(input logic [3:0] x, output logic [2:0] y);
+                  function automatic logic [2:0] f(input logic [3:0] v);
+                    int n; n = 0;
+                    {statement}
+                    return n;
+                  endfunction
+                  assign y = f(x);
+                endmodule""")
+                with self.assertRaisesRegex(naja.SystemVerilogUnsupportedError,
+                                            rf"failure[.]sv:4:[0-9]+: .*{reason}"):
+                    netlist.load_system_verilog(str(path))
+
     def test_constant_clog2(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "constant.sv"
@@ -113,12 +286,7 @@ class NajaEDASystemVerilogTest(unittest.TestCase):
                   end
                 endmodule
             """)
-            for command in (["verilator", "--binary", "--timing", "-Wno-fatal",
-                             "--top-module", "bench", "source.v", "naja_primitives.v", "bench.sv"],
-                            ["obj_dir/Vbench"]):
-                result = subprocess.run(command, cwd=directory, text=True,
-                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-                self.assertEqual(0, result.returncode, result.stdout)
+            self.run_verilator(directory)
 
     def test_assertion_preservation_is_opt_in(self):
         self.assertFalse(netlist.SystemVerilogConfig().preserve_assertions)

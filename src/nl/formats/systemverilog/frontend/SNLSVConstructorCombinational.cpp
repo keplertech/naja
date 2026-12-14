@@ -989,7 +989,7 @@ bool SNLSVConstructorImpl::applyCombinationalStatementForLhs(
   if (current->kind == slang::ast::StatementKind::ForLoop ||
       current->kind == slang::ast::StatementKind::ForeachLoop) {
     const auto& forStmt = *current;
-    return unrollStaticLoopStatement(
+    const bool success = unrollStaticLoopStatement(
       forStmt,
       [&]() {
         return applyCombinationalStatementForLhs(
@@ -1013,6 +1013,10 @@ bool SNLSVConstructorImpl::applyCombinationalStatementForLhs(
           loopValue,
           replaySymbols);
       });
+    if (!success && !activeInlinedCallSubroutines_.empty() && !failureReason.empty()) {
+      reportUnsupportedError(failureReason, getSourceRange(forStmt));
+    }
+    return success;
   }
 
   if (current->kind == slang::ast::StatementKind::Conditional) {

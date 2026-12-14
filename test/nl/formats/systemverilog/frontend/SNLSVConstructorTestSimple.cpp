@@ -5500,6 +5500,7 @@ endmodule
   auto top = library_->getSNLDesign(
     NLName("always_comb_procedural_function_named_args_and_local_temps_supported"));
   ASSERT_NE(top, nullptr);
+  EXPECT_EQ(48u, top->getInstances().size());
   EXPECT_FALSE(top->isBlackBox());
   EXPECT_NE(top->getNet(NLName("instr_o")), nullptr);
 }
@@ -5577,6 +5578,7 @@ endmodule
   auto top = library_->getSNLDesign(
     NLName("always_comb_function_direct_return_call_supported"));
   ASSERT_NE(top, nullptr);
+  EXPECT_EQ(46u, top->getInstances().size());
   EXPECT_FALSE(top->isBlackBox());
   EXPECT_NE(top->getNet(NLName("instr_o")), nullptr);
 }

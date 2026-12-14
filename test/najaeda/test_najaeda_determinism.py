@@ -979,6 +979,24 @@ end;
     def test_systemverilog(self):
         self.check_determinism("sv", SYSTEMVERILOG)
 
+    def test_systemverilog_function_loop_transfers(self):
+        self.check_determinism("sv", """
+module top(input logic [4:0] x, output logic [2:0] y);
+  function automatic logic [2:0] choose(input logic [4:0] v);
+    logic [2:0] n;
+    n = 0;
+    for (int i = 0; i < 4; ++i) begin
+      if (!v[i]) continue;
+      if (v[i+1]) return n;
+      if (v[4]) break;
+      n = n + 1;
+    end
+    return n + 2;
+  endfunction
+  assign y = choose(x);
+endmodule
+""")
+
     def test_systemverilog_zero_iteration_sequential_loops(self):
         self.check_determinism("sv", """
 module top(input logic clk, reset, data, output logic sampled, output wire flag);

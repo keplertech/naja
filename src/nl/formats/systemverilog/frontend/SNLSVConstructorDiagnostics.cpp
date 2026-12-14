@@ -816,6 +816,9 @@ void SNLSVConstructorImpl::reportUnsupportedError(
   }
   message << reason;
   auto unsupported = message.str();
+  // Expression lowering can retry an inlined call at different widths.
+  if (!activeInlinedCallSubroutines_.empty() && !unsupportedElements_.empty() &&
+      unsupportedElements_.back() == unsupported) return;
   unsupportedElements_.push_back(unsupported);
   auto code = makeUnsupportedCode(reason);
   if (code.empty()) {

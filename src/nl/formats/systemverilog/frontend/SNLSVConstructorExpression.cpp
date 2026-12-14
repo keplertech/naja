@@ -3042,7 +3042,7 @@ bool SNLSVConstructorImpl::replayFunctionUntilReturn(
         }
         return true;
       }
-      // Loop returns retain the dedicated priority-loop lowering path.
+      // Loop transfers are handled by replayFunctionLoopTransfers.
       return false;
     }
     if (!applyCombinationalStatementForLhs(design, *current, trackedLhs,
@@ -3053,6 +3053,202 @@ bool SNLSVConstructorImpl::replayFunctionUntilReturn(
   // Explicit-return replay must not silently invent a value for a path
   // which falls through without returning.
   return false;
+}
+
+bool SNLSVConstructorImpl::replayFunctionLoopTransfers(
+  SNLDesign* design,
+  const Statement& body,
+  const Expression& trackedLhs,
+  const std::vector<SNLBitNet*>& lhsBits,
+  std::vector<SNLBitNet*>& dataBits,
+  const std::unordered_set<const slang::ast::ValueSymbol*>& replaySymbols,
+  bool implicitResult) {
+  using Kind = slang::ast::StatementKind;
+  auto* zero = static_cast<SNLBitNet*>(getConstNet(design, false));
+  auto* one = static_cast<SNLBitNet*>(getConstNet(design, true));
+  const auto* result = activeInlinedCallSubroutines_.back()->returnValVar;
+  size_t tempIndex = 0;
+  std::string reason;
+  const Statement* failed = nullptr;
+
+  // Keep the result and local blocking writes together. Each branch starts
+  // with the same incoming state and rejoins before the next statement.
+  struct State {
+    ProceduralReplayEnv env;
+    std::vector<SNLBitNet*> value;
+    SNLBitNet* returned;
+    SNLBitNet* broken;
+    SNLBitNet* continued;
+  };
+  State state{*activeProceduralReplayEnv_, dataBits, zero, zero, zero};
+  auto* savedEnv = activeProceduralReplayEnv_;
+  const auto* savedBits = activeProceduralReplayBits_;
+  activeProceduralReplayEnv_ = &state.env;
+  activeProceduralReplayBits_ = &state.value;
+  const auto guard = slang::ScopeGuard([&]() {
+    activeProceduralReplayEnv_ = savedEnv;
+    activeProceduralReplayBits_ = savedBits;
+  });
+
+  const auto select = [&](SNLBitNet* condition, SNLBitNet* no, SNLBitNet* yes,
+                          const Statement& stmt) -> SNLBitNet* {
+    if (no == yes || condition == zero) return no;
+    if (yes == condition) yes = one;
+    if (no == condition) no = zero;
+    if (no == yes) return no;
+    if (condition == one) return yes;
+    if (no == zero && yes == one) return condition;
+    auto* out = SNLScalarNet::create(design);
+    createMux2Instance(design, condition, no, yes, out, getSourceRange(stmt));
+    return out;
+  };
+  const auto merge = [&](SNLBitNet* condition, const State& yes, const Statement& stmt) {
+    if (condition == zero) return true;
+    if (condition == one) {
+      state = yes;
+      return true;
+    }
+    const auto source = getSourceRange(stmt);
+    State merged;
+    if (!createMux2Instance(design, condition, state.value, yes.value, merged.value, source) ||
+        !mergeProceduralReplayEnvs(design, condition, state.env, yes.env, merged.env,
+          source, reason, result, &merged.value)) return false;
+    merged.returned = select(condition, state.returned, yes.returned, stmt);
+    merged.broken = select(condition, state.broken, yes.broken, stmt);
+    merged.continued = select(condition, state.continued, yes.continued, stmt);
+    state = std::move(merged);
+    return true;
+  };
+
+  std::function<bool(const Statement&)> execute;
+  // A transfer skips the rest of this sequence. Replay only the live
+  // paths and select the saved state for paths that have already exited.
+  const auto advance = [&](const Statement& stmt) {
+    auto* skip = select(state.broken, state.continued, one, stmt);
+    skip = select(state.returned, skip, one, stmt);
+    if (skip == one) return true;
+    if (skip == zero) return execute(stmt);
+    auto saved = state;
+    state.returned = state.broken = state.continued = zero;
+    return execute(stmt) && merge(skip, saved, stmt);
+  };
+  execute = [&](const Statement& stmt) {
+    const auto* current = unwrapStatement(stmt);
+    if (!current) return true;
+    failed = current;
+    switch (current->kind) {
+      case Kind::List:
+        for (const auto* item : current->as<slang::ast::StatementList>().list) {
+          if (item && !advance(*item)) return false;
+        }
+        return true;
+      case Kind::Return: {
+        const auto* expr = current->as<slang::ast::ReturnStatement>().expr;
+        std::vector<SNLBitNet*> value;
+        if (!expr || !resolveExpressionBits(design, *expr, lhsBits.size(), value) ||
+            value.size() != lhsBits.size()) {
+          reason = "unsupported function return expression";
+          return false;
+        }
+        state.value = std::move(value);
+        state.returned = one;
+        return true;
+      }
+      case Kind::Break:
+        state.broken = one;
+        return true;
+      case Kind::Continue:
+        state.continued = one;
+        return true;
+      case Kind::ForLoop:
+      case Kind::ForeachLoop: {
+        const auto& loopBody = getStaticLoopBody(*current);
+        // An index declared outside the loop remains readable after a
+        // break. Advance it only on paths still taking the loop step.
+        const bool externalIndex = current->kind == Kind::ForLoop &&
+          current->as<slang::ast::ForLoopStatement>().loopVars.empty();
+        const auto updateIndex = [&](const Symbol& symbol, int64_t value) {
+          if (!externalIndex || symbol.kind != SymbolKind::Variable) return;
+          const auto& index = symbol.as<slang::ast::ValueSymbol>();
+          auto found = state.env.find(&index);
+          if (found == state.env.end()) return;
+          auto& previous = found->second;
+          std::vector<SNLBitNet*> next;
+          appendSignedConstantBits(design, value, previous.size(), next);
+          auto* stopped = select(state.returned, state.broken, one, *current);
+          for (size_t i = 0; i < previous.size(); ++i) {
+            previous[i] = select(stopped, next[i], previous[i], *current);
+          }
+        };
+        if (!unrollStaticLoopStatement(*current, [&]() {
+              if (externalIndex) {
+                const auto& [symbol, value] = activeForLoopConstants_.back();
+                updateIndex(*symbol, value);
+              }
+              state.continued = zero;
+              if (!advance(loopBody)) return false;
+              failed = current;
+              if (state.broken == one || state.returned == one) requestCurrentForLoopBreak();
+              return true;
+            }, reason, updateIndex)) return false;
+        state.broken = state.continued = zero;
+        return true;
+      }
+      case Kind::Conditional: {
+        const auto& cond = current->as<slang::ast::ConditionalStatement>();
+        if (cond.conditions.size() != 1 || !cond.conditions[0].expr ||
+            cond.conditions[0].pattern) return false;
+        auto* test = resolveCombinationalConditionNet(design, *cond.conditions[0].expr, &reason);
+        if (!test) return false;
+        if (test == one) return execute(cond.ifTrue);
+        if (test == zero) return !cond.ifFalse || execute(*cond.ifFalse);
+        auto incoming = state;
+        if (!execute(cond.ifTrue)) return false;
+        std::swap(state, incoming);
+        return (!cond.ifFalse || execute(*cond.ifFalse)) && merge(test, incoming, *current);
+      }
+      case Kind::Case: {
+        const auto& c = current->as<slang::ast::CaseStatement>();
+        std::vector<std::pair<SNLBitNet*, const Statement*>> branches;
+        const Statement* fallback = c.defaultCase;
+        if (!fallback && !c.items.empty() && isExhaustiveConstantCase(c)) {
+          fallback = c.items.back().stmt.get();
+        }
+        for (const auto& item : c.items) {
+          if (item.stmt == fallback) continue;
+          auto* match = buildCaseItemMatchBit(design, c.expr, c, item, reason);
+          if (!match) return false;
+          if (match == zero) continue;
+          if (match == one) {
+            fallback = item.stmt;
+            break;
+          }
+          branches.emplace_back(match, item.stmt);
+        }
+        const auto incoming = state;
+        if (fallback && !execute(*fallback)) return false;
+        for (auto it = branches.rbegin(); it != branches.rend(); ++it) {
+          auto accumulated = std::move(state);
+          state = incoming;
+          if (!execute(*it->second)) return false;
+          std::swap(state, accumulated);
+          if (!merge(it->first, accumulated, *it->second)) return false;
+        }
+        return true;
+      }
+      default:
+        return applyCombinationalStatementForLhs(design, *current, trackedLhs,
+          lhsBits, state.value, tempIndex, reason, nullptr, nullptr, &replaySymbols);
+    }
+  };
+  if (!execute(body)) {
+    reportUnsupportedError(reason.empty() ? "unsupported function statement" : reason,
+                           getSourceRange(failed ? *failed : body));
+    return false;
+  }
+  if (!implicitResult && state.returned != one) return false;
+  dataBits = std::move(state.value);
+  return true;
 }
 
 bool SNLSVConstructorImpl::resolveSimpleProceduralReturnFunctionCallBits(
@@ -3160,15 +3356,36 @@ bool SNLSVConstructorImpl::resolveSimpleProceduralReturnFunctionCallBits(
   }
 
   std::vector<const Expression*> earlyReturnExpressions;
-  const size_t statementsBeforeReturn = terminalIsImplicitReturn ? terminalStmtIndex : terminalStmtIndex - 1;
-  for (size_t i = 0; i < statementsBeforeReturn; ++i) {
-    if (stmts[i]) collectFunctionReturnExpressions(*stmts[i], earlyReturnExpressions);
+  bool loopTransfer = false;
+  size_t loopDepth = 0;
+  auto visitLoop = [&](auto& visitor, const auto& loop) {
+    ++loopDepth;
+    visitor.visitDefault(loop);
+    --loopDepth;
+  };
+  const Statement* unsupportedLoop = nullptr;
+  auto transfers = slang::ast::makeVisitor(
+    [&](auto& visitor, const slang::ast::ForLoopStatement& loop) { visitLoop(visitor, loop); },
+    [&](auto& visitor, const slang::ast::ForeachLoopStatement& loop) { visitLoop(visitor, loop); },
+    [&](auto&, const slang::ast::ReturnStatement& ret) {
+      if (loopDepth) loopTransfer = true;
+      if (&ret != terminalStmt) earlyReturnExpressions.push_back(ret.expr);
+    },
+    [&](auto&, const slang::ast::BreakStatement&) { loopTransfer = true; },
+    [&](auto&, const slang::ast::ContinueStatement&) { loopTransfer = true; },
+    [&](auto&, const slang::ast::WhileLoopStatement& loop) { unsupportedLoop = &loop; },
+    [&](auto&, const slang::ast::DoWhileLoopStatement& loop) { unsupportedLoop = &loop; },
+    [&](auto&, const slang::ast::ForeverLoopStatement& loop) { unsupportedLoop = &loop; });
+  bodyStmt->visit(transfers);
+  if (unsupportedLoop) {
+    reportUnsupportedError("unsupported function loop, expected statically bounded for or foreach",
+                           getSourceRange(*unsupportedLoop));
+    return false;
   }
   const bool hasEarlyReturns = !earlyReturnExpressions.empty();
-  // A final case/if can return from every branch without a trailing return.
-  // Replay those branch-local writes with a synthetic tracked result; the
-  // continuation walker still rejects any path which falls through.
-  if (terminalIsImplicitReturn && hasEarlyReturns) {
+  const bool replayTransfers = hasEarlyReturns || loopTransfer;
+  if (loopTransfer) terminalIsDirectReturnExpression = true;
+  if (terminalIsImplicitReturn && replayTransfers) {
     bool automaticLocals = true;
     auto visitor = slang::ast::makeVisitor(
       [&](auto&, const slang::ast::VariableDeclStatement& declaration) {
@@ -3239,7 +3456,7 @@ bool SNLSVConstructorImpl::resolveSimpleProceduralReturnFunctionCallBits(
     activeFunctionArgumentNets_.pop_back();
   });
 
-  if (terminalIsImplicitReturn && !hasEarlyReturns) {
+  if (terminalIsImplicitReturn && !replayTransfers) {
     // The implicit result is a local variable, not the last assignment's
     // LHS slice. Replay the entire body so loops and overlapping writes
     // use the same blocking-assignment semantics as other local variables.
@@ -3247,6 +3464,9 @@ bool SNLSVConstructorImpl::resolveSimpleProceduralReturnFunctionCallBits(
     std::string lowerFailureReason;
     if (!collectAssignedLHSExpressions(
           *bodyStmt, assignedLhsExpressions, &lowerFailureReason, true)) {
+      if (!lowerFailureReason.empty()) {
+        reportUnsupportedError(lowerFailureReason, getSourceRange(*bodyStmt));
+      }
       return false;
     }
     const Expression* resultLhs = nullptr;
@@ -3288,21 +3508,21 @@ bool SNLSVConstructorImpl::resolveSimpleProceduralReturnFunctionCallBits(
     std::function<bool(const Statement&)> validateStatement = [&](const Statement& stmt) {
       const auto* current = unwrapStatement(stmt);
       if (!current) return true;
-      // Loop-return patterns have separate lowering helpers. Preserve
-      // their validation rather than accepting them through this path.
-      if (current->kind == slang::ast::StatementKind::ForLoop ||
-          current->kind == slang::ast::StatementKind::ForeachLoop) return false;
       if (current->kind == slang::ast::StatementKind::List) {
         for (const auto* item : current->as<slang::ast::StatementList>().list) {
           if (item && !validateStatement(*item)) return false;
         }
         return true;
       }
-      return collectAssignedLHSExpressions(
-        *current, assignedLhsExpressions, &failureReason, true);
+      if (collectAssignedLHSExpressions(
+            *current, assignedLhsExpressions, &failureReason, true)) return true;
+      if (current->kind == slang::ast::StatementKind::ForLoop && !failureReason.empty()) {
+        reportUnsupportedError(failureReason, getSourceRange(*current));
+      }
+      return false;
     };
     for (size_t i = 0; i + 1 < terminalStmtIndex; ++i) {
-      if (!hasEarlyReturns && stmts[i] && !validateStatement(*stmts[i])) return false;
+      if (!replayTransfers && stmts[i] && !validateStatement(*stmts[i])) return false;
     }
     resultLhs.emplace(*subroutine->returnValVar, callExpr.sourceRange);
     trackedLhsExpr = &*resultLhs;
@@ -3330,7 +3550,10 @@ bool SNLSVConstructorImpl::resolveSimpleProceduralReturnFunctionCallBits(
                                            std::vector<SNLBitNet*>& values) {
     const bool automaticResult = &symbol == subroutine->returnValVar &&
       subroutine->defaultLifetime == slang::ast::VariableLifetime::Automatic;
-    if ((!arrayReturn && !automaticResult && !symbol.getType().getCanonicalType().isUnpackedArray()) ||
+    // A guarded loop declaration can meet an exited path on which it
+    // never ran. Use the language default there instead of a floating net.
+    if ((!loopTransfer && !arrayReturn && !automaticResult &&
+         !symbol.getType().getCanonicalType().isUnpackedArray()) ||
         symbol.kind != SymbolKind::Variable ||
         symbol.as<slang::ast::VariableSymbol>().lifetime !=
           slang::ast::VariableLifetime::Automatic) return true;
@@ -3339,11 +3562,13 @@ bool SNLSVConstructorImpl::resolveSimpleProceduralReturnFunctionCallBits(
                                       values.size(), values);
   };
   if (!initializeAutomaticLocal(*resultSymbol, dataBits)) return false;
+  const bool implicitResult = terminalIsImplicitReturn &&
+    dependencies.contains(subroutine->returnValVar);
   if (terminalIsDirectReturnExpression && finalValueExpr) {
     collectExpressionRootValueSymbols(*finalValueExpr, dependencies[resultSymbol]);
   }
   auto replaySymbols = getProceduralReplayRelevantSymbols(*resultSymbol, dependencies);
-  if (hasEarlyReturns) {
+  if (replayTransfers) {
     // Earlier returns can depend on different locals than the terminal
     // expression. Retain their dependencies and writes in every branch.
     for (const auto& [symbol, inputs] : dependencies) {
@@ -3363,7 +3588,7 @@ bool SNLSVConstructorImpl::resolveSimpleProceduralReturnFunctionCallBits(
     if (!isSymbolInSubroutineScope(*symbol, *subroutine)) continue;
     // Branch-local arrays acquire their language-default value when their
     // declaration executes. Do not allocate storage for untaken branches.
-    if (hasEarlyReturns && symbol != resultSymbol && symbol->kind == SymbolKind::Variable &&
+    if (replayTransfers && symbol != resultSymbol && symbol->kind == SymbolKind::Variable &&
         initializesAutomaticFunctionArray(symbol->as<slang::ast::VariableSymbol>())) continue;
     auto* net = resolveActiveFunctionLocalNet(design, *symbol, getSourceRange(*symbol));
     if (auto found = activeFunctionArgumentNets_.back().find(symbol);
@@ -3392,12 +3617,14 @@ bool SNLSVConstructorImpl::resolveSimpleProceduralReturnFunctionCallBits(
   size_t tempIndex = 0;
   CombinationalSubtreeSummaryCache subtreeSummaryCache;
   std::string lowerFailureReason;
-  if (hasEarlyReturns) {
+  if (hasEarlyReturns && !loopTransfer) {
     return replayFunctionUntilReturn(design, stmts, *trackedLhsExpr, lhsBits,
       dataBits, replayEnv, replaySymbols, tempIndex, targetWidth, bits, lowerFailureReason);
   }
-  const size_t statementsToApply =
-    terminalIsImplicitReturn ? terminalStmtIndex : terminalStmtIndex - 1;
+  if (loopTransfer && !replayFunctionLoopTransfers(design, *bodyStmt, *trackedLhsExpr,
+        lhsBits, dataBits, replaySymbols, implicitResult)) return false;
+  const size_t statementsToApply = loopTransfer ? 0 :
+    (terminalIsImplicitReturn ? terminalStmtIndex : terminalStmtIndex - 1);
   for (size_t i = 0; i < statementsToApply; ++i) {
     const auto* item = stmts[i];
     if (!item) {
@@ -3421,7 +3648,7 @@ bool SNLSVConstructorImpl::resolveSimpleProceduralReturnFunctionCallBits(
   if (dataBits.size() != lhsBits.size()) {
     return false; // LCOV_EXCL_LINE
   }
-  if (terminalIsImplicitReturn) {
+  if (terminalIsImplicitReturn || loopTransfer) {
     bits = dataBits;
     auto* fill = subroutine->getReturnType().isSigned() ? bits.back()
       : static_cast<SNLBitNet*>(getConstNet(design, false));
@@ -3869,267 +4096,6 @@ bool SNLSVConstructorImpl::resolveSimpleCaseReturnFunctionCallBits(
     return false; // LCOV_EXCL_LINE
   }
 
-  return bits.size() == targetWidth;
-}
-
-bool SNLSVConstructorImpl::resolvePriorityForLoopReturnFunctionCallBits(
-  SNLDesign* design,
-  const slang::ast::CallExpression& callExpr,
-  size_t targetWidth,
-  std::vector<SNLBitNet*>& bits) {
-  bits.clear();
-  if (callExpr.isSystemCall() || callExpr.subroutine.index() != 0 || !targetWidth) {
-    return false;
-  }
-
-  const auto* subroutine = std::get<0>(callExpr.subroutine);
-  if (!subroutine || subroutine->subroutineKind != slang::ast::SubroutineKind::Function ||
-      subroutine->hasOutputArgs()) {
-    return false;
-  }
-  for (auto* activeSubroutine : activeInlinedCallSubroutines_) {
-    if (activeSubroutine == subroutine) {
-      return false;
-    }
-  }
-
-  const Statement* bodyStmt = unwrapStatement(subroutine->getBody());
-  if (!bodyStmt) {
-    return false; // LCOV_EXCL_LINE
-  }
-
-  std::vector<const Statement*> stmts;
-  if (bodyStmt->kind == slang::ast::StatementKind::List) {
-    const auto& stmtList = bodyStmt->as<slang::ast::StatementList>().list;
-    stmts.assign(stmtList.begin(), stmtList.end());
-  } else {
-    stmts.push_back(bodyStmt);
-  }
-  while (!stmts.empty() && !stmts.back()) {
-    stmts.pop_back(); // LCOV_EXCL_LINE
-  }
-  if (stmts.size() < 2) {
-    return false;
-  }
-
-  const auto* terminalStmt = unwrapStatement(*stmts.back());
-  if (!terminalStmt ||
-      terminalStmt->kind != slang::ast::StatementKind::Return ||
-      !terminalStmt->as<slang::ast::ReturnStatement>().expr) {
-    return false;
-  }
-
-  const Statement* forStmt = nullptr;
-  for (size_t i = 0; i + 1 < stmts.size(); ++i) {
-    const auto* item = stmts[i];
-    const auto* unwrapped = item ? unwrapStatement(*item) : nullptr;
-    if (!unwrapped ||
-        unwrapped->kind == slang::ast::StatementKind::Empty ||
-        unwrapped->kind == slang::ast::StatementKind::VariableDeclaration) {
-      continue;
-    }
-    if (unwrapped->kind == slang::ast::StatementKind::List) {
-      const Statement* nestedForStmt = nullptr;
-      for (const auto* nested : unwrapped->as<slang::ast::StatementList>().list) {
-        const auto* nestedStmt = nested ? unwrapStatement(*nested) : nullptr;
-        if (!nestedStmt ||
-            nestedStmt->kind == slang::ast::StatementKind::Empty ||
-            nestedStmt->kind == slang::ast::StatementKind::VariableDeclaration ||
-            isIgnorableSequentialTimingStatement(*nestedStmt)) {
-          continue;
-        }
-        if ((nestedStmt->kind != slang::ast::StatementKind::ForLoop &&
-             nestedStmt->kind != slang::ast::StatementKind::ForeachLoop) ||
-            nestedForStmt) {
-          return false;
-        }
-        nestedForStmt = nestedStmt;
-      }
-      if (!nestedForStmt || forStmt) {
-        return false;
-      }
-      forStmt = nestedForStmt;
-      continue;
-    }
-    if ((unwrapped->kind != slang::ast::StatementKind::ForLoop &&
-         unwrapped->kind != slang::ast::StatementKind::ForeachLoop) || forStmt) {
-      return false;
-    }
-    forStmt = unwrapped;
-  }
-  if (!forStmt) {
-    return false;
-  }
-
-  auto formalArgs = subroutine->getArguments();
-  auto callArgs = callExpr.arguments();
-  if (formalArgs.size() != callArgs.size()) {
-    return false; // LCOV_EXCL_LINE
-  }
-
-  std::unordered_map<const Symbol*, SNLNet*> argumentNets;
-  argumentNets.reserve(formalArgs.size());
-  for (size_t i = 0; i < formalArgs.size(); ++i) {
-    const auto* formalArg = formalArgs[i];
-    const auto* callArg = callArgs[i];
-    if (!formalArg || !callArg ||
-        formalArg->direction != ArgumentDirection::In) {
-      return false;
-    }
-    SNLNet* argumentNet = nullptr;
-    if (!materializeFunctionArgumentNet(design, *formalArg, *callArg, argumentNet)) {
-      return false;
-    }
-    argumentNets.emplace(formalArg, argumentNet);
-  }
-
-  for (const auto* symbol : symbolsInDeclarationOrder(argumentNets)) {
-    auto* net = argumentNets.at(symbol);
-    inlinedCallNets_[design].emplace(net, symbol);
-  }
-  activeFunctionArgumentNets_.push_back(std::move(argumentNets));
-  activeInlinedCallSubroutines_.push_back(subroutine);
-  activeFunctionLocalNets_.emplace_back();
-  activeFunctionLocalSuffixes_.push_back(makeActiveFunctionLocalSuffix());
-  const auto guard = slang::ScopeGuard([&]() {
-    activeFunctionLocalSuffixes_.pop_back();
-    activeFunctionLocalNets_.pop_back();
-    activeInlinedCallSubroutines_.pop_back();
-    activeFunctionArgumentNets_.pop_back();
-  });
-
-  std::vector<SNLBitNet*> defaultBits;
-  if (!resolveExpressionBits(
-        design,
-        *terminalStmt->as<slang::ast::ReturnStatement>().expr,
-        targetWidth,
-        defaultBits) ||
-      defaultBits.size() != targetWidth) {
-    return false;
-  }
-
-  std::vector<std::pair<SNLBitNet*, std::vector<SNLBitNet*>>> returnCases;
-  auto resolveLoopReturn = [&]() -> bool {
-    const Statement* loopBody = unwrapStatement(getStaticLoopBody(*forStmt));
-    if (loopBody && loopBody->kind == slang::ast::StatementKind::List) {
-      const Statement* onlyBodyStmt = nullptr;
-      for (const auto* item : loopBody->as<slang::ast::StatementList>().list) {
-        const auto* itemStmt = item ? unwrapStatement(*item) : nullptr;
-        if (!itemStmt ||
-            itemStmt->kind == slang::ast::StatementKind::Empty ||
-            isIgnorableSequentialTimingStatement(*itemStmt)) {
-          continue;
-        }
-        if (onlyBodyStmt) {
-          return false;
-        }
-        onlyBodyStmt = itemStmt;
-      }
-      loopBody = onlyBodyStmt;
-    }
-    if (!loopBody ||
-        loopBody->kind != slang::ast::StatementKind::Conditional) {
-      return false;
-    }
-    const auto& conditional = loopBody->as<slang::ast::ConditionalStatement>();
-    if (conditional.conditions.size() != 1 ||
-        !conditional.conditions[0].expr ||
-        conditional.conditions[0].pattern) {
-      return false;
-    }
-    const auto* priorityCondition = stripConversions(*conditional.conditions[0].expr);
-    if (!priorityCondition ||
-        priorityCondition->kind != slang::ast::ExpressionKind::ElementSelect) {
-      return false;
-    }
-    const auto& prioritySelect =
-      priorityCondition->as<slang::ast::ElementSelectExpression>();
-    const auto* prioritySelectValue = stripConversions(prioritySelect.value());
-    if (!prioritySelectValue ||
-        !slang::ast::ValueExpressionBase::isKind(prioritySelectValue->kind)) {
-      return false;
-    }
-    const auto& prioritySelectSymbol =
-      prioritySelectValue->as<slang::ast::ValueExpressionBase>().symbol;
-    bool selectsInputFormal = false;
-    for (const auto* formalArg : formalArgs) {
-      if (formalArg &&
-          formalArg->direction == ArgumentDirection::In &&
-          (&prioritySelectSymbol == formalArg ||
-           prioritySelectSymbol.name == formalArg->name)) {
-        selectsInputFormal = true;
-        break;
-      }
-    }
-    if (!selectsInputFormal) {
-      return false;
-    }
-    if (conditional.ifFalse) {
-      const auto* falseStmt = unwrapStatement(*conditional.ifFalse);
-      if (falseStmt && falseStmt->kind != slang::ast::StatementKind::Empty) {
-        return false;
-      }
-    }
-    const auto* trueStmt = unwrapStatement(conditional.ifTrue);
-    if (!trueStmt ||
-        trueStmt->kind != slang::ast::StatementKind::Return ||
-        !trueStmt->as<slang::ast::ReturnStatement>().expr) {
-      return false;
-    }
-    auto* conditionBit = resolveCombinationalConditionNet(
-      design,
-      *conditional.conditions[0].expr);
-    if (!conditionBit) {
-      return false;
-    }
-    std::vector<SNLBitNet*> returnBits;
-    if (!resolveExpressionBits(
-          design,
-          *trueStmt->as<slang::ast::ReturnStatement>().expr,
-          targetWidth,
-          returnBits) ||
-        returnBits.size() != targetWidth) {
-      return false;
-    }
-    returnCases.emplace_back(conditionBit, std::move(returnBits));
-    return true;
-  };
-
-  std::string failureReason;
-  if (!unrollStaticLoopStatement(*forStmt, resolveLoopReturn, failureReason)) {
-    return false;
-  }
-  if (returnCases.empty()) {
-    return false;
-  }
-
-  auto* const0 = static_cast<SNLBitNet*>(getConstNet(design, false));
-  auto* const1 = static_cast<SNLBitNet*>(getConstNet(design, true));
-  bits = std::move(defaultBits);
-  for (auto it = returnCases.rbegin(); it != returnCases.rend(); ++it) {
-    auto* conditionBit = it->first;
-    const auto& returnBits = it->second;
-    if (conditionBit == const0) {
-      continue;
-    }
-    if (conditionBit == const1) {
-      bits = returnBits;
-      continue;
-    }
-    std::vector<SNLBitNet*> mergedBits;
-    if (!createMux2Instance(
-          design,
-          conditionBit,
-          bits,
-          returnBits,
-          mergedBits,
-          getSourceRange(callExpr),
-          nullptr,
-          true)) {
-      return false; // LCOV_EXCL_LINE
-    }
-    bits = std::move(mergedBits);
-  }
   return bits.size() == targetWidth;
 }
 
