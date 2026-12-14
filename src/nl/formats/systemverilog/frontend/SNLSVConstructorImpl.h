@@ -3091,6 +3091,10 @@ class SNLSVConstructorImpl {
       std::string& failureReason,
       bool& handled);
 
+    const std::vector<SNLBitNet*>& getActiveProceduralReplayValue(
+      const Expression& trackedLhs,
+      const std::vector<SNLBitNet*>& lhsBits) const;
+
     bool mergeProceduralReplayEnvs(
       SNLDesign* design,
       SNLBitNet* selectBit,
@@ -3227,6 +3231,9 @@ class SNLSVConstructorImpl {
       std::string& failureReason);
 
     bool isSequentialBlockingTemporary(
+      const Statement& statement, const slang::ast::ValueSymbol& symbol);
+
+    bool readsEarlierSequentialBlockingWrite(
       const Statement& statement, const slang::ast::ValueSymbol& symbol);
 
     DirectSequentialConditionalLowering lowerSequentialProceduralScheduling(

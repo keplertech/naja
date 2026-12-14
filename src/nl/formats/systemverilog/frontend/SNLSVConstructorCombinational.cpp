@@ -1021,7 +1021,10 @@ bool SNLSVConstructorImpl::applyCombinationalStatementForLhs(
       const auto* savedActiveProceduralReplayLHS = activeProceduralReplayLHS_;
       const auto* savedActiveProceduralReplayBits = activeProceduralReplayBits_;
       activeProceduralReplayLHS_ = &lhsExpr;
-      activeProceduralReplayBits_ = &dataBits;
+      // With preserved scheduling a condition reads the active value, not
+      // the non-blocking writes scheduled so far in dataBits.
+      activeProceduralReplayBits_ = preserveAssignmentScheduling
+        ? &getActiveProceduralReplayValue(lhsExpr, lhsBits) : &dataBits;
       const auto activeProceduralReplayGuard = slang::ScopeGuard([&]() {
         activeProceduralReplayLHS_ = savedActiveProceduralReplayLHS;
         activeProceduralReplayBits_ = savedActiveProceduralReplayBits;
@@ -1374,7 +1377,8 @@ bool SNLSVConstructorImpl::applyCombinationalStatementForLhs(
         const auto* savedActiveProceduralReplayLHS = activeProceduralReplayLHS_;
         const auto* savedActiveProceduralReplayBits = activeProceduralReplayBits_;
         activeProceduralReplayLHS_ = &lhsExpr;
-        activeProceduralReplayBits_ = &dataBits;
+        activeProceduralReplayBits_ = preserveAssignmentScheduling
+          ? &getActiveProceduralReplayValue(lhsExpr, lhsBits) : &dataBits;
         const auto activeProceduralReplayGuard = slang::ScopeGuard([&]() {
           activeProceduralReplayLHS_ = savedActiveProceduralReplayLHS;
           activeProceduralReplayBits_ = savedActiveProceduralReplayBits;
@@ -1680,12 +1684,17 @@ bool SNLSVConstructorImpl::applyCombinationalStatementForLhs(
       return true;
     }
     std::vector<SNLBitNet*> assignedBits;
+    // A non-blocking right side reads the active value, not the writes
+    // scheduled so far in dataBits.
+    const auto* currentBits =
+      preserveAssignmentScheduling && !assignmentUpdatesActiveProceduralValue(action)
+        ? &getActiveProceduralReplayValue(lhsExpr, lhsBits) : &dataBits;
     if (!buildCombinationalAssignBits(
           design,
           action,
           lhsBits.size(),
           assignedBits,
-          &dataBits,
+          currentBits,
           failureReason)) {
       return false;
     }

@@ -1192,6 +1192,76 @@ bool SNLSVConstructorImpl::isSequentialBlockingTemporary(
   return safe;
 }
 
+bool SNLSVConstructorImpl::readsEarlierSequentialBlockingWrite(
+  const Statement& statement, const slang::ast::ValueSymbol& symbol) {
+  // A read that follows a blocking write of the same activation must see
+  // the written value. Track whether some path has written the variable,
+  // and check reads against it. Unknown statements keep the stored value.
+  bool found = false;
+  auto read = [&](const Expression& expression, bool written) {
+    if (!written || found) return;
+    std::unordered_set<const slang::ast::ValueSymbol*> reads;
+    collectExpressionRootValueSymbols(expression, reads);
+    found = reads.contains(&symbol);
+  };
+  std::function<bool(const Statement&, bool)> walk;
+  walk = [&](const Statement& source, bool written) -> bool {
+    const auto* current = unwrapStatement(source);
+    using Kind = slang::ast::StatementKind;
+    if (current->kind == Kind::List) {
+      for (const auto* child : current->as<slang::ast::StatementList>().list) {
+        written = walk(*child, written);
+      }
+      return written;
+    }
+    if (current->kind == Kind::Conditional) {
+      const auto& conditional = current->as<slang::ast::ConditionalStatement>();
+      for (const auto& condition : conditional.conditions) read(*condition.expr, written);
+      const bool yes = walk(conditional.ifTrue, written);
+      const bool no = conditional.ifFalse ? walk(*conditional.ifFalse, written) : written;
+      return yes || no;
+    }
+    if (current->kind == Kind::Case) {
+      const auto& cases = current->as<slang::ast::CaseStatement>();
+      read(cases.expr, written);
+      bool result = cases.defaultCase ? walk(*cases.defaultCase, written) : written;
+      for (const auto& item : cases.items) {
+        for (const auto* expression : item.expressions) read(*expression, written);
+        result = walk(*item.stmt, written) || result;
+      }
+      return result;
+    }
+    if (current->kind == Kind::ForLoop || current->kind == Kind::ForeachLoop) {
+      std::string reason;
+      unrollStaticLoopStatement(*current, [&]() {
+        written = walk(getStaticLoopBody(*current), written);
+        return true;
+      }, reason);
+      return written;
+    }
+    if (current->kind == Kind::VariableDeclaration) {
+      const auto& declaration = current->as<slang::ast::VariableDeclStatement>();
+      if (const auto* init = declaration.symbol.getInitializer()) read(*init, written);
+      return written;
+    }
+    const Expression* lhs = nullptr;
+    AssignAction action;
+    if (extractAssignment(*current, lhs, action)) {
+      if (action.rhs) read(*action.rhs, written);
+      const slang::ast::ValueSymbol* target = nullptr;
+      if (tryGetRootValueSymbolReference(*lhs, target) && target == &symbol) {
+        if (assignmentActionRequiresCurrentBits(action) && written) found = true;
+        return written || action.scheduling == ProceduralAssignmentScheduling::Blocking;
+      }
+      // Index expressions can read the variable even on a foreign LHS.
+      read(*lhs, written);
+    }
+    return written;
+  };
+  walk(statement, false);
+  return found;
+}
+
 SNLSVConstructorImpl::DirectSequentialConditionalLowering SNLSVConstructorImpl::lowerSequentialProceduralScheduling(
   SNLDesign* design,
   const Statement& stmt,
@@ -1227,6 +1297,10 @@ SNLSVConstructorImpl::DirectSequentialConditionalLowering SNLSVConstructorImpl::
         requiresSchedulingReplay = true;
         break;
       }
+    }
+    if (!requiresSchedulingReplay &&
+        readsEarlierSequentialBlockingWrite(stmt, *blockingSymbol)) {
+      requiresSchedulingReplay = true;
     }
     if (requiresSchedulingReplay) {
       break;
@@ -1284,6 +1358,42 @@ SNLSVConstructorImpl::DirectSequentialConditionalLowering SNLSVConstructorImpl::
       getTrackedProceduralReplayLHS(lhsExpr), trackedLHSExpressions);
   }
 
+  // Every variable the block assigns enters it holding its stored value.
+  // The replay of one variable starts with that value for the others too:
+  // a write under one branch of a condition then merges with the held value
+  // of the other branch, instead of standing for both. Automatic variables
+  // and the temporaries of an asynchronous block have no stored value, and
+  // a variable tracked through several selections has no single one.
+  std::unordered_set<const slang::ast::ValueSymbol*> temporaries;
+  std::unordered_map<const slang::ast::ValueSymbol*, std::vector<SNLBitNet*>> storedBits;
+  std::unordered_set<const slang::ast::ValueSymbol*> withoutStoredBits;
+  for (const auto* lhsExpr : trackedLHSExpressions) {
+    const slang::ast::ValueSymbol* symbol = nullptr;
+    if (!lhsExpr || !tryGetRootValueSymbolReference(*lhsExpr, symbol)) {
+      continue;
+    }
+    const auto scheduling = schedulingSummary.schedulingBySymbol.find(symbol);
+    if (reset && scheduling != schedulingSummary.schedulingBySymbol.end() &&
+        scheduling->second == 1u && !temporaries.contains(symbol) &&
+        isSequentialBlockingTemporary(stmt, *symbol)) {
+      temporaries.insert(symbol);
+    }
+    std::vector<SNLBitNet*> bits;
+    std::string unusedReason;
+    const bool automatic = symbol->kind == slang::ast::SymbolKind::Variable &&
+      symbol->as<slang::ast::VariableSymbol>().lifetime ==
+        slang::ast::VariableLifetime::Automatic;
+    if (automatic || temporaries.contains(symbol) ||
+        withoutStoredBits.contains(symbol) || storedBits.contains(symbol) ||
+        !resolveAssignmentLHSBits(design, *lhsExpr, bits, &unusedReason, true) ||
+        bits.empty()) {
+      storedBits.erase(symbol);
+      withoutStoredBits.insert(symbol);
+      continue;
+    }
+    storedBits.emplace(symbol, std::move(bits));
+  }
+
   CombinationalSubtreeSummaryCache subtreeSummaryCache;
   for (const auto* lhsExpr : trackedLHSExpressions) {
     if (!lhsExpr) {
@@ -1307,17 +1417,24 @@ SNLSVConstructorImpl::DirectSequentialConditionalLowering SNLSVConstructorImpl::
       replaySymbolsPtr = &replaySymbols;
     }
 
-    if (reset && trackedSymbol &&
-        schedulingSummary.schedulingBySymbol.at(trackedSymbol) == 1u &&
-        isSequentialBlockingTemporary(stmt, *trackedSymbol)) {
+    if (trackedSymbol && temporaries.contains(trackedSymbol)) {
       continue;
     }
     std::vector<SNLBitNet*> dataBits = lhsBits;
     std::vector<SNLBitNet*> resetBits = lhsBits;
     ProceduralReplayEnv replayEnv;
-    if (trackedSymbol) {
+    const auto seedReplayEnv = [&]() {
+      if (!trackedSymbol) {
+        return;
+      }
+      for (const auto* symbol : replaySymbols) {
+        if (auto stored = storedBits.find(symbol); stored != storedBits.end()) {
+          replayEnv[symbol] = stored->second;
+        }
+      }
       replayEnv[trackedSymbol] = lhsBits;
-    }
+    };
+    seedReplayEnv();
     auto* savedActiveProceduralReplayEnv = activeProceduralReplayEnv_;
     activeProceduralReplayEnv_ = trackedSymbol ? &replayEnv : nullptr;
     const auto replayEnvGuard = slang::ScopeGuard([&]() {
@@ -1331,7 +1448,7 @@ SNLSVConstructorImpl::DirectSequentialConditionalLowering SNLSVConstructorImpl::
         return DirectSequentialConditionalLowering::Failed;
       }
       replayEnv.clear();
-      if (trackedSymbol) replayEnv[trackedSymbol] = lhsBits;
+      seedReplayEnv();
     }
     if ((!reset || reset->ifFalse) && !applyCombinationalStatementForLhs(
           design,
