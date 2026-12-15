@@ -7029,6 +7029,44 @@ begin process(all) begin y <= second; second <= not first; first <= a; end proce
   }
 }
 
+TEST_F(VHDLConstructorTest, CombinationalSelfReadProofTraversesWordArithmetic) {
+  const std::string source = R"(
+library ieee; use ieee.std_logic_1164.all; use ieee.numeric_std.all;
+entity arithmetic_reads is port(a, b : in unsigned(2 downto 0); y : out unsigned(2 downto 0)); end;
+architecture rtl of arithmetic_reads is signal operand, result : unsigned(2 downto 0);
+begin process(all) begin
+)";
+  const std::string end = "y <= result; end process; end;";
+  for (const auto* op : {"+", "-", "*"}) {
+    SCOPED_TRACE(op);
+    auto* library = NLLibrary::create(library_->getDB(), NLLibrary::Type::Standard);
+    const auto operation = std::string("result <= resize(operand ") + op + " b, result'length); ";
+    try {
+      VHDLConstructor(library).construct(source + operation + "operand <= result; " + end);
+      ADD_FAILURE() << "Expected combinational feedback through word arithmetic";
+    } catch (const NLException& e) {
+      EXPECT_NE(std::string(e.what()).find("combinational signal read creates a feedback cycle"), std::string::npos)
+          << e.what();
+    }
+
+    auto* design = VHDLConstructor(library).construct(source + operation + "operand <= a; " + end);
+    ASSERT_NE(design, nullptr);
+    for (unsigned a = 0; a < 8; ++a) for (unsigned b = 0; b < 8; ++b) {
+      std::unordered_map<SNLBitNet*, bool> values;
+      std::unordered_set<SNLBitNet*> visiting;
+      for (unsigned i = 0; i < 3; ++i) {
+        values[design->getBusTerm(NLName("a"))->getBit(i)->getNet()] = (a >> i) & 1;
+        values[design->getBusTerm(NLName("b"))->getBit(i)->getNet()] = (b >> i) & 1;
+      }
+      const auto expected = *op == '+' ? a + b : *op == '-' ? a - b : a * b;
+      for (unsigned i = 0; i < 3; ++i) {
+        auto* bit = design->getBusTerm(NLName("y"))->getBit(i)->getNet();
+        EXPECT_EQ(evaluateRTL(bit, values, visiting), bool((expected >> i) & 1));
+      }
+    }
+  }
+}
+
 TEST_F(VHDLConstructorTest, CombinationalSelfReadProofTraversesHierarchyAndStopsAtRegisters) {
   for (bool registered : {false, true}) {
     const auto source = std::string("entity leaf is port(clk, d : in bit; q : out bit); end; ") +
