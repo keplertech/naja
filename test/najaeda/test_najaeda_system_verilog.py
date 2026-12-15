@@ -36,6 +36,105 @@ class NajaEDASystemVerilogTest(unittest.TestCase):
                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             self.assertEqual(0, result.returncode, result.stdout)
 
+    def test_word_compare_widths(self):
+        for expression, cell in (
+            ("a > b", "naja_lt__w3"),
+            ("a > 3'd5", "naja_lt__w3"),
+            ("a > 3'(P)", "naja_lt__w3"),
+            ("a > 5", "naja_lt__w3"),
+            ("a > P", "naja_lt__w3"),
+            ("int'(a) > P", "naja_lt__w3"),
+            ("a > 9", None),
+            ("int'(a) >= 0", None),
+            ("int'(a) > -1", None),
+            ("$signed(a) > -3'sd1", "naja_lt__w3_s"),
+            ("{29'b0, a} <= P", "naja_lt__w3"),
+            ("int'(a) == P", "naja_eq__w3"),
+            ("int'(a) != 9", None),
+        ):
+            with self.subTest(expression=expression), tempfile.TemporaryDirectory() as directory:
+                netlist.reset()
+                path = Path(directory) / "source.sv"
+                path.write_text(f"""module dut(input logic [2:0] a, b, output logic y);
+                  localparam int P = 5;
+                  assign y = {expression};
+                endmodule""")
+                netlist.load_system_verilog(str(path))
+                models = [i.getModel().getName()
+                          for i in naja.NLUniverse.get().getTopDesign().getInstances()
+                          if not i.getModel().isAssign()]
+                if cell is None:
+                    self.assertEqual([], models)
+                else:
+                    self.assertEqual([cell], [name for name in models if name.startswith(
+                        ("naja_lt__", "naja_eq__"))])
+
+    def test_narrow_word_operator_equivalence(self):
+        rtl = """module dut(input logic [2:0] a, b, output logic [175:0] y);
+          localparam int P = 5;
+          assign y[13:0] = {a > b, a > 3'd5, a > 3'(P), a > 5, a > P, int'(a) > P,
+                            a > 9, int'(a) >= 0, int'(a) > -1, $signed(a) > -3'sd1,
+                            int'(a) == P, a != 9, {29'b0, a} <= P,
+                            int'(3'($signed(a) + $signed(b))) >= 0};
+          assign y[45:14] = int'(a) + int'(b);
+          assign y[77:46] = int'(a) - int'(b);
+          assign y[109:78] = (32'd24 | {29'b0, a}) - int'(b);
+          assign y[141:110] = int'(a) << b;
+          assign y[144:142] = 3'(int'(a) - int'(b));
+          assign y[146:145] = 2'(int'(a) << b);
+          assign y[147] = (int'(a) + int'(b)) > 7;
+          assign y[148] = (int'(a) + (1 << b)) > 6;
+          assign y[149] = 4 >= ((1 << a) + int'(b));
+          assign y[150] = (int'(a) + (1 << {b, a})) > 6;
+          assign y[161:151] = (1 << (1 << b)) - 1;
+          assign y[164:162] = 3'(int'(a) + int'(b));
+          assign y[166:165] = {int'(a) - int'(b)}[2:1];
+          assign y[168:167] = {int'(a) + int'(b)}[0+:2];
+          assign y[169] = {int'(a) << b}[2];
+          always_comb begin
+            for (int j = 5; j < 8; ++j) begin
+              y[170+j-5] = int'(2'(j)) < 0;
+              y[173+j-5] = int'(2'(j)) == -1;
+            end
+          end
+        endmodule"""
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "source.sv"
+            path.write_text(rtl)
+            top = netlist.load_system_verilog(str(path))
+            models = [i.getModel().getName()
+                      for i in naja.NLUniverse.get().getTopDesign().getInstances()]
+            for model in ("naja_add__w4", "naja_add__w3", "naja_sub__w32",
+                          "naja_sub__w6", "naja_sub__w3",
+                          "naja_shift__w10_c3_r0_a0", "naja_shift__w2_c3_r0_a0"):
+                self.assertIn(model, models)
+            self.assertEqual(1, models.count("naja_add__w32"))
+            self.assertEqual(1, models.count("naja_sub__w32"))
+            self.assertIn("naja_add__w2", models)
+            with self.assertWarns(FutureWarning):
+                top.dump_verilog(str(path.with_suffix(".v")))
+            if not shutil.which("verilator"):
+                self.skipTest("Verilator is required for RTL comparison")
+            (Path(directory) / "bench.sv").write_text(
+                rtl.replace("module dut", "module reference_dut") + """
+                  module bench;
+                    logic [2:0] a, b;
+                    wire [175:0] actual, expected;
+                    dut lowered(a, b, actual);
+                    reference_dut original(a, b, expected);
+                    initial begin
+                      for (int i = 0; i < 64; ++i) begin
+                        {a, b} = 6'(i);
+                        #1;
+                        if (actual !== expected)
+                          $fatal(1, "a=%h b=%h actual=%h expected=%h", a, b, actual, expected);
+                      end
+                      $finish;
+                    end
+                  endmodule
+                """)
+            self.run_verilator(directory)
+
     def test_function_loop_transfers(self):
         # Exercise every input to all three package specializations in one run.
         packages = []

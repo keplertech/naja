@@ -4,7 +4,94 @@
 
 #include "SNLSVConstructorImpl.h"
 
+#include <bit>
+
 namespace naja::NL::svconstructor {
+
+namespace {
+
+size_t significantWidth(const std::vector<SNLBitNet*>& bits) {
+  size_t width = bits.size();
+  while (width && bits[width - 1]->isConstant0()) {
+    --width;
+  }
+  return width;
+}
+
+// Compare a lower or upper bound derived solely from constant operand bits.
+int compareBitBounds(
+  const std::vector<SNLBitNet*>& left, bool leftUpper,
+  const std::vector<SNLBitNet*>& right, bool rightUpper,
+  bool signedCompare = false) {
+  for (size_t i = left.size(); i > 0; --i) {
+    const bool sign = signedCompare && i == left.size();
+    const auto boundBit = [sign](const SNLBitNet* bit, bool upper) {
+      if (bit->isConstant0()) return sign;
+      if (bit->isConstant1()) return !sign;
+      return upper;
+    };
+    const bool a = boundBit(left[i - 1], leftUpper);
+    const bool b = boundBit(right[i - 1], rightUpper);
+    if (a != b) {
+      return a ? 1 : -1;
+    }
+  }
+  return 0;
+}
+
+size_t addSubWidth(
+  const std::vector<SNLBitNet*>& left, const std::vector<SNLBitNet*>& right, bool subtract) {
+  const size_t width = std::min(left.size(),
+    std::max(significantWidth(left), significantWidth(right)) + 1);
+  // A borrow propagates through the entire retained context.
+  if (subtract && width < left.size() && compareBitBounds(left, false, right, true) < 0) {
+    return left.size();
+  }
+  return width;
+}
+
+std::optional<size_t> convertedIntegralWidth(const Expression& expr) {
+  // Slang has already applied the comparison's context conversions. Stripping
+  // them here would also strip explicit size casts such as 3'(PARAM).
+  const auto& type = expr.type->getCanonicalType();
+  if (!type.isIntegral()) {
+    return std::nullopt;
+  }
+  return type.getBitWidth();
+}
+
+// A same-width conversion preserves the bit pattern, regardless of signedness.
+const Expression& stripSameWidthConversions(const Expression& expr) {
+  const auto* current = &expr;
+  while (current->kind == slang::ast::ExpressionKind::Conversion) {
+    const auto& operand = current->as<slang::ast::ConversionExpression>().operand();
+    if (convertedIntegralWidth(*current) != convertedIntegralWidth(operand)) {
+      break;
+    }
+    current = &operand;
+  }
+  return *current;
+}
+
+const slang::ast::BinaryExpression* getLeftShift(const Expression& expr) {
+  const auto& inner = stripSameWidthConversions(expr);
+  if (inner.kind == slang::ast::ExpressionKind::BinaryOp) {
+    const auto& binary = inner.as<slang::ast::BinaryExpression>();
+    using Op = slang::ast::BinaryOperator;
+    if (binary.op == Op::LogicalShiftLeft || binary.op == Op::ArithmeticShiftLeft) {
+      return &binary;
+    }
+  }
+  return nullptr;
+}
+
+bool isLowBitClosed(slang::ast::BinaryOperator op) {
+  using Op = slang::ast::BinaryOperator;
+  return op == Op::Add || op == Op::Subtract ||
+         op == Op::LogicalShiftLeft || op == Op::ArithmeticShiftLeft;
+}
+
+}  // namespace
 
 bool SNLSVConstructorImpl::resolveExpressionBits(
   SNLDesign* design,
@@ -60,6 +147,15 @@ bool SNLSVConstructorImpl::tryResolveExpressionBits(
   if (expr.kind == slang::ast::ExpressionKind::BinaryOp) {
     const auto op = expr.as<slang::ast::BinaryExpression>().op;
     const auto width = expr.type->getCanonicalType().getBitWidth();
+    if (isLowBitClosed(op) && width && width < targetWidth) {
+      if (!resolveExpressionBits(design, expr, width, bits)) {
+        return false;
+      }
+      auto* fill = expr.type->isSigned() ? bits.back()
+        : static_cast<SNLBitNet*>(getConstNet(design, false));
+      resizeBitsToWidth(bits, targetWidth, fill);
+      return true;
+    }
     if ((op == slang::ast::BinaryOperator::LogicalShiftRight ||
          op == slang::ast::BinaryOperator::ArithmeticShiftRight ||
          op == slang::ast::BinaryOperator::Divide ||
@@ -89,6 +185,46 @@ bool SNLSVConstructorImpl::tryResolveExpressionBits(
     return true;
   }
 
+  // Preserve signedness semantics of explicit casts (e.g. $signed(...))
+  // when extending to a wider destination width.
+  if (expr.kind == slang::ast::ExpressionKind::Conversion) {
+    const auto& conversionExpr = expr.as<slang::ast::ConversionExpression>();
+    const auto& targetType = expr.type->getCanonicalType();
+    if (targetType.isIntegral()) {
+      const auto& operandType = conversionExpr.operand().type->getCanonicalType();
+      const auto operandWidth = operandType.isIntegral() ? operandType.getBitWidth() : 0;
+      if (operandWidth) {
+        std::vector<SNLBitNet*> operandBits;
+        const auto& operand = conversionExpr.operand();
+        size_t retainedWidth = operandWidth;
+        if (operand.kind == slang::ast::ExpressionKind::Conversion ||
+            (operand.kind == slang::ast::ExpressionKind::BinaryOp &&
+             isLowBitClosed(operand.as<slang::ast::BinaryExpression>().op))) {
+          retainedWidth = std::min<size_t>({operandWidth, targetType.getBitWidth(), targetWidth});
+        }
+        if (!resolveExpressionBits(design, conversionExpr.operand(), retainedWidth, operandBits)) {
+          return false;
+        }
+        auto* fillBit = static_cast<SNLBitNet*>(getConstNet(design, false));
+        // Propagated arithmetic conversions use the expression's signedness
+        // before extension (SV 11.8.2), unlike assignment and explicit casts.
+        const bool extendSigned =
+          conversionExpr.conversionKind == slang::ast::ConversionKind::Propagated
+            ? targetType.isSigned() : conversionExpr.operand().type->isSigned();
+        if (extendSigned && !operandBits.empty()) {
+          fillBit = operandBits.back();
+        }
+        // A subsequent context resize uses the converted type's signedness.
+        resizeBitsToWidth(operandBits, std::min<size_t>(targetType.getBitWidth(), targetWidth), fillBit);
+        fillBit = targetType.isSigned() && !operandBits.empty()
+          ? operandBits.back() : static_cast<SNLBitNet*>(getConstNet(design, false));
+        bits = std::move(operandBits);
+        resizeBitsToWidth(bits, targetWidth, fillBit);
+        return true;
+      }
+    }
+  }
+
   if (!activeForLoopConstants_.empty() || !activeForLoopNameConstants_.empty()) {
     if (auto loopValue = getActiveForLoopConstant(expr)) {
       const auto unsignedValue = static_cast<uint64_t>(*loopValue);
@@ -108,39 +244,6 @@ bool SNLSVConstructorImpl::tryResolveExpressionBits(
         bits.push_back(static_cast<SNLBitNet*>(getConstNet(design, one)));
       }
       return true;
-    }
-  }
-
-  // Preserve signedness semantics of explicit casts (e.g. $signed(...))
-  // when extending to a wider destination width.
-  if (expr.kind == slang::ast::ExpressionKind::Conversion) {
-    const auto& conversionExpr = expr.as<slang::ast::ConversionExpression>();
-    const auto& targetType = expr.type->getCanonicalType();
-    if (targetType.isIntegral()) {
-      const auto& operandType = conversionExpr.operand().type->getCanonicalType();
-      const auto operandWidth = operandType.isIntegral() ? operandType.getBitWidth() : 0;
-      if (operandWidth) {
-        std::vector<SNLBitNet*> operandBits;
-        if (!resolveExpressionBits(design, conversionExpr.operand(), operandWidth, operandBits)) {
-          return false;
-        }
-        auto* fillBit = static_cast<SNLBitNet*>(getConstNet(design, false));
-        // Propagated arithmetic conversions use the expression's signedness
-        // before extension (SV 11.8.2), unlike assignment and explicit casts.
-        const bool extendSigned =
-          conversionExpr.conversionKind == slang::ast::ConversionKind::Propagated
-            ? targetType.isSigned() : conversionExpr.operand().type->isSigned();
-        if (extendSigned && !operandBits.empty()) {
-          fillBit = operandBits.back();
-        }
-        // A subsequent context resize uses the converted type's signedness.
-        resizeBitsToWidth(operandBits, targetType.getBitWidth(), fillBit);
-        fillBit = targetType.isSigned() && !operandBits.empty()
-          ? operandBits.back() : static_cast<SNLBitNet*>(getConstNet(design, false));
-        bits = std::move(operandBits);
-        resizeBitsToWidth(bits, targetWidth, fillBit);
-        return true;
-      }
     }
   }
 
@@ -1163,6 +1266,12 @@ bool SNLSVConstructorImpl::tryResolveExpressionBits(
         binaryExpr.op == slang::ast::BinaryOperator::ArithmeticShiftLeft ||
         binaryExpr.op == slang::ast::BinaryOperator::LogicalShiftRight ||
         binaryExpr.op == slang::ast::BinaryOperator::ArithmeticShiftRight) {
+      if (binaryExpr.op == slang::ast::BinaryOperator::LogicalShiftLeft ||
+          binaryExpr.op == slang::ast::BinaryOperator::ArithmeticShiftLeft) {
+        return resolveLeftShiftBits(design, binaryExpr.left(), binaryExpr.right(),
+          targetWidth, bits, getSourceRange(*stripped));
+      }
+
       SNLNet* shiftNet = nullptr;
       if (targetWidth == 1) {
         shiftNet = SNLScalarNet::create(design);
@@ -1176,15 +1285,7 @@ bool SNLSVConstructorImpl::tryResolveExpressionBits(
 
       bool ok = false;
       std::string shiftFailureReason;
-      if (binaryExpr.op == slang::ast::BinaryOperator::LogicalShiftLeft ||
-          binaryExpr.op == slang::ast::BinaryOperator::ArithmeticShiftLeft) {
-        ok = createLogicalLeftShiftAssign(
-          design,
-          shiftNet,
-          binaryExpr.left(),
-          binaryExpr.right(),
-          getSourceRange(*stripped));
-      } else if (binaryExpr.op == slang::ast::BinaryOperator::LogicalShiftRight) {
+      if (binaryExpr.op == slang::ast::BinaryOperator::LogicalShiftRight) {
         ok = createLogicalRightShiftAssign(
           design,
           shiftNet,
@@ -1210,6 +1311,11 @@ bool SNLSVConstructorImpl::tryResolveExpressionBits(
     }
     if (binaryExpr.op == slang::ast::BinaryOperator::Add ||
         binaryExpr.op == slang::ast::BinaryOperator::Subtract) {
+      if (binaryExpr.op == slang::ast::BinaryOperator::Subtract &&
+          tryResolveShiftMaskBits(design, binaryExpr.left(), binaryExpr.right(), targetWidth,
+            bits, getSourceRange(*stripped))) {
+        return true;
+      }
       std::vector<SNLBitNet*> leftBits;
       std::vector<SNLBitNet*> rightBits;
       if (!resolveExpressionBits(design, binaryExpr.left(), targetWidth, leftBits) ||
@@ -1283,14 +1389,14 @@ bool SNLSVConstructorImpl::tryResolveExpressionBits(
       return false; // LCOV_EXCL_LINE
     }
     bits.clear();
-    for (auto it = operands.rbegin(); it != operands.rend(); ++it) {
+    for (auto it = operands.rbegin(); it != operands.rend() && bits.size() < targetWidth; ++it) {
       auto* operand = *it;
       if (!operand) {
         return false; // LCOV_EXCL_LINE
       }
       const auto* strippedOperand = stripConversions(*operand);
       size_t operandWidthBits = 0;
-      if (auto operandWidth = getIntegralExpressionBitWidth(*operand)) {
+      if (auto operandWidth = convertedIntegralWidth(*operand)) {
         operandWidthBits = *operandWidth;
       } else {
         // LCOV_EXCL_START
@@ -1324,10 +1430,16 @@ bool SNLSVConstructorImpl::tryResolveExpressionBits(
         continue; // LCOV_EXCL_LINE
       }
       std::vector<SNLBitNet*> operandBits;
-      if (!resolveExpressionBits(design, *operand, operandWidthBits, operandBits)) {
+      const auto retained = std::min(operandWidthBits, targetWidth - bits.size());
+      const bool canTruncate = operand->kind == slang::ast::ExpressionKind::Conversion ||
+        operand->kind == slang::ast::ExpressionKind::Concatenation ||
+        (operand->kind == slang::ast::ExpressionKind::BinaryOp &&
+         isLowBitClosed(operand->as<slang::ast::BinaryExpression>().op));
+      if (!resolveExpressionBits(design, *operand, canTruncate ? retained : operandWidthBits,
+            operandBits)) {
         return false;
       }
-      bits.insert(bits.end(), operandBits.begin(), operandBits.end());
+      bits.insert(bits.end(), operandBits.begin(), operandBits.begin() + retained);
     }
     resizeBitsToWidth(bits, targetWidth, static_cast<SNLBitNet*>(getConstNet(design, false)));
     return true;
@@ -1410,6 +1522,45 @@ bool SNLSVConstructorImpl::tryResolveExpressionBits(
     }
 
     resizeBitsToWidth(bits, targetWidth, static_cast<SNLBitNet*>(getConstNet(design, false)));
+    return true;
+  }
+
+  // A concatenation is a computed descending packed vector. For a static
+  // select, request only the prefix through its highest observed bit.
+  using ExprKind = slang::ast::ExpressionKind;
+  const Expression* concat = nullptr;
+  int64_t lo = 0;
+  int64_t hi = -1;
+  if (stripped->kind == ExprKind::ElementSelect) {
+    const auto& select = stripped->as<slang::ast::ElementSelectExpression>();
+    int32_t index = 0;
+    if (select.value().kind == ExprKind::Concatenation &&
+        getConstantInt32(select.selector(), index)) {
+      concat = &select.value();
+      lo = hi = index;
+    }
+  } else if (stripped->kind == ExprKind::RangeSelect) {
+    const auto& select = stripped->as<slang::ast::RangeSelectExpression>();
+    int32_t first = 0;
+    int32_t second = 0;
+    if (select.value().kind == ExprKind::Concatenation &&
+        getConstantInt32(select.left(), first) && getConstantInt32(select.right(), second)) {
+      concat = &select.value();
+      using RangeKind = slang::ast::RangeSelectionKind;
+      switch (select.getSelectionKind()) {
+        case RangeKind::Simple: lo = second; hi = first; break;
+        case RangeKind::IndexedUp: lo = first; hi = lo + second - 1; break;
+        case RangeKind::IndexedDown: hi = first; lo = hi - second + 1; break;
+      }
+    }
+  }
+  if (concat && lo >= 0 && hi >= lo && hi < concat->type->getBitWidth()) {
+    const auto retained = std::min<size_t>(targetWidth, hi - lo + 1);
+    if (!resolveExpressionBits(design, *concat, lo + retained, bits)) {
+      return false;
+    }
+    bits.erase(bits.begin(), bits.begin() + lo);
+    resizeBitsToWidth(bits, targetWidth, getConstNet(design, false));
     return true;
   }
 
@@ -2417,6 +2568,21 @@ bool SNLSVConstructorImpl::createAddSubInstance(
       leftBits.size() != outputBits.size()) {
     return false; // LCOV_EXCL_LINE
   }
+  const auto width = addSubWidth(leftBits, rightBits, subtract);
+  if (width < outputBits.size()) {
+    const auto low = [width](const std::vector<SNLBitNet*>& bits) {
+      return std::vector<SNLBitNet*>(bits.begin(), bits.begin() + width);
+    };
+    if (!createAddSubInstance(design, low(leftBits), low(rightBits), low(outputBits),
+          subtract, sourceRange)) {
+      return false;
+    }
+    auto* zero = getConstNet(design, false);
+    for (size_t i = width; i < outputBits.size(); ++i) {
+      createAssignInstance(design, zero, outputBits[i], sourceRange);
+    }
+    return true;
+  }
   using Kind = SNLRTLPrimitives::ArithmeticKind;
   auto* instance = SNLRTLPrimitives::createArithmetic(
     design, subtract ? Kind::Subtract : Kind::Add, leftBits, rightBits, outputBits);
@@ -2476,13 +2642,22 @@ bool SNLSVConstructorImpl::buildAddSubBits(
   if (leftBits.empty() || leftBits.size() != rightBits.size()) {
     return false; // LCOV_EXCL_LINE
   }
-  const auto width = leftBits.size();
+  const auto width = addSubWidth(leftBits, rightBits, subtract);
   auto* output = width == 1
     ? static_cast<SNLNet*>(SNLScalarNet::create(design))
     : SNLBusNet::create(design, static_cast<NLID::Bit>(width - 1), 0);
   annotateSourceInfo(output, sourceRange);
   resultBits = collectBits(output);
-  return createAddSubInstance(design, leftBits, rightBits, resultBits, subtract, sourceRange);
+  if (width == leftBits.size()) {
+    return createAddSubInstance(design, leftBits, rightBits, resultBits, subtract, sourceRange);
+  }
+  std::vector<SNLBitNet*> left(leftBits.begin(), leftBits.begin() + width);
+  std::vector<SNLBitNet*> right(rightBits.begin(), rightBits.begin() + width);
+  if (!createAddSubInstance(design, left, right, resultBits, subtract, sourceRange)) {
+    return false;
+  }
+  resizeBitsToWidth(resultBits, leftBits.size(), getConstNet(design, false));
+  return true;
 }
 
 bool SNLSVConstructorImpl::addBitVectors(
@@ -2733,6 +2908,14 @@ bool SNLSVConstructorImpl::createSubAssign(
     return false; // LCOV_EXCL_LINE
   }
 
+  std::vector<SNLBitNet*> mask;
+  if (tryResolveShiftMaskBits(design, leftExpr, rightExpr, lhsBits.size(), mask, sourceRange)) {
+    for (size_t i = 0; i < mask.size(); ++i) {
+      createAssignInstance(design, mask[i], lhsBits[i], sourceRange);
+    }
+    return true;
+  }
+
   std::vector<SNLBitNet*> leftBits;
   std::vector<SNLBitNet*> rightBits;
   bool leftUsedUnknownFallback = false;
@@ -2782,9 +2965,8 @@ bool SNLSVConstructorImpl::createComparisonAssign(
       !resolveWildcardCaseItemPattern(rightExpr, *rightWidth, false, patternBits)) {
     reportCaseComparison2StateWarning(op, sourceRange);
   }
-  return isInequalityBinaryOp(op)
-    ? createInequalityAssign(design, lhsNet, leftExpr, rightExpr, sourceRange, wildcardRhs)
-    : createEqualityAssign(design, lhsNet, leftExpr, rightExpr, sourceRange, wildcardRhs);
+  return createEqualityAssign(design, lhsNet, leftExpr, rightExpr, sourceRange,
+    wildcardRhs, isInequalityBinaryOp(op));
 }
 
 bool SNLSVConstructorImpl::createEqualityAssign(
@@ -2793,14 +2975,15 @@ bool SNLSVConstructorImpl::createEqualityAssign(
   const Expression& leftExpr,
   const Expression& rightExpr,
   const std::optional<slang::SourceRange>& sourceRange,
-  bool wildcardRhs) {
+  bool wildcardRhs,
+  bool invert) {
   auto* lhsBit = getSingleBitNet(lhsNet);
   if (!lhsBit) {
     return false;
   }
 
-  auto leftWidth = getIntegralExpressionBitWidth(leftExpr);
-  auto rightWidth = getIntegralExpressionBitWidth(rightExpr);
+  auto leftWidth = convertedIntegralWidth(leftExpr);
+  auto rightWidth = convertedIntegralWidth(rightExpr);
   if (!leftWidth || !rightWidth) {
     return false;
   }
@@ -2813,6 +2996,9 @@ bool SNLSVConstructorImpl::createEqualityAssign(
   std::vector<SNLBitNet*> rightBits;
   const auto resolveEqualityOperand = [&](const Expression& expr, std::vector<SNLBitNet*>& bits) {
     const auto resolveOperandBits = [&](size_t width) {
+      if (expr.kind == slang::ast::ExpressionKind::Conversion) {
+        return resolveExpressionBits(design, expr, width, bits) && bits.size() == width;
+      }
       if (resolveActiveProceduralReplayBits(expr, width, bits) &&
           bits.size() == width) {
         return true;
@@ -2825,7 +3011,8 @@ bool SNLSVConstructorImpl::createEqualityAssign(
       return resolveExpressionBits(design, expr, width, bits) &&
              bits.size() == width;
     };
-    if (getActiveForLoopConstantFromSourceRange(sourceRange)) {
+    if (expr.kind != slang::ast::ExpressionKind::Conversion &&
+        getActiveForLoopConstantFromSourceRange(sourceRange)) {
       if (auto loopValue = getActiveForLoopConstant(expr)) {
         if (*loopValue < 0) {
           return false;
@@ -2840,7 +3027,7 @@ bool SNLSVConstructorImpl::createEqualityAssign(
         return true;
       }
     }
-    auto exprWidth = getIntegralExpressionBitWidth(expr);
+    auto exprWidth = convertedIntegralWidth(expr);
     if (exprWidth && *exprWidth > 0 && *exprWidth != compareWidth) {
       if (resolveOperandBits(*exprWidth)) {
         auto* fillBit = static_cast<SNLBitNet*>(getConstNet(design, false));
@@ -2858,6 +3045,15 @@ bool SNLSVConstructorImpl::createEqualityAssign(
     return false;
   }
 
+  const auto assignResult = [&](SNLNet* result) {
+    if (invert) {
+      result = createWordGateResult(design, NLDB0::GateType::Not,
+        {{getSingleBitNet(result)}}, sourceRange).front();
+    }
+    createAssignInstance(design, result, lhsBit, sourceRange);
+    return true;
+  };
+
   if (!wildcardRhs) {
     bool equal = true, known = true;
     for (size_t bit = 0; bit < compareWidth; ++bit) {
@@ -2870,8 +3066,7 @@ bool SNLSVConstructorImpl::createEqualityAssign(
       known &= a == b;
     }
     if (!equal || known) {
-      createAssignInstance(design, getConstNet(design, equal), lhsBit, sourceRange);
-      return true;
+      return assignResult(getConstNet(design, equal));
     }
     // Elaboration can widen loop-index casts. Matching constant high bits
     // do not contribute to equality; retain the significant operand width.
@@ -2887,8 +3082,7 @@ bool SNLSVConstructorImpl::createEqualityAssign(
     for (size_t bit = 0; bit < retainedWidth; ++bit) cacheKey.inputs.push_back(leftBits[bit]);
     for (size_t bit = 0; bit < retainedWidth; ++bit) cacheKey.inputs.push_back(rightBits[bit]);
     if (const auto found = gateOutputCache_.find(cacheKey); found != gateOutputCache_.end()) {
-      createAssignInstance(design, found->second, lhsBit, sourceRange);
-      return true;
+      return assignResult(found->second);
     }
     auto* model = NLDB0::getOrCreateCompare(retainedWidth, true);
     auto* instance = SNLInstance::create(design, model);
@@ -2901,8 +3095,7 @@ bool SNLSVConstructorImpl::createEqualityAssign(
     annotateSourceInfo(result, sourceRange);
     instance->setTermNet(NLDB0::getCompareOutput(model), result);
     gateOutputCache_.emplace(std::move(cacheKey), result);
-    createAssignInstance(design, result, lhsBit, sourceRange);
-    return true;
+    return assignResult(result);
   }
 
   auto* const0 = static_cast<SNLBitNet*>(getConstNet(design, false));
@@ -2952,8 +3145,7 @@ bool SNLSVConstructorImpl::createEqualityAssign(
       return false; // LCOV_EXCL_LINE
     }
     if (bitEqualsNet == const0) {
-      createAssignInstance(design, const0, lhsBit, sourceRange);
-      return true;
+      return assignResult(const0);
     }
     if (bitEqualsNet != const1) {
       bitEquals.push_back(bitEqualsNet);
@@ -2961,12 +3153,10 @@ bool SNLSVConstructorImpl::createEqualityAssign(
   }
 
   if (bitEquals.empty()) {
-    createAssignInstance(design, const1, lhsBit, sourceRange);
-    return true;
+    return assignResult(const1);
   }
   if (bitEquals.size() == 1) {
-    createAssignInstance(design, bitEquals.front(), lhsBit, sourceRange);
-    return true;
+    return assignResult(bitEquals.front());
   }
 
   auto* equalityBit = createGateOutput(
@@ -2978,36 +3168,7 @@ bool SNLSVConstructorImpl::createEqualityAssign(
   if (!equalityBit) {
     return false; // LCOV_EXCL_LINE
   }
-  createAssignInstance(design, equalityBit, lhsBit, sourceRange);
-  return true;
-}
-
-bool SNLSVConstructorImpl::createInequalityAssign(
-  SNLDesign* design,
-  SNLNet* lhsNet,
-  const Expression& leftExpr,
-  const Expression& rightExpr,
-  const std::optional<slang::SourceRange>& sourceRange,
-  bool wildcardRhs) {
-  auto* lhsBit = getSingleBitNet(lhsNet);
-  if (!lhsBit) {
-    return false;
-  }
-
-  auto* eqBit = SNLScalarNet::create(design);
-  annotateSourceInfo(eqBit, sourceRange);
-  if (!createEqualityAssign(design, eqBit, leftExpr, rightExpr, sourceRange, wildcardRhs)) {
-    return false;
-  }
-  if (!createUnaryGate(
-        design,
-        NLDB0::GateType(NLDB0::GateType::Not),
-        eqBit,
-        lhsBit,
-        sourceRange)) {
-    return false; // LCOV_EXCL_LINE
-  }
-  return true;
+  return assignResult(equalityBit);
 }
 
 bool SNLSVConstructorImpl::createRelationalAssign(
@@ -3022,8 +3183,8 @@ bool SNLSVConstructorImpl::createRelationalAssign(
     return false;
   }
 
-  auto leftWidth = getIntegralExpressionBitWidth(leftExpr);
-  auto rightWidth = getIntegralExpressionBitWidth(rightExpr);
+  auto leftWidth = convertedIntegralWidth(leftExpr);
+  auto rightWidth = convertedIntegralWidth(rightExpr);
   if (!leftWidth || !rightWidth) {
     return false;
   }
@@ -3032,37 +3193,136 @@ bool SNLSVConstructorImpl::createRelationalAssign(
     return false; // LCOV_EXCL_LINE
   }
 
-  std::vector<SNLBitNet*> leftBits;
-  std::vector<SNLBitNet*> rightBits;
-  if (!resolveExpressionBits(design, leftExpr, compareWidth, leftBits) ||
-      !resolveExpressionBits(design, rightExpr, compareWidth, rightBits) ||
-      leftBits.size() != compareWidth ||
-      rightBits.size() != compareWidth) {
+  using Op = slang::ast::BinaryOperator;
+  const bool reverse = op == Op::GreaterThan || op == Op::LessThanEqual;
+  const bool invert = op == Op::LessThanEqual || op == Op::GreaterThanEqual;
+  const bool signedCompare = leftExpr.type->isSigned() && rightExpr.type->isSigned();
+  const auto& a = reverse ? rightExpr : leftExpr;
+  const auto& b = reverse ? leftExpr : rightExpr;
+  std::vector<SNLBitNet*> left;
+  std::vector<SNLBitNet*> right;
+  // Try the threshold-limited sum before materializing its full datapath.
+  if (!tryResolveSumComparisonBits(design, a, b, compareWidth, left, right, sourceRange) &&
+      !tryResolveSumComparisonBits(design, b, a, compareWidth, right, left, sourceRange) &&
+      (!resolveExpressionBits(design, a, compareWidth, left) ||
+       !resolveExpressionBits(design, b, compareWidth, right) ||
+       left.size() != compareWidth || right.size() != compareWidth)) {
+    return false;
+  }
+  auto* result = createLessThanBit(design, left, right,
+    signedCompare && left.size() == compareWidth, sourceRange);
+  if (invert) {
+    result = createWordGateResult(design, NLDB0::GateType::Not,
+      {{result}}, sourceRange).front();
+  }
+  createAssignInstance(design, result, lhsBit, sourceRange);
+  return true;
+}
+
+SNLBitNet* SNLSVConstructorImpl::createLessThanBit(
+  SNLDesign* design,
+  const std::vector<SNLBitNet*>& a,
+  const std::vector<SNLBitNet*>& b,
+  bool signedCompare,
+  const std::optional<slang::SourceRange>& sourceRange) {
+  const auto hasUnknown = [](const std::vector<SNLBitNet*>& bits) {
+    return std::any_of(bits.begin(), bits.end(), [](const SNLBitNet* bit) {
+      return bit->isConstantX() || bit->isConstantZ();
+    });
+  };
+  if (!hasUnknown(a) && !hasUnknown(b)) {
+    if (compareBitBounds(a, true, b, false, signedCompare) < 0) {
+      return getConstNet(design, true);
+    }
+    if (compareBitBounds(a, false, b, true, signedCompare) >= 0) {
+      return getConstNet(design, false);
+    }
+  }
+
+  auto width = a.size();
+  if (!signedCompare || (a.back()->isConstant0() && b.back()->isConstant0())) {
+    signedCompare = false;
+    width = std::max<size_t>(1, std::max(significantWidth(a), significantWidth(b)));
+  }
+  auto* model = NLDB0::getOrCreateCompare(width, false, signedCompare);
+  auto* instance = SNLInstance::create(design, model);
+  annotateSourceInfo(instance, sourceRange);
+  for (size_t bit = 0; bit < width; ++bit) {
+    instance->setTermNet(NLDB0::getCompareInputA(model)->getBit(bit), a[bit]);
+    instance->setTermNet(NLDB0::getCompareInputB(model)->getBit(bit), b[bit]);
+  }
+  auto* result = SNLScalarNet::create(design);
+  annotateSourceInfo(result, sourceRange);
+  instance->setTermNet(NLDB0::getCompareOutput(model), result);
+  return result;
+}
+
+bool SNLSVConstructorImpl::tryResolveSumComparisonBits(
+  SNLDesign* design,
+  const Expression& sum,
+  const Expression& threshold,
+  size_t width,
+  std::vector<SNLBitNet*>& sumBits,
+  std::vector<SNLBitNet*>& thresholdBits,
+  const std::optional<slang::SourceRange>& sourceRange) {
+  const auto& inner = stripSameWidthConversions(sum);
+  using Op = slang::ast::BinaryOperator;
+  if (inner.kind != slang::ast::ExpressionKind::BinaryOp ||
+      inner.as<slang::ast::BinaryExpression>().op != Op::Add ||
+      convertedIntegralWidth(inner) != width) {
+    return false;
+  }
+  const auto& add = inner.as<slang::ast::BinaryExpression>();
+  const auto* power = &add.right();
+  const auto* other = &add.left();
+  if (!getLeftShift(*power)) {
+    std::swap(power, other);
+  }
+  if (!getLeftShift(*power) || convertedIntegralWidth(*power) != width) {
     return false;
   }
 
-  const auto& leftType = leftExpr.type->getCanonicalType();
-  const auto& rightType = rightExpr.type->getCanonicalType();
-  const bool signedCompare = leftType.isIntegral() && rightType.isIntegral() &&
-      leftType.isSigned() && rightType.isSigned();
-  const bool reverse = op == slang::ast::BinaryOperator::GreaterThan ||
-      op == slang::ast::BinaryOperator::LessThanEqual;
-  const bool invert = op == slang::ast::BinaryOperator::LessThanEqual ||
-      op == slang::ast::BinaryOperator::GreaterThanEqual;
-  auto* model = NLDB0::getOrCreateCompare(compareWidth, false, signedCompare);
-  auto* instance = SNLInstance::create(design, model);
-  annotateSourceInfo(instance, sourceRange);
-  for (size_t bit = 0; bit < compareWidth; ++bit) {
-    instance->setTermNet(NLDB0::getCompareInputA(model)->getBit(bit),
-        reverse ? rightBits[bit] : leftBits[bit]);
-    instance->setTermNet(NLDB0::getCompareInputB(model)->getBit(bit),
-        reverse ? leftBits[bit] : rightBits[bit]);
+  // Resolve the converted threshold before testing its bits, including the
+  // signed interpretation at the comparison's original width.
+  uint64_t limit = 0;
+  if (!getConstantUnsigned(threshold, limit) ||
+      !resolveExpressionBits(design, threshold, width, thresholdBits) ||
+      thresholdBits.size() != width || !thresholdBits.back()->isConstant0() ||
+      !std::all_of(thresholdBits.begin(), thresholdBits.end(), [](const SNLBitNet* bit) {
+        return bit->isConstant0() || bit->isConstant1();
+      })) {
+    return false;
   }
-  auto* result = invert ? SNLScalarNet::create(design) : lhsBit;
-  if (invert) annotateSourceInfo(result, sourceRange);
-  instance->setTermNet(NLDB0::getCompareOutput(model), result);
-  if (invert) return createUnaryGate(design, NLDB0::GateType(NLDB0::GateType::Not),
-      result, lhsBit, sourceRange);
+  const auto lowWidth = significantWidth(thresholdBits);
+  if (!lowWidth || lowWidth + 1 >= width) {
+    return false;
+  }
+
+  std::vector<SNLBitNet*> addend;
+  if (!resolveExpressionBits(design, *other, width, addend) ||
+      significantWidth(addend) > lowWidth) {
+    return false;
+  }
+
+  std::vector<SNLBitNet*> shifted;
+  // Reserve room for a carry and a zero sign bit in the original sum.
+  if (!tryResolveLimitedPowerOfTwo(design, *power, lowWidth, width - 2, shifted,
+        sourceRange)) {
+    return false;
+  }
+
+  // Any set bit of 1 << amount above the threshold's width makes the sum
+  // strictly greater than the threshold. Compute the low sum independently
+  // and represent either that high bit or a carry with one extra result bit.
+  auto* above = shifted.back();
+  shifted.back() = getConstNet(design, false);
+  addend.resize(lowWidth + 1);
+  if (!addBitVectors(design, addend, shifted, sumBits, sourceRange)) {
+    return false;
+  }
+  sumBits.back() = getSingleBitNet(createBinaryGate(design, NLDB0::GateType::Or,
+    above, sumBits.back(), nullptr, sourceRange));
+  thresholdBits.resize(lowWidth + 1);
   return true;
 }
 
@@ -3313,21 +3573,30 @@ bool SNLSVConstructorImpl::createLogicalLeftShiftAssign(
   const Expression& shiftAmountExpr,
   const std::optional<slang::SourceRange>& sourceRange) {
   auto lhsBits = collectBits(lhsNet);
-  if (lhsBits.empty()) {
-    return false; // LCOV_EXCL_LINE
+  std::vector<SNLBitNet*> bits;
+  if (lhsBits.empty() || !resolveLeftShiftBits(
+        design, valueExpr, shiftAmountExpr, lhsBits.size(), bits, sourceRange)) {
+    return false;
   }
+  for (size_t i = 0; i < bits.size(); ++i) {
+    createAssignInstance(design, bits[i], lhsBits[i], sourceRange);
+  }
+  return true;
+}
 
+bool SNLSVConstructorImpl::resolveLeftShiftBits(
+  SNLDesign* design,
+  const Expression& valueExpr,
+  const Expression& shiftAmountExpr,
+  size_t width,
+  std::vector<SNLBitNet*>& bits,
+  const std::optional<slang::SourceRange>& sourceRange) {
   std::vector<SNLBitNet*> valueBits;
   bool valueUsedUnknownFallback = false;
   UnknownLiteralKinds valueUnknownKinds;
   if (!resolveExpressionBitsOrUnknownLiteralBitsAsZero(
-        design,
-        valueExpr,
-        lhsBits.size(),
-        valueBits,
-        valueUsedUnknownFallback,
-        &valueUnknownKinds)) {
-    return false; // LCOV_EXCL_LINE
+        design, valueExpr, width, valueBits, valueUsedUnknownFallback, &valueUnknownKinds)) {
+    return false;
   }
   if (valueUsedUnknownFallback) {
     reportWarning(
@@ -3336,32 +3605,152 @@ bool SNLSVConstructorImpl::createLogicalLeftShiftAssign(
       sourceRange);
   }
 
-  auto* constZero = static_cast<SNLBitNet*>(getConstNet(design, false));
-
-  uint64_t shiftAmount = 0;
-  if (getConstantUnsigned(shiftAmountExpr, shiftAmount)) {
-    for (size_t bitIndex = 0; bitIndex < lhsBits.size(); ++bitIndex) {
-      auto* srcBit = constZero;
-      if (shiftAmount <= bitIndex) {
-        const auto srcIndex = bitIndex - static_cast<size_t>(shiftAmount);
-        srcBit = valueBits[srcIndex];
-      }
-      createAssignInstance(design, srcBit, lhsBits[bitIndex], sourceRange);
-    }
-    return true;
-  }
-
-  auto shiftWidth = getIntegralExpressionBitWidth(shiftAmountExpr);
-  if (!shiftWidth || !*shiftWidth) {
-    return false; // LCOV_EXCL_LINE
-  }
-
-  std::vector<SNLBitNet*> shiftBits;
-  if (!resolveShiftAmountBits(design, shiftAmountExpr, *shiftWidth, shiftBits)) {
+  auto countWidth = convertedIntegralWidth(shiftAmountExpr);
+  std::vector<SNLBitNet*> countBits;
+  if (!countWidth || !resolveShiftAmountBits(design, shiftAmountExpr, *countWidth, countBits)) {
     return false;
   }
 
-  return createShiftInstance(design, valueBits, shiftBits, lhsBits,
-    false, false, sourceRange);
+  bits = buildLeftShiftBits(design, std::move(valueBits), std::move(countBits), sourceRange);
+  return true;
 }
+
+std::vector<SNLBitNet*> SNLSVConstructorImpl::buildLeftShiftBits(
+  SNLDesign* design,
+  std::vector<SNLBitNet*> value,
+  std::vector<SNLBitNet*> count,
+  const std::optional<slang::SourceRange>& sourceRange) {
+  const auto width = value.size();
+  auto* zero = getConstNet(design, false);
+  count.resize(std::max<size_t>(1, significantWidth(count)));
+
+  // Decode constants with saturation at the result width, including amounts
+  // wider than a host integer.
+  size_t amount = 0;
+  bool constantCount = true;
+  for (auto it = count.rbegin(); it != count.rend(); ++it) {
+    if (!(*it)->isConstant0() && !(*it)->isConstant1()) {
+      constantCount = false;
+      break;
+    }
+    amount = amount >= width ? width : std::min(width, 2 * amount + (*it)->isConstant1());
+  }
+  if (constantCount) {
+    std::vector<SNLBitNet*> bits(width, zero);
+    std::copy_n(value.begin(), width - amount, bits.begin() + amount);
+    return bits;
+  }
+
+  const size_t valueWidth = significantWidth(value);
+  // Shifts by large amounts must still see all nonzero count bits. Only the
+  // data width can be capped when the count has a large possible value.
+  size_t cellWidth = width;
+  if (count.size() < std::numeric_limits<size_t>::digits) {
+    const size_t maxShift = (size_t{1} << count.size()) - 1;
+    if (maxShift < width - valueWidth) {
+      cellWidth = valueWidth + maxShift;
+    }
+  }
+
+  value.resize(cellWidth);
+  auto* output = cellWidth == 1
+    ? static_cast<SNLNet*>(SNLScalarNet::create(design))
+    : SNLBusNet::create(design, static_cast<NLID::Bit>(cellWidth - 1), 0);
+  annotateSourceInfo(output, sourceRange);
+  auto bits = collectBits(output);
+  createShiftInstance(design, value, count, bits, false, false, sourceRange);
+  bits.resize(width, zero);
+  return bits;
+}
+
+bool SNLSVConstructorImpl::tryResolveLimitedPowerOfTwo(
+  SNLDesign* design,
+  const Expression& expr,
+  size_t lowWidth,
+  size_t shiftLimit,
+  std::vector<SNLBitNet*>& bits,
+  const std::optional<slang::SourceRange>& sourceRange) {
+  const auto* shift = getLeftShift(expr);
+  if (!shift || !lowWidth || !isKnownOne(shift->left())) {
+    return false;
+  }
+  const auto& amount = shift->right();
+  const auto countWidth = convertedIntegralWidth(amount);
+  std::vector<SNLBitNet*> count;
+  if (!countWidth || !resolveExpressionBits(design, amount, *countWidth, count)) {
+    return false;
+  }
+  const auto activeWidth = significantWidth(count);
+  if (activeWidth >= std::numeric_limits<size_t>::digits) {
+    return false;
+  }
+  const size_t maxShift = (size_t{1} << activeWidth) - 1;
+  // An amount outside the shift's original width would yield zero, so it
+  // cannot be represented by the flag. Keep the ordinary lowering in that case.
+  if (maxShift < lowWidth || maxShift >= shiftLimit) {
+    return false;
+  }
+
+  auto* zero = getConstNet(design, false);
+  auto* one = getConstNet(design, true);
+  const auto cutWidth = std::max<size_t>(activeWidth, std::bit_width(lowWidth));
+  count.resize(cutWidth, zero);
+  std::vector<SNLBitNet*> cutoff(cutWidth, zero);
+  for (size_t i = 0; i < cutWidth; ++i) {
+    if ((lowWidth >> i) & 1) {
+      cutoff[i] = one;
+    }
+  }
+  auto* below = createLessThanBit(design, count, cutoff, false, sourceRange);
+  auto* above = createWordGateResult(design, NLDB0::GateType::Not,
+    {{below}}, sourceRange).front();
+  std::vector<SNLBitNet*> value(lowWidth, zero);
+  value.front() = one;
+  bits = buildLeftShiftBits(design, std::move(value), std::move(count), sourceRange);
+  bits.push_back(above);
+  return true;
+}
+
+bool SNLSVConstructorImpl::isKnownOne(const Expression& expr) const {
+  const auto& inner = stripSameWidthConversions(expr);
+  uint64_t value = 0;
+  return inner.kind != slang::ast::ExpressionKind::Conversion &&
+    getConstantUnsigned(inner, value) && value == 1;
+}
+
+bool SNLSVConstructorImpl::tryResolveShiftMaskBits(
+  SNLDesign* design,
+  const Expression& left,
+  const Expression& right,
+  size_t width,
+  std::vector<SNLBitNet*>& bits,
+  const std::optional<slang::SourceRange>& sourceRange) {
+  const auto* shift = getLeftShift(left);
+  if (!shift || width > shift->type->getBitWidth()) {
+    return false;
+  }
+  if (!isKnownOne(shift->left()) || !isKnownOne(right)) {
+    return false;
+  }
+
+  const auto& expr = shift->right();
+  auto countWidth = convertedIntegralWidth(expr);
+  std::vector<SNLBitNet*> count;
+  if (!countWidth ||
+      (!tryResolveLimitedPowerOfTwo(design, expr, std::bit_width(width - 1), *countWidth,
+         count, sourceRange) &&
+       !resolveShiftAmountBits(design, expr, *countWidth, count))) {
+    return false;
+  }
+
+  // (1 << n) - 1 == ~('1 << n), including n >= width where the original
+  // subtraction borrows through every bit. The identity also holds modulo
+  // a narrower consumer width.
+  auto* one = getConstNet(design, true);
+  auto shifted = buildLeftShiftBits(design, std::vector<SNLBitNet*>(width, one),
+    std::move(count), sourceRange);
+  bits = createWordGateResult(design, NLDB0::GateType::Not, {std::move(shifted)}, sourceRange);
+  return true;
+}
+
 }  // namespace naja::NL::svconstructor

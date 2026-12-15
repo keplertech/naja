@@ -2044,15 +2044,8 @@ class SNLSVConstructorImpl {
       const Expression& leftExpr,
       const Expression& rightExpr,
       const std::optional<slang::SourceRange>& sourceRange = std::nullopt,
-      bool wildcardRhs = false);
-
-    bool createInequalityAssign(
-      SNLDesign* design,
-      SNLNet* lhsNet,
-      const Expression& leftExpr,
-      const Expression& rightExpr,
-      const std::optional<slang::SourceRange>& sourceRange = std::nullopt,
-      bool wildcardRhs = false);
+      bool wildcardRhs = false,
+      bool invert = false);
 
     bool createRelationalAssign(
       SNLDesign* design,
@@ -2100,6 +2093,54 @@ class SNLSVConstructorImpl {
       const Expression& valueExpr,
       const Expression& shiftAmountExpr,
       const std::optional<slang::SourceRange>& sourceRange = std::nullopt);
+
+    SNLBitNet* createLessThanBit(
+      SNLDesign* design,
+      const std::vector<SNLBitNet*>& left,
+      const std::vector<SNLBitNet*>& right,
+      bool signedCompare,
+      const std::optional<slang::SourceRange>& sourceRange);
+
+    bool tryResolveSumComparisonBits(
+      SNLDesign* design,
+      const Expression& sum,
+      const Expression& threshold,
+      size_t width,
+      std::vector<SNLBitNet*>& sumBits,
+      std::vector<SNLBitNet*>& thresholdBits,
+      const std::optional<slang::SourceRange>& sourceRange);
+
+    bool tryResolveLimitedPowerOfTwo(
+      SNLDesign* design,
+      const Expression& expr,
+      size_t lowWidth,
+      size_t shiftLimit,
+      std::vector<SNLBitNet*>& bits,
+      const std::optional<slang::SourceRange>& sourceRange);
+
+    bool isKnownOne(const Expression& expr) const;
+
+    bool resolveLeftShiftBits(
+      SNLDesign* design,
+      const Expression& valueExpr,
+      const Expression& shiftAmountExpr,
+      size_t width,
+      std::vector<SNLBitNet*>& bits,
+      const std::optional<slang::SourceRange>& sourceRange);
+
+    std::vector<SNLBitNet*> buildLeftShiftBits(
+      SNLDesign* design,
+      std::vector<SNLBitNet*> value,
+      std::vector<SNLBitNet*> count,
+      const std::optional<slang::SourceRange>& sourceRange);
+
+    bool tryResolveShiftMaskBits(
+      SNLDesign* design,
+      const Expression& left,
+      const Expression& right,
+      size_t width,
+      std::vector<SNLBitNet*>& bits,
+      const std::optional<slang::SourceRange>& sourceRange);
 
     SNLScalarNet* getConstNet(
       SNLDesign* design,

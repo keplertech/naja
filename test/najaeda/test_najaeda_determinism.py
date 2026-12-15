@@ -631,6 +631,17 @@ end;
             with self.subTest(kind=kind):
                 self.check_determinism(kind, source)
 
+    def test_systemverilog_narrow_word_operators(self):
+        self.check_determinism("sv", """
+module top(input logic [2:0] p, q, output logic [15:0] total,
+           output logic [9:0] low_ones, output logic above, below);
+  assign total = int'(p) + int'(q);
+  assign low_ones = (1 << (1 << q)) - 1;
+  assign above = (int'(p) + (1 << q)) > 7;
+  assign below = int'(q) <= 3;
+endmodule
+""")
+
     def test_multi_output_constant_propagation(self):
         self.check_determinism("liberty_cp", """
 library (binary) {
