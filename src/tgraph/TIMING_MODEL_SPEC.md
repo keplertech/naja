@@ -3,10 +3,7 @@
 
 # Naja netlist timing model: requirements and specification
 
-Status of this document: December 2026
-Author: Christophe Alexandre (Keplertech)
-
-## 1. Why this document
+## 1. Introduction
 
 Naja needs a netlist timing model built inside the SNL framework. The idea is
 a two-layer design: a high-level analysis core with multithreaded computation,
