@@ -19,6 +19,7 @@
 
 namespace slang::ast {
 class Compilation;
+class Expression;
 class Symbol;
 }
 
@@ -50,6 +51,15 @@ class SNLSVLiveASTLink {
     const slang::ast::Symbol* getSymbol(const NLObject* object) const;
     const Objects& getObjects(const slang::ast::Symbol* symbol) const;
     bool hasSymbol(const slang::ast::Symbol* symbol) const;
+    // An assertion operand whose bits the frontend computed: the name of its
+    // binding in the formal property.
+    void bindOperand(const slang::ast::Expression& operand, std::string binding) {
+      bindingByOperand_[&operand] = std::move(binding);
+    }
+    const std::string* getOperandBinding(const slang::ast::Expression& operand) const {
+      const auto found = bindingByOperand_.find(&operand);
+      return found == bindingByOperand_.end() ? nullptr : &found->second;
+    }
     slang::ast::Compilation* getCompilation() const { return compilation_.get(); }
 
     std::unique_ptr<slang::driver::Driver> driver_ {};
@@ -60,6 +70,7 @@ class SNLSVLiveASTLink {
     NajaProgressReporter progress_;
     std::unordered_map<const NLObject*, const slang::ast::Symbol*> symbolByObject_ {};
     std::unordered_map<const slang::ast::Symbol*, Objects> objectsBySymbol_ {};
+    std::unordered_map<const slang::ast::Expression*, std::string> bindingByOperand_ {};
 };
 
 /// \brief Owns an SNLSVLiveASTLink as a private property of the NLDB it was

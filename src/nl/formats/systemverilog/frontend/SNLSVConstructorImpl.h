@@ -3672,7 +3672,13 @@ class SNLSVConstructorImpl {
       std::function<void(const Expression&)> reference;
       std::function<void(const Symbol&)> declaration;
       std::function<void(const std::string&)> unsupported;
+      // Asked for an element or a member of an unpacked value, before its
+      // parts are visited: true when its bits were bound as a whole.
+      std::function<bool(const Expression&)> operand;
       std::unordered_set<const slang::ast::AssertionInstanceExpression*> expanded;
+      std::unordered_set<const slang::ast::SubroutineSymbol*> called;
+      // Set while the statements of a called function are visited.
+      bool inFunction = false;
       template<typename T> void visit(const T& node) {
         if constexpr (std::is_same_v<T, Expression> || std::is_same_v<T, Statement> ||
             std::is_same_v<T, TimingControl> || std::is_same_v<T, slang::ast::AssertionExpr>) {
@@ -3692,10 +3698,34 @@ class SNLSVConstructorImpl {
               std::visit([&](auto* argument) { if (argument) argument->visit(*this); }, actual);
             }
           }
+          if constexpr (std::is_same_v<T, slang::ast::ElementSelectExpression> ||
+              std::is_same_v<T, slang::ast::RangeSelectExpression> ||
+              std::is_same_v<T, slang::ast::MemberAccessExpression>) {
+            // Inside a function the index can be one of its variables, which
+            // has no net: the select is left to the reader of the property.
+            if (operand && !inFunction && !node.value().type->isIntegral() &&
+                operand(node)) return;
+          }
+          // The start value of a variable declared in a called function.
+          if constexpr (std::is_same_v<T, slang::ast::VariableDeclStatement>) {
+            if (const auto* initializer = node.symbol.getInitializer()) initializer->visit(*this);
+          }
+          if constexpr (std::is_same_v<T, slang::ast::ForLoopStatement>) {
+            for (const auto* variable : node.loopVars)
+              if (const auto* initializer = variable->getInitializer()) initializer->visit(*this);
+          }
           if constexpr (std::is_same_v<T, slang::ast::CallExpression>) {
-            if (!node.isSystemCall()) {
-              unsupported("non-system calls require subroutine-context capture");
-              return;
+            // A called function is kept as text, and the signals its
+            // statements read are bound like those of the assertion.
+            if (!node.isSystemCall() && node.subroutine.index() == 0) {
+              const auto* callee = std::get<0>(node.subroutine);
+              declaration(*callee);
+              if (called.insert(callee).second) {
+                const bool outer = inFunction;
+                inFunction = true;
+                callee->getBody().visit(*this);
+                inFunction = outer;
+              }
             }
           }
           if constexpr (requires { node.visitExprs(*this); }) node.visitExprs(*this);
@@ -3705,6 +3735,17 @@ class SNLSVConstructorImpl {
     };
 
     void createFormalProperties(SNLDesign* design, const InstanceBodySymbol& body);
+
+    // The bits of a signal that an assertion of `design` reads. A signal of an
+    // instance below comes up through one output port per level. `byPath`
+    // tells a signal named with its path from one named alone.
+    std::vector<SNLBitNet*> getFormalReferenceBits(
+      SNLDesign* design,
+      const InstanceBodySymbol& body,
+      const slang::ast::ValueSymbol& value,
+      bool byPath);
+    std::map<std::pair<SNLDesign*, std::vector<SNLBitNet*>>, std::vector<SNLBitTerm*>>
+      formalReferencePorts_;
 
     void createSequentialLogic(SNLDesign* design, const InstanceBodySymbol& body);
 

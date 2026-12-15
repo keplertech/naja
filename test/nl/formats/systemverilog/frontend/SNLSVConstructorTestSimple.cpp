@@ -34475,33 +34475,249 @@ endmodule
   EXPECT_EQ((std::set<std::string>{"clk", "a", "b"}), names);
 }
 
-TEST_F(SNLSVConstructorTestSimple, FormalPropertyRejectsSubroutineCalls) {
+namespace {
+// The names of the signals bound to a captured assertion.
+std::set<std::string> formalBindingNames(const SNLInstance* instance) {
+  std::set<std::string> names;
+  for (const auto& binding : NLDB0::getFormalProperty(instance).bindings) names.insert(binding.name);
+  return names;
+}
+// The net bound under `name` to a captured assertion.
+SNLBitNet* formalBindingNet(const SNLInstance* instance, const std::string& name, size_t bit = 0) {
+  for (const auto& binding : NLDB0::getFormalProperty(instance).bindings)
+    if (binding.name == name)
+      return instance->getInstTerm(NLDB0::getFormalPropertyData(instance->getModel())
+          ->getBit(binding.offset + bit))->getNet();
+  return nullptr;
+}
+}
+
+TEST_F(SNLSVConstructorTestSimple, FormalPropertyCapturesFunctionCalls) {
   const auto source = writeSVTestFile("formal_subroutine_reference", R"(
-module top(input bit clk, a);
-  function automatic bit predicate(bit x); return x; endfunction
+module top(input bit clk, a, b, c);
+  function automatic bit inner(bit x); return x ^ c; endfunction
+  function automatic bit predicate(bit x);
+    bit seen = b;
+    for (int i = 0; i < 2; i++) seen |= inner(x);
+    return seen;
+  endfunction
   check: assert property (@(posedge clk) predicate(a));
 endmodule
 )");
   SNLSVConstructor::ConstructOptions options;
   options.preserveAssertions = true;
   SNLSVConstructor constructor(library_);
-  expectUnsupportedConstruct(constructor, source,
-      {"Cannot capture concurrent assertion", "non-system calls require subroutine-context capture"}, options);
+  constructor.construct(source, options);
+  auto* top = library_->getSNLDesign(NLName("top"));
+  ASSERT_NE(nullptr, top);
+  auto* check = top->getInstance(NLName("check"));
+  ASSERT_NE(nullptr, check);
+  // The argument, and the signals the two functions read; no variable or
+  // argument of a function.
+  EXPECT_EQ((std::set<std::string>{"clk", "a", "b", "c"}), formalBindingNames(check));
+  const auto property = NLDB0::getFormalProperty(check);
+  EXPECT_NE(std::string::npos, property.contextText.find("function automatic bit predicate"));
+  EXPECT_NE(std::string::npos, property.contextText.find("function automatic bit inner"));
 }
 
-TEST_F(SNLSVConstructorTestSimple, FormalPropertyRejectsHierarchicalReferences) {
+TEST_F(SNLSVConstructorTestSimple, FormalPropertyBindsSignalsOfInstancesBelow) {
   const auto source = writeSVTestFile("formal_hierarchical_reference", R"(
-module leaf(input bit a); endmodule
-module top(input bit clk, a);
-  leaf child(a);
-  check: assert property (@(posedge clk) child.a);
+module leaf(input bit clk, a, input bit [1:0] d);
+  bit [1:0] kept;
+  always_ff @(posedge clk) kept <= d;
+  if (1) begin: stage
+    bit copy;
+    assign copy = a;
+  end
+endmodule
+module middle(input bit clk, a, input bit [1:0] d);
+  leaf deep(.clk, .a, .d);
+endmodule
+module top(input bit clk, a, input bit [1:0] d);
+  leaf child(.clk, .a, .d);
+  leaf other(.clk, .a, .d);
+  middle between(.clk, .a, .d);
+  for (genvar g = 0; g < 1; g++) begin: block
+    bit local_copy;
+    assign local_copy = a;
+  end
+  check: assert property (@(posedge clk) child.a |=> child.kept == other.kept);
+  far: assert property (@(posedge clk) between.deep.kept == child.kept);
+  scoped: assert property (@(posedge clk) block[0].local_copy == a);
+  inner: assert property (@(posedge clk) child.stage.copy == other.stage.copy);
 endmodule
 )");
   SNLSVConstructor::ConstructOptions options;
   options.preserveAssertions = true;
   SNLSVConstructor constructor(library_);
-  expectUnsupportedConstruct(constructor, source,
-      {"Cannot capture concurrent assertion", "reference cannot be bound to a local packed net: a"}, options);
+  constructor.construct(source, options);
+  auto* top = library_->getSNLDesign(NLName("top"));
+  auto* leaf = library_->getSNLDesign(NLName("leaf"));
+  auto* middle = library_->getSNLDesign(NLName("middle"));
+  ASSERT_NE(nullptr, top);
+  ASSERT_NE(nullptr, leaf);
+  ASSERT_NE(nullptr, middle);
+  auto* check = top->getInstance(NLName("check"));
+  ASSERT_NE(nullptr, check);
+  EXPECT_EQ((std::set<std::string>{"clk", "child.a", "child.kept", "other.kept"}),
+      formalBindingNames(check));
+  // The model got one output port per signal, used by both of its instances.
+  auto* keptPort = leaf->getBusTerm(NLName("kept_formal_ref"));
+  auto* aPort = leaf->getScalarTerm(NLName("a_formal_ref"));
+  ASSERT_NE(nullptr, keptPort);
+  ASSERT_NE(nullptr, aPort);
+  EXPECT_EQ(SNLTerm::Direction::Output, keptPort->getDirection());
+  EXPECT_EQ(6u, leaf->getTerms().size());
+  EXPECT_EQ(leaf->getNet(NLName("a")), aPort->getNet());
+  auto* child = top->getInstance(NLName("child"));
+  auto* other = top->getInstance(NLName("other"));
+  ASSERT_NE(nullptr, child);
+  ASSERT_NE(nullptr, other);
+  EXPECT_EQ(child->getInstTerm(aPort)->getNet(), formalBindingNet(check, "child.a"));
+  for (size_t bit = 0; bit < 2; ++bit) {
+    EXPECT_EQ(child->getInstTerm(keptPort->getBit(NLID::Bit(bit)))->getNet(),
+        formalBindingNet(check, "child.kept", bit));
+    EXPECT_EQ(other->getInstTerm(keptPort->getBit(NLID::Bit(bit)))->getNet(),
+        formalBindingNet(check, "other.kept", bit));
+    EXPECT_NE(formalBindingNet(check, "child.kept", bit), formalBindingNet(check, "other.kept", bit));
+  }
+  // Two levels down: one more port on the model in between.
+  auto* far = top->getInstance(NLName("far"));
+  ASSERT_NE(nullptr, far);
+  EXPECT_EQ((std::set<std::string>{"clk", "between.deep.kept", "child.kept"}),
+      formalBindingNames(far));
+  EXPECT_EQ(4u, middle->getTerms().size());
+  EXPECT_EQ(6u, leaf->getTerms().size());
+  EXPECT_NE(nullptr, formalBindingNet(far, "between.deep.kept"));
+  // A signal of a generate block of the same module needs no port.
+  auto* scoped = top->getInstance(NLName("scoped"));
+  ASSERT_NE(nullptr, scoped);
+  EXPECT_EQ((std::set<std::string>{"clk", "a", "block[0].local_copy"}), formalBindingNames(scoped));
+  EXPECT_EQ(3u, top->getTerms().size());
+  // A signal in a generate block of the second instance of a module: its
+  // model was built from the first one.
+  auto* inner = top->getInstance(NLName("inner"));
+  ASSERT_NE(nullptr, inner);
+  EXPECT_EQ((std::set<std::string>{"clk", "child.stage.copy", "other.stage.copy"}),
+      formalBindingNames(inner));
+  ASSERT_NE(nullptr, formalBindingNet(inner, "child.stage.copy"));
+  ASSERT_NE(nullptr, formalBindingNet(inner, "other.stage.copy"));
+  EXPECT_NE(formalBindingNet(inner, "child.stage.copy"), formalBindingNet(inner, "other.stage.copy"));
+}
+
+TEST_F(SNLSVConstructorTestSimple, AlwaysCombReadsBitWrittenByALaterBlock) {
+  const auto source = writeSVTestFile("always_comb_block_order", R"(
+module top(input logic a, output logic [1:0] v);
+  always_comb v[0] = v[1];
+  always_comb v[1] = a;
+endmodule
+)");
+  SNLSVConstructor constructor(library_);
+  constructor.construct(source);
+  auto* top = library_->getSNLDesign(NLName("top"));
+  ASSERT_NE(nullptr, top);
+  auto* v = top->getBusNet(NLName("v"));
+  ASSERT_NE(nullptr, v);
+  // The bit that the first block reads is the net that the second block
+  // drives, not a constant.
+  SNLBitNet* read = nullptr;
+  for (auto* driver : v->getBit(0)->getInstTerms()) {
+    if (driver->getDirection() != SNLTerm::Direction::Output) continue;
+    for (auto* input : driver->getInstance()->getInstTerms())
+      if (input->getDirection() == SNLTerm::Direction::Input) read = input->getNet();
+  }
+  EXPECT_EQ(v->getBit(1), read);
+}
+
+TEST_F(SNLSVConstructorTestSimple, FormalPropertyBindsElementsOfUnpackedValues) {
+  const auto source = writeSVTestFile("formal_unpacked_operands", R"(
+module top(input bit clk, sel, input bit [3:0] d);
+  typedef struct { bit [3:0] low; bit flag; } pair_t;
+  bit [3:0] store [2];
+  pair_t pair;
+  assign store[0] = d;
+  assign store[1] = ~d;
+  assign pair.low = d;
+  assign pair.flag = sel;
+  check: assert property (@(posedge clk) store[sel] == pair.low || store[sel] == ~d);
+  twice: assert property (@(posedge clk) pair.flag |-> store[1] != store[0]);
+endmodule
+)");
+  SNLSVConstructor::ConstructOptions options;
+  options.preserveAssertions = true;
+  SNLSVConstructor constructor(library_);
+  constructor.construct(source, options);
+  auto* top = library_->getSNLDesign(NLName("top"));
+  ASSERT_NE(nullptr, top);
+  auto* check = top->getInstance(NLName("check"));
+  ASSERT_NE(nullptr, check);
+  // The index is part of the operand; the second use of the same text gets
+  // a name of its own.
+  EXPECT_EQ((std::set<std::string>{"clk", "d", "(store[sel])", "(pair.low)", "(store[sel]) #2"}),
+      formalBindingNames(check));
+  for (const auto& binding : NLDB0::getFormalProperty(check).bindings)
+    if (binding.name.front() == '(') {
+      EXPECT_EQ(4u, binding.width);
+      EXPECT_NE(nullptr, formalBindingNet(check, binding.name));
+    }
+  auto* twice = top->getInstance(NLName("twice"));
+  ASSERT_NE(nullptr, twice);
+  EXPECT_EQ((std::set<std::string>{"clk", "(pair.flag)", "(store[1])", "(store[0])"}),
+      formalBindingNames(twice));
+}
+
+TEST_F(SNLSVConstructorTestSimple, FormalPropertyWithAnOperandThatCannotBeBoundIsKept) {
+  const auto source = writeSVTestFile("formal_incomplete_capture", R"(
+module top(input bit clk, a, input bit [3:0] d);
+  bit [3:0] first [2];
+  bit [3:0] second [2];
+  assign first[0] = d;
+  assign first[1] = d;
+  assign second[0] = d;
+  assign second[1] = d;
+  good: assert property (@(posedge clk) a |=> $past(a));
+  whole: assert property (@(posedge clk) !a || !(first != second));
+endmodule
+)");
+  SNLSVConstructor::ConstructOptions options;
+  options.preserveAssertions = true;
+  options.diagnosticsReportPath = source.parent_path() / "diagnostics.log";
+  SNLSVConstructor constructor(library_);
+  // The load goes on, and the assertion is still there for its reader.
+  constructor.construct(source, options);
+  auto* top = library_->getSNLDesign(NLName("top"));
+  ASSERT_NE(nullptr, top);
+  ASSERT_NE(nullptr, top->getInstance(NLName("good")));
+  auto* whole = top->getInstance(NLName("whole"));
+  ASSERT_NE(nullptr, whole);
+  EXPECT_EQ((std::set<std::string>{"clk", "a"}), formalBindingNames(whole));
+  const auto report = readTextFile(*options.diagnosticsReportPath);
+  EXPECT_NE(std::string::npos, report.find("incomplete_concurrent_assertion"));
+  EXPECT_NE(std::string::npos, report.find("reference cannot be bound to a local packed net: first"));
+}
+
+TEST_F(SNLSVConstructorTestSimple, StartupBlockAskingForSimulatorArgumentsIsDiscarded) {
+  const auto source = writeSVTestFile("startup_plusargs", R"(
+module top(input bit a, output bit y);
+  initial begin
+    bit show;
+    void'($value$plusargs("show=%0b", show));
+    if ($test$plusargs("verbose")) $display("verbose run");
+    if (!$test$plusargs("quiet")) $display("not quiet");
+    if (show) $display("shown");
+  end
+  assign y = a;
+endmodule
+)");
+  SNLSVConstructor::ConstructOptions options;
+  options.diagnosticsReportPath = source.parent_path() / "diagnostics.log";
+  SNLSVConstructor constructor(library_);
+  constructor.construct(source, options);
+  auto* top = library_->getSNLDesign(NLName("top"));
+  ASSERT_NE(nullptr, top);
+  EXPECT_EQ(2u, top->getTerms().size());
+  EXPECT_NE(std::string::npos,
+      readTextFile(*options.diagnosticsReportPath).find("discarded_configuration_check_condition"));
 }
 
 TEST_F(SNLSVConstructorTestSimple, RawFormalPropertiesCaptureComplexSyntax) {
