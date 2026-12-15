@@ -70,7 +70,7 @@ class SNLCapnPDB0PrimitivesTest: public ::testing::Test {
       // Lazily-created NLDB0 primitives (the crux of the bug).
       auto dffrn8 = NLDB0::getOrCreateDFFRN(8);  // naja_dffrn__w8, design id 8
       ASSERT_NE(nullptr, dffrn8);
-      auto andGate = NLDB0::getOrCreateNInputGate(NLDB0::GateType::And, 8);  // and_8
+      auto andGate = NLDB0::getOrCreateNInputScalarGate(NLDB0::GateType::And, 8);  // and_8
       ASSERT_NE(nullptr, andGate);
       // Eager NLDB0 primitive, present even in a fresh universe.
       auto assign = NLDB0::getAssign();
@@ -86,8 +86,8 @@ class SNLCapnPDB0PrimitivesTest: public ::testing::Test {
       // cmp: 8-input AND of the register bits driving an internal net.
       auto cmpNet = SNLScalarNet::create(top, NLName("cmp"));
       auto cmp = SNLInstance::create(top, andGate, NLName("cmp"));
-      cmp->getInstTerm(NLDB0::getGateSingleTerm(andGate))->setNet(cmpNet);  // output scalar
-      connectBus(cmp, NLDB0::getGateNTerms(andGate), qNet);
+      cmp->getInstTerm(NLDB0::getScalarGateSingleTerm(andGate))->setNet(cmpNet);  // output scalar
+      connectBus(cmp, NLDB0::getScalarGateNTerms(andGate), qNet);
 
       // buf: assign cmp -> tick.
       auto buf = SNLInstance::create(top, assign, NLName("buf"));
@@ -143,8 +143,8 @@ TEST_F(SNLCapnPDB0PrimitivesTest, testRoundTrip) {
   auto cmp = top->getInstance(NLName("cmp"));
   ASSERT_NE(nullptr, cmp);
   ASSERT_NE(nullptr, cmp->getModel());
-  EXPECT_EQ(NLDB0::getOrCreateNInputGate(NLDB0::GateType::And, 8), cmp->getModel());
-  EXPECT_TRUE(NLDB0::isGate(cmp->getModel()));
+  EXPECT_EQ(NLDB0::getOrCreateNInputScalarGate(NLDB0::GateType::And, 8), cmp->getModel());
+  EXPECT_TRUE(NLDB0::isScalarGate(cmp->getModel()));
   EXPECT_EQ(NLName("and_8"), cmp->getModel()->getName());
 
   auto buf = top->getInstance(NLName("buf"));
@@ -359,8 +359,8 @@ TEST_F(SNLCapnPDB0PrimitivesTest, testAllGateFamiliesRoundTrip) {
       NLDB0::GateType::Xnor, NLDB0::GateType::Buf, NLDB0::GateType::Not}) {
     const NLDB0::GateType gateType(type);
     auto* model = gateType.isNInput()
-      ? NLDB0::getOrCreateNInputGate(gateType, 3)
-      : NLDB0::getOrCreateNOutputGate(gateType, 3);
+      ? NLDB0::getOrCreateNInputScalarGate(gateType, 3)
+      : NLDB0::getOrCreateNOutputScalarGate(gateType, 3);
     SNLInstance::create(top, model, model->getName());
     expected.emplace_back(model->getName().getString(), model->getLibrary()->getID());
   }
@@ -373,7 +373,7 @@ TEST_F(SNLCapnPDB0PrimitivesTest, testAllGateFamiliesRoundTrip) {
     auto* instance = db_->getTopDesign()->getInstance(NLName(name));
     ASSERT_NE(nullptr, instance);
     auto* model = instance->getModel();
-    EXPECT_TRUE(NLDB0::isGate(model));
+    EXPECT_TRUE(NLDB0::isScalarGate(model));
     EXPECT_EQ(name, model->getName().getString());
     EXPECT_EQ(libraryID, model->getLibrary()->getID());
     EXPECT_EQ(model, NLDB0::getOrCreatePrimitive(libraryID, 3));

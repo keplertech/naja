@@ -19,6 +19,7 @@
 #include "SNLTruthTable.h"
 #include "NLDB0.h"
 #include "SNLBusTerm.h"
+#include "SNLScalarTerm.h"
 #include "SNLBusTermBit.h"
 #include "SNLUniquifier.h"
 
@@ -48,7 +49,7 @@ void ConstantPropagation::initializeTypesID() {
       printf("%s -> NAND\n", name.c_str());
 // LCOV_EXCL_STOP
 #endif
-      designObjectID2Type_[instance.getSNLInstance()->getModel()->getID()] =
+      designNLID2Type_[instance.getSNLInstance()->getModel()->getNLID()] =
           Type::NAND;
     } else if (name.find("XNOR") != std::string::npos) {
 #ifdef DEBUG_PRINTS
@@ -56,7 +57,7 @@ void ConstantPropagation::initializeTypesID() {
       printf("%s -> XNOR\n", name.c_str());
 // LCOV_EXCL_STOP
 #endif
-      designObjectID2Type_[instance.getSNLInstance()->getModel()->getID()] =
+      designNLID2Type_[instance.getSNLInstance()->getModel()->getNLID()] =
           Type::XNOR;
     } else if (name.find("NOR") != std::string::npos) {
 #ifdef DEBUG_PRINTS
@@ -64,7 +65,7 @@ void ConstantPropagation::initializeTypesID() {
       printf("%s -> NOR\n", name.c_str());
 // LCOV_EXCL_STOP
 #endif
-      designObjectID2Type_[instance.getSNLInstance()->getModel()->getID()] =
+      designNLID2Type_[instance.getSNLInstance()->getModel()->getNLID()] =
           Type::NOR;
     } else if (name.find("XOR") != std::string::npos) {
 #ifdef DEBUG_PRINTS
@@ -72,7 +73,7 @@ void ConstantPropagation::initializeTypesID() {
       printf("%s -> XOR\n", name.c_str());
 // LCOV_EXCL_STOP
 #endif
-      designObjectID2Type_[instance.getSNLInstance()->getModel()->getID()] =
+      designNLID2Type_[instance.getSNLInstance()->getModel()->getNLID()] =
           Type::XOR;
     } else if (name.find("AND") != std::string::npos) {
 #ifdef DEBUG_PRINTS
@@ -80,7 +81,7 @@ void ConstantPropagation::initializeTypesID() {
       printf("%s -> AND\n", name.c_str());
 // LCOV_EXCL_STOP
 #endif
-      designObjectID2Type_[instance.getSNLInstance()->getModel()->getID()] =
+      designNLID2Type_[instance.getSNLInstance()->getModel()->getNLID()] =
           Type::AND;
     } else if (name.find("OR") != std::string::npos) {
 #ifdef DEBUG_PRINTS
@@ -88,7 +89,7 @@ void ConstantPropagation::initializeTypesID() {
       printf("%s -> OR\n", name.c_str());
 // LCOV_EXCL_STOP
 #endif
-      designObjectID2Type_[instance.getSNLInstance()->getModel()->getID()] =
+      designNLID2Type_[instance.getSNLInstance()->getModel()->getNLID()] =
           Type::OR;
     } else if (name.find("INV") != std::string::npos) {
 #ifdef DEBUG_PRINTS
@@ -96,7 +97,7 @@ void ConstantPropagation::initializeTypesID() {
       printf("%s -> INV\n", name.c_str());
 // LCOV_EXCL_STOP
 #endif
-      designObjectID2Type_[instance.getSNLInstance()->getModel()->getID()] =
+      designNLID2Type_[instance.getSNLInstance()->getModel()->getNLID()] =
           Type::INV;
     } else if (name.find("BUF") != std::string::npos) {
 #ifdef DEBUG_PRINTS
@@ -104,7 +105,7 @@ void ConstantPropagation::initializeTypesID() {
       printf("%s -> BUF\n", name.c_str());
 // LCOV_EXCL_STOP
 #endif
-      designObjectID2Type_[instance.getSNLInstance()->getModel()->getID()] =
+      designNLID2Type_[instance.getSNLInstance()->getModel()->getNLID()] =
           Type::BUF;
     } else if (name.find("HA") != std::string::npos) {
 #ifdef DEBUG_PRINTS
@@ -112,7 +113,7 @@ void ConstantPropagation::initializeTypesID() {
       printf("%s -> HA\n", name.c_str());
 // LCOV_EXCL_STOP
 #endif
-      designObjectID2Type_[instance.getSNLInstance()->getModel()->getID()] =
+      designNLID2Type_[instance.getSNLInstance()->getModel()->getNLID()] =
           Type::HA;
     } else if (name.find("DFF") != std::string::npos) {
 #ifdef DEBUG_PRINTS
@@ -120,7 +121,7 @@ void ConstantPropagation::initializeTypesID() {
       printf("%s -> DFF\n", name.c_str());
 // LCOV_EXCL_STOP
 #endif
-      designObjectID2Type_[instance.getSNLInstance()->getModel()->getID()] =
+      designNLID2Type_[instance.getSNLInstance()->getModel()->getNLID()] =
           Type::DFF;
     } else if (name.find("MUX") != std::string::npos) {
 #ifdef DEBUG_PRINTS
@@ -128,7 +129,7 @@ void ConstantPropagation::initializeTypesID() {
       printf("%s -> MUX\n", name.c_str());
 // LCOV_EXCL_STOP
 #endif
-      designObjectID2Type_[instance.getSNLInstance()->getModel()->getID()] =
+      designNLID2Type_[instance.getSNLInstance()->getModel()->getNLID()] =
           Type::MUX;
     } else if (name.find("OAI") != std::string::npos) {
 #ifdef DEBUG_PRINTS
@@ -136,7 +137,7 @@ void ConstantPropagation::initializeTypesID() {
       printf("%s -> OAI\n", name.c_str());
 // LCOV_EXCL_STOP
 #endif
-      designObjectID2Type_[instance.getSNLInstance()->getModel()->getID()] =
+      designNLID2Type_[instance.getSNLInstance()->getModel()->getNLID()] =
           Type::OAI;
     }
   }
@@ -198,6 +199,10 @@ void ConstantPropagation::collectConstants() {
 unsigned ConstantPropagation::computeOutputValue(DNLID instanceID) {
   DNLInstanceFull instance = dnl_->getDNLInstanceFromID(instanceID);
   const auto* model = instance.getSNLInstance()->getModel();
+  if (NLDB0::isCompare(model)) {
+    const auto table = NLDB0::getWordTruthTable(model, NLDB0::getCompareOutput(model)->getOrderID());
+    return computeOutputBitValue(instance, table);
+  }
   if (NLDB0::isVectorSelect(model)) {
     if (NLDB0::getVectorSelectSignature(model).selectWidth != 1) return (unsigned)-1;
     std::vector<bool> inputs;
@@ -258,6 +263,74 @@ unsigned ConstantPropagation::computeOutputValue(DNLID instanceID) {
   } else if (reducedTruthTable.all1()) {
     return 1;
   }
+  return (unsigned)-1;
+}
+
+unsigned ConstantPropagation::computeOutputBitValue(
+    const DNLInstanceFull& instance, const SNLTruthTable& table) {
+  const auto dependencies = NLBitDependencies::decodeBits(table.getDependencies());
+  if (dependencies.size() != table.size()) return (unsigned)-1;
+  SNLTruthTable::ConstantInputs constants;
+  std::vector<bool> inputs(table.size());
+  for (size_t index = 0; index < dependencies.size(); ++index) {
+    if (dependencies[index] >
+        instance.getTermIndexes().second - instance.getTermIndexes().first)
+      return (unsigned)-1;
+    const auto& term = dnl_->getDNLTerminalFromID(
+        instance.getTermIndexes().first + dependencies[index]);
+    if (term.getSnlBitTerm()->getDirection() != SNLTerm::Direction::Input)
+      return (unsigned)-1;
+    if (constants0_.contains(term.getIsoID())) {
+      constants.emplace_back(index, false);
+    } else if (constants1_.contains(term.getIsoID())) {
+      constants.emplace_back(index, true);
+      inputs[index] = true;
+    }
+  }
+
+  using Generic = SNLTruthTable::GenericType;
+  if (table.getGenericType() == Generic::EQUAL || table.getGenericType() == Generic::LESS_THAN) {
+    if (constants.size() != table.size()) return (unsigned)-1;
+    return unsigned(table.evaluateCompare(inputs));
+  }
+  if (table.getGenericType() == Generic::VECTOR_SELECT) {
+    if (constants.size() != table.size()) return (unsigned)-1;
+    const auto value = table.evaluateVectorSelect(inputs);
+    return value ? unsigned(*value) : (unsigned)-1;
+  }
+  if (table.getGenericType() == Generic::VECTOR_UPDATE) {
+    if (constants.size() != table.size()) return (unsigned)-1;
+    return unsigned(table.evaluateVectorUpdate(inputs));
+  }
+
+  // Reduce in table-local variable order, not model input or bus-term ID order.
+  // Metadata-only families without a reduction evaluator must stay dynamic.
+  const auto localDeps = SNLTruthTable::fullDependencies(table.size());
+  SNLTruthTable local;
+  switch (table.getGenericType()) {
+    case Generic::NONE:
+      if (table.size() <= 6) {
+        local = SNLTruthTable(table.size(), uint64_t(table.bits()), localDeps);
+      } else {
+        std::vector<bool> bits(table.bits().size());
+        for (size_t i = 0; i < bits.size(); ++i) bits[i] = table.bits().bit(i);
+        local = SNLTruthTable(table.size(), bits, localDeps);
+      }
+      break;
+    case Generic::AND:
+    case Generic::NAND:
+    case Generic::OR:
+    case Generic::NOR:
+    case Generic::XOR:
+    case Generic::XNOR:
+      local = SNLTruthTable(table.size(), table.getGenericType(), localDeps);
+      break;
+    default:
+      return (unsigned)-1;
+  }
+  const auto reduced = local.getReducedWithConstants(constants);
+  if (reduced.all0()) return 0;
+  if (reduced.all1()) return 1;
   return (unsigned)-1;
 }
 
@@ -384,11 +457,33 @@ void ConstantPropagation::performConstantPropagationAnalysis() {
               partialConstantInstances_.erase(reader.getDNLInstance().getID());
 
             } else {
-              if (!reader.getDNLInstance().isTop()) {
+              if (!reader.getDNLInstance().isTop() && output.size() == 1) {
                 partialConstantInstances_.insert(
                     reader.getDNLInstance().getID());
               }
             }
+          }
+        } else if (truthTableEngine_ && output.size() > 1) {
+          const auto instance = reader.getDNLInstance();
+          const auto* model = instance.getSNLModel();
+          if (SNLDesignModeling::isSequential(model) || NLDB0::isMemory(model) ||
+              SNLDesignModeling::hasMemoryInterface(model)) continue;
+          std::vector<SNLTruthTable> tables;
+          for (const auto& term : output) {
+            tables.push_back(SNLDesignModeling::getTruthTable(
+                instance.getSNLInstance(), term.getSnlBitTerm()->getOrderID()));
+          }
+          if (std::any_of(tables.begin(), tables.end(),
+              [](const auto& table) { return !table.isInitialized(); })) continue;
+          // Reduction replaces a single output. Multi-output instances never
+          // enter its candidate list, even if only one output remains dynamic.
+          for (size_t i = 0; i < output.size(); ++i) {
+            const auto value = computeOutputBitValue(instance, tables[i]);
+            const auto isoID = output[i].getIsoID();
+            if (value == 0 && constants0_.insert(isoID).second)
+              constantsNew.insert(isoID);
+            else if (value == 1 && constants1_.insert(isoID).second)
+              constantsNew.insert(isoID);
           }
         }
       }
@@ -415,8 +510,11 @@ unsigned ConstantPropagation::computeOutputValueForConstantInstance(
          instance.getSNLInstance()->getName().getString().c_str());
 // LCOV_EXCL_STOP
 #endif
-  switch (
-      designObjectID2Type_[instance.getSNLInstance()->getModel()->getID()]) {
+  auto type = designNLID2Type_.find(instance.getSNLModel()->getNLID());
+  if (type == designNLID2Type_.end()) {
+    return (unsigned)-1;
+  }
+  switch (type->second) {
     case Type::AND: {
       for (DNLID termId = instance.getTermIndexes().first;
            termId != DNLID_MAX and termId <= instance.getTermIndexes().second;
@@ -735,8 +833,11 @@ unsigned ConstantPropagation::computeOutputValueForPartiallyConstantInstance(
          instance.getSNLInstance()->getName().getString().c_str());
 // LCOV_EXCL_STOP
 #endif
-  switch (
-      designObjectID2Type_[instance.getSNLInstance()->getModel()->getID()]) {
+  auto type = designNLID2Type_.find(instance.getSNLModel()->getNLID());
+  if (type == designNLID2Type_.end()) {
+    return (unsigned)-1;
+  }
+  switch (type->second) {
     case Type::AND: {
       for (DNLID termId = instance.getTermIndexes().first;
            termId != DNLID_MAX and termId <= instance.getTermIndexes().second;

@@ -7834,7 +7834,7 @@ endmodule
     constructor, svPath, library_, "qd_next_indexed_commit_rhs_selector_mismatch_fallback");
 }
 
-TEST_F(SNLSVConstructorTestMemoryInference, parseQDNextDynamicIndexedCommitTargetFallback) {
+TEST_F(SNLSVConstructorTestMemoryInference, parseQDNextDynamicIndexedCommitTargetWithLatches) {
   SNLSVConstructor constructor(library_);
   std::filesystem::path outPath(SNL_SV_DUMPER_TEST_PATH);
   outPath = outPath / "qd_next_dynamic_indexed_commit_target_fallback";
@@ -7880,6 +7880,10 @@ endmodule
 
   expectGenericArrayRegisterFallback(
     constructor, svPath, library_, "qd_next_dynamic_indexed_commit_target_fallback");
+  auto* top = library_->getSNLDesign(NLName("qd_next_dynamic_indexed_commit_target_fallback"));
+  size_t latches = 0;
+  for (auto* instance : top->getInstances()) latches += NLDB0::isDLatch(instance->getModel());
+  EXPECT_EQ(32u, latches);
 }
 
 TEST_F(SNLSVConstructorTestMemoryInference, parseQDNextIfTrueIndexedCommitFailureFallback) {
@@ -8140,7 +8144,7 @@ endmodule
   EXPECT_EQ("1", wrPortsParam->getValue());
 }
 
-TEST_F(SNLSVConstructorTestMemoryInference, parseQDNextCompoundCommitBlockFallback) {
+TEST_F(SNLSVConstructorTestMemoryInference, parseQDNextCompoundCommitBlockWithLatches) {
   SNLSVConstructor constructor(library_);
   std::filesystem::path outPath(SNL_SV_DUMPER_TEST_PATH);
   outPath = outPath / "qd_next_compound_commit_block_fallback";
@@ -8183,6 +8187,10 @@ endmodule
 
   expectGenericArrayRegisterFallback(
     constructor, svPath, library_, "qd_next_compound_commit_block_fallback");
+  auto* top = library_->getSNLDesign(NLName("qd_next_compound_commit_block_fallback"));
+  size_t latches = 0;
+  for (auto* instance : top->getInstances()) latches += NLDB0::isDLatch(instance->getModel());
+  EXPECT_EQ(32u, latches);
 }
 
 TEST_F(SNLSVConstructorTestMemoryInference, parseQDNextSelfCopyCommitBlockFallback) {
@@ -12607,9 +12615,9 @@ TEST_F(SNLSVConstructorTestMemoryInference, independentMemoryResolutionFailuresC
   for (const auto& variant : {"address", "clock", "data"}) {
     SCOPED_TRACE(variant);
     const auto source = directory / "source.sv";
-    const auto address = std::string(variant) == "address" ? "$clog2(addr)" : "addr";
-    const auto clock = std::string(variant) == "clock" ? "$clog2(clk_b)" : "clk_b";
-    const auto data = std::string(variant) == "data" ? "$clog2(d)" : "d";
+    const auto address = std::string(variant) == "address" ? "$countbits(addr, 1'b0)" : "addr";
+    const auto clock = std::string(variant) == "clock" ? "$countbits(clk_b, 1'b0)" : "clk_b";
+    const auto data = std::string(variant) == "data" ? "$countbits(d, 1'b0)" : "d";
     std::ofstream(source)
       << "module top(input logic clk_a, clk_b, we, input logic [2:0] addr,\n"
       << "input logic [7:0] d, output logic [7:0] q); logic [7:0] mem[8];\n"

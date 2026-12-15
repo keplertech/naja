@@ -76,11 +76,11 @@ TEST_F(SNLVRLConstructorTestGate1, test) {
   ASSERT_NE(ins0, nullptr);
   EXPECT_TRUE(ins0->isUnnamed());
   auto nand3Model = ins0->getModel();
-  EXPECT_TRUE(NLDB0::isNInputGate(nand3Model));
-  auto nand3SingleTerm = NLDB0::getGateSingleTerm(nand3Model);
+  EXPECT_TRUE(NLDB0::isNInputScalarGate(nand3Model));
+  auto nand3SingleTerm = NLDB0::getScalarGateSingleTerm(nand3Model);
   EXPECT_NE(nand3SingleTerm, nullptr);
   EXPECT_EQ(SNLTerm::Direction::Output, nand3SingleTerm->getDirection());
-  auto nand3MultiTerm = NLDB0::getGateNTerms(nand3Model);
+  auto nand3MultiTerm = NLDB0::getScalarGateNTerms(nand3Model);
   EXPECT_EQ(SNLTerm::Direction::Input, nand3MultiTerm->getDirection());
   EXPECT_EQ(nand3MultiTerm->getWidth(), 3);
   EXPECT_EQ(nand3MultiTerm->getBits().size(), 3);
@@ -89,11 +89,11 @@ TEST_F(SNLVRLConstructorTestGate1, test) {
   ASSERT_NE(ins1, nullptr);
   EXPECT_TRUE(ins1->isUnnamed());
   auto nor5Model = ins1->getModel();
-  EXPECT_TRUE(NLDB0::isNInputGate(nor5Model));
-  auto nor5SingleTerm = NLDB0::getGateSingleTerm(nor5Model);
+  EXPECT_TRUE(NLDB0::isNInputScalarGate(nor5Model));
+  auto nor5SingleTerm = NLDB0::getScalarGateSingleTerm(nor5Model);
   EXPECT_NE(nor5SingleTerm, nullptr);
   EXPECT_EQ(SNLTerm::Direction::Output, nor5SingleTerm->getDirection());
-  auto nor5MultiTerm = NLDB0::getGateNTerms(nor5Model);
+  auto nor5MultiTerm = NLDB0::getScalarGateNTerms(nor5Model);
   EXPECT_EQ(SNLTerm::Direction::Input, nor5MultiTerm->getDirection());
   EXPECT_EQ(nor5MultiTerm->getWidth(), 5);
   EXPECT_EQ(nor5MultiTerm->getBits().size(), 5);
@@ -102,13 +102,13 @@ TEST_F(SNLVRLConstructorTestGate1, test) {
   ASSERT_NE(ins2, nullptr);
   EXPECT_TRUE(ins2->isUnnamed());
   auto xnor4Model = ins2->getModel();
-  EXPECT_TRUE(NLDB0::isNInputGate(xnor4Model));
+  EXPECT_TRUE(NLDB0::isNInputScalarGate(xnor4Model));
 
   auto ins3 = instances[3];
   ASSERT_NE(ins3, nullptr);
   EXPECT_TRUE(ins3->isUnnamed());
   auto nand3ModelBis = ins3->getModel();
-  EXPECT_TRUE(NLDB0::isNInputGate(nand3ModelBis));
+  EXPECT_TRUE(NLDB0::isNInputScalarGate(nand3ModelBis));
   EXPECT_EQ(nand3Model, nand3ModelBis); // should be the same as ins0
 }
 

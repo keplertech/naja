@@ -47,12 +47,12 @@ struct Circuit {
     auto* source = SNLScalarNet::create(top);
     input->setNet(source);
     auto* net = source;
-    auto* model = NLDB0::getOrCreateNOutputGate(NLDB0::GateType::Not, 1);
+    auto* model = NLDB0::getOrCreateNOutputScalarGate(NLDB0::GateType::Not, 1);
     for (size_t i = 0; i < size; ++i) {
       auto* instance = SNLInstance::create(top, model);
-      instance->getInstTerm(NLDB0::getGateSingleTerm(model))->setNet(fanout ? source : net);
+      instance->getInstTerm(NLDB0::getScalarGateSingleTerm(model))->setNet(fanout ? source : net);
       net = SNLScalarNet::create(top);
-      instance->getInstTerm(NLDB0::getGateNTerms(model)->getBit(0))->setNet(net);
+      instance->getInstTerm(NLDB0::getScalarGateNTerms(model)->getBit(0))->setNet(net);
       if (fanout || i + 1 == size) {
         auto* output = SNLScalarTerm::create(top, SNLTerm::Direction::Output);
         output->setNet(net);

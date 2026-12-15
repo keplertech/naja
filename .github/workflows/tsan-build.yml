@@ -46,4 +46,4 @@ jobs:
         NON_MT: 1
         TSAN_OPTIONS: halt_on_error=1 ignore_noninstrumented_modules=1 suppressions=${{ github.workspace }}/.github/tsan.supp
       # System Python cannot load TSan-instrumented libraries without the runtime.
-      run: ctest --parallel 1 -VV -E ".*[pP]ython.*" -LE "^python$" -C ${{ env.BUILD_TYPE }}
+      run: ctest --parallel 2 -VV -E ".*[pP]ython.*" -LE "^python$" -C ${{ env.BUILD_TYPE }}

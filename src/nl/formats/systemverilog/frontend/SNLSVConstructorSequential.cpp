@@ -611,17 +611,10 @@ bool SNLSVConstructorImpl::applySequentialStatementForLhs(
         lhsNet,
         statementSourceRange);
       auto incBits = collectBits(incNet);
-      auto incCarryNet = getOrCreateNamedNet(
-        design,
-        joinName("inc_carry", baseName),
-        lhsNet,
-        statementSourceRange);
-      auto carryBits = collectBits(incCarryNet);
       incrementerBits = buildIncrementer(
         design,
         lhsBits,
         incBits,
-        carryBits,
         statementSourceRange);
     }
 
@@ -954,6 +947,11 @@ bool SNLSVConstructorImpl::collectAssignedLHSExpressions(
   }
 
   std::ostringstream reason;
+  if (!activeCallSites_.empty()) {
+    noteFunctionFailure(current->sourceRange,
+      current->kind == slang::ast::StatementKind::WhileLoop ?
+        "while loop" : std::string(toString(current->kind)));
+  }
   reason << "unsupported statement kind while collecting assignments"
          << " (kind=" << current->kind << ")";
   if (auto sourceInfo = getSourceInfo(getSourceRange(*current))) {
@@ -981,17 +979,10 @@ bool SNLSVConstructorImpl::buildSequentialIncrementerBitsIfNeeded(
     lhsNet,
     sourceRange);
   auto incBits = collectBits(incNet);
-  auto incCarryNet = getOrCreateNamedNet(
-    design,
-    joinName("inc_carry", baseName),
-    lhsNet,
-    sourceRange);
-  auto carryBits = collectBits(incCarryNet);
   incrementerBits = buildIncrementer(
     design,
     lhsBits,
     incBits,
-    carryBits,
     sourceRange);
   return !incrementerBits.empty(); // LCOV_EXCL_LINE: Direct assignment table collection rejects self-increments before this helper is called.
 }
@@ -2845,6 +2836,72 @@ SNLSVConstructorImpl::DirectSequentialConditionalLowering SNLSVConstructorImpl::
   return DirectSequentialConditionalLowering::Lowered;
 }
 
+bool SNLSVConstructorImpl::tryLowerZeroIterationSequentialLoops(const Statement& statement) {
+  // An empty LHS collection alone is not proof: procedural replay also skips
+  // unevaluable bounds. Check the first test with SV sizing and signedness,
+  // and require every branch to be free of other effects.
+  using Kind = slang::ast::StatementKind;
+  std::unordered_set<const Symbol*> counters;
+  std::function<bool(const Statement&)> check = [&](const Statement& source) {
+    const auto* current = unwrapStatement(source);
+    if (current->kind == Kind::Empty) return true;
+    if (current->kind == Kind::List) {
+      const auto& list = current->as<slang::ast::StatementList>().list;
+      for (const auto* item : list) {
+        if (item->kind != Kind::VariableDeclaration && !check(*item)) return false;
+      }
+      // Slang emits a declaration alongside a for-loop with a local index.
+      // A separately declared counter can also have its own initializer.
+      for (const auto* item : list) {
+        if (item->kind != Kind::VariableDeclaration) continue;
+        const auto& variable = item->as<slang::ast::VariableDeclStatement>().symbol;
+        if (!counters.contains(&variable)) return false;
+        if (const auto* init = variable.getInitializer(); init && !isPureProceduralValue(*init)) {
+          return false;
+        }
+      }
+      return true;
+    }
+    if (current->kind == Kind::Conditional) {
+      const auto& cond = current->as<slang::ast::ConditionalStatement>();
+      return cond.conditions.size() == 1 && !cond.conditions[0].pattern &&
+             cond.conditions[0].expr && isPureProceduralValue(*cond.conditions[0].expr) &&
+             check(cond.ifTrue) && (!cond.ifFalse || check(*cond.ifFalse));
+    }
+    if (current->kind != Kind::ForLoop) return false;
+    const auto& loop = current->as<slang::ast::ForLoopStatement>();
+    const Symbol* symbol = nullptr;
+    const Expression* init = nullptr;
+    if (!getForLoopInitializerExpression(loop, symbol, init) ||
+        symbol->kind != slang::ast::SymbolKind::Variable || !loop.stopExpr ||
+        !isPureProceduralValue(*init) || !isPureProceduralValue(*loop.stopExpr)) return false;
+    const auto& counter = symbol->as<slang::ast::VariableSymbol>();
+    if (loop.loopVars.empty()) {
+      const auto& assignment = stripConversions(*loop.initializers.front())
+        ->as<slang::ast::AssignmentExpression>();
+      // Even a zero-trip loop writes its externally declared counter.
+      if (assignment.isCompound() || assignment.isNonBlocking() || assignment.timingControl ||
+          (!counters.contains(symbol) && !isSequentialBlockingTemporary(statement, counter))) {
+        return false;
+      }
+    }
+    slang::ast::EvalContext context(counter);
+    context.pushEmptyFrame();
+    auto value = init->eval(context);
+    if (!value.isInteger() || value.integer().hasUnknown() ||
+        !context.createLocal(&counter, std::move(value)) ||
+        !loop.stopExpr->eval(context).isFalse()) return false;
+    counters.insert(symbol);
+    return true;
+  };
+  if (!check(statement) || counters.empty()) return false;
+  reportWarning("zero_iteration_sequential_loops",
+    "All for-loops in this sequential block execute zero iterations. "
+    "Targets without another driver remain undriven.",
+    getSourceRange(statement));
+  return true;
+}
+
 bool SNLSVConstructorImpl::lowerSequentialMultiAssignmentConditional(
   SNLDesign* design,
   const Statement& stmt,
@@ -2957,6 +3014,7 @@ bool SNLSVConstructorImpl::lowerSequentialMultiAssignmentConditional(
     }
   }
   if (resetLHSExpressions.empty()) {
+    if (tryLowerZeroIterationSequentialLoops(*current)) return true;
     if (ignoredSymbols && !ignoredSymbols->empty()) {
       return true;
     }
@@ -3378,15 +3436,12 @@ bool SNLSVConstructorImpl::lowerSequentialDirectMultiAssignment(
     return false;
   }
   if (lhsExpressions.empty()) {
+    if (tryLowerZeroIterationSequentialLoops(*current)) return true;
     if (ignoredSymbols && !ignoredSymbols->empty()) {
       return true;
     }
-    // LCOV_EXCL_START
-    // collectAssignedLHSExpressions() only reports success for direct-assignment blocks that
-    // contribute at least one assignment target in current parser-backed flows.
     failureReason = "statement does not contain assignments";
     return false;
-    // LCOV_EXCL_STOP
   }
 
   std::vector<const Expression*> flattenedLHSExpressions;

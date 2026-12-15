@@ -6,6 +6,7 @@ import os
 import gzip
 import re
 import shutil
+import subprocess
 import tempfile
 import time
 import threading
@@ -75,6 +76,88 @@ class SNLDBTest(unittest.TestCase):
       else:
         top = db.loadVHDL([path], top="top")
     return db, top
+
+  def test_word_comparisons_models_snapshots_and_verilog_simulation(self):
+    sources = {
+      "sv": """
+module top(input clk, input [2:0] a, input [3:0] b,
+           output [2:0] y, output reg q);
+  assign y[0] = a < b;
+  assign y[1] = $signed(a) < $signed(b);
+  assign y[2] = a == b;
+  always @(posedge clk) q <= a < b;
+endmodule
+""",
+      "vhd": """
+library ieee; use ieee.std_logic_1164.all; use ieee.numeric_std.all;
+entity top is port(clk : in std_logic; a : in std_logic_vector(2 downto 0);
+  b : in std_logic_vector(3 downto 0); y : out std_logic_vector(2 downto 0);
+  q : out std_logic); end;
+architecture rtl of top is begin
+  y(0) <= '1' when unsigned(a) < unsigned(b) else '0';
+  y(1) <= '1' when signed(a) < signed(b) else '0';
+  y(2) <= '1' when unsigned(a) = unsigned(b) else '0';
+  process(clk) begin if rising_edge(clk) then
+    if unsigned(a) < unsigned(b) then q <= '1'; else q <= '0'; end if;
+  end if; end process;
+end;
+"""}
+    for language, source in sources.items():
+      with self.subTest(language=language):
+        db, top = self._load_specializations(language, source)
+        models = [instance.getModel() for instance in top.getInstances()
+                  if instance.getModel().isCompare()]
+        self.assertGreaterEqual(len(models), 3)
+        self.assertTrue(any(model.isEquality() for model in models))
+        self.assertTrue(any(model.isSignedCompare() for model in models))
+        self.assertTrue(any(not model.isEquality() and not model.isSignedCompare()
+                            for model in models))
+        with tempfile.TemporaryDirectory() as directory:
+          snapshot = os.path.join(directory, "snapshot")
+          db.dumpNajaIF(snapshot)
+          naja.NLUniverse.get().destroy()
+          naja.NLUniverse.create()
+          restored = naja.NLDB.loadNajaIF(snapshot).getTopDesign()
+          self.assertEqual(len(models), sum(instance.getModel().isCompare()
+                                           for instance in restored.getInstances()))
+          restored.dumpGateLevelVerilog(directory, "netlist.v")
+          with open(os.path.join(directory, "naja_primitives.v")) as stream:
+            definitions = stream.read()
+          self.assertIn("assign Y = A == B;", definitions)
+          self.assertIn("$signed(A) < $signed(B)", definitions)
+          if not shutil.which("iverilog") or not shutil.which("vvp"):
+            continue
+          bench = os.path.join(directory, "bench.v")
+          with open(bench, "w") as stream:
+            stream.write("""
+module bench;
+  reg clk; reg [2:0] a; reg [3:0] b;
+  wire [2:0] y; wire q;
+  integer i,j;
+  top dut(.clk(clk), .a(a), .b(b), .y(y), .q(q));
+  initial begin
+    clk=0;
+    for(i=0;i<8;i=i+1) for(j=0;j<16;j=j+1) begin
+      a=i; b=j; #2;
+      if(y !== {a==b, $signed(a)<$signed(b), a<b}) begin
+        $display("comparison mismatch %d %d %b",i,j,y); $finish(1);
+      end
+      clk=1; #2;
+      if(q !== (a<b)) begin $display("registered comparison mismatch"); $finish(1); end
+      clk=0;
+    end
+    $display("PASS"); $finish;
+  end
+endmodule
+""")
+          executable = os.path.join(directory, "simulation")
+          subprocess.run([shutil.which("iverilog"), "-g2001", "-s", "bench", "-o", executable,
+                          bench, os.path.join(directory, "netlist.v"),
+                          os.path.join(directory, "naja_primitives.v")], check=True,
+                         capture_output=True, text=True)
+          result = subprocess.run([shutil.which("vvp"), executable], check=True,
+                                  capture_output=True, text=True)
+          self.assertIn("PASS", result.stdout)
 
   def test_selected_top_retains_source_name_with_parameter_overrides(self):
     source = """
@@ -719,6 +802,165 @@ endmodule
     if naja.NLUniverse.get():
       naja.NLUniverse.get().destroy()
 
+  def checkFunctionDiagnostics(self, files, expected):
+    with tempfile.TemporaryDirectory() as directory:
+      paths = []
+      for name, text in files.items():
+        paths.append(os.path.join(directory, name))
+        with open(paths[-1], "w", encoding="utf-8") as source:
+          source.write(text)
+      report = os.path.join(directory, "report.log")
+      db = naja.NLDB.create(naja.NLUniverse.get())
+      with self.assertRaises(naja.SystemVerilogUnsupportedError) as caught:
+        db.loadSystemVerilog(paths, diagnostics_report_path=report)
+      error = caught.exception
+      with open(report, encoding="utf-8") as stream:
+        log = stream.read()
+      header = f"Unsupported SystemVerilog elements encountered ({len(expected)}):"
+      self.assertIn(header, str(error))
+      self.assertNotIn("Unsupported RHS", str(error))
+      self.assertIn(f'failure.reason="{header}', log)
+      self.assertIn(f'report.path="{report}"', log)
+      self.assertIn(f'count.naja_unsupported_error.occurrences={len(expected)}\n', log)
+      self.assertIn('count.naja_unsupported_error.codes=1\n', log)
+      self.assertEqual(len(expected), len(error.unsupported_elements))
+      for item, (file, line, column, function, construct, chains) in zip(
+          error.unsupported_elements, expected):
+        self.assertEqual("sv.unsupported.function_body", item["code"])
+        self.assertEqual((file, line, column, function),
+          (os.path.basename(item["file"]), item["line"], item["column"], item["function"]))
+        message = f"{item['file']}:{line}:{column}: {construct} is not supported in function '{function}'"
+        location = f'file="{item["file"]}" line={line} column={column}'
+        self.assertIn(f'code="sv_unsupported_function_body" {location}', log)
+        self.assertEqual(len(chains), len(item["call_chains"]))
+        for index, (chain, frames) in enumerate(zip(chains, item["call_chains"]), 1):
+          self.assertEqual(len(chain), len(frames))
+          for depth, ((name, row, col, caller, context), frame) in enumerate(zip(chain, frames), 1):
+            self.assertEqual((name, row, col, caller, context), (os.path.basename(frame["file"]),
+              frame["line"], frame["column"], frame["caller"], frame["context"]))
+            message += f"\n   called from {frame['file']}:{row}:{col} in "
+            message += (f"function '{caller}'" if context == "function" else
+                        f"module '{caller}' ({context})")
+            self.assertIn(
+              f'function_frame {location} function="{function}" chain={index} depth={depth} '
+              f'caller_file="{frame["file"]}" caller_line={row} caller_column={col} '
+              f'caller="{caller}" context="{context}"', log)
+        self.assertEqual(message, item["message"])
+        self.assertIn(message, str(error))
+        self.assertIn(message.replace("\n", "\\n"), log)
+
+  def testFunctionLoopReturnDiagnostics(self):
+    self.checkFunctionDiagnostics({"loop.sv": """\
+module top(input logic x, output logic y);
+  function automatic logic choose(input logic v);
+    for (int i=0; i<3; ++i) begin
+      if (v == i) return $urandom_range(v);
+    end
+    return 0;
+  endfunction
+  assign y = choose(x);
+endmodule
+"""}, [("loop.sv", 4, 26, "choose", "$urandom_range",
+        [[("loop.sv", 8, 14, "top", "continuous assign")]])])
+
+  def testPackageFunctionDiagnostics(self):
+    self.checkFunctionDiagnostics({"functions.sv": """\
+package pkg;
+  function automatic logic f(input logic x);
+    return $urandom_range(x);
+  endfunction
+endpackage
+""", "calls.sv": """\
+module first(input logic x, output logic y);
+  assign y = pkg::f(x);
+endmodule
+module second(input logic x, output logic y);
+  always_comb y = pkg::f(x);
+endmodule
+module top(input logic x, output logic a,b);
+  first u(x,a);
+  second v(x,b);
+endmodule
+"""}, [("functions.sv", 3, 12, "pkg::f", "$urandom_range",
+        [[("calls.sv", 2, 14, "first", "continuous assign")],
+         [("calls.sv", 5, 19, "second", "always_comb")]])])
+
+  def testNestedFunctionDiagnostics(self):
+    self.checkFunctionDiagnostics({"nested.sv": """\
+module top(input logic clk, input logic [7:0] x, output logic [7:0] y);
+  function automatic logic [7:0] f(input logic [7:0] v);
+    return v ** v;
+  endfunction
+  function automatic logic [7:0] g(input logic [7:0] v);
+    return f(v);
+  endfunction
+  always_ff @(posedge clk) y <= g(x);
+endmodule
+"""}, [("nested.sv", 3, 12, "f", "binary operator '**'",
+        [[("nested.sv", 8, 33, "top", "always_ff"),
+          ("nested.sv", 6, 12, "g", "function")]])])
+
+  def testSiblingFunctionDiagnostics(self):
+    self.checkFunctionDiagnostics({"siblings.sv": """\
+module top(input logic [7:0] x, y, output logic [7:0] a,b,c);
+  function automatic logic [7:0] f(input logic [7:0] v);
+    return v ** v;
+  endfunction
+  always_comb begin
+    a = f(x) | f(y);
+    b = f(y);
+    c = f(2);
+  end
+endmodule
+"""}, [("siblings.sv", 3, 12, "f", "binary operator '**'",
+        [[("siblings.sv", 6, 9, "top", "always_comb")],
+         [("siblings.sv", 6, 16, "top", "always_comb")],
+         [("siblings.sv", 7, 9, "top", "always_comb")]])])
+
+  def testFunctionAssignmentDiagnostics(self):
+    chains = [[("values.sv", 8, 14, "top", "continuous assign")]]
+    self.checkFunctionDiagnostics({"values.sv": """\
+module top(input [7:0] x, output [7:0] y);
+  function automatic logic [7:0] f(input logic [7:0] v);
+    logic [7:0] a, b;
+    a = $urandom_range(v);
+    b = $countbits(v, 1'b0);
+    return a + b;
+  endfunction
+  assign y = f(x);
+endmodule
+"""}, [("values.sv", 4, 9, "f", "$urandom_range", chains),
+       ("values.sv", 5, 9, "f", "$countbits", chains)])
+
+  def testFunctionCaseDiagnosticsAtPort(self):
+    chains = [[("arms.sv", 9, 10, "top", "port connection")]]
+    self.checkFunctionDiagnostics({"arms.sv": """\
+module sink(input logic x, output logic y); assign y = x; endmodule
+module top(input [1:0] x, output logic y);
+  function automatic logic f(input logic [1:0] v);
+    case(v)
+      0: return $urandom_range(v);
+      default: return $countbits(v,1'b0);
+    endcase
+  endfunction
+  sink u(f(x), y);
+endmodule
+"""}, [("arms.sv", 6, 23, "f", "$countbits", chains),
+       ("arms.sv", 5, 17, "f", "$urandom_range", chains)])
+
+  def testDistinctFunctionDiagnostics(self):
+    chains = [[("branches.sv", 6, 14, "top", "continuous assign")]]
+    self.checkFunctionDiagnostics({"branches.sv": """\
+module top(input logic x, output logic y);
+  function automatic logic f(input logic v);
+    if (v) return $urandom_range(v);
+    return 1'($countbits(v, 1'b0));
+  endfunction
+  assign y = f(x);
+endmodule
+"""}, [("branches.sv", 3, 19, "f", "$urandom_range", chains),
+       ("branches.sv", 4, 15, "f", "$countbits", chains)])
+
   def test(self):
     u = naja.NLUniverse.get()
     self.assertIsNotNone(u)
@@ -991,12 +1233,128 @@ architecture rtl of add4 is begin s <= a + b; end;
           else:
             top = db.loadSystemVerilog([hdl.name], diagnostics_report_path=None)
         arithmetic = [i for i in top.getInstances() if not i.getModel().isAssign()]
-        expected = ["naja_add__w4"] if suffix == ".v" else ["naja_fa"] * 4
+        expected = ["naja_add__w4"]
         self.assertEqual([i.getModel().getName() for i in arithmetic], expected)
         db.destroy()
 
+  def testWordArithmeticAndExplicitLowering(self):
+    sources = {
+      "vhd": """
+library ieee; use ieee.std_logic_1164.all; use ieee.numeric_std.all;
+entity sample is port (clk: in std_logic; x: in unsigned(4 downto 0);
+  z: in unsigned(2 downto 0); value: out unsigned(7 downto 0);
+  total: out unsigned(5 downto 0); delta: out signed(4 downto 0);
+  scaled: out signed(7 downto 0); lanes: out unsigned(9 downto 0)); end;
+architecture rtl of sample is
+  signal phase: integer range 0 to 255 := 0;
+begin
+  process(clk) begin
+    if rising_edge(clk) then
+      if phase = 255 then phase <= 0; else phase <= phase + 1; end if;
+    end if;
+  end process;
+  value <= to_unsigned(phase, 8);
+  total <= resize(z, 6) + x;
+  delta <= signed(z) - signed(x);
+  scaled <= signed(x) * signed(z);
+  process(all) begin
+    for k in 1 to 2 loop
+      lanes(5*k-1 downto 5*k-5) <= x + k;
+    end loop;
+  end process;
+end;
+""",
+      "sv": """
+module sample(input logic clk, input logic [4:0] x, input logic [2:0] z,
+  output logic [7:0] value, output logic [5:0] total,
+  output logic signed [4:0] delta, output logic signed [7:0] scaled,
+  output logic [9:0] lanes);
+  initial value = 0;
+  always_ff @(posedge clk) value <= value + 1'b1;
+  always_comb begin
+    total = x + z;
+    delta = $signed(z) - $signed(x);
+    scaled = $signed(x) * $signed(z);
+    lanes[4:0] = x;
+    lanes[4:0]++;
+    lanes[9:5] = x + 5'd2;
+  end
+endmodule
+"""
+    }
+    bench = """
+module bench;
+  reg clk;
+  reg [4:0] x;
+  reg [2:0] z;
+  wire [7:0] value;
+  wire [5:0] total;
+  wire signed [4:0] delta;
+  wire signed [7:0] scaled;
+  wire [9:0] lanes;
+  integer i;
+  sample dut(clk, x, z, value, total, delta, scaled, lanes);
+  initial begin
+    clk = 0;
+    for (i = 0; i < 512; i = i+1) begin
+      {x,z} = i;
+      #1 clk = 1;
+      #1 clk = 0;
+      if (value !== (i+1)%256 || total !== x+z ||
+          delta !== $signed(z)-$signed(x) || scaled !== $signed(x)*$signed(z) ||
+          lanes !== {x+5'd2, x+5'd1}) begin
+        $display("mismatch at %d", i);
+        $finish;
+      end
+    end
+    $display("PASS");
+  end
+endmodule
+"""
+    expected = ["add__w8", "add__w6", "add__w5", "add__w5", "sub__w5", "mul__w8"]
+    for language, source in sources.items():
+      with self.subTest(language=language), tempfile.TemporaryDirectory() as directory:
+        path = os.path.join(directory, "sample." + language)
+        with open(path, "w") as stream:
+          stream.write(source)
+        db = naja.NLDB.create(naja.NLUniverse.get())
+        if language == "vhd":
+          with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            top = db.loadVHDL(path, diagnostics_report_path=None)
+        else:
+          top = db.loadSystemVerilog([path], diagnostics_report_path=None)
+        models = [i.getModel().getName() for i in top.getInstances()]
+        self.assertNotIn("naja_fa", models)
+        self.assertCountEqual([m for m in models if m.startswith(("naja_add", "naja_sub", "naja_mul"))],
+                              ["naja_" + m for m in expected])
+        for lowered in (False, True):
+          if lowered:
+            self.assertEqual(len(expected), top.lowerArithmetic())
+            self.assertEqual(0, top.lowerArithmetic())
+          top.dumpGateLevelVerilog(directory, "design.v")
+          with open(os.path.join(directory, "design.v")) as stream:
+            text = stream.read()
+          ops = re.findall(r"naja_(add|sub|mul) #\(\.WIDTH\((\d+)\)\)", text)
+          if lowered:
+            self.assertFalse(ops)
+            self.assertIn("naja_fa", text)
+          else:
+            self.assertCountEqual([op + "__w" + width for op, width in ops], expected)
+            self.assertNotIn("naja_fa", text)
+            self.assertIn(".B(8'h01)", text)
+            self.assertIn(".B(5'h02)", text)
+          if shutil.which("iverilog") and shutil.which("vvp"):
+            with open(os.path.join(directory, "bench.v"), "w") as stream:
+              stream.write(bench)
+            subprocess.run(["iverilog", "-g2001", "-s", "bench", "-o", "sim", "bench.v",
+                            "design.v", "naja_primitives.v"], cwd=directory, check=True)
+            result = subprocess.run(["vvp", "sim"], cwd=directory, check=True, capture_output=True, text=True)
+            self.assertIn("PASS", result.stdout)
+        db.destroy()
+
   def testVHDLTruncatedArithmetic(self):
-    for operation, adders in [("a + b", 4), ("resize(a * b, 4)", 12)]:
+    for operation, model in [("a + b", "naja_add__w4"), ("resize(a * b, 4)", "naja_mul__w4")]:
       with self.subTest(operation=operation):
         db = naja.NLDB.create(naja.NLUniverse.get())
         source = ("library ieee; use ieee.std_logic_1164.all; use ieee.numeric_std.all; "
@@ -1010,10 +1368,8 @@ architecture rtl of add4 is begin s <= a + b; end;
             warnings.simplefilter("ignore", RuntimeWarning)
             top = db.loadVHDL(hdl.name, diagnostics_report_path=None)
         instances = list(top.getInstances())
-        self.assertEqual(sum(i.getModel().getName() == "naja_fa" for i in instances), adders)
+        self.assertEqual([i.getModel().getName() for i in instances if not i.getModel().isAssign()], [model])
         for instance in instances:
-          if instance.getModel().getName() == "naja_fa":
-            continue
           for term in instance.getInstTerms():
             if term.getDirection() != naja.SNLTerm.Direction.Output:
               continue
@@ -1517,11 +1873,17 @@ endmodule
       models = {instance.getModel().getName(): instance.getModel()
                 for instance in top.getInstances()
                 if instance.getModel().getName().startswith(("naja_mul__", "naja_shift__", "naja_add__", "naja_sub__"))}
-      self.assertEqual(4, len(models))
+      dependencies = {
+          "naja_mul__w11": 22,
+          "naja_add__w6": 12,
+          "naja_sub__w11": 22,
+          "naja_shift__w5_c80_r1_a0": 85,
+      }
+      self.assertEqual(dependencies.keys(), models.keys())
       for name, model in models.items():
-        expected = 85 if name.startswith("naja_shift__") else 22
         for output in model.getBusTerm("Y").getBits():
-          self.assertEqual(expected, sum(1 for _ in naja.SNLDesign.getCombinatorialInputs(output)))
+          self.assertEqual(dependencies[name],
+                           sum(1 for _ in naja.SNLDesign.getCombinatorialInputs(output)))
 
   def testSystemVerilog(self):
     u = naja.NLUniverse.get()
@@ -2010,6 +2372,61 @@ endmodule
     db = naja.NLDB.create(u) 
     with self.assertRaises(RuntimeError) as context: db.dumpNajaIF()
     with self.assertRaises(RuntimeError) as context: db.dumpNajaIF(db)
+
+class BitwiseGateTest(unittest.TestCase):
+  def tearDown(self):
+    if naja.NLUniverse.get():
+      naja.NLUniverse.get().destroy()
+
+  def test_word_gate_api(self):
+    with self.assertRaises(RuntimeError):
+      naja.getOrCreateWordBitwiseGate("and", 2, 4)
+    u = naja.NLUniverse.create()
+    db = naja.NLDB.create(u)
+    top = naja.SNLDesign.create(naja.NLLibrary.create(db), "top")
+    self.assertFalse(top.isWordBitwiseGate())
+    for gate in ("and", "nand", "or", "nor", "xor", "xnor", "buf", "not"):
+      count = 1 if gate in ("buf", "not") else 3
+      for width in (1, 4, 33):
+        model = naja.getOrCreateWordBitwiseGate(gate, count, width)
+        self.assertEqual(model, naja.getOrCreateWordBitwiseGate(gate, count, width))
+        self.assertTrue(model.isWordBitwiseGate())
+        self.assertFalse(model.isScalarGate())
+        self.assertEqual(gate, model.getWordBitwiseGateType())
+        self.assertEqual((gate, count, width), model.getWordBitwiseGateSignature())
+        self.assertEqual("Y", model.getWordBitwiseGateOutput().getName())
+        for operand in range(count):
+          term = model.getWordBitwiseGateOperand(operand)
+          self.assertEqual("A" + str(operand), term.getName())
+          self.assertEqual(width, term.getWidth())
+          self.assertIsInstance(term, naja.SNLBusTerm)
+        with self.assertRaises(RuntimeError): model.getWordBitwiseGateOperand(count)
+        with self.assertRaises(OverflowError): model.getWordBitwiseGateOperand(-1)
+        with self.assertRaises(TypeError): model.getWordBitwiseGateOperand("a")
+    with self.assertRaises(RuntimeError): top.getWordBitwiseGateSignature()
+    with self.assertRaises(RuntimeError): top.getWordBitwiseGateType()
+    with self.assertRaises(RuntimeError): top.getWordBitwiseGateOperand(0)
+    with self.assertRaises(RuntimeError): top.getWordBitwiseGateOutput()
+    for args in (("and", 1, 4), ("not", 2, 4), ("unknown", 2, 4)):
+      with self.assertRaises(RuntimeError): naja.getOrCreateWordBitwiseGate(*args)
+    for args in (("and", 0, 4), ("and", 2, 0), ("and", -1, 4)):
+      with self.assertRaises(ValueError): naja.getOrCreateWordBitwiseGate(*args)
+    with self.assertRaises(TypeError): naja.getOrCreateWordBitwiseGate()
+
+  def test_scalar_and_word_families_are_distinct(self):
+    universe = naja.NLUniverse.create()
+    db = naja.NLDB.create(universe)
+    with tempfile.TemporaryDirectory() as directory:
+      source = os.path.join(directory, "scalar.v")
+      with open(source, "w", encoding="utf-8") as stream:
+        stream.write("module scalar(input a, b, output y); and g(y, a, b); endmodule\n")
+      db.loadGateLevelVerilog([source])
+    scalar = universe.getTopDesign().getInstance("g").getModel()
+    word = naja.getOrCreateWordBitwiseGate("and", 2, 1)
+    self.assertTrue(scalar.isScalarGate())
+    self.assertFalse(scalar.isWordBitwiseGate())
+    self.assertFalse(word.isScalarGate())
+    self.assertTrue(word.isWordBitwiseGate())
 
 if __name__ == '__main__':
   faulthandler.enable()

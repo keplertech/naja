@@ -43,13 +43,16 @@ class ConstantPropagation {
   unsigned computeOutputValueForConstantInstance(DNLID instanceID);
   unsigned computeOutputValueForPartiallyConstantInstance(DNLID instanceID);
   unsigned computeOutputValue(DNLID instanceID);
+  unsigned computeOutputBitValue(const DNLInstanceFull& instance,
+                                 const SNLTruthTable& table);
   //void computOuputValuesforHalfAdder(DNLID instanceID);
   void performConstantPropagationAnalysis();
   void propagateConstants();
   void changeDriverToLocal0(SNLInstTerm* term, DNLID id);
   void changeDriverToLocal1(SNLInstTerm* term, DNLID id);
   DNLFull* dnl_ = nullptr;
-  std::unordered_map<NLID::DesignID, DNLID> designObjectID2Type_;
+  // A design ID is only unique within its library; keep the full identity.
+  std::unordered_map<NLID, Type> designNLID2Type_;
   std::set<DNLID> initialConstants0_;
   std::set<DNLID> initialConstants1_;
   std::set<DNLID> constants0_;

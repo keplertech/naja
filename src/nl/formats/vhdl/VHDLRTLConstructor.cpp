@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 The Naja authors <https://github.com/najaeda/naja/blob/main/AUTHORS>
 // SPDX-License-Identifier: Apache-2.0
 
+#include "VHDLRTLBitwiseEvaluation.h"
 #include "VHDLRTLConstructor.h"
 #include "VHDLSourceInfo.h"
 
@@ -1290,7 +1291,7 @@ class RTLConstructor {
     };
     auto* valid = lessThan(uint64_t(high) + 1);
     if (low) valid = gate("and", gate("not", lessThan(low)), valid);
-    if (low) address = add(address, number(low, {{"integer"}, {}, address.size()}).bits, true);
+    if (low) address = arithmeticBits(address, number(low, {{"integer"}, {}, address.size()}).bits, ArithmeticKind::Subtract);
     return {resize(std::move(address), memories_.at(name).signature.abits), valid};
   }
 
@@ -4104,7 +4105,7 @@ class RTLConstructor {
         {"xor", Gate::Xor}, {"nand", Gate::Nand}, {"nor", Gate::Nor},
         {"xnor", Gate::Xnor}, {"not", Gate::Not}};
     auto* output = origin(SNLScalarNet::create(design_));
-    origin(SNLRTLPrimitives::createGate(design_, kinds.at(op),
+    origin(SNLRTLPrimitives::createWordBitwiseGate(design_, kinds.at(op),
         std::vector<SNLNet*>(inputs.begin(), inputs.end()), output));
     gates_.emplace(cacheKey, output);
     return output;
@@ -4139,26 +4140,44 @@ class RTLConstructor {
     return cachedGate(op, b ? Bits{a, b} : Bits{a});
   }
 
-  Bits add(const Bits& left, const Bits& right, bool subtract) {
-    const auto cacheKey = std::make_tuple(left, right, subtract);
-    if (const auto found = adders_.find(cacheKey); found != adders_.end()) return found->second;
-    Bits result(left.size());
-    auto* carry = constant(subtract);
-    for (size_t i = left.size(); i; --i) {
-      auto* a = left[i - 1];
-      auto* b = subtract ? gate("not", right[i - 1]) : right[i - 1];
-      auto* sum = origin(SNLScalarNet::create(design_));
-      auto* carryOut = i > 1 ? origin(SNLScalarNet::create(design_)) : nullptr;
-      auto* instance = origin(SNLInstance::create(design_, NLDB0::getFA()));
-      instance->getInstTerm(NLDB0::getFAInputA())->setNet(a);
-      instance->getInstTerm(NLDB0::getFAInputB())->setNet(b);
-      instance->getInstTerm(NLDB0::getFAInputCI())->setNet(carry);
-      instance->getInstTerm(NLDB0::getFAOutputS())->setNet(sum);
-      instance->getInstTerm(NLDB0::getFAOutputCO())->setNet(carryOut);
-      result[i - 1] = sum;
-      carry = carryOut;
+  Bits wordGate(const std::string& op, const Bits& left, const Bits& right = {}) {
+    if (left.empty()) return {};
+    if (left.size() == 1) return {gate(op, left.front(), right.empty() ? nullptr : right.front())};
+    if (std::all_of(left.begin(), left.end(), [this](auto* bit) { return constantValue(bit).has_value(); }) &&
+        std::all_of(right.begin(), right.end(), [this](auto* bit) { return constantValue(bit).has_value(); })) {
+      Bits result;
+      for (size_t i = 0; i < left.size(); ++i)
+        result.push_back(gate(op, left[i], right.empty() ? nullptr : right[i]));
+      return result;
     }
-    adders_.emplace(cacheKey, result);
+    using K = SNLRTLPrimitives::GateKind;
+    static const std::map<std::string, K> kinds{{"and", K::And}, {"or", K::Or},
+        {"xor", K::Xor}, {"nand", K::Nand}, {"nor", K::Nor}, {"xnor", K::Xnor}, {"not", K::Not}};
+    auto* output = origin(SNLBusNet::create(design_, left.size() - 1, 0));
+    Bits result;
+    for (auto* bit : output->getBusBits()) result.push_back(bit);
+    // VHDL values use declaration order. Convert positions explicitly to LSB first.
+    std::vector<Bits> operands{Bits(left.rbegin(), left.rend())};
+    if (!right.empty()) operands.emplace_back(right.rbegin(), right.rend());
+    origin(SNLRTLPrimitives::createWordBitwiseGate(design_, kinds.at(op), operands,
+        Bits(result.rbegin(), result.rend())));
+    return result;
+  }
+
+  using ArithmeticKind = SNLRTLPrimitives::ArithmeticKind;
+
+  Bits arithmeticBits(const Bits& left, const Bits& right, ArithmeticKind kind) {
+    if (left.empty()) return {}; // Type-only evaluation or no demanded bits.
+    const auto cacheKey = std::make_tuple(left, right, kind);
+    if (const auto found = arithmetic_.find(cacheKey); found != arithmetic_.end()) return found->second;
+    auto* output = origin(SNLBusNet::create(design_, left.size() - 1, 0));
+    Bits result;
+    for (auto* bit : output->getBusBits()) result.push_back(bit);
+    // VHDL values follow declaration order, with the rightmost bit least significant.
+    origin(SNLRTLPrimitives::createArithmetic(design_, kind,
+        Bits(left.rbegin(), left.rend()), Bits(right.rbegin(), right.rend()),
+        Bits(result.rbegin(), result.rend())));
+    arithmetic_.emplace(cacheKey, result);
     return result;
   }
 
@@ -4225,16 +4244,41 @@ class RTLConstructor {
   }
   SNLBitNet* equal(const Bits& a, const Bits& b) {
     if (a.size() != b.size()) fail("internal comparison width mismatch");
-    Bits matches;
-    for (size_t i = 0; i < a.size(); ++i) {
-      auto* match = gate("xnor", a[i], b[i]);
-      if (const auto value = constantValue(match)) {
-        if (!*value) return constant(false);
-      } else matches.push_back(match);
+    if (a.empty() || a == b) return constant(true);
+    if (a.size() == 1 && (constantValue(a.front()) || constantValue(b.front())))
+      return gate("xnor", a.front(), b.front());
+    const auto nonbinary = [](auto* bit) { return bit->isConstantX() || bit->isConstantZ(); };
+    if (std::any_of(a.begin(), a.end(), nonbinary) || std::any_of(b.begin(), b.end(), nonbinary)) {
+      Bits matches;
+      for (size_t bit = 0; bit < a.size(); ++bit) {
+        auto* match = gate("xnor", a[bit], b[bit]);
+        if (const auto value = constantValue(match)) {
+          if (!*value) return constant(false);
+        } else matches.push_back(match);
+      }
+      if (matches.empty()) return constant(true);
+      if (matches.size() == 1) return matches.front();
+      return cachedGate("and", std::move(matches));
     }
-    if (matches.empty()) return constant(true);
-    if (matches.size() == 1) return matches.front();
-    return cachedGate("and", std::move(matches));
+    const bool known = std::all_of(a.begin(), a.end(), [this](auto* bit) { return constantValue(bit).has_value(); }) &&
+        std::all_of(b.begin(), b.end(), [this](auto* bit) { return constantValue(bit).has_value(); });
+    if (known) {
+      for (size_t bit = 0; bit < a.size(); ++bit)
+        if (constantValue(a[bit]) != constantValue(b[bit])) return constant(false);
+      return constant(true);
+    }
+    const auto cacheKey = std::make_pair(a, b);
+    if (const auto found = equalities_.find(cacheKey); found != equalities_.end()) return reuse(found->second);
+    auto* model = NLDB0::getOrCreateCompare(a.size(), true);
+    auto* instance = origin(SNLInstance::create(design_, model));
+    for (size_t bit = 0; bit < a.size(); ++bit) {
+      instance->setTermNet(NLDB0::getCompareInputA(model)->getBit(bit), a[a.size() - 1 - bit]);
+      instance->setTermNet(NLDB0::getCompareInputB(model)->getBit(bit), b[b.size() - 1 - bit]);
+    }
+    auto* result = origin(SNLScalarNet::create(design_));
+    instance->setTermNet(NLDB0::getCompareOutput(model), result);
+    equalities_.emplace(cacheKey, result);
+    return result;
   }
   SNLBitNet* compareBits(const Bits& left, const Bits& right, const std::string& op, bool signedOperands = false) {
     if (left.size() != right.size() || left.empty()) fail("internal comparison width mismatch");
@@ -4243,18 +4287,17 @@ class RTLConstructor {
       return op == "=" ? result : gate("not", result);
     }
     const bool reverse = op == ">" || op == "<=";
-    const auto& a = reverse ? right : left;
-    const auto& b = reverse ? left : right;
-    auto* less = constant(false);
-    for (size_t i = a.size(); i; --i) {
-      auto* x = a[i-1];
-      auto* y = b[i-1];
-      if (signedOperands && i == 1) {
-        x = gate("not", x);
-        y = gate("not", y);
-      }
-      less = gate("or", gate("and", gate("not", x), y), gate("and", gate("xnor", x, y), less));
+    auto* model = NLDB0::getOrCreateCompare(left.size(), false, signedOperands);
+    auto* instance = origin(SNLInstance::create(design_, model));
+    for (size_t bit = 0; bit < left.size(); ++bit) {
+      const auto position = left.size() - 1 - bit;
+      instance->setTermNet(NLDB0::getCompareInputA(model)->getBit(bit),
+          reverse ? right[position] : left[position]);
+      instance->setTermNet(NLDB0::getCompareInputB(model)->getBit(bit),
+          reverse ? left[position] : right[position]);
     }
+    auto* less = origin(SNLScalarNet::create(design_));
+    instance->setTermNet(NLDB0::getCompareOutput(model), less);
     return op == "<=" || op == ">=" ? gate("not", less) : less;
   }
 
@@ -4461,7 +4504,7 @@ class RTLConstructor {
         !std::all_of(value.bits.begin(), value.bits.end(), [](auto* bit) { return bit->isConstant(); })) {
       auto offset = resize(address.bits, width + 1);
       if (bounds.ascending)
-        offset = add(number(bounds.right, {{"integer"}, {}, width + 1}).bits, offset, true);
+        offset = arithmeticBits(number(bounds.right, {{"integer"}, {}, width + 1}).bits, offset, ArithmeticKind::Subtract);
       Bits data(value.bits.rbegin(), value.bits.rend());
       std::reverse(offset.begin(), offset.end());
       auto* output = origin(SNLBusNet::create(design_, 0, 0));
@@ -4469,7 +4512,7 @@ class RTLConstructor {
       value.bits = {output->getBit(0)};
       return value;
     }
-    if (low) address.bits = add(address.bits, number(low, {{"integer"}, {}, width}).bits, true);
+    if (low) address.bits = arithmeticBits(address.bits, number(low, {{"integer"}, {}, width}).bits, ArithmeticKind::Subtract);
     Bits data;
     for (size_t entry = 0; entry < bounds.size(); ++entry) {
       const auto position = bounds.ascending ? entry : bounds.size() - 1 - entry;
@@ -4559,27 +4602,6 @@ class RTLConstructor {
         !sliceRange(*expr.right, objects_.at(memoryName).value.shape.ranges.front()))
       return readMemory(memoryName, *expr.right, state);
     return readIndex(readSelected(*expr.left, state), *expr.right, state);
-  }
-
-  // Operands are extended to the result width before multiplying. Modulo
-  // 2**width multiplication then serves both unsigned and two's-complement bits.
-  Bits multiply(const Bits& left, const Bits& right) {
-    const auto width = left.size();
-    Bits result(width, constant(false));
-    bool accumulated = false;
-    for (size_t shift = 0; shift < width; ++shift) {
-      if (constantValue(right[width - 1 - shift]) == false) continue;
-      Bits row(width, constant(false));
-      for (size_t i = shift; i < width; ++i)
-        row[width - 1 - i] = gate("and", left[width - 1 - i + shift], right[width - 1 - shift]);
-      if (std::all_of(row.begin(), row.end(), [&](auto* bit) {
-            return constantValue(bit) == false;
-          })) continue;
-      // Match SV: the first nonzero partial product needs no addition.
-      result = accumulated ? add(result, row, false) : std::move(row);
-      accumulated = true;
-    }
-    return result;
   }
 
   Shape concatenatedAggregateShape(const Expr& aggregate, const Shape& context) {
@@ -5236,14 +5258,15 @@ class RTLConstructor {
         for (auto* bit : value.bits) if (bit->isConstantX() || bit->isConstantZ())
           fail("explicit X/Z operands in arithmetic are unsupported");
         if (expr.text != "+" && usedWidth) {
-          const auto negated = add(Bits(value.bits.size(), constant(false)), value.bits, true);
+          const auto negated = arithmeticBits(Bits(value.bits.size(), constant(false)), value.bits, ArithmeticKind::Subtract);
           value.bits = expr.text == "abs" ? mux(value.bits.front(), negated, value.bits) : negated;
         }
       } else {
         if (expr.text != "not" || value.shape.integerWidth || value.shape.enumeration || !value.shape.fields.empty())
           fail("unsupported hardware unary operator");
-        for (size_t i = value.bits.size() - std::min(usedWidth, value.bits.size()); i < value.bits.size(); ++i)
-          value.bits[i] = gate("not", value.bits[i]);
+        const auto first = value.bits.size() - std::min(usedWidth, value.bits.size());
+        const auto result = wordGate("not", Bits(value.bits.begin() + first, value.bits.end()));
+        std::copy(result.begin(), result.end(), value.bits.begin() + first);
       }
     } else if (expr.kind == Expr::Kind::Binary) {
       const bool ordering = expr.text == "<" || expr.text == "<=" || expr.text == ">" || expr.text == ">=";
@@ -5377,6 +5400,8 @@ class RTLConstructor {
               std::any_of(right.bits.begin(), right.bits.end(), nonbinary))
             fail("explicit X/Z operands in arithmetic and comparisons are unsupported");
         }
+        const auto arithmeticKind = expr.text == "*" ? ArithmeticKind::Multiply :
+            expr.text == "-" ? ArithmeticKind::Subtract : ArithmeticKind::Add;
         const bool unsignedOperands = numeric_ && left.shape.types.front() == "unsigned";
         const bool numericSigned = numeric_ && left.shape.types.front() == "signed";
         const bool signedOperands = numericSigned || (signed_ && left.shape.types.front() == "std_logic_vector");
@@ -5398,9 +5423,7 @@ class RTLConstructor {
           if (comparison) {
             auto* result = usedWidth ? compareBits(left.bits, right.bits, expr.text, true) : constant(false);
             value = {{{"boolean"}, {}}, {result}};
-          } else if (expr.text == "*") {
-            value.bits = multiply(left.bits, right.bits);
-          } else value.bits = add(left.bits, right.bits, expr.text == "-");
+          } else value.bits = arithmeticBits(left.bits, right.bits, arithmeticKind);
           if (!comparison) value.bits = resize(std::move(value.bits), width);
           if (expected && !compatible(value.shape, *expected)) fail("assignment or expression type/length mismatch");
           return value;
@@ -5421,9 +5444,7 @@ class RTLConstructor {
           if (comparison) {
             auto* result = usedWidth ? compareBits(left.bits, right.bits, expr.text) : constant(false);
             value = {{{"boolean"}, {}}, {result}};
-          } else if (expr.text == "*") {
-            value.bits = multiply(left.bits, right.bits);
-          } else value.bits = add(left.bits, right.bits, expr.text == "-");
+          } else value.bits = arithmeticBits(left.bits, right.bits, arithmeticKind);
           if (!comparison) value.bits = resize(std::move(value.bits), width);
           if (expected && !compatible(value.shape, *expected))
             fail("assignment or expression type/length mismatch");
@@ -5451,17 +5472,18 @@ class RTLConstructor {
           const auto resultWidth = left.shape.integerWidth ?
               (expected && expected->integerWidth ? expected->integerWidth : size_t(32)) : left.bits.size();
           if (left.shape.integerWidth) { value.shape.integerWidth = resultWidth; value.shape.signedInteger = true; }
-          const auto width = std::min(usedWidth,
-              resultWidth);
-          value.bits = resize(expr.text == "*" ? multiply(integerBits(left, width), integerBits(right, width)) :
-              add(integerBits(left, width), integerBits(right, width), expr.text == "-"), resultWidth);
+          const auto width = std::min(usedWidth, resultWidth);
+          value.bits = resize(arithmeticBits(integerBits(left, width),
+              integerBits(right, width), arithmeticKind), resultWidth);
         } else {
           if (left.shape.ranges.size() > 1 || left.shape.integerWidth || !left.shape.fields.empty())
             fail("bitwise operators require scalar logic, boolean or logic vectors");
           value.shape = left.shape;
           value.bits = Bits(left.bits.size(), constant(false));
-          for (size_t i = left.bits.size() - std::min(usedWidth, left.bits.size()); i < left.bits.size(); ++i)
-            value.bits[i] = gate(expr.text, left.bits[i], right.bits[i]);
+          const auto first = left.bits.size() - std::min(usedWidth, left.bits.size());
+          const auto result = wordGate(expr.text, Bits(left.bits.begin() + first, left.bits.end()),
+              Bits(right.bits.begin() + first, right.bits.end()));
+          std::copy(result.begin(), result.end(), value.bits.begin() + first);
         }
       }
     } else fail("unsupported RTL expression");
@@ -5510,8 +5532,22 @@ class RTLConstructor {
           } else if (a && b && *a == *b) result = a;
           else if (a && c && *a == *c) result = a;
           else if (b && c && *b == *c) result = b;
-        } else if (NLDB0::isGate(model)) {
-          const auto op = NLDB0::getGateName(model);
+        } else if (NLDB0::isCompare(model)) {
+          bool equal = true, less = false, known = true;
+          const auto width = NLDB0::getCompareWidth(model);
+          for (size_t bit = 0; bit < width; ++bit) {
+            auto a = read(NLDB0::getCompareInputA(model)->getBit(bit));
+            auto b = read(NLDB0::getCompareInputB(model)->getBit(bit));
+            if (!a || !b) { known = false; break; }
+            if (NLDB0::isSignedCompare(model) && bit + 1 == width) { a = !*a; b = !*b; }
+            if (*a != *b) less = !*a;
+            equal &= *a == *b;
+          }
+          if (known) result = NLDB0::isEquality(model) ? equal : less;
+        } else if (NLDB0::isWordBitwiseGate(model)) {
+          result = naja::NL::vhdl_detail::evaluateBitwiseGate(output, read);
+        } else if (NLDB0::isScalarGate(model)) {
+          const auto op = NLDB0::getScalarGateName(model);
           const bool conjunction = op == "and" || op == "nand";
           const bool disjunction = op == "or" || op == "nor";
           bool accumulator = conjunction, unknown = false, decisive = false;
@@ -5545,8 +5581,8 @@ class RTLConstructor {
         if (SNLDesignModeling::isSequential(model)) {
           const auto role = SNLDesignModeling::getTermRole(term);
           safe = role == SNLDesignModeling::SNLTermRole::DataInput || role == SNLDesignModeling::SNLTermRole::Enable;
-        } else if (NLDB0::isAssign(model) || NLDB0::isGate(model) || NLDB0::isFA(model) ||
-            NLDB0::isMux2(model) || NLDB0::isTableSelect(model) || NLDB0::isShift(model)) {
+        } else if (NLDB0::isAssign(model) || NLDB0::isScalarGate(model) || NLDB0::isWordBitwiseGate(model) || NLDB0::isFA(model) ||
+            NLDB0::isMux2(model) || NLDB0::isTableSelect(model) || NLDB0::isShift(model) || NLDB0::isCompare(model)) {
           for (auto* output : term->getInstance()->getInstTerms()) if (output->getDirection() == SNLTerm::Direction::Output)
             if (output->getNet() && !self(self, output->getNet())) { safe = false; break; }
         } else safe = false;
@@ -6203,10 +6239,10 @@ class RTLConstructor {
       if (!activeOutputs.insert(output).second) fail("combinational cycle in child instance");
       auto* model = output->getDesign();
       std::set<SNLBitTerm*> result;
-      if (NLDB0::isAssign(model) || NLDB0::isGate(model) || NLDB0::isMux2(model) ||
-          NLDB0::isFA(model) || NLDB0::isTableSelect(model) || NLDB0::isShift(model)) {
+      if (NLDB0::isAssign(model) || NLDB0::isScalarGate(model) || NLDB0::isMux2(model) ||
+          NLDB0::isFA(model) || NLDB0::isTableSelect(model) || NLDB0::isShift(model) || NLDB0::isCompare(model)) {
         for (auto* term : model->getBitTerms()) if (term->getDirection() == SNLTerm::Direction::Input) result.insert(term);
-      } else if (NLDB0::isMemory(model)) {
+      } else if (NLDB0::isMemory(model) || NLDB0::isWordBitwiseGate(model)) {
         for (auto* term : SNLDesignModeling::getCombinatorialInputs(output)) result.insert(term);
       } else if (!SNLDesignModeling::isSequential(model)) {
         if (model->isLeaf()) fail("cannot prove an acyclic combinational self-read through instance model: " + model->getName().getString());
@@ -6640,7 +6676,8 @@ class RTLConstructor {
   std::map<std::string, std::optional<std::string>> lines_;
   std::map<std::string, Selection> aliases_;
   std::map<std::pair<std::string, Bits>, SNLBitNet*> gates_;
-  std::map<std::tuple<Bits, Bits, bool>, Bits> adders_;
+  std::map<std::tuple<Bits, Bits, ArithmeticKind>, Bits> arithmetic_;
+  std::map<std::pair<Bits, Bits>, SNLBitNet*> equalities_;
   std::map<std::tuple<SNLBitNet*, Bits, Bits>, Bits> muxes_;
   std::map<std::pair<SNLDesign*, Bits>, Bits> tables_;
   std::set<SNLBitNet*> drivers_, reads_;

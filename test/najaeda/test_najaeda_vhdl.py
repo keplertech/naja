@@ -216,7 +216,8 @@ end;
             netlist.load_vhdl(top_file, diagnostics_report_path=None)
             model = netlist.naja.NLUniverse.get().getTopDesign()
             gates = [gate for gate in model.getInstances()
-                     if gate.getModel().getLibrary().getName() == "and"]
+                     if gate.getModel().isWordBitwiseGate()
+                     and gate.getModel().getWordBitwiseGateType() == "and"]
             self.assertEqual(1, len(gates))
             self.assertEqual([3, 4], [ref[0][1] for ref in gates[0].getSourceOrigins()])
 

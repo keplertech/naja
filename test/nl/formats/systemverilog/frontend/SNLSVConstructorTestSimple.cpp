@@ -1048,10 +1048,10 @@ AnonymousAssignAliasFixture createAnonymousAssignAliasFixture(
   fixture.alias = SNLScalarNet::create(design, aliasName);
   fixture.destination = SNLScalarNet::create(design, NLName("destination"));
 
-  auto* buffer = NLDB0::getOrCreateNOutputGate(NLDB0::GateType::Buf, 1);
+  auto* buffer = NLDB0::getOrCreateNOutputScalarGate(NLDB0::GateType::Buf, 1);
   fixture.producer = SNLInstance::create(design, buffer);
-  fixture.producer->getInstTerm(NLDB0::getGateSingleTerm(buffer))->setNet(fixture.input);
-  auto* outputs = NLDB0::getGateNTerms(buffer);
+  fixture.producer->getInstTerm(NLDB0::getScalarGateSingleTerm(buffer))->setNet(fixture.input);
+  auto* outputs = NLDB0::getScalarGateNTerms(buffer);
   fixture.producerOutput =
     fixture.producer->getInstTerm(outputs->getBitAtPosition(0));
   fixture.producerOutput->setNet(fixture.alias);
@@ -1325,8 +1325,8 @@ TEST_F(SNLSVConstructorTestSimple, parseSimpleModule) {
   for (auto inst : top->getInstances()) {
     if (NLDB0::isAssign(inst->getModel())) {
       assignInst = inst;
-    } else if (NLDB0::isGate(inst->getModel()) &&
-               NLDB0::getGateName(inst->getModel()) == "and") {
+    } else if (NLDB0::isWordBitwiseGate(inst->getModel()) &&
+               NLDB0::getWordBitwiseGateType(inst->getModel()).getString() == "and") {
       andInst = inst;
     }
   }
@@ -1349,13 +1349,9 @@ TEST_F(SNLSVConstructorTestSimple, parseSimpleModule) {
   ASSERT_NE(yBitNet, nullptr);
   EXPECT_EQ(assignOutTerm->getNet(), yBitNet);
 
-  auto andInputs = NLDB0::getGateNTerms(andInst->getModel());
-  auto andOutput = NLDB0::getGateSingleTerm(andInst->getModel());
-  ASSERT_NE(andInputs, nullptr);
-  ASSERT_NE(andOutput, nullptr);
-  auto andIn0 = andInst->getInstTerm(andInputs->getBitAtPosition(0));
-  auto andIn1 = andInst->getInstTerm(andInputs->getBitAtPosition(1));
-  auto andOut = andInst->getInstTerm(andOutput);
+  auto andIn0 = andInst->getInstTerm(NLDB0::getWordBitwiseGateOperand(andInst->getModel(), 0)->getBit(0));
+  auto andIn1 = andInst->getInstTerm(NLDB0::getWordBitwiseGateOperand(andInst->getModel(), 1)->getBit(0));
+  auto andOut = andInst->getInstTerm(NLDB0::getWordBitwiseGateOutput(andInst->getModel())->getBit(0));
   ASSERT_NE(andIn0, nullptr);
   ASSERT_NE(andIn1, nullptr);
   ASSERT_NE(andOut, nullptr);
@@ -1428,7 +1424,7 @@ endmodule
   ASSERT_NE(nullptr, wDecl);
   ASSERT_NE(nullptr, wAssign);
   EXPECT_TRUE(haveEquivalentFanIn(wDecl, wAssign));
-  EXPECT_EQ(2u, countPrimitiveInstances(top, NLDB0::isGate));
+  EXPECT_EQ(2u, countPrimitiveInstances(top, NLDB0::isWordBitwiseGate));
 }
 
 TEST_F(SNLSVConstructorTestSimple, parseGeneratedPackedNetInitializerMatchesAssign) {
@@ -1462,7 +1458,7 @@ endmodule
   for (int bit = 0; bit < 4; ++bit) {
     EXPECT_TRUE(haveEquivalentFanIn(yDecl->getBit(bit), yAssign->getBit(bit))) << bit;
   }
-  EXPECT_EQ(8u, countPrimitiveInstances(top, NLDB0::isGate));
+  EXPECT_EQ(2u, countPrimitiveInstances(top, NLDB0::isWordBitwiseGate));
 }
 
 TEST_F(SNLSVConstructorTestSimple, parseNetDeclarationSubtractionInitializerMatchesAssign) {
@@ -1556,7 +1552,7 @@ endmodule
   for (int bit = 0; bit < 3; ++bit) {
     EXPECT_TRUE(haveEquivalentFanIn(yDecl->getBit(bit), yAssign->getBit(bit))) << bit;
   }
-  EXPECT_EQ(6u, countPrimitiveInstances(top, NLDB0::isGate));
+  EXPECT_EQ(6u, countPrimitiveInstances(top, NLDB0::isWordBitwiseGate));
 }
 
 TEST_F(SNLSVConstructorTestSimple, parseUnsupportedNetInitializerIsReported) {
@@ -3407,11 +3403,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {
-      "Unsupported operand in continuous gate assign",
-      "gate=and",
-      "failed to resolve operand bits"
-    });
+    {"case inside bound without a known constant value is not supported in function 'bad_fn'"});
 }
 
 TEST_F(
@@ -3448,7 +3440,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"Unsupported RHS in continuous assign"});
+    {"incomplete assignment to a static function result is not supported in function 'is_amo'"});
 }
 
 TEST_F(
@@ -3531,7 +3523,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"Unsupported RHS in continuous assign"});
+    {"case inside bound without a known constant value is not supported in function 'is_amo'"});
 }
 
 TEST_F(
@@ -3569,7 +3561,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"Unsupported RHS in continuous assign"});
+    {"case inside bound without a known constant value is not supported in function 'is_amo'"});
 }
 
 TEST_F(
@@ -3607,8 +3599,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"Unsupported RHS in continuous assign in module "
-     "'continuous_assign_bit_slice_resolve_expression_bits_failure_unsupported'"});
+    {"case inside bound without a known constant value is not supported in function 'bad_fn'"});
 }
 
 TEST_F(
@@ -3647,8 +3638,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"Unsupported RHS in continuous assign in module "
-     "'continuous_assign_conditional_resolve_expression_bits_failure_unsupported'"});
+    {"case inside bound without a known constant value is not supported in function 'bad_fn'"});
 }
 
 TEST_F(SNLSVConstructorTestSimple, parseContinuousAssignConditionalShortcutSupported) {
@@ -4151,10 +4141,10 @@ endmodule
 
   size_t orGateCount = 0;
   for (auto inst : top->getInstances()) {
-    if (!NLDB0::isGate(inst->getModel())) {
+    if (!NLDB0::isWordBitwiseGate(inst->getModel())) {
       continue;
     }
-    if (NLDB0::getGateName(inst->getModel()) == "or") {
+    if ((NLDB0::isWordBitwiseGate(inst->getModel()) ? NLDB0::getWordBitwiseGateType(inst->getModel()).getString() : std::string{}) == "or") {
       ++orGateCount;
     }
   }
@@ -4191,8 +4181,8 @@ endmodule
 
   size_t xnorGateCount = 0;
   for (auto inst : top->getInstances()) {
-    if (NLDB0::isGate(inst->getModel()) &&
-        NLDB0::getGateName(inst->getModel()) == "xnor") {
+    if (NLDB0::isWordBitwiseGate(inst->getModel()) &&
+        NLDB0::getWordBitwiseGateType(inst->getModel()).getString() == "xnor") {
       ++xnorGateCount;
     }
   }
@@ -4279,10 +4269,10 @@ endmodule
 
   size_t orGateCount = 0;
   for (auto inst : top->getInstances()) {
-    if (!NLDB0::isGate(inst->getModel())) {
+    if (!NLDB0::isWordBitwiseGate(inst->getModel())) {
       continue;
     }
-    if (NLDB0::getGateName(inst->getModel()) == "or") {
+    if ((NLDB0::isWordBitwiseGate(inst->getModel()) ? NLDB0::getWordBitwiseGateType(inst->getModel()).getString() : std::string{}) == "or") {
       ++orGateCount;
     }
   }
@@ -4324,8 +4314,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"Unsupported RHS in continuous assign in module "
-     "'continuous_assign_conditional_condition_resolve_failure_unsupported'"});
+    {"case inside bound without a known constant value is not supported in function 'bad_cond'"});
 }
 
 TEST_F(SNLSVConstructorTestSimple, parseContinuousAssignInsideItemResolveFailureUnsupported) {
@@ -4359,8 +4348,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"Unsupported RHS in continuous assign in module "
-     "'continuous_assign_inside_item_resolve_failure_unsupported'"});
+    {"case inside bound without a known constant value is not supported in function 'bad_fn'"});
 }
 
 TEST_F(
@@ -4399,8 +4387,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"Unsupported RHS in continuous assign in module "
-     "'continuous_assign_bitwise_not_resolve_expression_bits_failure_unsupported'"});
+    {"case inside bound without a known constant value is not supported in function 'bad_fn'"});
 }
 
 TEST_F(SNLSVConstructorTestSimple,
@@ -4424,7 +4411,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"Unsupported binary operator under bitwise not"});
+    {"case inside bound without a known constant value is not supported in function 'bad_fn'"});
 }
 
 TEST_F(
@@ -4463,8 +4450,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"Unsupported RHS in continuous assign in module "
-     "'continuous_assign_unary_plus_resolve_expression_bits_failure_unsupported'"});
+    {"case inside bound without a known constant value is not supported in function 'bad_fn'"});
 }
 
 TEST_F(
@@ -4502,9 +4488,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"Unsupported RHS in continuous assign in module "
-     "'continuous_assign_element_select_unsupported_reports_details'",
-     "ElementSelect"});
+    {"case inside bound without a known constant value is not supported in function 'bad_fn'"});
 }
 
 TEST_F(
@@ -4590,10 +4574,8 @@ endmodule
     top,
     "generated_genvar_equality_uses_elaborated_index_dump");
   const auto dumpedText = readTextFile(dumpedVerilog);
-  EXPECT_NE(std::string::npos, dumpedText.find("not ("));
-  EXPECT_NE(std::string::npos, dumpedText.find("and ("));
-  EXPECT_NE(std::string::npos, dumpedText.find("addr_i[0]"));
-  EXPECT_NE(std::string::npos, dumpedText.find("addr_i[1]"));
+  EXPECT_NE(std::string::npos, dumpedText.find("naja_eq #(.WIDTH(2))"));
+  EXPECT_NE(std::string::npos, dumpedText.find(".A(addr_i)"));
 }
 
 TEST_F(SNLSVConstructorTestSimple, parseAlwaysCombForSizedCastIndexEqualitySupported) {
@@ -4633,10 +4615,8 @@ endmodule
     top,
     "always_comb_for_sized_cast_index_equality_dump");
   const auto dumpedText = readTextFile(dumpedVerilog);
-  EXPECT_NE(std::string::npos, dumpedText.find("not ("));
-  EXPECT_NE(std::string::npos, dumpedText.find("and ("));
-  EXPECT_NE(std::string::npos, dumpedText.find("addr_i[0]"));
-  EXPECT_NE(std::string::npos, dumpedText.find("addr_i[1]"));
+  EXPECT_NE(std::string::npos, dumpedText.find("naja_eq #(.WIDTH(2))"));
+  EXPECT_NE(std::string::npos, dumpedText.find(".A(addr_i)"));
 }
 
 TEST_F(
@@ -5252,7 +5232,7 @@ endmodule
 
   size_t orGateCount = 0;
   for (auto inst : top->getInstances()) {
-    if (NLDB0::getGateName(inst->getModel()) == "or") {
+    if ((NLDB0::isWordBitwiseGate(inst->getModel()) ? NLDB0::getWordBitwiseGateType(inst->getModel()).getString() : std::string{}) == "or") {
       ++orGateCount;
     }
   }
@@ -5327,8 +5307,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"Unsupported RHS in continuous assign in module "
-     "'continuous_assign_simple_return_function_recursive_unsupported'"});
+    {"recursive call to 'recurse' is not supported in function 'recurse'"});
 }
 
 TEST_F(
@@ -5508,6 +5487,7 @@ endmodule
   auto top = library_->getSNLDesign(
     NLName("always_comb_procedural_function_named_args_and_local_temps_supported"));
   ASSERT_NE(top, nullptr);
+  EXPECT_EQ(48u, top->getInstances().size());
   EXPECT_FALSE(top->isBlackBox());
   EXPECT_NE(top->getNet(NLName("instr_o")), nullptr);
 }
@@ -5585,6 +5565,7 @@ endmodule
   auto top = library_->getSNLDesign(
     NLName("always_comb_function_direct_return_call_supported"));
   ASSERT_NE(top, nullptr);
+  EXPECT_EQ(46u, top->getInstances().size());
   EXPECT_FALSE(top->isBlackBox());
   EXPECT_NE(top->getNet(NLName("instr_o")), nullptr);
 }
@@ -6154,8 +6135,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"Unsupported RHS in continuous assign in module "
-     "'continuous_assign_procedural_return_function_unsupported_statement_kind_unsupported'"});
+    {"while loop is not supported in function 'passthrough'"});
 }
 
 TEST_F(
@@ -6300,8 +6280,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"Unsupported RHS in continuous assign in module "
-     "'continuous_assign_procedural_return_function_named_result_no_return_unsupported'"});
+    {"function body without a result assignment is not supported in function 'passthrough'"});
 }
 
 TEST_F(
@@ -6577,7 +6556,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"Unsupported RHS in continuous assign"});
+    {"case statement with a path that does not return is not supported in function 'is_amo'"});
 }
 
 TEST_F(
@@ -6613,8 +6592,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"Unsupported RHS in continuous assign in module "
-     "'continuous_assign_function_case_return_no_default_unsupported'"});
+    {"case statement with a path that does not return is not supported in function 'decode'"});
 }
 
 TEST_F(
@@ -6863,6 +6841,13 @@ endmodule
 
 // Evaluate the primitive network and reject missing, cyclic, or multiple drivers.
 // The functions below use assigns, muxes, Boolean gates, and table selects.
+static size_t countEqualityPrimitiveInstances(SNLDesign* design) {
+  size_t count = 0;
+  for (const auto* instance : design->getInstances())
+    if (NLDB0::isEquality(instance->getModel())) ++count;
+  return count;
+}
+
 static bool evaluateFunctionResultBit(
     SNLDesign* top, SNLBitNet* net, unsigned input, unsigned depth = 0,
     std::unordered_map<SNLBitNet*, std::optional<bool>>* memo = nullptr) {
@@ -6944,14 +6929,11 @@ static bool evaluateFunctionResultBit(
         ? NLDB0::getMux2InputB(model) : NLDB0::getMux2InputA(model);
       return read(term->getBit(driver->getBitTerm()->getBit()));
     }
-    if (NLDB0::isGate(model)) {
-      const auto name = NLDB0::getGateName(model);
+    if (NLDB0::isWordBitwiseGate(model)) {
+      const auto name = (NLDB0::isWordBitwiseGate(model) ? NLDB0::getWordBitwiseGateType(model).getString() : std::string{});
       bool result = name == "and" || name == "nand";
-      for (auto* term : model->getBitTerms()) {
-        if (term->getDirection() != SNLTerm::Direction::Input) {
-          continue;
-        }
-        const bool value = read(term);
+      for (size_t operand = 0; operand < NLDB0::getWordBitwiseGateSignature(model).nbOperands; ++operand) {
+        const bool value = read(NLDB0::getWordBitwiseGateOperand(model, operand)->getBit(driver->getBitTerm()->getBit()));
         if (name == "and" || name == "nand") result &= value;
         else if (name == "or" || name == "nor") result |= value;
         else if (name == "xor" || name == "xnor") result ^= value;
@@ -6963,6 +6945,18 @@ static bool evaluateFunctionResultBit(
       }
       return name == "nand" || name == "nor" || name == "xnor" || name == "not"
         ? !result : result;
+    }
+    if (NLDB0::isCompare(model)) {
+      bool equal = true, less = false;
+      const auto width = NLDB0::getCompareWidth(instance);
+      for (size_t bit = 0; bit < width; ++bit) {
+        auto a = read(NLDB0::getCompareInputA(model)->getBit(bit));
+        auto b = read(NLDB0::getCompareInputB(model)->getBit(bit));
+        if (NLDB0::isSignedCompare(model) && bit + 1 == width) { a = !a; b = !b; }
+        if (a != b) less = !a;
+        equal &= a == b;
+      }
+      return NLDB0::isEquality(model) ? equal : less;
     }
     if (NLDB0::isAddSub(model) || NLDB0::isMultiply(model)) {
       const bool multiply = NLDB0::isMultiply(model);
@@ -8241,8 +8235,8 @@ TEST_F(SNLSVConstructorTestSimple, constantMatrixFunctionAndInlineSizeAndTruthTa
     ASSERT_NE(nullptr, top);
     EXPECT_LE(top->getInstances().size(), 17);
     for (auto* instance : top->getInstances()) {
-      ASSERT_TRUE(NLDB0::isGate(instance->getModel()));
-      EXPECT_EQ("xor", NLDB0::getGateName(instance->getModel()));
+      ASSERT_TRUE(NLDB0::isWordBitwiseGate(instance->getModel()));
+      EXPECT_EQ("xor", (NLDB0::isWordBitwiseGate(instance->getModel()) ? NLDB0::getWordBitwiseGateType(instance->getModel()).getString() : std::string{}));
     }
     constexpr std::array<unsigned, 8> matrix {0x58,0x2d,0x9e,0x0b,0xdc,0x04,0x03,0x24};
     for (unsigned input = 0; input < 256; ++input) {
@@ -8447,7 +8441,9 @@ TEST_F(SNLSVConstructorTestSimple, rejectStaticArrayFunctionState) {
     library_->destroy();
     library_ = NLLibrary::create(db, NLName("SVLIB"));
     SNLSVConstructor constructor(library_);
-    expectUnsupportedConstruct(constructor, path, {"Unsupported RHS in continuous assign", "Call"});
+    expectUnsupportedConstruct(constructor, path, {
+      staticFunction ? "Unsupported RHS in continuous assign in module 'top': Call" :
+                       "static local variable is not supported in function 'retain'"});
   }
 }
 
@@ -8465,7 +8461,10 @@ TEST_F(SNLSVConstructorTestSimple, rejectConstantFunctionUnsupportedSignatures) 
     library_->destroy();
     library_ = NLLibrary::create(db, NLName("SVLIB"));
     SNLSVConstructor constructor(library_);
-    expectUnsupportedConstruct(constructor, path, {"Unsupported RHS in continuous assign", "Call"});
+    expectUnsupportedConstruct(constructor, path, {
+      body.find("inner") != std::string::npos ?
+        "call to 'inner' is not supported in function 'outer'" :
+        "Unsupported RHS in continuous assign in module 'top': Call"});
   }
 }
 
@@ -8487,7 +8486,8 @@ TEST_F(SNLSVConstructorTestSimple, rejectRepeatedUninitializedArrayFunctionLocal
     assign y={values[1],values[0]};
   endmodule)");
   SNLSVConstructor constructor(library_);
-  expectUnsupportedConstruct(constructor, path, {"Unsupported RHS in continuous assign", "Call"});
+  expectUnsupportedConstruct(constructor, path,
+    {"uninitialized block-local variable is not supported in function 'compute'"});
 }
 
 TEST_F(SNLSVConstructorTestSimple, functionUnpackedArrayArguments) {
@@ -9103,7 +9103,8 @@ module wildcard_function_no_default(input [1:0] s, input d, output y);
 endmodule
 )");
   SNLSVConstructor constructor(library_);
-  expectUnsupportedConstruct(constructor, path, {"Unsupported RHS in continuous assign"});
+  expectUnsupportedConstruct(constructor, path,
+    {"incomplete assignment to a static function result is not supported in function 'f'"});
 }
 
 TEST_F(SNLSVConstructorTestSimple, parseContinuousAssignConditionalWithFunctionReturnExprSupported) {
@@ -9603,8 +9604,8 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"Unsupported RHS in continuous assign in module "
-     "'continuous_assign_config_range_check_function_wrong_arity_unsupported'"});
+    {"unsupported non-constant for-loop bound expression",
+     "is not supported in function \'cfg_pkg::is_inside_nonidempotent_regions\'"});
 }
 
 TEST_F(
@@ -9874,8 +9875,8 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"Unsupported RHS in continuous assign in module "
-     "'continuous_assign_config_range_check_function_non_binary_stop_expr_unsupported'"});
+    {"unsupported for-loop stop expression (expected binary comparison)",
+     "is not supported in function \'cfg_pkg::is_inside_nonidempotent_regions\'"});
 }
 
 TEST_F(
@@ -9937,8 +9938,8 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"Unsupported RHS in continuous assign in module "
-     "'continuous_assign_config_range_check_function_non_less_than_stop_expr_unsupported'"});
+    {"unsupported non-constant for-loop bound expression",
+     "is not supported in function \'cfg_pkg::is_inside_nonidempotent_regions\'"});
 }
 
 TEST_F(
@@ -10000,8 +10001,8 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"Unsupported RHS in continuous assign in module "
-     "'continuous_assign_config_range_check_function_non_isolated_loop_index_unsupported'"});
+    {"unsupported for-loop stop expression (control variable not isolated)",
+     "is not supported in function \'cfg_pkg::is_inside_nonidempotent_regions\'"});
 }
 
 TEST_F(
@@ -10062,8 +10063,8 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"Unsupported RHS in continuous assign in module "
-     "'continuous_assign_config_range_check_function_no_range_check_in_loop_unsupported'"});
+    {"unsupported non-constant for-loop bound expression",
+     "is not supported in function \'cfg_pkg::is_inside_nonidempotent_regions\'"});
 }
 
 TEST_F(
@@ -10124,8 +10125,8 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"Unsupported RHS in continuous assign in module "
-     "'continuous_assign_config_range_check_function_unknown_rule_count_unsupported'"});
+    {"unsupported non-constant for-loop bound expression",
+     "is not supported in function \'cfg_pkg::is_inside_nonidempotent_regions\'"});
 }
 
 TEST_F(
@@ -10186,8 +10187,8 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"Unsupported RHS in continuous assign in module "
-     "'continuous_assign_config_range_check_function_oversized_rule_count_unsupported'"});
+    {"unsupported non-constant for-loop bound expression",
+     "is not supported in function \'cfg_pkg::is_inside_nonidempotent_regions\'"});
 }
 
 TEST_F(
@@ -10312,8 +10313,8 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"Unsupported RHS in continuous assign in module "
-     "'continuous_assign_config_range_check_function_unknown_length_unsupported'"});
+    {"unsupported non-constant for-loop bound expression",
+     "is not supported in function \'cfg_pkg::is_inside_nonidempotent_regions\'"});
 }
 
 TEST_F(
@@ -10374,8 +10375,8 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"Unsupported RHS in continuous assign in module "
-     "'continuous_assign_config_range_check_function_oversized_base_unsupported'"});
+    {"unsupported non-constant for-loop bound expression",
+     "is not supported in function \'cfg_pkg::is_inside_nonidempotent_regions\'"});
 }
 
 TEST_F(
@@ -10435,8 +10436,8 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"Unsupported RHS in continuous assign in module "
-     "'continuous_assign_config_range_check_function_literal_config_unsupported'"});
+    {"unsupported non-constant for-loop bound expression",
+     "is not supported in function \'cfg_pkg::is_inside_nonidempotent_regions\'"});
 }
 
 TEST_F(
@@ -10496,8 +10497,8 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"Unsupported RHS in continuous assign in module "
-     "'continuous_assign_config_range_check_function_contextual_literal_config_probe'"});
+    {"unsupported non-constant for-loop bound expression",
+     "is not supported in function \'cfg_pkg::is_inside_nonidempotent_regions\'"});
 }
 
 TEST_F(
@@ -10632,8 +10633,8 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"Unsupported RHS in continuous assign in module "
-     "'continuous_assign_config_range_check_function_conditional_config_unsupported'"});
+    {"unsupported non-constant for-loop bound expression",
+     "is not supported in function \'cfg_pkg::is_inside_nonidempotent_regions\'"});
 }
 
 TEST_F(SNLSVConstructorTestSimple, parseContinuousAssignConfigExecuteRegionsFunctionSupported) {
@@ -10902,7 +10903,7 @@ TEST_F(SNLSVConstructorTestSimple, rejectEarlyReturnStatementReplayCoverage) {
     assign y = f(a);
   endmodule)";
   SNLSVConstructor constructor(library_);
-  expectUnsupportedConstruct(constructor, path, {"Unsupported RHS in continuous assign", "Call width=8"});
+  expectUnsupportedConstruct(constructor, path, {"binary operator '**' is not supported in function 'f'"});
 }
 
 TEST_F(SNLSVConstructorTestSimple, parseNestedEarlyReturnFunctionPriority) {
@@ -11085,10 +11086,10 @@ endmodule
     bool foundInverter = false;
     for (auto* term : result->getInstTerms()) {
       if (term->getDirection() == SNLTerm::Direction::Output &&
-          NLDB0::isGate(term->getInstance()->getModel()) &&
-          NLDB0::getGateName(term->getInstance()->getModel()) == "not") {
+          NLDB0::isWordBitwiseGate(term->getInstance()->getModel()) &&
+          NLDB0::getWordBitwiseGateType(term->getInstance()->getModel()).getString() == "not") {
         auto* input = term->getInstance()->getInstTerm(
-          NLDB0::getGateSingleTerm(term->getInstance()->getModel()));
+          NLDB0::getWordBitwiseGateOperand(term->getInstance()->getModel(), 0)->getBit(term->getBitTerm()->getBit()));
         ASSERT_NE(input, nullptr);
         EXPECT_EQ(data->getBit(bit), traceAssignments(input->getNet()));
         foundInverter = true;
@@ -11758,7 +11759,7 @@ endmodule
     const std::string reason = e.what();
     EXPECT_NE(
       std::string::npos,
-      reason.find("Unsupported instance connection expression for port 'a_i'"))
+      reason.find("case inside bound without a known constant value is not supported in function 'bad_fn'"))
       << reason;
   }
 }
@@ -12106,7 +12107,7 @@ endmodule
     const std::string reason = e.what();
     EXPECT_NE(
       std::string::npos,
-      reason.find("Unsupported instance connection net/term compatibility for port 'a_i'"))
+      reason.find("case inside bound without a known constant value is not supported in function 'bad_fn'"))
       << reason;
   }
 }
@@ -12837,7 +12838,7 @@ endmodule
 
 TEST_F(
   SNLSVConstructorTestSimple,
-  resolveWildcardCaseItemPatternZeroRepeatNonIntegralOperandIgnored) {
+  resolveWildcardCaseItemPatternRejectsStringConcatAssignedToIntegral) {
   const auto bits = detail::testSVConstructorResolveWildcardCaseItemPatternFromAssignRhs(
     R"(module detail_test(output logic y);
   localparam string P = "z";
@@ -12846,8 +12847,9 @@ endmodule
 )",
     1,
     false);
-  ASSERT_TRUE(bits.has_value());
-  EXPECT_EQ("1", *bits);
+  // Zero copies of a string still make this a string concatenation; assigning
+  // it to an integral output requires an explicit cast (Slang 12.2 and later).
+  EXPECT_FALSE(bits.has_value());
 }
 
 TEST_F(
@@ -12948,7 +12950,7 @@ endmodule
 
 TEST_F(
   SNLSVConstructorTestSimple,
-  resolveUnknownLiteralBitsAsZeroSkipsZeroRepeatNonIntegralOperand) {
+  resolveUnknownLiteralBitsAsZeroRejectsStringConcatAssignedToIntegral) {
   const auto bits = detail::testSVConstructorResolveUnknownLiteralBitsAsZeroFromAssignRhs(
     R"(module detail_test(output logic y);
   localparam string P = "z";
@@ -12956,8 +12958,9 @@ TEST_F(
 endmodule
 )",
     1);
-  ASSERT_TRUE(bits.has_value());
-  EXPECT_EQ("x", *bits);
+  // Zero copies of a string still make this a string concatenation; assigning
+  // it to an integral output requires an explicit cast (Slang 12.2 and later).
+  EXPECT_FALSE(bits.has_value());
 }
 
 TEST_F(
@@ -13923,10 +13926,10 @@ TEST_F(SNLSVConstructorTestSimple, parseBinaryOperatorsSupported) {
       ++assignCount;
       continue;
     }
-    if (!NLDB0::isGate(inst->getModel())) {
+    if (!NLDB0::isWordBitwiseGate(inst->getModel())) {
       continue;
     }
-    auto gateName = NLDB0::getGateName(inst->getModel());
+    auto gateName = (NLDB0::isWordBitwiseGate(inst->getModel()) ? NLDB0::getWordBitwiseGateType(inst->getModel()).getString() : std::string{});
     if (gateName == "and") {
       ++andGateCount;
     } else if (gateName == "or") {
@@ -14075,13 +14078,18 @@ TEST_F(SNLSVConstructorTestSimple, parseContinuousMultiplyZeroSupported) {
   ASSERT_NE(y, nullptr);
   EXPECT_EQ(4, y->getWidth());
 
-  size_t assignCount = 0;
-  for (auto inst : top->getInstances()) {
-    if (NLDB0::isAssign(inst->getModel())) {
-      ++assignCount;
+  EXPECT_EQ(1u, countMultiplyInstances(top));
+  EXPECT_EQ(0u, countFAInstances(top));
+  for (auto* instance : top->getInstances()) {
+    auto* model = instance->getModel();
+    if (!NLDB0::isMultiply(model)) continue;
+    EXPECT_EQ(4u, NLDB0::getMultiplyWidth(instance));
+    for (auto* bit : NLDB0::getMultiplyInputB(model)->getBusBits()) {
+      auto* operandBit = instance->getInstTerm(bit)->getNet();
+      ASSERT_NE(nullptr, operandBit);
+      EXPECT_TRUE(operandBit->isConstant0());
     }
   }
-  EXPECT_EQ(4u, assignCount);
 
   auto dumpedVerilog = dumpTopAndGetVerilogPath(top, "continuous_mul_zero_supported");
   EXPECT_TRUE(std::filesystem::exists(dumpedVerilog));
@@ -14397,10 +14405,10 @@ TEST_F(SNLSVConstructorTestSimple, parseContinuousSubSupported) {
       ++addSubCount;
       continue;
     }
-    if (!NLDB0::isGate(inst->getModel())) {
+    if (!NLDB0::isWordBitwiseGate(inst->getModel())) {
       continue;
     }
-    const auto gateName = NLDB0::getGateName(inst->getModel());
+    const auto gateName = (NLDB0::isWordBitwiseGate(inst->getModel()) ? NLDB0::getWordBitwiseGateType(inst->getModel()).getString() : std::string{});
     if (gateName == "not") {
       ++notGateCount;
     }
@@ -14434,10 +14442,10 @@ TEST_F(SNLSVConstructorTestSimple, parseContinuousSubUnknownOperandSupported) {
       ++addSubCount;
       continue;
     }
-    if (!NLDB0::isGate(inst->getModel())) {
+    if (!NLDB0::isWordBitwiseGate(inst->getModel())) {
       continue;
     }
-    if (NLDB0::getGateName(inst->getModel()) == "not") {
+    if ((NLDB0::isWordBitwiseGate(inst->getModel()) ? NLDB0::getWordBitwiseGateType(inst->getModel()).getString() : std::string{}) == "not") {
       ++notGateCount;
     }
   }
@@ -15514,7 +15522,7 @@ endmodule
     expectUnsupportedConstruct(
       constructor,
       svPath,
-      {"Unsupported binary expression in continuous assign"});
+      {"case inside bound without a known constant value is not supported in function 'bad_amount'"});
   }
 }
 
@@ -15541,7 +15549,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"Unsupported binary expression in continuous assign: -"});
+    {"case inside bound without a known constant value is not supported in function 'bad_rhs'"});
 }
 
 TEST_F(SNLSVConstructorTestSimple, parseCoverage3ContinuousMultiplyResolveFailureUnsupported) {
@@ -15567,7 +15575,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"Unsupported binary expression in continuous assign: *"});
+    {"case inside bound without a known constant value is not supported in function 'bad_rhs'"});
 }
 
 TEST_F(SNLSVConstructorTestSimple, parseCoverage3ContinuousConcatDivSupported) {
@@ -15645,10 +15653,10 @@ TEST_F(SNLSVConstructorTestSimple, parseContinuousEqualitySupported) {
       ++assignCount;
       continue;
     }
-    if (!NLDB0::isGate(inst->getModel())) {
+    if (!NLDB0::isWordBitwiseGate(inst->getModel())) {
       continue;
     }
-    const auto gateName = NLDB0::getGateName(inst->getModel());
+    const auto gateName = (NLDB0::isWordBitwiseGate(inst->getModel()) ? NLDB0::getWordBitwiseGateType(inst->getModel()).getString() : std::string{});
     if (gateName == "and") {
       ++andGateCount;
     } else if (gateName == "xnor") {
@@ -15656,8 +15664,9 @@ TEST_F(SNLSVConstructorTestSimple, parseContinuousEqualitySupported) {
     }
   }
 
-  EXPECT_EQ(3u, andGateCount);
-  EXPECT_EQ(5u, xnorGateCount);
+  EXPECT_EQ(0u, andGateCount);
+  EXPECT_EQ(0u, xnorGateCount);
+  EXPECT_EQ(4u, countEqualityPrimitiveInstances(top));
   EXPECT_EQ(0u, assignCount);
 
   auto dumpedVerilog = dumpTopAndGetVerilogPath(top, "continuous_eq_supported");
@@ -15695,10 +15704,10 @@ TEST_F(SNLSVConstructorTestSimple, parseContinuousInequalitySupported) {
       ++assignCount;
       continue;
     }
-    if (!NLDB0::isGate(inst->getModel())) {
+    if (!NLDB0::isWordBitwiseGate(inst->getModel())) {
       continue;
     }
-    const auto gateName = NLDB0::getGateName(inst->getModel());
+    const auto gateName = (NLDB0::isWordBitwiseGate(inst->getModel()) ? NLDB0::getWordBitwiseGateType(inst->getModel()).getString() : std::string{});
     if (gateName == "and") {
       ++andGateCount;
     } else if (gateName == "xnor") {
@@ -15708,9 +15717,10 @@ TEST_F(SNLSVConstructorTestSimple, parseContinuousInequalitySupported) {
     }
   }
 
-  EXPECT_EQ(3u, andGateCount);
-  EXPECT_EQ(5u, xnorGateCount);
-  EXPECT_EQ(5u, notGateCount);
+  EXPECT_EQ(0u, andGateCount);
+  EXPECT_EQ(0u, xnorGateCount);
+  EXPECT_EQ(4u, countEqualityPrimitiveInstances(top));
+  EXPECT_EQ(4u, notGateCount);
   EXPECT_EQ(0u, assignCount);
 
   auto dumpedVerilog = dumpTopAndGetVerilogPath(top, "continuous_ne_supported");
@@ -15755,17 +15765,18 @@ TEST_F(SNLSVConstructorTestSimple, parseContinuousEqualityMemberAccessSupported)
   size_t andGateCount = 0;
   size_t xnorGateCount = 0;
   for (auto inst : top->getInstances()) {
-    if (!NLDB0::isGate(inst->getModel())) {
+    if (!NLDB0::isWordBitwiseGate(inst->getModel())) {
       continue;
     }
-    const auto gateName = NLDB0::getGateName(inst->getModel());
+    const auto gateName = (NLDB0::isWordBitwiseGate(inst->getModel()) ? NLDB0::getWordBitwiseGateType(inst->getModel()).getString() : std::string{});
     if (gateName == "and") {
       ++andGateCount;
     } else if (gateName == "xnor") {
       ++xnorGateCount;
     }
   }
-  EXPECT_EQ(1u, andGateCount);
+  EXPECT_EQ(0u, andGateCount);
+  EXPECT_EQ(1u, countEqualityPrimitiveInstances(top));
   EXPECT_EQ(0u, xnorGateCount);
 
   auto dumpedVerilog = dumpTopAndGetVerilogPath(top, "continuous_eq_member_access_supported");
@@ -15878,12 +15889,12 @@ TEST_F(SNLSVConstructorTestSimple, parseGateOnBusLHSSupported) {
 
   size_t andGateCount = 0;
   for (auto inst : top->getInstances()) {
-    if (NLDB0::isGate(inst->getModel()) &&
-        NLDB0::getGateName(inst->getModel()) == "and") {
+    if (NLDB0::isWordBitwiseGate(inst->getModel()) &&
+        NLDB0::getWordBitwiseGateType(inst->getModel()).getString() == "and") {
       ++andGateCount;
     }
   }
-  EXPECT_EQ(2u, andGateCount);
+  EXPECT_EQ(1u, andGateCount);
 }
 
 TEST_F(SNLSVConstructorTestSimple, parseGateOnBusLHSUnaryOperandSupported) {
@@ -15916,19 +15927,22 @@ endmodule
 
   size_t andGateCount = 0;
   size_t notGateCount = 0;
+  size_t notLaneCount = 0;
   for (auto inst : top->getInstances()) {
-    if (!NLDB0::isGate(inst->getModel())) {
+    if (!NLDB0::isWordBitwiseGate(inst->getModel())) {
       continue;
     }
-    const auto gateName = NLDB0::getGateName(inst->getModel());
+    const auto gateName = (NLDB0::isWordBitwiseGate(inst->getModel()) ? NLDB0::getWordBitwiseGateType(inst->getModel()).getString() : std::string{});
     if (gateName == "and") {
       ++andGateCount;
     } else if (gateName == "not") {
       ++notGateCount;
+      notLaneCount += NLDB0::getWordBitwiseGateSignature(inst).width;
     }
   }
-  EXPECT_EQ(4u, andGateCount);
-  EXPECT_EQ(4u, notGateCount);
+  EXPECT_EQ(1u, andGateCount);
+  EXPECT_EQ(1u, notGateCount);
+  EXPECT_EQ(4u, notLaneCount);
 }
 
 TEST_F(SNLSVConstructorTestSimple, parseGateOnBusLHSUnaryOperandConstShortcutsSupported) {
@@ -15961,19 +15975,22 @@ endmodule
 
   size_t andGateCount = 0;
   size_t notGateCount = 0;
+  size_t notLaneCount = 0;
   for (auto inst : top->getInstances()) {
-    if (!NLDB0::isGate(inst->getModel())) {
+    if (!NLDB0::isWordBitwiseGate(inst->getModel())) {
       continue;
     }
-    const auto gateName = NLDB0::getGateName(inst->getModel());
+    const auto gateName = (NLDB0::isWordBitwiseGate(inst->getModel()) ? NLDB0::getWordBitwiseGateType(inst->getModel()).getString() : std::string{});
     if (gateName == "and") {
       ++andGateCount;
     } else if (gateName == "not") {
       ++notGateCount;
+      notLaneCount += NLDB0::getWordBitwiseGateSignature(inst).width;
     }
   }
-  EXPECT_EQ(4u, andGateCount);
-  EXPECT_EQ(2u, notGateCount);
+  EXPECT_EQ(1u, andGateCount);
+  EXPECT_EQ(1u, notGateCount);
+  EXPECT_EQ(2u, notLaneCount);
 }
 
 TEST_F(
@@ -16048,10 +16065,10 @@ endmodule
 
   size_t notGateCount = 0;
   for (auto inst : top->getInstances()) {
-    if (!NLDB0::isGate(inst->getModel())) {
+    if (!NLDB0::isWordBitwiseGate(inst->getModel())) {
       continue;
     }
-    if (NLDB0::getGateName(inst->getModel()) == "not") {
+    if ((NLDB0::isWordBitwiseGate(inst->getModel()) ? NLDB0::getWordBitwiseGateType(inst->getModel()).getString() : std::string{}) == "not") {
       ++notGateCount;
     }
   }
@@ -16104,8 +16121,8 @@ TEST_F(SNLSVConstructorTestSimple, parseGateOperandLiteralSupported) {
 
   size_t andGateCount = 0;
   for (auto inst : top->getInstances()) {
-    if (NLDB0::isGate(inst->getModel()) &&
-        NLDB0::getGateName(inst->getModel()) == "and") {
+    if (NLDB0::isWordBitwiseGate(inst->getModel()) &&
+        NLDB0::getWordBitwiseGateType(inst->getModel()).getString() == "and") {
       ++andGateCount;
     }
   }
@@ -16124,10 +16141,10 @@ TEST_F(SNLSVConstructorTestSimple, parseGateMixedBinaryTreeSupported) {
   size_t andGateCount = 0;
   size_t orGateCount = 0;
   for (auto inst : top->getInstances()) {
-    if (!NLDB0::isGate(inst->getModel())) {
+    if (!NLDB0::isWordBitwiseGate(inst->getModel())) {
       continue;
     }
-    const auto gateName = NLDB0::getGateName(inst->getModel());
+    const auto gateName = (NLDB0::isWordBitwiseGate(inst->getModel()) ? NLDB0::getWordBitwiseGateType(inst->getModel()).getString() : std::string{});
     if (gateName == "and") {
       ++andGateCount;
     } else if (gateName == "or") {
@@ -16172,10 +16189,10 @@ endmodule
   size_t orGateCount = 0;
   size_t notGateCount = 0;
   for (auto inst : top->getInstances()) {
-    if (!NLDB0::isGate(inst->getModel())) {
+    if (!NLDB0::isWordBitwiseGate(inst->getModel())) {
       continue;
     }
-    const auto gateName = NLDB0::getGateName(inst->getModel());
+    const auto gateName = (NLDB0::isWordBitwiseGate(inst->getModel()) ? NLDB0::getWordBitwiseGateType(inst->getModel()).getString() : std::string{});
     if (gateName == "and") {
       ++andGateCount;
     } else if (gateName == "or") {
@@ -16273,10 +16290,10 @@ endmodule
   size_t orGateCount = 0;
   size_t notGateCount = 0;
   for (auto inst : top->getInstances()) {
-    if (!NLDB0::isGate(inst->getModel())) {
+    if (!NLDB0::isWordBitwiseGate(inst->getModel())) {
       continue;
     }
-    const auto gateName = NLDB0::getGateName(inst->getModel());
+    const auto gateName = (NLDB0::isWordBitwiseGate(inst->getModel()) ? NLDB0::getWordBitwiseGateType(inst->getModel()).getString() : std::string{});
     if (gateName == "and") {
       ++andGateCount;
     } else if (gateName == "or") {
@@ -16319,10 +16336,10 @@ endmodule
 
   size_t orGateCount = 0;
   for (auto inst : top->getInstances()) {
-    if (!NLDB0::isGate(inst->getModel())) {
+    if (!NLDB0::isWordBitwiseGate(inst->getModel())) {
       continue;
     }
-    if (NLDB0::getGateName(inst->getModel()) == "or") {
+    if ((NLDB0::isWordBitwiseGate(inst->getModel()) ? NLDB0::getWordBitwiseGateType(inst->getModel()).getString() : std::string{}) == "or") {
       ++orGateCount;
     }
   }
@@ -16403,8 +16420,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"Unsupported RHS in continuous assign in module "
-     "'continuous_reduction_operand_resolve_bits_failure_unsupported'"});
+    {"case inside bound without a known constant value is not supported in function 'bad_fn'"});
 }
 
 TEST_F(
@@ -16441,8 +16457,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"Unsupported RHS in continuous assign in module "
-     "'continuous_logical_not_resolve_bits_failure_unsupported'"});
+    {"case inside bound without a known constant value is not supported in function 'bad_fn'"});
 }
 
 TEST_F(SNLSVConstructorTestSimple, parseContinuousReductionXorXnorMixedRHSSupported) {
@@ -16496,10 +16511,10 @@ endmodule
   size_t xorGateCount = 0;
   size_t notGateCount = 0;
   for (auto inst : top->getInstances()) {
-    if (!NLDB0::isGate(inst->getModel())) {
+    if (!NLDB0::isWordBitwiseGate(inst->getModel())) {
       continue;
     }
-    const auto gateName = NLDB0::getGateName(inst->getModel());
+    const auto gateName = (NLDB0::isWordBitwiseGate(inst->getModel()) ? NLDB0::getWordBitwiseGateType(inst->getModel()).getString() : std::string{});
     if (gateName == "xor") {
       ++xorGateCount;
     } else if (gateName == "not") {
@@ -16578,10 +16593,10 @@ endmodule
   size_t orGateCount = 0;
   size_t notGateCount = 0;
   for (auto inst : top->getInstances()) {
-    if (!NLDB0::isGate(inst->getModel())) {
+    if (!NLDB0::isWordBitwiseGate(inst->getModel())) {
       continue;
     }
-    const auto gateName = NLDB0::getGateName(inst->getModel());
+    const auto gateName = (NLDB0::isWordBitwiseGate(inst->getModel()) ? NLDB0::getWordBitwiseGateType(inst->getModel()).getString() : std::string{});
     if (gateName == "or") {
       ++orGateCount;
     } else if (gateName == "not") {
@@ -16707,10 +16722,10 @@ endmodule
   size_t andGateCount = 0;
   size_t xnorGateCount = 0;
   for (auto inst : top->getInstances()) {
-    if (!NLDB0::isGate(inst->getModel())) {
+    if (!NLDB0::isWordBitwiseGate(inst->getModel())) {
       continue;
     }
-    const auto gateName = NLDB0::getGateName(inst->getModel());
+    const auto gateName = (NLDB0::isWordBitwiseGate(inst->getModel()) ? NLDB0::getWordBitwiseGateType(inst->getModel()).getString() : std::string{});
     if (gateName == "and") {
       ++andGateCount;
     } else if (gateName == "xnor") {
@@ -16718,7 +16733,8 @@ endmodule
     }
   }
   EXPECT_EQ(1u, andGateCount);
-  EXPECT_EQ(1u, xnorGateCount);
+  EXPECT_EQ(0u, xnorGateCount);
+  EXPECT_EQ(1u, countEqualityPrimitiveInstances(top));
 }
 
 TEST_F(SNLSVConstructorTestSimple, parseGateOperandInsideSetSupported) {
@@ -16785,7 +16801,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"unable to resolve always_comb RHS bits"});
+    {"case inside bound without a known constant value is not supported in function 'bad_fn'"});
 }
 
 TEST_F(SNLSVConstructorTestSimple, parseDirectAssignMismatchSupported) {
@@ -16960,10 +16976,10 @@ TEST_F(SNLSVConstructorTestSimple, parseAlwaysCombSupported) {
 
   size_t andGateCount = 0;
   for (auto inst : top->getInstances()) {
-    if (!NLDB0::isGate(inst->getModel())) {
+    if (!NLDB0::isWordBitwiseGate(inst->getModel())) {
       continue;
     }
-    if (NLDB0::getGateName(inst->getModel()) == "and") {
+    if ((NLDB0::isWordBitwiseGate(inst->getModel()) ? NLDB0::getWordBitwiseGateType(inst->getModel()).getString() : std::string{}) == "and") {
       ++andGateCount;
     }
   }
@@ -17089,10 +17105,10 @@ endmodule
 
   size_t andGateCount = 0;
   for (auto inst : top->getInstances()) {
-    if (!NLDB0::isGate(inst->getModel())) {
+    if (!NLDB0::isWordBitwiseGate(inst->getModel())) {
       continue;
     }
-    if (NLDB0::getGateName(inst->getModel()) == "and") {
+    if ((NLDB0::isWordBitwiseGate(inst->getModel()) ? NLDB0::getWordBitwiseGateType(inst->getModel()).getString() : std::string{}) == "and") {
       ++andGateCount;
     }
   }
@@ -17357,8 +17373,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"sequential procedural scheduling replay failed",
-     "unable to resolve procedural initializer bits for local 'd'"});
+    {"incomplete assignment to a static function result is not supported in function 'bad_fn'"});
 }
 
 TEST_F(
@@ -17601,9 +17616,9 @@ TEST_F(
   auto fixture = createAnonymousAssignAliasFixture(design);
   auto* secondConsumer = SNLInstance::create(
     design,
-    NLDB0::getOrCreateNOutputGate(NLDB0::GateType::Buf, 1));
+    NLDB0::getOrCreateNOutputScalarGate(NLDB0::GateType::Buf, 1));
   secondConsumer->getInstTerm(
-    NLDB0::getGateSingleTerm(secondConsumer->getModel()))->setNet(fixture.alias);
+    NLDB0::getScalarGateSingleTerm(secondConsumer->getModel()))->setNet(fixture.alias);
 
   EXPECT_FALSE(detail::testSVConstructorTryCollapseAnonymousAssignAlias(fixture.assign));
   EXPECT_EQ(fixture.alias, fixture.producerOutput->getNet());
@@ -17640,11 +17655,11 @@ TEST_F(
   auto* input = SNLScalarNet::create(design, NLName("input"));
   auto* aliasBus = SNLBusNet::create(design, 0, 1);
   auto* destination = SNLScalarNet::create(design, NLName("destination"));
-  auto* buffer = NLDB0::getOrCreateNOutputGate(NLDB0::GateType::Buf, 1);
+  auto* buffer = NLDB0::getOrCreateNOutputScalarGate(NLDB0::GateType::Buf, 1);
   auto* producer = SNLInstance::create(design, buffer);
-  producer->getInstTerm(NLDB0::getGateSingleTerm(buffer))->setNet(input);
+  producer->getInstTerm(NLDB0::getScalarGateSingleTerm(buffer))->setNet(input);
   auto* producerOutput = producer->getInstTerm(
-    NLDB0::getGateNTerms(buffer)->getBitAtPosition(0));
+    NLDB0::getScalarGateNTerms(buffer)->getBitAtPosition(0));
   producerOutput->setNet(aliasBus->getBit(1));
   auto* assign = SNLInstance::create(design, NLDB0::getAssign());
   assign->getInstTerm(NLDB0::getAssignInput())->setNet(aliasBus->getBit(1));
@@ -17661,11 +17676,11 @@ TEST_F(
   auto* design = SNLDesign::create(library_, NLName("alias_existing_driver"));
   auto fixture = createAnonymousAssignAliasFixture(design);
   auto* otherInput = SNLScalarNet::create(design, NLName("other_input"));
-  auto* buffer = NLDB0::getOrCreateNOutputGate(NLDB0::GateType::Buf, 1);
+  auto* buffer = NLDB0::getOrCreateNOutputScalarGate(NLDB0::GateType::Buf, 1);
   auto* otherProducer = SNLInstance::create(design, buffer);
-  otherProducer->getInstTerm(NLDB0::getGateSingleTerm(buffer))->setNet(otherInput);
+  otherProducer->getInstTerm(NLDB0::getScalarGateSingleTerm(buffer))->setNet(otherInput);
   otherProducer->getInstTerm(
-    NLDB0::getGateNTerms(buffer)->getBitAtPosition(0))->setNet(fixture.destination);
+    NLDB0::getScalarGateNTerms(buffer)->getBitAtPosition(0))->setNet(fixture.destination);
 
   EXPECT_FALSE(detail::testSVConstructorTryCollapseAnonymousAssignAlias(fixture.assign));
   EXPECT_EQ(fixture.alias, fixture.producerOutput->getNet());
@@ -17815,7 +17830,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"unable to resolve procedural initializer bits for local 'tmp'"});
+    {"incomplete assignment to a static function result is not supported in function 'bad_fn'"});
 }
 
 TEST_F(
@@ -18259,7 +18274,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"unable to resolve always_comb RHS bits for StructuredAssignmentPattern"});
+    {"case inside bound without a known constant value is not supported in function 'bad_cond'"});
 }
 
 TEST_F(
@@ -19048,7 +19063,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"unable to resolve always_comb compound assignment RHS bits"});
+    {"case inside bound without a known constant value is not supported in function 'bad_fn'"});
 }
 
 TEST_F(
@@ -19090,7 +19105,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"unable to resolve always_comb compound assignment RHS bits"});
+    {"case inside bound without a known constant value is not supported in function 'bad_fn'"});
 }
 
 TEST_F(
@@ -19169,7 +19184,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"unable to resolve always_comb condition bit"});
+    {"case inside bound without a known constant value is not supported in function 'bad_cond'"});
 }
 
 TEST_F(
@@ -19214,7 +19229,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"unable to resolve always_comb condition bit"});
+    {"case inside bound without a known constant value is not supported in function 'bad_cond'"});
 }
 
 TEST_F(
@@ -19259,7 +19274,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"unable to resolve always_comb condition bit"});
+    {"case inside bound without a known constant value is not supported in function 'bad_cond'"});
 }
 
 TEST_F(
@@ -19304,7 +19319,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"unable to resolve always_comb condition bit"});
+    {"case inside bound without a known constant value is not supported in function 'bad_cond'"});
 }
 
 TEST_F(
@@ -19369,7 +19384,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"unable to resolve always_comb condition bit"});
+    {"case inside bound without a known constant value is not supported in function 'bad_cond'"});
 }
 
 TEST_F(
@@ -19645,9 +19660,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"Unsupported sequential block in module "
-     "'seq_enable_cond_ternary_selector_resolve_failure_unsupported': "
-     "unable to resolve enable condition net"});
+    {"case inside bound without a known constant value is not supported in function 'bad_cond'"});
 }
 
 TEST_F(
@@ -19696,9 +19709,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"Unsupported sequential block in module "
-     "'seq_enable_cond_ternary_branch_resolve_failure_unsupported': "
-     "unable to resolve enable condition net"});
+    {"case inside bound without a known constant value is not supported in function 'bad_cond'"});
 }
 
 TEST_F(
@@ -21624,15 +21635,16 @@ endmodule
 
   size_t compareGateCount = 0;
   for (auto inst : top->getInstances()) {
-    if (!NLDB0::isGate(inst->getModel())) {
+    if (!NLDB0::isWordBitwiseGate(inst->getModel())) {
       continue;
     }
-    const auto gateName = NLDB0::getGateName(inst->getModel());
+    const auto gateName = (NLDB0::isWordBitwiseGate(inst->getModel()) ? NLDB0::getWordBitwiseGateType(inst->getModel()).getString() : std::string{});
     if (gateName == "xnor" || gateName == "and" || gateName == "not") {
       ++compareGateCount;
     }
   }
-  EXPECT_GT(compareGateCount, 0u);
+  EXPECT_EQ(0u, compareGateCount);
+  EXPECT_GT(countEqualityPrimitiveInstances(top), 0u);
 
   auto dumpedVerilog = dumpTopAndGetVerilogPath(top, "always_comb_case_supported");
   EXPECT_TRUE(std::filesystem::exists(dumpedVerilog));
@@ -21841,9 +21853,11 @@ endmodule
   std::set<SNLNet*> invertedInputs;
   for (auto* instance : top->getInstances()) {
     auto* model = instance->getModel();
-    if (!NLDB0::isGate(model) || NLDB0::getGateName(model) != "not") continue;
-    auto* input = instance->getInstTerm(NLDB0::getGateSingleTerm(model))->getNet();
-    EXPECT_TRUE(invertedInputs.insert(input).second) << input->getString();
+    if (!NLDB0::isWordBitwiseGate(model) || (NLDB0::isWordBitwiseGate(model) ? NLDB0::getWordBitwiseGateType(model).getString() : std::string{}) != "not") continue;
+    for (size_t lane = 0; lane < NLDB0::getWordBitwiseGateSignature(model).width; ++lane) {
+      auto* input = instance->getInstTerm(NLDB0::getWordBitwiseGateOperand(model, 0)->getBit(lane))->getNet();
+      EXPECT_TRUE(invertedInputs.insert(input).second) << input->getString();
+    }
   }
   EXPECT_EQ(4u, invertedInputs.size());
   for (unsigned a = 0; a < 16; ++a) {
@@ -22566,7 +22580,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"unable to resolve always_comb RHS bits for Replication"});
+    {"case inside bound without a known constant value is not supported in function 'bad_fn'"});
 }
 
 TEST_F(SNLSVConstructorTestSimple, parseAlwaysCombReplicationUnknownLiteralSupported) {
@@ -22899,10 +22913,10 @@ endmodule
 
   size_t orGateCount = 0;
   for (auto inst : top->getInstances()) {
-    if (!NLDB0::isGate(inst->getModel())) {
+    if (!NLDB0::isWordBitwiseGate(inst->getModel())) {
       continue;
     }
-    if (NLDB0::getGateName(inst->getModel()) == "or") {
+    if ((NLDB0::isWordBitwiseGate(inst->getModel()) ? NLDB0::getWordBitwiseGateType(inst->getModel()).getString() : std::string{}) == "or") {
       ++orGateCount;
     }
   }
@@ -23314,10 +23328,10 @@ endmodule
       ++addSubCount;
       continue;
     }
-    if (!NLDB0::isGate(inst->getModel())) {
+    if (!NLDB0::isWordBitwiseGate(inst->getModel())) {
       continue;
     }
-    if (NLDB0::getGateName(inst->getModel()) == "not") {
+    if ((NLDB0::isWordBitwiseGate(inst->getModel()) ? NLDB0::getWordBitwiseGateType(inst->getModel()).getString() : std::string{}) == "not") {
       ++notGateCount;
     }
   }
@@ -24544,9 +24558,8 @@ endmodule
     dumpTopAndGetVerilogPath(top, "localparam_range_select_in_equality_supported_dump");
   const auto dumpedText = readTextFile(dumpedVerilog);
   EXPECT_EQ(std::string::npos, dumpedText.find("FifoDepth"));
-  EXPECT_NE(std::string::npos, dumpedText.find("status_cnt_q[0]"));
-  EXPECT_NE(std::string::npos, dumpedText.find("status_cnt_q[1]"));
-  EXPECT_NE(std::string::npos, dumpedText.find("status_cnt_q[2]"));
+  EXPECT_NE(std::string::npos, dumpedText.find("naja_eq #(.WIDTH(3))"));
+  EXPECT_NE(std::string::npos, dumpedText.find(".A(status_cnt_q)"));
 }
 
 TEST_F(
@@ -25940,7 +25953,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"unable to resolve always_comb RHS bits for"});
+    {"case inside bound without a known constant value is not supported in function 'bad_data'"});
 }
 
 TEST_F(
@@ -27099,8 +27112,8 @@ TEST_F(SNLSVConstructorTestSimple, parseUnaryNotCreatesNOutputGate) {
       ++assignCount;
       continue;
     }
-    if (NLDB0::isGate(inst->getModel()) &&
-        NLDB0::getGateName(inst->getModel()) == "not") {
+    if (NLDB0::isWordBitwiseGate(inst->getModel()) &&
+        NLDB0::getWordBitwiseGateType(inst->getModel()).getString() == "not") {
       ++notGateCount;
     }
   }
@@ -27142,10 +27155,10 @@ TEST_F(SNLSVConstructorTestSimple, parseUnaryNotOnBinaryOperatorsSupported) {
       ++assignCount;
       continue;
     }
-    if (!NLDB0::isGate(inst->getModel())) {
+    if (!NLDB0::isWordBitwiseGate(inst->getModel())) {
       continue;
     }
-    auto gateName = NLDB0::getGateName(inst->getModel());
+    auto gateName = (NLDB0::isWordBitwiseGate(inst->getModel()) ? NLDB0::getWordBitwiseGateType(inst->getModel()).getString() : std::string{});
     if (gateName == "nand") {
       ++nandGateCount;
     } else if (gateName == "nor") {
@@ -28216,7 +28229,7 @@ TEST_F(SNLSVConstructorTestSimple, automaticFunctionNonIntegralArrayDefaultCover
   endmodule)");
   SNLSVConstructor constructor(library_);
   expectUnsupportedConstruct(constructor, path,
-    {"Unsupported RHS in continuous assign", "Call width=4"});
+    {"default initialization of this automatic array is not supported in function 'value'"});
 }
 
 TEST_F(SNLSVConstructorTestSimple, tableReadSharingPreservesInputsAndContents) {
@@ -28323,7 +28336,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"Unsupported binary operator in continuous assign: ->"});
+    {"case inside bound without a known constant value is not supported in function 'bad_cond'"});
 }
 
 TEST_F(SNLSVConstructorTestSimple, parseContinuousPowerResolveFailurePathsUnsupported) {
@@ -28349,7 +28362,7 @@ endmodule
     expectUnsupportedConstruct(
       constructor,
       svPath,
-      {"Unsupported binary operator in continuous assign: **"});
+      {"case inside bound without a known constant value is not supported in function 'bad_base'"});
   }
 
   {
@@ -28395,7 +28408,7 @@ endmodule
     expectUnsupportedConstruct(
       constructor,
       svPath,
-      {"Unsupported binary operator in continuous assign: **"});
+      {"case inside bound without a known constant value is not supported in function 'bad_exp'"});
   }
 }
 
@@ -28728,7 +28741,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"Unsupported binary expression in continuous assign: /"});
+    {"case inside bound without a known constant value is not supported in function 'bad_divisor'"});
 }
 
 TEST_F(SNLSVConstructorTestSimple, parseContinuousRelationalOpsSupported) {
@@ -29250,7 +29263,7 @@ TEST_F(SNLSVConstructorTestSimple, parseUpCounter) {
       }
       continue;
     }
-    if (NLDB0::isGate(model) || NLDB0::isFA(model)) {
+    if (NLDB0::isWordBitwiseGate(model) || NLDB0::isAddSub(model)) {
       ++gateCount;
     }
   }
@@ -29280,19 +29293,17 @@ TEST_F(SNLSVConstructorTestSimple, parseSequentialAddOutPlusOne) {
   auto top = library_->getSNLDesign(NLName("seq_add_out_plus_one"));
   ASSERT_NE(top, nullptr);
 
-  size_t faCount = 0;
   size_t dffCount = 0;
   auto dffModel = NLDB0::getDFF();
   ASSERT_NE(dffModel, nullptr);
   for (auto inst : top->getInstances()) {
-    if (NLDB0::isFA(inst->getModel())) {
-      ++faCount;
-    }
     if (isSequentialDFFPrimitive(inst->getModel())) {
       dffCount += getPrimitiveWidth(inst);
     }
   }
-  EXPECT_GT(faCount, 0u);
+  EXPECT_EQ(0u, countFAInstances(top));
+  EXPECT_EQ(1u, countAddSubInstances(top));
+  EXPECT_EQ(0u, countPrimitiveInstances(top, NLDB0::isSubtract));
   EXPECT_EQ(8u, dffCount);
 
   auto dumpedVerilog = dumpTopAndGetVerilogPath(top, "seq_add_out_plus_one");
@@ -29308,13 +29319,9 @@ TEST_F(SNLSVConstructorTestSimple, parseSequentialAddOnePlusOut) {
   auto top = library_->getSNLDesign(NLName("seq_add_one_plus_out"));
   ASSERT_NE(top, nullptr);
 
-  size_t faCount = 0;
-  for (auto inst : top->getInstances()) {
-    if (NLDB0::isFA(inst->getModel())) {
-      ++faCount;
-    }
-  }
-  EXPECT_GT(faCount, 0u);
+  EXPECT_EQ(0u, countFAInstances(top));
+  EXPECT_EQ(1u, countAddSubInstances(top));
+  EXPECT_EQ(0u, countPrimitiveInstances(top, NLDB0::isSubtract));
 
   auto dumpedVerilog = dumpTopAndGetVerilogPath(top, "seq_add_one_plus_out");
   EXPECT_TRUE(std::filesystem::exists(dumpedVerilog));
@@ -29362,17 +29369,14 @@ endmodule
   auto dffModel = NLDB0::getDFF();
   ASSERT_NE(dffModel, nullptr);
   size_t dffCount = 0;
-  size_t faCount = 0;
   for (auto inst : top->getInstances()) {
     if (NLDB0::isDFF(inst->getModel())) {
       dffCount += getPrimitiveWidth(inst);
     }
-    if (NLDB0::isFA(inst->getModel())) {
-      ++faCount;
-    }
   }
   EXPECT_EQ(16u, dffCount);
-  EXPECT_GT(faCount, 0u);
+  EXPECT_EQ(0u, countFAInstances(top));
+  EXPECT_GT(countAddSubInstances(top), 0u);
 
   auto dumpedVerilog =
     dumpTopAndGetVerilogPath(top, "seq_multi_reset_add_increment_fallback_supported");
@@ -29421,17 +29425,14 @@ endmodule
   auto dffModel = NLDB0::getDFF();
   ASSERT_NE(dffModel, nullptr);
   size_t dffCount = 0;
-  size_t faCount = 0;
   for (auto inst : top->getInstances()) {
     if (NLDB0::isDFF(inst->getModel())) {
       dffCount += getPrimitiveWidth(inst);
     }
-    if (NLDB0::isFA(inst->getModel())) {
-      ++faCount;
-    }
   }
   EXPECT_EQ(16u, dffCount);
-  EXPECT_GT(faCount, 0u);
+  EXPECT_EQ(0u, countFAInstances(top));
+  EXPECT_GT(countAddSubInstances(top), 0u);
 
   auto dumpedVerilog =
     dumpTopAndGetVerilogPath(top, "seq_multi_reset_unary_increment_fallback_supported");
@@ -29482,18 +29483,15 @@ endmodule
   auto dffreModel = NLDB0::getDFFRE();
   ASSERT_NE(dffModel, nullptr);
   ASSERT_NE(dffreModel, nullptr);
-  size_t faCount = 0;
   size_t flopCount = 0;
   for (auto inst : top->getInstances()) {
     if (NLDB0::isDFF(inst->getModel()) || NLDB0::isDFFRE(inst->getModel())) {
       flopCount += getPrimitiveWidth(inst);
     }
-    if (NLDB0::isFA(inst->getModel())) {
-      ++faCount;
-    }
   }
   EXPECT_EQ(16u, flopCount);
-  EXPECT_GT(faCount, 0u);
+  EXPECT_EQ(0u, countFAInstances(top));
+  EXPECT_GT(countAddSubInstances(top), 0u);
 }
 
 TEST_F(
@@ -29624,17 +29622,14 @@ TEST_F(SNLSVConstructorTestSimple, parseSequentialEnableElseDefaultSupported) {
   auto dffModel = NLDB0::getDFF();
   ASSERT_NE(dffModel, nullptr);
   size_t dffCount = 0;
-  size_t faCount = 0;
   for (auto inst : top->getInstances()) {
     if (isSequentialDFFPrimitive(inst->getModel())) {
       dffCount += getPrimitiveWidth(inst);
     }
-    if (NLDB0::isFA(inst->getModel())) {
-      ++faCount;
-    }
   }
   EXPECT_EQ(8u, dffCount);
-  EXPECT_GT(faCount, 0u);
+  EXPECT_EQ(0u, countFAInstances(top));
+  EXPECT_GT(countAddSubInstances(top), 0u);
 
   auto dumpedVerilog = dumpTopAndGetVerilogPath(top, "seq_enable_else_default");
   EXPECT_TRUE(std::filesystem::exists(dumpedVerilog));
@@ -30497,6 +30492,104 @@ endmodule
     }
   }
   EXPECT_EQ(9u, ffCount);
+}
+
+TEST_F(SNLSVConstructorTestSimple, sequentialZeroIterationResetAndUpdate) {
+  const auto source = writeSVTestFile("empty_updates", R"(
+module empty_updates #(parameter int LIMIT = -3)(input logic clk, clear, output logic y);
+  logic flags [-4:1];
+  integer k;
+  always @(posedge clk or posedge clear)
+    if (clear)
+      for (k = 0; k < LIMIT; k = k + 1) flags[k] <= 0;
+    else
+      for (k = 0; k < LIMIT; k = k + 1) flags[k] <= 1;
+  assign y = flags[-3];
+endmodule
+)");
+  SNLSVConstructor constructor(library_);
+  SNLSVConstructor::ConstructOptions options;
+  options.diagnosticsReportPath = source.parent_path() / "diagnostics.log";
+  constructor.construct(source, options);
+  EXPECT_NE(std::string::npos, readTextFile(*options.diagnosticsReportPath).find(
+    "zero_iteration_sequential_loops"));
+  auto* top = library_->getSNLDesign(NLName("empty_updates"));
+  ASSERT_NE(nullptr, top);
+  auto* flags = top->getBusNet(NLName("flags"));
+  ASSERT_NE(nullptr, flags);
+  auto* y = top->getScalarNet(NLName("y"));
+  ASSERT_NE(nullptr, y);
+  ASSERT_EQ(1u, top->getInstances().size());
+  auto* assign = *top->getInstances().begin();
+  ASSERT_TRUE(NLDB0::isAssign(assign->getModel()));
+  EXPECT_EQ(y, assign->getInstTerm(NLDB0::getAssignOutput())->getNet());
+  EXPECT_EQ(flags->getBit(4), assign->getInstTerm(NLDB0::getAssignInput())->getNet());
+}
+
+TEST_F(SNLSVConstructorTestSimple, sequentialZeroIterationDirectLoop) {
+  const auto source = writeSVTestFile("empty_direct", R"(
+module empty_direct(input logic clk, output logic q);
+  always_ff @(posedge clk)
+    for (int j = 2; j > 2; --j) q <= 1;
+endmodule
+)");
+  SNLSVConstructor constructor(library_);
+  constructor.construct(source);
+  auto* top = library_->getSNLDesign(NLName("empty_direct"));
+  ASSERT_NE(nullptr, top);
+  EXPECT_TRUE(top->getInstances().empty());
+}
+
+TEST_F(SNLSVConstructorTestSimple, sequentialZeroIterationResetCannotHideUpdate) {
+  const auto source = writeSVTestFile("nonempty_update", R"(
+module nonempty_update(input logic clk, clear, d, output logic q);
+  always_ff @(posedge clk or posedge clear)
+    if (clear)
+      for (int k = 0; k < 0; ++k) q <= 0;
+    else q <= d;
+endmodule
+)");
+  SNLSVConstructor constructor(library_);
+  expectUnsupportedConstruct(constructor, source, {"reset branch does not contain assignments"});
+}
+
+TEST_F(SNLSVConstructorTestSimple, sequentialRuntimeBoundIsNotZeroIterations) {
+  const auto source = writeSVTestFile("runtime_bound", R"(
+module runtime_bound(input logic clk, input int limit, output logic q);
+  always_ff @(posedge clk)
+    for (int k = 0; k < limit; ++k) q <= 1;
+endmodule
+)");
+  SNLSVConstructor constructor(library_);
+  expectUnsupportedConstruct(constructor, source, {"statement does not contain assignments"});
+}
+
+TEST_F(SNLSVConstructorTestSimple, sequentialZeroIterationCounterInitializerHasSideEffects) {
+  const auto source = writeSVTestFile("counter_side_effect", R"(
+module counter_side_effect(input logic clk, d, output logic q, z);
+  function automatic int start();
+    z = d;
+    return 3;
+  endfunction
+  always @(posedge clk) begin
+    automatic int i = start();
+    for (i = 0; i < 0; ++i) q <= d;
+  end
+endmodule
+)");
+  SNLSVConstructor constructor(library_);
+  expectUnsupportedConstruct(constructor, source, {"statement does not contain assignments"});
+}
+
+TEST_F(SNLSVConstructorTestSimple, sequentialZeroIterationObservableCounter) {
+  const auto source = writeSVTestFile("observed_counter", R"(
+module observed_counter(input logic clk, output integer count, output logic q);
+  always @(posedge clk)
+    for (count = 0; count < 0; count = count + 1) q <= 1;
+endmodule
+)");
+  SNLSVConstructor constructor(library_);
+  expectUnsupportedConstruct(constructor, source, {"statement does not contain assignments"});
 }
 
 TEST_F(
@@ -31479,7 +31572,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"unable to resolve sequential element-select RHS bits"});
+    {"case inside bound without a known constant value is not supported in function 'bad_fn'"});
 }
 
 TEST_F(
@@ -31959,8 +32052,8 @@ TEST_F(SNLSVConstructorTestSimple, parseSequentialEnableBus2Supported) {
     if (isSequentialDFFPrimitive(inst->getModel())) {
       dffCount += getPrimitiveWidth(inst);
     }
-    if (NLDB0::isGate(inst->getModel()) &&
-        NLDB0::getGateName(inst->getModel()) == "or") {
+    if (NLDB0::isWordBitwiseGate(inst->getModel()) &&
+        NLDB0::getWordBitwiseGateType(inst->getModel()).getString() == "or") {
       ++orGateCount;
     }
   }
@@ -31980,17 +32073,15 @@ TEST_F(SNLSVConstructorTestSimple, parseSequentialPreincrementSupported) {
   auto dffModel = NLDB0::getDFF();
   ASSERT_NE(dffModel, nullptr);
   size_t dffCount = 0;
-  size_t faCount = 0;
   for (auto inst : top->getInstances()) {
     if (isSequentialDFFPrimitive(inst->getModel())) {
       dffCount += getPrimitiveWidth(inst);
     }
-    if (NLDB0::isFA(inst->getModel())) {
-      ++faCount;
-    }
   }
   EXPECT_EQ(8u, dffCount);
-  EXPECT_GT(faCount, 0u);
+  EXPECT_EQ(0u, countFAInstances(top));
+  EXPECT_EQ(1u, countAddSubInstances(top));
+  EXPECT_EQ(0u, countPrimitiveInstances(top, NLDB0::isSubtract));
 
   auto dumpedVerilog = dumpTopAndGetVerilogPath(top, "seq_preincrement_supported");
   EXPECT_TRUE(std::filesystem::exists(dumpedVerilog));
@@ -32008,17 +32099,15 @@ TEST_F(SNLSVConstructorTestSimple, parseSequentialDecrementSupported) {
   auto dffModel = NLDB0::getDFF();
   ASSERT_NE(dffModel, nullptr);
   size_t dffCount = 0;
-  size_t faCount = 0;
   for (auto inst : top->getInstances()) {
     if (isSequentialDFFPrimitive(inst->getModel())) {
       dffCount += getPrimitiveWidth(inst);
     }
-    if (NLDB0::isFA(inst->getModel())) {
-      ++faCount;
-    }
   }
   EXPECT_EQ(8u, dffCount);
-  EXPECT_GT(faCount, 0u);
+  EXPECT_EQ(0u, countFAInstances(top));
+  EXPECT_EQ(1u, countAddSubInstances(top));
+  EXPECT_EQ(1u, countPrimitiveInstances(top, NLDB0::isSubtract));
 }
 
 TEST_F(SNLSVConstructorTestSimple, parseSequentialModuloSupportedWithDivModPrimitive) {
@@ -32705,8 +32794,8 @@ TEST_F(SNLSVConstructorTestSimple, parseSequentialEnableCondBinarySupported) {
     if (isSequentialDFFPrimitive(inst->getModel())) {
       dffCount += getPrimitiveWidth(inst);
     }
-    if (NLDB0::isGate(inst->getModel()) &&
-        NLDB0::getGateName(inst->getModel()) == "xor") {
+    if (NLDB0::isWordBitwiseGate(inst->getModel()) &&
+        NLDB0::getWordBitwiseGateType(inst->getModel()).getString() == "xor") {
       ++xorGateCount;
     }
   }
@@ -32879,9 +32968,7 @@ endmodule
     const std::string reason = e.what();
     EXPECT_NE(
       std::string::npos,
-      reason.find("Unsupported sequential block in module "
-                  "'seq_enable_cond_inequality_resolve_failure_unsupported': "
-                  "unable to resolve enable condition net"));
+      reason.find("case inside bound without a known constant value is not supported in function 'bad_cond'"));
   }
 }
 
@@ -33004,10 +33091,10 @@ endmodule
 
   size_t andGateCount = 0;
   for (auto inst : top->getInstances()) {
-    if (!NLDB0::isGate(inst->getModel())) {
+    if (!NLDB0::isWordBitwiseGate(inst->getModel())) {
       continue;
     }
-    if (NLDB0::getGateName(inst->getModel()) == "and") {
+    if ((NLDB0::isWordBitwiseGate(inst->getModel()) ? NLDB0::getWordBitwiseGateType(inst->getModel()).getString() : std::string{}) == "and") {
       ++andGateCount;
     }
   }
@@ -33054,10 +33141,10 @@ endmodule
 
   size_t orGateCount = 0;
   for (auto inst : top->getInstances()) {
-    if (!NLDB0::isGate(inst->getModel())) {
+    if (!NLDB0::isWordBitwiseGate(inst->getModel())) {
       continue;
     }
-    if (NLDB0::getGateName(inst->getModel()) == "or") {
+    if ((NLDB0::isWordBitwiseGate(inst->getModel()) ? NLDB0::getWordBitwiseGateType(inst->getModel()).getString() : std::string{}) == "or") {
       ++orGateCount;
     }
   }
@@ -33223,7 +33310,7 @@ endmodule
     if (NLDB0::isDFFRN(inst->getModel())) {
       dffrnCount += getPrimitiveWidth(inst);
     }
-    if (NLDB0::isGate(inst->getModel()) && NLDB0::getGateName(inst->getModel()) == "or") {
+    if (NLDB0::isWordBitwiseGate(inst->getModel()) && NLDB0::getWordBitwiseGateType(inst->getModel()).getString() == "or") {
       ++orGateCount;
     }
   }
@@ -33279,10 +33366,10 @@ endmodule
 
   size_t orGateCount = 0;
   for (auto inst : top->getInstances()) {
-    if (!NLDB0::isGate(inst->getModel())) {
+    if (!NLDB0::isWordBitwiseGate(inst->getModel())) {
       continue;
     }
-    if (NLDB0::getGateName(inst->getModel()) == "or") {
+    if ((NLDB0::isWordBitwiseGate(inst->getModel()) ? NLDB0::getWordBitwiseGateType(inst->getModel()).getString() : std::string{}) == "or") {
       ++orGateCount;
     }
   }
@@ -33532,8 +33619,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"Unsupported sequential block in module "
-     "'seq_enable_cond_implication_resolve_failure_unsupported'"});
+    {"case inside bound without a known constant value is not supported in function 'bad_idx'"});
 }
 
 TEST_F(SNLSVConstructorTestSimple, parseSequentialEnableCondCallBitsSupported) {
@@ -33637,8 +33723,8 @@ TEST_F(SNLSVConstructorTestSimple, parseSequentialEnableCondUnaryNotSupported) {
   for (auto inst : top->getInstances()) {
     if (isSequentialDFFPrimitive(inst->getModel())) {
       dffCount += getPrimitiveWidth(inst);
-    } else if (NLDB0::isGate(inst->getModel()) &&
-               NLDB0::getGateName(inst->getModel()) == "not") {
+    } else if (NLDB0::isWordBitwiseGate(inst->getModel()) &&
+               NLDB0::getWordBitwiseGateType(inst->getModel()).getString() == "not") {
       ++notGateCount;
     }
   }
@@ -33776,9 +33862,7 @@ endmodule
     const std::string reason = e.what();
     EXPECT_NE(
       std::string::npos,
-      reason.find("Unsupported sequential block in module "
-                  "'seq_enable_cond_unary_range_select_unknown_index_unsupported': "
-                  "unable to resolve enable condition net"));
+      reason.find("case inside bound without a known constant value is not supported in function 'bad_idx'"));
   }
 }
 
@@ -33812,8 +33896,8 @@ TEST_F(SNLSVConstructorTestSimple, parseSequentialResetCondBus2Supported) {
     if (NLDB0::isDFF(inst->getModel())) {
       dffCount += getPrimitiveWidth(inst);
     }
-    if (NLDB0::isGate(inst->getModel()) &&
-        NLDB0::getGateName(inst->getModel()) == "or") {
+    if (NLDB0::isWordBitwiseGate(inst->getModel()) &&
+        NLDB0::getWordBitwiseGateType(inst->getModel()).getString() == "or") {
       ++orGateCount;
     }
   }
@@ -33863,9 +33947,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"Unsupported sequential block in module "
-     "'seq_reset_cond_inequality_resolve_failure_unsupported': "
-     "unable to resolve reset condition net"});
+    {"case inside bound without a known constant value is not supported in function 'bad_cond'"});
 }
 
 TEST_F(SNLSVConstructorTestSimple, parseSequentialListSingleWrapperSupported) {
@@ -35130,10 +35212,10 @@ endmodule
   size_t xnorGateCount = 0;
   for (auto* inst : top->getInstances()) {
     auto* model = inst ? inst->getModel() : nullptr;
-    if (!model || !NLDB0::isGate(model)) {
+    if (!model || !NLDB0::isWordBitwiseGate(model)) {
       continue;
     }
-    const auto gateName = NLDB0::getGateName(model);
+    const auto gateName = (NLDB0::isWordBitwiseGate(model) ? NLDB0::getWordBitwiseGateType(model).getString() : std::string{});
     if (gateName == "and") {
       ++andGateCount;
     } else if (gateName == "not") {
@@ -35144,8 +35226,9 @@ endmodule
   }
 
   EXPECT_EQ(2u, countDFFRBits(top));
-  EXPECT_EQ(1u, andGateCount);
-  EXPECT_EQ(2u, notGateCount);
+  EXPECT_EQ(0u, andGateCount);
+  EXPECT_EQ(1u, countEqualityPrimitiveInstances(top));
+  EXPECT_EQ(0u, notGateCount);
   EXPECT_EQ(0u, xnorGateCount);
 }
 
@@ -35931,8 +36014,8 @@ endmodule
 
   size_t notGateCount = 0;
   for (auto* inst : top->getInstances()) {
-    if (NLDB0::isGate(inst->getModel()) &&
-        NLDB0::getGateName(inst->getModel()) == "not") {
+    if (NLDB0::isWordBitwiseGate(inst->getModel()) &&
+        NLDB0::getWordBitwiseGateType(inst->getModel()).getString() == "not") {
       ++notGateCount;
     }
   }
@@ -38601,18 +38684,15 @@ endmodule
   auto dffModel = NLDB0::getDFF();
   ASSERT_NE(dffModel, nullptr);
   size_t dffCount = 0;
-  size_t faCount = 0;
   for (auto inst : top->getInstances()) {
     if (NLDB0::isDFF(inst->getModel())) {
       dffCount += getPrimitiveWidth(inst);
     }
-    if (NLDB0::isFA(inst->getModel())) {
-      ++faCount;
-    }
   }
   EXPECT_EQ(4u, dffCount);
   EXPECT_GE(countMux2Instances(top), 3u);
-  EXPECT_GT(faCount, 0u);
+  EXPECT_EQ(0u, countFAInstances(top));
+  EXPECT_GT(countAddSubInstances(top), 0u);
 }
 
 TEST_F(
@@ -39000,7 +39080,8 @@ endmodule
 )";
   svFile.close();
   expectUnsupportedConstruct(
-    constructor, svPath, {"unable to resolve always_comb RHS bits", "target_width=2"});
+    constructor, svPath,
+    {"case inside bound without a known constant value is not supported in function 'value'"});
 }
 
 TEST_F(SNLSVConstructorTestSimple, parseSequentialNestedDynamicRangeSupported) {
@@ -39909,8 +39990,8 @@ endmodule
 
   size_t orGateCount = 0;
   for (auto* inst : top->getInstances()) {
-    if (NLDB0::isGate(inst->getModel()) &&
-        NLDB0::getGateName(inst->getModel()) == "or") {
+    if (NLDB0::isWordBitwiseGate(inst->getModel()) &&
+        NLDB0::getWordBitwiseGateType(inst->getModel()).getString() == "or") {
       ++orGateCount;
     }
   }
@@ -40070,7 +40151,8 @@ endmodule
     NLName("always_latch_priority_increment_and_hold_supported"));
   ASSERT_NE(nullptr, top);
   EXPECT_EQ(1u, countPrimitiveInstances(top, NLDB0::isDLatch));
-  EXPECT_GT(countFAInstances(top), 0u);
+  EXPECT_EQ(0u, countFAInstances(top));
+  EXPECT_GT(countAddSubInstances(top), 0u);
 }
 
 TEST_F(SNLSVConstructorTestSimple,
@@ -40265,7 +40347,8 @@ endmodule
     }
   }
   EXPECT_EQ(1u, dlatchCount);
-  EXPECT_GT(countFAInstances(top), 0u);
+  EXPECT_EQ(0u, countFAInstances(top));
+  EXPECT_GT(countAddSubInstances(top), 0u);
 }
 
 TEST_F(SNLSVConstructorTestSimple, parseAlwaysLatchElseAssignmentSupported) {
@@ -40357,8 +40440,8 @@ endmodule
     if (NLDB0::isDLatch(inst->getModel())) {
       ++dlatchCount;
     }
-    if (NLDB0::isGate(inst->getModel()) &&
-        NLDB0::getGateName(inst->getModel()) == "xor") {
+    if (NLDB0::isWordBitwiseGate(inst->getModel()) &&
+        NLDB0::getWordBitwiseGateType(inst->getModel()).getString() == "xor") {
       ++xorGateCount;
     }
   }
@@ -40796,7 +40879,9 @@ endmodule
     }
   }
   EXPECT_EQ(1u, dlatchCount);
-  EXPECT_GT(countAddSubInstances(top), 0u);
+  EXPECT_EQ(1u, countMultiplyInstances(top));
+  EXPECT_EQ(0u, countAddSubInstances(top));
+  EXPECT_EQ(0u, countFAInstances(top));
 }
 
 TEST_F(SNLSVConstructorTestSimple, parseAlwaysLatchDefaultMultiplyUnsupported) {
@@ -40861,9 +40946,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"Unsupported latch block in module "
-     "'coverage2_always_latch_unknown_lhs_unsupported'",
-     "unable to resolve latch assignment LHS bits"});
+    {"case inside bound without a known constant value is not supported in function 'bad_idx'"});
 }
 
 TEST_F(SNLSVConstructorTestSimple, parseCoverage2AlwaysLatchElseIncrementerSupported) {
@@ -40899,7 +40982,8 @@ endmodule
     }
   }
   EXPECT_EQ(2u, dlatchCount);
-  EXPECT_GT(countFAInstances(top), 0u);
+  EXPECT_EQ(0u, countFAInstances(top));
+  EXPECT_GT(countAddSubInstances(top), 0u);
 }
 
 TEST_F(SNLSVConstructorTestSimple, parseCoverage2AlwaysLatchElseDataFailureUnsupported) {
@@ -40958,9 +41042,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"Unsupported latch block in module "
-     "'coverage3_always_latch_else_action_lhs_failure_unsupported'",
-     "unable to resolve latch assignment LHS bits"});
+    {"case inside bound without a known constant value is not supported in function 'bad_idx'"});
 }
 
 TEST_F(SNLSVConstructorTestSimple, parseCoverage3AlwaysLatchDataFailureShortCircuitsUnsupported) {
@@ -42127,9 +42209,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"Unsupported RHS in continuous assign in module "
-     "'countones_operand_resolve_failure_unsupported'",
-     "Call width=3"});
+    {"case inside bound without a known constant value is not supported in function 'bad_fn'"});
 }
 
 TEST_F(SNLSVConstructorTestSimple, parseSequentialFallbackNegedgePartialAssignments) {
@@ -42361,7 +42441,7 @@ TEST_F(SNLSVConstructorTestSimple, priorityLoopReturnUnsupportedArgumentsAndBoun
       "for (int i = 0; i < " +
       (std::string(variant) == "dynamic_bound" ? "n" : "4") +
       "; i++) if (v[i]) return " +
-      (std::string(variant) == "unsupported_return" ? "$clog2(v)" : "1'b1") + ";\n"
+      (std::string(variant) == "unsupported_return" ? "$countbits(v, 1'b0)" : "1'b1") + ";\n"
       "return 1'b0; endfunction\nassign y = f(" +
       (std::string(variant) == "unresolved_argument" ? "a ** a" : "a") +
       (std::string(variant) == "const_ref" ? "" :
@@ -42553,13 +42633,13 @@ TEST_F(SNLSVConstructorTestSimple, rejectReturnOnlyFunctionExpressionCoverage) {
 module top(input logic [3:0] a, output wire [3:0] y);
   function automatic logic [3:0] f(input logic [3:0] v);
     if (v[0]) return 4'b0011;
-    return $clog2(v);
+    return $countbits(v, 1'b0);
   endfunction
   assign y = f(a);
 endmodule
 )sv";
   SNLSVConstructor constructor(library_);
-  expectUnsupportedConstruct(constructor, path, {"Unsupported RHS"});
+  expectUnsupportedConstruct(constructor, path, {"$countbits is not supported in function 'f'"});
 }
 
 TEST_F(SNLSVConstructorTestSimple, rejectContinuousStreamingRHSCoverage) {
@@ -42569,7 +42649,7 @@ TEST_F(SNLSVConstructorTestSimple, rejectContinuousStreamingRHSCoverage) {
   const auto path = directory / "top.sv";
   std::ofstream(path) << R"sv(
 module top(input logic [3:0] a, output wire [3:0] y);
-  assign {>>{y}} = $clog2(a);
+  assign {>>{y}} = $countbits(a, 1'b0);
 endmodule
 )sv";
   SNLSVConstructor constructor(library_);
@@ -42742,11 +42822,11 @@ INSTANTIATE_TEST_SUITE_P(
 
 TEST_F(SNLSVConstructorTestSimple, proceduralConcatResolutionFailuresCoverage) {
   const std::vector<std::pair<std::string, std::string>> cases {
-    {"rhs", "hi=0; lo=0; {hi,lo}=$clog2(a);"},
-    {"selector", "hi=0; lo=0; {hi[$clog2(a)],lo[0]}=a[1:0];"},
+    {"rhs", "hi=0; lo=0; {hi,lo}=$countbits(a, 1'b0);"},
+    {"selector", "hi=0; lo=0; {hi[$countbits(a, 1'b0)],lo[0]}=a[1:0];"},
     // Track lo first, then reach the failing hi selector while replaying lo's
     // dependency, before lowering hi as its own tracked target.
-    {"replay_selector", "lo=0; hi=0; {hi[$clog2(a)],lo[0]}=a[1:0]; lo=hi;"}
+    {"replay_selector", "lo=0; hi=0; {hi[$countbits(a, 1'b0)],lo[0]}=a[1:0]; lo=hi;"}
   };
   for (const auto& [name, body] : cases) {
     SCOPED_TRACE(name);
@@ -43302,9 +43382,8 @@ endmodule
 
 TEST_F(SNLSVConstructorTestSimple, nestedPackedWriteFailuresCoverage) {
   const std::vector<std::pair<std::string, std::string>> cases {
-    {"range", "q[row][col][0+:2] <= data[1:0];"},
-    {"outer_index", "q[$clog2(row)][col] <= data;"},
-    {"inner_index", "q[row][$clog2(col)] <= data;"}
+    {"outer_index", "q[$countbits(row, 1'b0)][col] <= data;"},
+    {"inner_index", "q[row][$countbits(col, 1'b0)] <= data;"}
   };
   for (const auto& [name, assignment] : cases) {
     SCOPED_TRACE(name);
@@ -43316,8 +43395,7 @@ TEST_F(SNLSVConstructorTestSimple, nestedPackedWriteFailuresCoverage) {
     auto* library = NLLibrary::create(library_->getDB(), NLName(name));
     SNLSVConstructor constructor(library);
     expectUnsupportedConstruct(constructor, path,
-      {name == "range" ? "unsupported dynamic sequential assignment LHS" :
-        "unable to resolve nested packed assignment index"});
+      {"unable to resolve nested packed assignment index"});
   }
 }
 
@@ -43394,14 +43472,15 @@ TEST_F(SNLSVConstructorTestSimple, NestedPackedWritesPreserveStorageAndPriority)
   // reliably (some versions abort or alias out-of-range inner indices). Use an
   // independent flat reference with explicit per-dimension bounds, including
   // unknown-index no-op semantics, rather than treating that simulator as oracle.
-  struct Case { std::string name, shape, lhs, offset, valid; unsigned width; };
+  struct Case { std::string name, shape, lhs, offset, valid; unsigned width, writeWidth = 3; };
   const std::vector<Case> cases{
     {"descending", "[1:0][2:0][2:0]", "q[row][col]", "(row*3+col)*3", "row>=0 && row<=1 && col>=0 && col<=2", 18},
     {"ascending", "[0:1][0:2][2:0]", "q[row][col]", "((1-row)*3+2-col)*3", "row>=0 && row<=1 && col>=0 && col<=2", 18},
     {"bounds", "[3:2][-2:0][2:0]", "q[row][col]", "((row-2)*3-col)*3", "row>=2 && row<=3 && col>=-2 && col<=0", 18},
     {"three", "[-1:0][4:3][2:1][2:0]", "q[row][col][lane]", "((-row*2+col-3)*2+lane-1)*3", "row>=-1 && row<=0 && col>=3 && col<=4 && lane>=1 && lane<=2", 24},
     {"dependent", "[1:0][2:0][2:0]", "q[row][indices[row]]", "(row*3+((indices>>(row*2))&3))*3", "row>=0 && row<=1 && ((indices>>(row*2))&3)<3", 18},
-    {"state_index", "[1:0][2:0][2:0]", "q[row][q[0][0]]", "(row*3+expected[2:0])*3", "row>=0 && row<=1 && expected[2:0]<3", 18}
+    {"state_index", "[1:0][2:0][2:0]", "q[row][q[0][0]]", "(row*3+expected[2:0])*3", "row>=0 && row<=1 && expected[2:0]<3", 18},
+    {"slice", "[1:0][2:0][2:0]", "q[row][col][0+:2]", "(row*3+col)*3", "row>=0 && row<=1 && col>=0 && col<=2", 18, 2}
   };
   for (const auto& item : cases) {
     SCOPED_TRACE(item.name);
@@ -43437,7 +43516,8 @@ TEST_F(SNLSVConstructorTestSimple, NestedPackedWritesPreserveStorageAndPriority)
        << name << " dut(.*,.q(actual));\n"
        << "task tick; begin next=expected; if(enable) begin\n"
        << (item.name == "state_index" ? "next[0+:3]=col[2:0];\n" : "")
-       << "if (" << item.valid << ") next[(" << item.offset << ")+:3]=priority_write ? ~data : data;\n"
+       << "if (" << item.valid << ") next[(" << item.offset << ")+:" << item.writeWidth
+       << "]=priority_write ? ~data : data;\n"
        << "next[" << item.width-3 << "+:3]=expected[0+:3]; end\n"
        << "#1; clk=1; #1; expected=next; if(actual !== expected) "
        << "$fatal(1,\"write mismatch row=%d col=%d lane=%d actual=%h expected=%h\",row,col,lane,actual,expected); clk=0; #1; end endtask\n"
@@ -43467,6 +43547,83 @@ initial begin
   $finish;
 end
 endmodule
+)";
+    tb.close();
+    const auto quote = [](const std::filesystem::path& path) { return "'" + path.string() + "'"; };
+    const auto executable = dumped.parent_path() / "sim.vvp";
+    const auto command = "iverilog -g2012 -s tb -o " + quote(executable) + " " + quote(tbPath) +
+      " " + quote(dumped) + " " + quote(dumped.parent_path() / "naja_primitives.v");
+    ASSERT_EQ(0, std::system(command.c_str()));
+    ASSERT_EQ(0, std::system(("vvp " + quote(executable)).c_str()));
+  }
+}
+
+TEST_F(SNLSVConstructorTestSimple, nestedPackedLatchSlicesPreserveBounds) {
+  for (const bool down : {false, true}) {
+    const auto name = down ? "nested_latch_slice_down" : "nested_latch_slice_up";
+    const std::string selection = down ? "-:" : "+:";
+    const auto source = std::string(R"(module )") + name + R"((
+      input logic init, en, priority_write,
+      input logic signed [3:0] row, col, offset,
+      input logic [1:0] data, output logic [23:0] y);
+  typedef struct packed { logic flag; logic [4:0] value; } entry_t;
+  entry_t [1:0][1:0] storage;
+  always_comb begin
+    if (init) storage = '0;
+    else if (en) begin
+      storage[row][col].value[offset )" + selection + R"( 2] = data;
+      if (priority_write) storage[row][col].value[offset )" + selection + R"( 2] = ~data;
+    end
+  end
+  assign y = storage;
+endmodule
+)";
+    SNLSVConstructor(library_).construct(writeSVTestFile(name, source));
+    auto* top = library_->getSNLDesign(NLName(name));
+    ASSERT_NE(nullptr, top);
+    size_t latches = 0;
+    for (auto* instance : top->getInstances()) latches += NLDB0::isDLatch(instance->getModel());
+    EXPECT_EQ(24u, latches);
+    const auto dumped = dumpTopAndGetVerilogPath(top, std::string(name) + "_dump");
+    if (std::system("command -v iverilog >/dev/null 2>&1") ||
+        std::system("command -v vvp >/dev/null 2>&1")) continue;
+    const auto tbPath = dumped.parent_path() / "tb.sv";
+    std::ofstream tb(tbPath);
+    // A flat reference checks each dimension independently, including clipped
+    // slices. It does not depend on simulator support for nested packed LHSs.
+    tb << R"(module tb;
+logic init=0,en=0,priority_write=0;
+logic signed [3:0] row=0,col=0,offset=0;
+logic [1:0] data=0;
+wire [23:0] actual;
+logic [23:0] expected=0;
+)" << name << R"( dut(init,en,priority_write,row,col,offset,data,actual);
+task check;
+integer k,b;
+reg [1:0] replacement;
+begin
+  #1;
+  replacement=priority_write ? ~data : data;
+  if(en && row>=0 && row<2 && col>=0 && col<2)
+    for(k=0;k<2;k=k+1) begin
+)" << "      b=offset" << (down ? "-1" : "") << R"(+k;
+      if(b>=0 && b<5) expected[(row*2+col)*6+b]=replacement[k];
+    end
+  if(actual !== expected) $fatal(1,"slice mismatch row=%d col=%d offset=%d actual=%h expected=%h",row,col,offset,actual,expected);
+end endtask
+integer r,c,o,p;
+initial begin
+  #1; init=1; #1; init=0; check;
+  for(p=0;p<4;p=p+1) begin
+    en=(p!=0);priority_write=p[0];data=p;
+    for(r=-1;r<3;r=r+1) for(c=-1;c<3;c=c+1) for(o=-2;o<7;o=o+1) begin
+      row=r;col=c;offset=o;check;
+    end
+    row='x;check;row='z;check;row=0;col='x;check;col='z;check;
+    col=0;offset='x;check;offset='z;check;
+  end
+  $finish;
+end endmodule
 )";
     tb.close();
     const auto quote = [](const std::filesystem::path& path) { return "'" + path.string() + "'"; };
@@ -44564,7 +44721,7 @@ TEST_F(SNLSVConstructorTestSimple, parseInoutWidthMismatchStillRejected) {
 }
 
 
-TEST_F(SNLSVConstructorTestSimple, parseIgnoredConstantWritePreservesLatchRejection) {
+TEST_F(SNLSVConstructorTestSimple, parseIgnoredConstantWritePreservesLatchInference) {
   const auto dir = std::filesystem::path(SNL_SV_DUMPER_TEST_PATH) / "ignored_write_latch";
   std::filesystem::create_directories(dir);
   const auto source = dir / "source.sv";
@@ -44573,7 +44730,25 @@ TEST_F(SNLSVConstructorTestSimple, parseIgnoredConstantWritePreservesLatchReject
      << "always_comb if (choose) y=a; else y[8]=a[0]; endmodule\n";
   sv.close();
   SNLSVConstructor constructor(library_);
-  EXPECT_THROW(constructor.construct(source), SNLSVConstructorException);
+  constructor.construct(source);
+  auto* top = library_->getSNLDesign(NLName("root"));
+  ASSERT_NE(nullptr, top);
+  size_t latches = 0;
+  for (auto* instance : top->getInstances()) {
+    if (!NLDB0::isDLatch(instance->getModel())) continue;
+    ++latches;
+    auto* q = instance->getInstTerm(NLDB0::getDLatchOutput())->getNet();
+    const auto bit = static_cast<SNLBusNetBit*>(q)->getBit();
+    for (unsigned input = 0; input < 16; ++input) for (bool choose : {false, true}) {
+      std::unordered_map<SNLBitNet*, std::optional<bool>> memo{
+        {top->getScalarNet(NLName("choose")), choose}};
+      EXPECT_EQ(choose, evaluateFunctionResultBit(top,
+        instance->getInstTerm(NLDB0::getDLatchEnable())->getNet(), input, 0, &memo));
+      if (choose) EXPECT_EQ(bool(input & (1u << bit)), evaluateFunctionResultBit(top,
+        instance->getInstTerm(NLDB0::getDLatchData())->getNet(), input, 0, &memo));
+    }
+  }
+  EXPECT_EQ(4u, latches);
 }
 
 TEST_F(SNLSVConstructorTestSimple, parseConstantPartialWriteShapesSimulate) {
@@ -45097,7 +45272,8 @@ module top(input clk, input [3:0] data, output reg [3:0] result);
   endfunction
   always @(posedge clk) result <= )") + rhs + ";\nendmodule\n");
     SNLSVConstructor constructor(testLibrary);
-    expectUnsupportedConstruct(constructor, path, {"Unsupported RHS in sequential assignment"});
+    expectUnsupportedConstruct(constructor, path,
+    {"incomplete assignment to a static function result is not supported in function 'incomplete'"});
   }
 }
 
@@ -45237,7 +45413,8 @@ module top(input [1:0] data, output y);
 endmodule
 )");
   SNLSVConstructor constructor(library_);
-  expectUnsupportedConstruct(constructor, path, {"Unsupported RHS"});
+  expectUnsupportedConstruct(constructor, path,
+    {"incomplete assignment to a static function result is not supported in function 'f'"});
 }
 
 TEST_F(SNLSVConstructorTestSimple, blockLocalInoutCallRetainsIncomingValue) {
@@ -45283,7 +45460,7 @@ module top(input [3:0] a, output reg [3:0] y);
 endmodule
 )");
   SNLSVConstructor constructor(library_);
-  expectUnsupportedConstruct(constructor, path, {"Unsupported combinational block"});
+  expectUnsupportedConstruct(constructor, path, {"while loop is not supported in function 'compute'"});
 }
 
 TEST_F(SNLSVConstructorTestSimple, readMemoryRejectsConflictingInitialization) {
@@ -45562,7 +45739,7 @@ endmodule
 )");
   SNLSVConstructor constructor(library_);
   expectUnsupportedConstruct(constructor, path,
-    {"unsupported compound assignment operator in always_comb: /"});
+    {"compound assignment operator '/=' is not supported in function 'copy'"});
 }
 
 TEST_F(SNLSVConstructorTestSimple, outputFunctionRejectsOutOfRangeActual) {
@@ -45680,7 +45857,7 @@ TEST_F(SNLSVConstructorTestSimple, unreadLocalDoesNotHideUnsupportedSystemCall) 
 module top(input [3:0] a, output logic [3:0] y);
   always_comb begin
     logic [3:0] temporary;
-    temporary = $clog2(a);
+    temporary = $countbits(a, 1'b0);
     y = a;
   end
 endmodule
@@ -45697,7 +45874,7 @@ module top(input [3:0] a, output logic [3:0] y);
   endfunction
   always_comb begin
     y = '0;
-    copy(a[0], y[$clog2(a)]);
+    copy(a[0], y[$countbits(a, 1'b0)]);
   end
 endmodule
 )");
@@ -45766,7 +45943,7 @@ module top(input [3:0] a, output logic [3:0] y);
   endfunction
   always_comb begin
     y = '0;
-    copy(a[0], y[$clog2(a)]);
+    copy(a[0], y[$countbits(a, 1'b0)]);
   end
 endmodule
 )");
@@ -45898,7 +46075,7 @@ module top(input [3:0] a, output logic [3:0] y);
 endmodule
 )");
   SNLSVConstructor constructor(library_);
-  expectUnsupportedConstruct(constructor, path, {"Unsupported combinational block"});
+  expectUnsupportedConstruct(constructor, path, {"for-loop unroll iteration limit exceeded"});
 }
 
 TEST_F(SNLSVConstructorTestSimple, repeatedContinuousConnectionReusesAssign) {
@@ -46036,4 +46213,254 @@ endmodule
     R"(message="cannot open readmem file 'missing\"\\\r\t.mem'; leaving memory uninitialized")"));
   EXPECT_NE(std::string::npos, report.find("summary.status=success"));
   EXPECT_EQ(report.find("=== Summary ==="), report.rfind("=== Summary ==="));
+}
+
+TEST_F(SNLSVConstructorTestSimple, inferPerBitLatchesForDynamicArrayWrites) {
+  const auto source = writeSVTestFile("dynamic_array_latch", R"(module t(
+      input logic [4:0] a, output wire [3:0] y);
+  logic [1:0] words [1:0];
+  always_comb if (a[4]) words[a[3:2]] = a[1:0];
+  assign y = {words[1], words[0]};
+endmodule
+)");
+  SNLSVConstructor constructor(library_);
+  constructor.construct(source);
+  auto* top = library_->getSNLDesign(NLName("t"));
+  ASSERT_NE(nullptr, top);
+  auto* words = top->getBusNet(NLName("words"));
+  ASSERT_NE(nullptr, words);
+  std::vector<SNLInstance*> latches;
+  for (auto* instance : top->getInstances())
+    if (NLDB0::isDLatch(instance->getModel())) latches.push_back(instance);
+  ASSERT_EQ(4u, latches.size());
+  for (unsigned input = 0; input < 32; ++input) for (unsigned previous = 0; previous < 16; ++previous) {
+    const unsigned index = (input >> 2) & 3u;
+    const bool enabled = (input & 16u) && index < 2;
+    unsigned expected = previous;
+    if (enabled) expected = (previous & ~(3u << (index * 2))) | ((input & 3u) << (index * 2));
+    std::unordered_map<SNLBitNet*, std::optional<bool>> memo;
+    for (unsigned bit = 0; bit < 4; ++bit) memo[words->getBit(bit)] = bool(previous & (1u << bit));
+    for (auto* latch : latches) {
+      auto* q = latch->getInstTerm(NLDB0::getDLatchOutput())->getNet();
+      const auto bit = static_cast<SNLBusNetBit*>(q)->getBit();
+      const bool writes = enabled && unsigned(bit / 2) == index;
+      EXPECT_EQ(writes, evaluateFunctionResultBit(top,
+        latch->getInstTerm(NLDB0::getDLatchEnable())->getNet(), input, 0, &memo));
+      if (writes) EXPECT_EQ(bool(expected & (1u << bit)), evaluateFunctionResultBit(top,
+        latch->getInstTerm(NLDB0::getDLatchData())->getNet(), input, 0, &memo));
+    }
+    memo.clear();
+    for (unsigned bit = 0; bit < 4; ++bit) memo[words->getBit(bit)] = bool(expected & (1u << bit));
+    for (unsigned bit = 0; bit < 4; ++bit) EXPECT_EQ(bool(expected & (1u << bit)),
+      evaluateFunctionResultBit(top, top->getBusNet(NLName("y"))->getBit(bit), input, 0, &memo));
+  }
+}
+
+TEST_F(SNLSVConstructorTestSimple, mixedLatchAndCompleteDynamicWritesWithIgnoredLocal) {
+  const auto source = writeSVTestFile("mixed_dynamic_latch", R"(module t(
+      input logic [4:0] a, output logic [3:0] y);
+  logic held;
+  always_comb begin
+    logic unused;
+    unused = a[0];
+    if (a[4]) held = a[0];
+    y = 4'b1010;
+    if (a[1]) y[a[3:2]] = held;
+    y ^= 4'b0011;
+  end
+endmodule
+)");
+  SNLSVConstructor constructor(library_);
+  constructor.construct(source);
+  auto* top = library_->getSNLDesign(NLName("t"));
+  ASSERT_NE(nullptr, top);
+  size_t latches = 0;
+  for (auto* instance : top->getInstances()) latches += NLDB0::isDLatch(instance->getModel());
+  EXPECT_EQ(1u, latches);
+  for (unsigned input = 0; input < 32; ++input) for (bool previous : {false, true}) {
+    const bool held = input & 16u ? bool(input & 1u) : previous;
+    unsigned expected = 10;
+    if (input & 2u) {
+      const auto bit = (input >> 2) & 3u;
+      expected = (expected & ~(1u << bit)) | (unsigned(held) << bit);
+    }
+    expected ^= 3u;
+    std::unordered_map<SNLBitNet*, std::optional<bool>> memo{
+      {top->getScalarNet(NLName("held")), held}};
+    for (unsigned bit = 0; bit < 4; ++bit) EXPECT_EQ(bool(expected & (1u << bit)),
+      evaluateFunctionResultBit(top, top->getBusNet(NLName("y"))->getBit(bit), input, 0, &memo));
+  }
+}
+
+TEST_F(SNLSVConstructorTestSimple, dynamicLatchWriteBoundsSimulate) {
+  const auto source = writeSVTestFile("dynamic_latch_bounds", R"(module top(
+      input logic en, input logic signed [3:0] index, input logic [1:0] data,
+      output wire [3:0] y);
+  logic [1:0] words [2:3];
+  always_comb if (en) begin
+    words[index] = data;
+    if (data[0]) words[index ^ 4'sd1] = ~data;
+  end
+  assign y = {words[3], words[2]};
+endmodule
+)");
+  SNLSVConstructor(library_).construct(source);
+  const auto* top = library_->getSNLDesign(NLName("top"));
+  ASSERT_NE(nullptr, top);
+  const auto dumped = dumpTopAndGetVerilogPath(top, "dynamic_latch_bounds_dump");
+  const auto tbPath = dumped.parent_path() / "tb.sv";
+  std::ofstream(tbPath) << R"(module tb;
+  reg en=0;
+  reg signed [3:0] index=0;
+  reg [1:0] data=0;
+  wire [3:0] y;
+  top dut(.*);
+  task write_word(input signed [3:0] i, input [1:0] d);
+    en=0; #1; index=i; data=d; #1; en=1; #1; en=0; #1;
+  endtask
+  task check(input [3:0] expected);
+    if (y !== expected) $fatal(1,"selected latch write mismatch");
+  endtask
+  initial begin
+    write_word(2,1); write_word(3,2); check(4'b1001);
+    write_word(-1,3); check(4'b1001);
+    write_word(4,3); check(4'b1001);
+    write_word(0,3); check(4'b1001);
+    write_word(4'bxxxx,3); check(4'b1001);
+    write_word(4'bzzzz,3); check(4'b1001);
+    write_word(2,3); check(4'b0011);
+    write_word(3,0); check(4'b0011);
+    $finish;
+  end
+endmodule
+)";
+  const auto quote = [](const std::filesystem::path& p) { return "'" + p.string() + "'"; };
+  const auto executable = dumped.parent_path() / "simulation.vvp";
+  const auto compile = "iverilog -g2012 -s tb -o " + quote(executable) + " " + quote(tbPath) +
+    " " + quote(dumped) + " " + quote(dumped.parent_path() / "naja_primitives.v");
+  ASSERT_EQ(0, std::system(compile.c_str()));
+  ASSERT_EQ(0, std::system(("vvp " + quote(executable)).c_str()));
+  if (std::system("command -v verilator >/dev/null 2>&1") == 0) {
+    const auto lint = "verilator --lint-only --sv --top-module top --Mdir " +
+      quote(dumped.parent_path() / "lint-obj") + " " + quote(dumped) + " " +
+      quote(dumped.parent_path() / "naja_primitives.v");
+    ASSERT_EQ(0, std::system(lint.c_str()));
+  }
+  const auto rtlCompile = "iverilog -g2012 -s tb -o " + quote(executable) + " " +
+    quote(tbPath) + " " + quote(source);
+  ASSERT_EQ(0, std::system(rtlCompile.c_str()));
+  ASSERT_EQ(0, std::system(("vvp " + quote(executable)).c_str()));
+}
+
+TEST_F(SNLSVConstructorTestSimple, latchReplayLocalDeclarationsAndUnaryUpdates) {
+  unsigned variant = 0;
+  for (unsigned declaration = 0; declaration < 3; ++declaration) {
+    const bool automatic = declaration != 0;
+    for (const auto* update : {"temporary++;", "++temporary;", "temporary--;", "--temporary;",
+                              "temporary[1:0]++;", "++temporary[1:0];",
+                              "temporary[1:0]--;", "--temporary[1:0];"}) {
+      SCOPED_TRACE(std::string(automatic ? "automatic " : "static ") + update);
+      const auto source = writeSVTestFile("latch_local_step_" + std::to_string(variant),
+        "module t(input logic [4:0] a, output logic [5:0] y);\n"
+        "logic [2:0] held;\nalways_comb begin\n" +
+        std::string(automatic ? "automatic " : "") + "logic [2:0] temporary" +
+        (declaration == 2 ? " = a[$clog2(8)-1:0];\n" : ";\ntemporary = a[$clog2(8)-1:0];\n") +
+        "if (a[$bits(a)-2]) begin " + update + " end\n"
+        "if (a[4]) held = temporary;\ny = {$unsigned(temporary),held};\nend\nendmodule\n");
+      auto* library = NLLibrary::create(library_->getDB(), NLName("LOCAL" + std::to_string(variant++)));
+      SNLSVConstructor(library).construct(source);
+      auto* top = library->getSNLDesign(NLName("t"));
+      ASSERT_NE(nullptr, top);
+      std::vector<SNLInstance*> latches;
+      for (auto* instance : top->getInstances())
+        if (NLDB0::isDLatch(instance->getModel())) latches.push_back(instance);
+      ASSERT_EQ(3u, latches.size());
+      const bool decrement = std::string(update).find("--") != std::string::npos;
+      const unsigned mask = std::string(update).find('[') != std::string::npos ? 3u : 7u;
+      for (unsigned input = 0; input < 32; ++input) for (unsigned previous = 0; previous < 8; ++previous) {
+        const auto temporary = (input & (7u ^ mask)) |
+          (((input & mask) + ((input & 8u) ? (decrement ? mask : 1u) : 0u)) & mask);
+        const auto held = input & 16u ? temporary : previous;
+        std::unordered_map<SNLBitNet*, std::optional<bool>> memo;
+        for (unsigned bit = 0; bit < 3; ++bit)
+          memo[top->getBusNet(NLName("held"))->getBit(bit)] = bool(held & (1u << bit));
+        for (auto* latch : latches) {
+          const auto bit = static_cast<SNLBusNetBit*>(
+            latch->getInstTerm(NLDB0::getDLatchOutput())->getNet())->getBit();
+          EXPECT_EQ(bool(input & 16u), evaluateFunctionResultBit(top,
+            latch->getInstTerm(NLDB0::getDLatchEnable())->getNet(), input, 0, &memo));
+          if (input & 16u) EXPECT_EQ(bool(temporary & (1u << bit)), evaluateFunctionResultBit(top,
+            latch->getInstTerm(NLDB0::getDLatchData())->getNet(), input, 0, &memo));
+        }
+        const auto expected = (temporary << 3) | held;
+        for (unsigned bit = 0; bit < 6; ++bit) EXPECT_EQ(bool(expected & (1u << bit)),
+          evaluateFunctionResultBit(top, top->getBusNet(NLName("y"))->getBit(bit), input, 0, &memo));
+      }
+    }
+  }
+}
+
+TEST_F(SNLSVConstructorTestSimple, rejectPendingNonblockingReadInAutomaticInitializer) {
+  const auto source = writeSVTestFile("latch_initializer_pending_read", R"(module t(
+      input logic en, a, output logic y);
+  logic held;
+  always @(en or a) begin
+    if (en) held <= a;
+    begin
+      automatic logic temporary = held;
+      y = temporary;
+    end
+  end
+endmodule
+)");
+  SNLSVConstructor constructor(library_);
+  expectUnsupportedConstruct(constructor, source, {"after an earlier non-blocking assignment"});
+}
+
+TEST_F(SNLSVConstructorTestSimple, rejectNondeterministicSystemCallInLatchReplay) {
+  const auto source = writeSVTestFile("latch_random_call", R"(module t(
+      input logic en, output logic y);
+  always_comb if (en) y = $urandom;
+endmodule
+)");
+  SNLSVConstructor constructor(library_);
+  expectUnsupportedConstruct(constructor, source, {"requires latch inference"});
+}
+
+TEST_F(SNLSVConstructorTestSimple, latchReplayNestedConstantSizingHelpers) {
+  const auto source = writeSVTestFile("latch_nested_sizing", R"(module t(
+      input logic [4:0] a, output logic y);
+  function automatic int unsigned span(input int unsigned n);
+    automatic int unsigned size = n;
+    return size > 1 ? unsigned'($clog2(size)) : 1;
+  endfunction
+  function automatic int unsigned bounds(input int unsigned n);
+    return span(n);
+  endfunction
+  logic held;
+  always_comb begin
+    if (a[bounds($bits(a)-1)-1:0] != 0) held = a[4];
+    y = held;
+  end
+endmodule
+)");
+  SNLSVConstructor(library_).construct(source);
+  auto* top = library_->getSNLDesign(NLName("t"));
+  ASSERT_NE(nullptr, top);
+  SNLInstance* latch = nullptr;
+  for (auto* instance : top->getInstances()) {
+    if (NLDB0::isDLatch(instance->getModel())) { ASSERT_EQ(nullptr, latch); latch = instance; }
+  }
+  ASSERT_NE(nullptr, latch);
+  for (unsigned input = 0; input < 32; ++input) for (bool previous : {false, true}) {
+    const bool enabled = input & 3u;
+    std::unordered_map<SNLBitNet*, std::optional<bool>> memo;
+    EXPECT_EQ(enabled, evaluateFunctionResultBit(top,
+      latch->getInstTerm(NLDB0::getDLatchEnable())->getNet(), input, 0, &memo));
+    if (enabled) EXPECT_EQ(bool(input & 16u), evaluateFunctionResultBit(top,
+      latch->getInstTerm(NLDB0::getDLatchData())->getNet(), input, 0, &memo));
+    memo[top->getScalarNet(NLName("held"))] = enabled ? bool(input & 16u) : previous;
+    EXPECT_EQ(enabled ? bool(input & 16u) : previous,
+      evaluateFunctionResultBit(top, top->getScalarNet(NLName("y")), input, 0, &memo));
+  }
 }

@@ -58,8 +58,8 @@ TEST_F(NLLibraryTruthTablesTest, testConstructStandardLibraryReturnsEmpty) {
 }
 
 TEST_F(NLLibraryTruthTablesTest, testCanonicalizedLookupMatchesDB0GenericTables) {
-  auto* gateLibrary = NLDB0::getOrCreateGateLibrary(NLDB0::GateType::Xor);
-  auto* xor3 = NLDB0::getOrCreateNInputGate(NLDB0::GateType::Xor, 3);
+  auto* gateLibrary = NLDB0::getOrCreateScalarGateLibrary(NLDB0::GateType::Xor);
+  auto* xor3 = NLDB0::getOrCreateNInputScalarGate(NLDB0::GateType::Xor, 3);
 
   auto truthTables = NLLibraryTruthTables::construct(gateLibrary);
   EXPECT_FALSE(truthTables.empty());

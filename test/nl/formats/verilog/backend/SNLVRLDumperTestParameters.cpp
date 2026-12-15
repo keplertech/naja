@@ -56,6 +56,16 @@ class SNLVRLDumperTestParameters: public ::testing::Test {
       top_ = SNLDesign::create(library, NLName("top"));
     }
 
+    SNLInstance* createConnectedInstance(SNLDesign* design, SNLDesign* model, const NLName& name) {
+      auto* instance = SNLInstance::create(design, model, name);
+      auto* zero = SNLScalarNet::create(design);
+      zero->setType(SNLNet::Type::Assign0);
+      for (auto* term : instance->getInstTerms()) {
+        if (term->getDirection() == SNLTerm::Direction::Input) term->setNet(zero);
+      }
+      return instance;
+    }
+
     SNLInstance* createMemoryInstance() {
       NLDB0::MemorySignature signature;
       signature.width = 8;
@@ -78,7 +88,7 @@ class SNLVRLDumperTestParameters: public ::testing::Test {
       auto* wdata = SNLBusNet::create(top_, 15, 0, NLName("wdata"));
       auto* we = SNLBusNet::create(top_, 1, 0, NLName("we"));
 
-      auto* ins = SNLInstance::create(top_, memory, NLName("mem0"));
+      auto* ins = createConnectedInstance(top_, memory, NLName("mem0"));
       ins->setTermNet(memory->getScalarTerm(NLName("CLK")), clk);
       ins->setTermNet(memory->getScalarTerm(NLName("RST")), rst);
       ins->setTermNet(memory->getBusTerm(NLName("RADDR")), raddr);
@@ -113,7 +123,7 @@ class SNLVRLDumperTestParameters: public ::testing::Test {
       auto* y = SNLBusNet::create(top_, static_cast<NLID::Bit>(width - 1), 0, NLName("mux_y"));
       auto* s = SNLScalarNet::create(top_, NLName("mux_s"));
 
-      auto* ins = SNLInstance::create(top_, mux2, NLName("mux0"));
+      auto* ins = createConnectedInstance(top_, mux2, NLName("mux0"));
       ins->setTermNet(NLDB0::getMux2InputA(mux2), a);
       ins->setTermNet(NLDB0::getMux2InputB(mux2), b);
       ins->setTermNet(NLDB0::getMux2Select(mux2), s);
@@ -136,7 +146,7 @@ class SNLVRLDumperTestParameters: public ::testing::Test {
       auto* q = SNLBusNet::create(top_, 7, 0, NLName("div_q"));
       auto* r = SNLBusNet::create(top_, 7, 0, NLName("div_r"));
 
-      auto* ins = SNLInstance::create(top_, divmod, NLName("div0"));
+      auto* ins = createConnectedInstance(top_, divmod, NLName("div0"));
       ins->setTermNet(NLDB0::getDivModDividend(divmod), a);
       ins->setTermNet(NLDB0::getDivModDivisor(divmod), b);
       ins->setTermNet(NLDB0::getDivModQuotient(divmod), q);
@@ -161,7 +171,7 @@ class SNLVRLDumperTestParameters: public ::testing::Test {
       auto* address = SNLBusNet::create(top_, 1, 0, NLName("select_address"));
       auto* y = SNLBusNet::create(top_, 3, 0, NLName("select_y"));
 
-      auto* ins = SNLInstance::create(top_, tableSelect, NLName("select0"));
+      auto* ins = createConnectedInstance(top_, tableSelect, NLName("select0"));
       ins->setTermNet(NLDB0::getTableSelectData(tableSelect), data);
       ins->setTermNet(NLDB0::getTableSelectAddress(tableSelect), address);
       ins->setTermNet(NLDB0::getTableSelectOutput(tableSelect), y);
@@ -186,7 +196,7 @@ class SNLVRLDumperTestParameters: public ::testing::Test {
       auto* y = SNLBusNet::create(top_, 3, 0, NLName("mux_y"));
       auto* s = SNLScalarNet::create(top_, NLName("mux_s"));
 
-      auto* ins = SNLInstance::create(top_, mux2, NLName("mux0"));
+      auto* ins = createConnectedInstance(top_, mux2, NLName("mux0"));
       auto* aTerm = NLDB0::getMux2InputA(mux2);
       ins->setTermNet(aTerm, 3, 3, const1, 0, 0);
       ins->setTermNet(aTerm, 2, 2, const0, 0, 0);
@@ -207,7 +217,7 @@ class SNLVRLDumperTestParameters: public ::testing::Test {
       auto* d = SNLScalarNet::create(top_, NLName("d"));
       auto* q = SNLScalarNet::create(top_, NLName("q"));
 
-      auto* ins = SNLInstance::create(top_, dff, NLName("dff0"));
+      auto* ins = createConnectedInstance(top_, dff, NLName("dff0"));
       ins->setTermNet(dff->getScalarTerm(NLName("C")), clk);
       ins->setTermNet(dff->getScalarTerm(NLName("D")), d);
       ins->setTermNet(dff->getScalarTerm(NLName("Q")), q);
@@ -416,7 +426,7 @@ TEST_F(SNLVRLDumperTestParameters, testWideMemoryControlTieOffs) {
     signature.writePorts = writePorts;
     auto* memory = NLDB0::getOrCreateMemory(signature);
     ASSERT_NE(memory, nullptr);
-    auto* instance = SNLInstance::create(top_, memory, NLName("memory"));
+    auto* instance = createConnectedInstance(top_, memory, NLName("memory"));
     const auto directory = std::filesystem::path(SNL_VRL_DUMPER_TEST_PATH) /
       ("wide_memory_controls_" + std::to_string(writePorts));
     std::filesystem::create_directories(directory);
@@ -453,7 +463,7 @@ TEST_F(SNLVRLDumperTestParameters, testIndependentMemoryControlConnectivity) {
   signature.independentWriteClocks = true;
   auto* memory = NLDB0::getOrCreateMemory(signature);
   ASSERT_NE(nullptr, memory);
-  auto* instance = SNLInstance::create(top_, memory, NLName("mem0"));
+  auto* instance = createConnectedInstance(top_, memory, NLName("mem0"));
   auto* clocks = SNLBusNet::create(top_, 1, 0, NLName("clocks"));
   auto* masks = SNLBusNet::create(top_, 7, 0, NLName("masks"));
   instance->setTermNet(memory->getBusTerm(NLName("WCLK")), clocks);
@@ -596,7 +606,7 @@ TEST_F(SNLVRLDumperTestParameters, testMemoryDefaultParameterWidths) {
         }
       }
       auto* model = NLDB0::getOrCreateMemory(signature);
-      SNLInstance::create(top_, model, NLName("mem_" + std::to_string(depth) +
+      createConnectedInstance(top_, model, NLName("mem_" + std::to_string(depth) +
         (clocked ? "_registered" : "_asynchronous")));
     }
   }
@@ -749,7 +759,7 @@ TEST_F(SNLVRLDumperTestParameters, testShiftModelDefaultsAndInstanceNames) {
     auto* count = SNLBusNet::create(top_, signature.countWidth - 1, 0, NLName("count"));
     auto* output = SNLBusNet::create(top_, signature.width - 1, 0, NLName("result"));
     for (bool named: {false, true}) {
-      auto* instance = SNLInstance::create(top_, model, named ? NLName("shift") : NLName());
+      auto* instance = createConnectedInstance(top_, model, named ? NLName("shift") : NLName());
       ASSERT_TRUE(instance->getInstParameters().empty());
       instance->setTermNet(NLDB0::getShiftData(model), data);
       instance->setTermNet(NLDB0::getShiftCount(model), count);
@@ -778,7 +788,7 @@ TEST_F(SNLVRLDumperTestParameters, testShiftModelDefaultsAndInstanceNames) {
 
 TEST_F(SNLVRLDumperTestParameters, testShiftPrimitiveFileDump) {
   auto* model = NLDB0::getOrCreateShift({9, 4, true, true});
-  SNLInstance::create(top_, model, NLName("shift"));
+  createConnectedInstance(top_, model, NLName("shift"));
   const auto outPath = std::filesystem::path(SNL_VRL_DUMPER_TEST_PATH) / "testShiftPrimitiveFileDump";
   if (std::filesystem::exists(outPath)) {
     std::filesystem::remove_all(outPath);
@@ -808,7 +818,7 @@ TEST_F(SNLVRLDumperTestParameters, testDivModModelDefaultsAndInstanceOverrides) 
       signature.width = width;
       signature.isSigned = isSigned;
       auto* model = NLDB0::getOrCreateDivMod(signature);
-      auto* instance = SNLInstance::create(top_, model, NLName("divmod"));
+      auto* instance = createConnectedInstance(top_, model, NLName("divmod"));
       ASSERT_TRUE(instance->getInstParameters().empty());
       for (bool overrideParameters: {false, true}) {
         if (overrideParameters) {
@@ -892,7 +902,7 @@ TEST_F(SNLVRLDumperTestParameters, testSequentialModelDefaultsAndInitOverrides) 
       NLDB0::getOrCreateDLatch}) {
     auto* model = factory(8);
     SCOPED_TRACE(model->getName().getString());
-    auto* instance = SNLInstance::create(top_, model, NLName("seq"));
+    auto* instance = createConnectedInstance(top_, model, NLName("seq"));
     SNLVRLDumper dumper;
     std::ostringstream defaults;
     dumper.dumpDesign(top_, defaults);
@@ -962,7 +972,7 @@ TEST_F(SNLVRLDumperTestParameters, tableSelectPreservesIndependentColumnDependen
   auto* y = SNLBusNet::create(top_, 1, 0, NLName("y"));
   SNLBusTerm::create(top_, SNLTerm::Direction::Output, 1, 0, NLName("y"))->setNet(y);
   auto* model = NLDB0::getOrCreateTableSelect({2, 2, 1});
-  auto* instance = SNLInstance::create(top_, model, NLName("select"));
+  auto* instance = createConnectedInstance(top_, model, NLName("select"));
   for (const auto& [name, value] : std::vector<std::pair<std::string, std::string>>{
       {"WIDTH", "2"}, {"DEPTH", "2"}, {"ABITS", "1"}})
     SNLInstParameter::create(instance, model->getParameter(NLName(name)), value);
@@ -1233,7 +1243,7 @@ TEST_F(SNLVRLDumperTestParameters, testVerilatorSplitPackedSignalsScope) {
 
 TEST_F(SNLVRLDumperTestParameters, sampledAsynchronousLoadSimulation) {
   auto* model = NLDB0::getOrCreateALDFF(3);
-  auto* instance = SNLInstance::create(top_, model, NLName("storage"));
+  auto* instance = createConnectedInstance(top_, model, NLName("storage"));
   for (auto* term : model->getTerms()) {
     const auto name = term->getName();
     if (auto* scalar = dynamic_cast<SNLScalarTerm*>(term)) {
@@ -1289,4 +1299,185 @@ endmodule
     " " + quote(directory / "top.v") + " " + quote(models);
   ASSERT_EQ(0, std::system(command.c_str()));
   ASSERT_EQ(0, std::system(("vvp " + quote(simulation)).c_str()));
+}
+
+TEST_F(SNLVRLDumperTestParameters, guardedSequentialInitializationSimulation) {
+  ASSERT_NE(nullptr, createDFFInstance());
+  const auto directory = std::filesystem::path(SNL_VRL_DUMPER_TEST_PATH) / "guarded_initialization";
+  std::filesystem::create_directories(directory);
+  SNLVRLDumper dumper;
+  dumper.dumpDesign(top_, directory);
+  const auto primitives = directory / "naja_primitives.v";
+  const auto text = readTextFile(primitives);
+  const std::vector<std::string> names {
+    "aldff", "dff", "dffn", "dffrn", "dffr", "dffs", "dffe", "dffre", "dffse",
+    "dffsr", "dffsrn", "dffss", "dffssn", "dffsre", "dffsrne", "dffsse", "dffssne"};
+  const std::vector<std::string> values {"", "3'b101", "3'bx1z", "3'bxxx"};
+  const auto tbPath = directory / "tb.v";
+  std::ofstream tb(tbPath);
+  tb << "module tb; reg C;\n";
+  for (const auto& name : names) {
+    const auto start = text.find("module naja_" + name + " #(");
+    ASSERT_NE(std::string::npos, start) << name;
+    const auto model = text.substr(start, text.find("endmodule", start) - start);
+    EXPECT_NE(std::string::npos, model.find(
+      "generate if (INIT !== {WIDTH{1'bx}}) begin : g_init\n    initial Q = INIT;\n  end endgenerate")) << name;
+    for (size_t variant = 0; variant < values.size(); ++variant) {
+      const auto id = name + std::to_string(variant);
+      tb << "wire [2:0] q_" << id << "; naja_" << name << " #(.WIDTH(3)";
+      if (!values[variant].empty()) tb << ", .INIT(" << values[variant] << ")";
+      tb << ") u_" << id << "(.C(C),.D(3'b010),.Q(q_" << id << ")";
+      for (const auto& pin : {"L", "AD", "R", "RN", "S", "SN", "E"}) {
+        if (model.find(std::string("input ") + pin + ",") != std::string::npos ||
+            (name == "aldff" && (std::string(pin) == "L" || std::string(pin) == "AD"))) {
+          tb << ",." << pin << "(" << (std::string(pin) == "AD" ? "3'b000" :
+            (std::string(pin) == "E" || std::string(pin) == "RN" || std::string(pin) == "SN" ? "1'b1" : "1'b0")) << ")";
+        }
+      }
+      tb << ");\n";
+    }
+  }
+  tb << "initial begin #1;\n";
+  for (const auto& name : names) for (size_t variant = 0; variant < values.size(); ++variant)
+    tb << "if (q_" << name << variant << " !== " << (variant == 0 ? "3'bxxx" : values[variant])
+      << ") $fatal(1,\"initial " << name << variant << "\");\n";
+  tb << "C=0; #1; C=1; #1; C=0; #1;\n";
+  for (const auto& name : names) for (size_t variant = 0; variant < values.size(); ++variant)
+    tb << "if (q_" << name << variant << " !== 3'b010) $fatal(1,\"clock " << name << variant << "\");\n";
+  tb << "$finish; end endmodule\n";
+  tb.close();
+  if (std::system("command -v iverilog >/dev/null 2>&1") ||
+      std::system("command -v vvp >/dev/null 2>&1")) GTEST_SKIP() << "Icarus Verilog unavailable";
+  const auto simulation = directory / "sim.vvp";
+  const auto command = "iverilog -g2001 -s tb -o \"" + simulation.string() + "\" \"" +
+    tbPath.string() + "\" \"" + primitives.string() + "\"";
+  ASSERT_EQ(0, std::system(command.c_str()));
+  EXPECT_EQ(0, std::system(("vvp \"" + simulation.string() + "\"").c_str()));
+}
+
+TEST_F(SNLVRLDumperTestParameters, optionalMemoryInputsAndReadInitializationSimulation) {
+  NLDB0::MemorySignature signature;
+  signature.width = 3;
+  signature.depth = 4;
+  signature.abits = 2;
+  signature.readPorts = 3;
+  signature.writePorts = 1;
+  signature.readConfigs.resize(3);
+  signature.readConfigs[0].clocked = true;
+  signature.readConfigs[0].sharedWriteClock = true;
+  signature.readConfigs[1].clocked = true;
+  signature.readConfigs[1].enabled = true;
+  signature.readConfigs[1].enableActiveLow = true;
+  signature.readConfigs[1].resetMode = NLDB0::MemoryResetMode::SyncLow;
+  auto* model = NLDB0::getOrCreateMemory(signature);
+  auto* instance = SNLInstance::create(top_, model, NLName("storage"));
+  // Connect only semantically used inputs; leave optional controls open.
+  for (auto* term : model->getTerms()) {
+    const auto name = term->getName().getString();
+    if (name == "RST") continue;
+    if (auto* scalar = dynamic_cast<SNLScalarTerm*>(term)) {
+      auto* port = SNLScalarTerm::create(top_, term->getDirection(), term->getName());
+      auto* net = SNLScalarNet::create(top_, term->getName());
+      port->setNet(net);
+      instance->setTermNet(scalar, net);
+    } else {
+      auto* bus = static_cast<SNLBusTerm*>(term);
+      auto* port = SNLBusTerm::create(top_, term->getDirection(), bus->getMSB(), bus->getLSB(), term->getName());
+      auto* net = SNLBusNet::create(top_, bus->getMSB(), bus->getLSB(), term->getName());
+      port->setNet(net);
+      if (name == "REN" || name == "RRST" || name == "RCLK")
+        instance->getInstTerm(bus->getBit(1))->setNet(net->getBit(1));
+      else instance->setTermNet(bus, net);
+    }
+  }
+  SNLInstParameter::create(instance, model->getParameter(NLName("RD_INIT")), "9'bxxx101xxx");
+  const auto directory = std::filesystem::path(SNL_VRL_DUMPER_TEST_PATH) / "optional_memory_inputs";
+  std::filesystem::create_directories(directory);
+  SNLVRLDumper dumper;
+  dumper.dumpDesign(top_, directory);
+  const auto netlist = readTextFile(directory / "top.v");
+  EXPECT_EQ(std::string::npos, netlist.find("()"));
+  EXPECT_EQ(std::string::npos, netlist.find("_naja_unused_"));
+  EXPECT_NE(std::string::npos, netlist.find(".RST(1'b0)"));
+  EXPECT_NE(std::string::npos, netlist.find(".REN({1'b1, REN[1], 1'b1})"));
+  EXPECT_NE(std::string::npos, netlist.find(".RRST({1'b0, RRST[1], 1'b0})"));
+  EXPECT_NE(std::string::npos, netlist.find(".RCLK({1'b0, RCLK[1], 1'b0})"));
+  const auto primitives = directory / "naja_primitives.v";
+  const auto text = readTextFile(primitives);
+  EXPECT_NE(std::string::npos, text.find("generate if (READ_INIT[0 +: 3] !== {3{1'bx}})"));
+  EXPECT_NE(std::string::npos, text.find("generate if (READ_INIT[3 +: 3] !== {3{1'bx}})"));
+  EXPECT_EQ(std::string::npos, text.find("g_read_init_2"));
+  if (std::system("command -v iverilog >/dev/null 2>&1") ||
+      std::system("command -v vvp >/dev/null 2>&1")) GTEST_SKIP() << "Icarus Verilog unavailable";
+  const auto tbPath = directory / "tb.v";
+  std::ofstream tb(tbPath);
+  tb << R"(module tb;
+reg CLK=0, we=0, enable_n=1, reset_n=1;
+reg [1:0] address=0;
+reg [2:0] data=0;
+wire [8:0] q;
+reg [2:0] mem[0:3];
+reg [2:0] q0, q1=3'b101;
+integer cycle;
+top dut(.CLK(CLK),.WE(we),.WADDR(address),.WDATA(data),
+ .RADDR({address,address,address}),.RCLK({1'b0,CLK,1'b0}),
+ .REN({1'b0,enable_n,1'b0}),.RRST({1'b0,reset_n,1'b0}),.RDATA(q));
+always @(posedge CLK) begin
+ if (we) mem[address] <= data;
+ q0 <= mem[address];
+ if (!reset_n) q1 <= 0;
+ else if (!enable_n) q1 <= mem[address];
+end
+initial begin
+ #1;
+ if (q[2:0] !== 3'bxxx || q[5:3] !== 3'b101) $fatal(1,"read initialization");
+ for (cycle=0; cycle<300; cycle=cycle+1) begin
+  CLK=0; address=$random; data=$random; we=$random;
+  enable_n=$random; reset_n=(cycle%19 != 0);
+  #2; CLK=1; #2;
+  if (q !== {mem[address],q1,q0}) $fatal(1,"read mismatch cycle %d",cycle);
+ end
+ $finish;
+end
+endmodule
+)";
+  tb.close();
+  const auto simulation = directory / "sim.vvp";
+  const auto command = "iverilog -g2001 -s tb -o \"" + simulation.string() + "\" \"" +
+    tbPath.string() + "\" \"" + (directory / "top.v").string() + "\" \"" + primitives.string() + "\"";
+  ASSERT_EQ(0, std::system(command.c_str()));
+  EXPECT_EQ(0, std::system(("vvp \"" + simulation.string() + "\"").c_str()));
+}
+
+TEST_F(SNLVRLDumperTestParameters, requiredPrimitiveInputsAreDiagnosed) {
+  auto* model = NLDB0::getOrCreateDFF(3);
+  auto* instance = createConnectedInstance(top_, model, NLName("storage"));
+  auto* data = model->getBusTerm(NLName("D"));
+  instance->getInstTerm(data->getBit(1))->setNet(nullptr);
+  SNLVRLDumper dumper;
+  std::ostringstream out;
+  try {
+    dumper.dumpDesign(top_, out);
+    FAIL() << "Missing required input was accepted";
+  } catch (const SNLVRLDumperException& error) {
+    const std::string message = error.what();
+    EXPECT_NE(std::string::npos, message.find("Unconnected required primitive input"));
+    EXPECT_NE(std::string::npos, message.find("storage"));
+    EXPECT_NE(std::string::npos, message.find("D"));
+  }
+  auto* zero = SNLScalarNet::create(top_);
+  zero->setType(SNLNet::Type::Assign0);
+  instance->getInstTerm(data->getBit(1))->setNet(zero);
+  std::ostringstream repaired;
+  EXPECT_NO_THROW(dumper.dumpDesign(top_, repaired));
+  EXPECT_NE(std::string::npos, repaired.str().find(".Q()"));
+  instance->destroy();
+  // User primitives retain the existing open-port behavior.
+  auto* library = NLLibrary::create(top_->getDB(), NLLibrary::Type::Primitives, NLName("cells"));
+  auto* userModel = SNLDesign::create(library, SNLDesign::Type::Primitive, NLName("user_model"));
+  SNLScalarTerm::create(userModel, SNLTerm::Direction::Input, NLName("unused"));
+  SNLInstance::create(top_, userModel, NLName("user_cell"));
+  std::ostringstream user;
+  EXPECT_NO_THROW(dumper.dumpDesign(top_, user));
+  EXPECT_NE(std::string::npos, user.str().find(".unused()"));
 }

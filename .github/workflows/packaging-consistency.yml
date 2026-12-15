@@ -19,3 +19,8 @@ jobs:
 
       - name: Check Python, wheel, and documentation support declarations
         run: python3 ci/check_python_support_sync.py
+
+      - name: Render the PyPI description
+        run: |
+          python -m pip install 'readme-renderer[md]==46.0'
+          python -m readme_renderer src/najaeda/README.md --output /tmp/najaeda-description.html

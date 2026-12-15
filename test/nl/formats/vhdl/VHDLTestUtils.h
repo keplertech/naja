@@ -77,7 +77,14 @@ inline bool evaluateRTL(SNLBitNet* net, std::unordered_map<SNLBitNet*, bool>& va
     return evaluateRTL(driver->getInstTerm(term)->getNet(), values, visiting, memories);
   };
   bool value;
-  if (NLDB0::isAssign(model)) {
+  if (!model->isPrimitive() && !model->getInstances().empty()) {
+    std::unordered_map<SNLBitNet*, bool> childValues;
+    std::unordered_set<SNLBitNet*> childVisiting;
+    for (auto* term : model->getBitTerms())
+      if (term->getDirection() == SNLTerm::Direction::Input && term->getNet())
+        childValues[term->getNet()] = read(term);
+    value = evaluateRTL(output->getNet(), childValues, childVisiting, memories);
+  } else if (NLDB0::isAssign(model)) {
     value = read(NLDB0::getAssignInput());
   } else if (NLDB0::isVectorSelect(model)) {
     std::vector<bool> inputs;
@@ -95,6 +102,17 @@ inline bool evaluateRTL(SNLBitNet* net, std::unordered_map<SNLBitNet*, bool>& va
     inputs.push_back(read(NLDB0::getVectorUpdateEnable(model)));
     value = NLDB0::getVectorUpdateTruthTable(model,
         output->getOrderID()).evaluateVectorUpdate(inputs);
+  } else if (NLDB0::isCompare(model)) {
+    bool equal = true, less = false;
+    const auto width = NLDB0::getCompareWidth(driver);
+    for (size_t bit = 0; bit < width; ++bit) {
+      auto a = read(NLDB0::getCompareInputA(model)->getBit(bit));
+      auto b = read(NLDB0::getCompareInputB(model)->getBit(bit));
+      if (NLDB0::isSignedCompare(model) && bit + 1 == width) { a = !a; b = !b; }
+      if (a != b) less = !a;
+      equal &= a == b;
+    }
+    value = NLDB0::isEquality(model) ? equal : less;
   } else if (NLDB0::isFA(model)) {
     const auto a = read(NLDB0::getFAInputA());
     const auto b = read(NLDB0::getFAInputB());
@@ -170,12 +188,18 @@ inline bool evaluateRTL(SNLBitNet* net, std::unordered_map<SNLBitNet*, bool>& va
         ? read(NLDB0::getMux2InputB(model)->getBit(bit))
         : read(NLDB0::getMux2InputA(model)->getBit(bit));
   } else {
-    if (!NLDB0::isGate(model)) throw std::runtime_error("unexpected primitive");
     SNLTruthTable::ConstantInputs inputs;
-    for (auto* term : driver->getInstTerms())
-      if (term->getDirection() == SNLTerm::Direction::Input)
-        inputs.emplace_back(inputs.size(), evaluateRTL(term->getNet(), values, visiting, memories));
-    const auto table = NLDB0::getPrimitiveTruthTable(model);
+    if (NLDB0::isWordBitwiseGate(model)) {
+      const auto bit = static_cast<SNLBusTermBit*>(output)->getBit();
+      for (size_t operand = 0; operand < NLDB0::getWordBitwiseGateSignature(driver).nbOperands; ++operand)
+        inputs.emplace_back(inputs.size(), read(NLDB0::getWordBitwiseGateOperand(model, operand)->getBit(bit)));
+    } else {
+      for (auto* term : driver->getInstTerms())
+        if (term->getDirection() == SNLTerm::Direction::Input)
+          inputs.emplace_back(inputs.size(), evaluateRTL(term->getNet(), values, visiting, memories));
+    }
+    const auto table = SNLDesignModeling::getTruthTable(model, output->getOrderID());
+    if (!table.isInitialized()) throw std::runtime_error("unexpected primitive");
     const auto dependencies = SNLTruthTable::fullDependencies(inputs.size());
     const auto normalized = table.getGenericType() == SNLTruthTable::GenericType::NONE
         ? SNLTruthTable(inputs.size(), static_cast<uint64_t>(table.bits()), dependencies)
@@ -268,7 +292,8 @@ inline std::vector<unsigned> simulateFIR(SNLDesign* top, const std::vector<unsig
   if (!input || !output) throw std::runtime_error("missing FIR ports");
   for (auto* instance : top->getInstances()) {
     if (NLDB0::isAssign(instance->getModel()) ||
-        NLDB0::isGate(instance->getModel()) || NLDB0::isFA(instance->getModel()) ||
+        NLDB0::isScalarGate(instance->getModel()) || NLDB0::isWordBitwiseGate(instance->getModel()) || NLDB0::isFA(instance->getModel()) ||
+        NLDB0::isAddSub(instance->getModel()) || NLDB0::isMultiply(instance->getModel()) ||
         NLDB0::isMux2(instance->getModel())) continue;
     auto& state = states[instance];
     for (auto* flop : instance->getModel()->getInstances()) if (NLDB0::isDFF(flop->getModel()))

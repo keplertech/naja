@@ -1216,11 +1216,11 @@ TEST_F(MetricsTests, logicLevelDB0OrGateTraversalStress) {
   SNLDesign* top = SNLDesign::create(library, NLName("top"));
   univ->setTopDesign(top);
 
-  SNLDesign* or2 = NLDB0::getOrCreateNInputGate(NLDB0::GateType::Or, 2);
+  SNLDesign* or2 = NLDB0::getOrCreateNInputScalarGate(NLDB0::GateType::Or, 2);
   ASSERT_NE(nullptr, or2);
-  auto orOut = NLDB0::getGateSingleTerm(or2);
+  auto orOut = NLDB0::getScalarGateSingleTerm(or2);
   ASSERT_NE(nullptr, orOut);
-  auto orInputs = NLDB0::getGateNTerms(or2);
+  auto orInputs = NLDB0::getScalarGateNTerms(or2);
   ASSERT_NE(nullptr, orInputs);
 
   std::vector<SNLBitTerm*> inputBits;

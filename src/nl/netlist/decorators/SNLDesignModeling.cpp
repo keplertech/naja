@@ -2920,10 +2920,10 @@ size_t SNLDesignModeling::getTruthTableCount(const SNLDesign* design) {
       for (const auto& port : signature.readConfigs) if (port.clocked) --ports;
       return ports * signature.width;
     }
-    if (readOnlyMemory ||
+    if (readOnlyMemory || NLDB0::isWordBitwiseGate(design) ||
         NLDB0::isVectorSelect(design) || NLDB0::isVectorUpdate(design) || NLDB0::isMux2(design) || NLDB0::isTableSelect(design) ||
         NLDB0::isDivMod(design) || NLDB0::isShift(design) ||
-        NLDB0::isMultiply(design) || NLDB0::isAddSub(design)) {
+        NLDB0::isCompare(design) || NLDB0::isMultiply(design) || NLDB0::isAddSub(design)) {
       size_t tableCount = 0;
       for (const auto* term : design->getBitTerms()) {
         if (term->getDirection() != SNLTerm::Direction::Input) {
@@ -2987,8 +2987,11 @@ size_t SNLDesignModeling::getTruthTableCount(const SNLDesign* design) {
 
 SNLTruthTable SNLDesignModeling::getTruthTable(const SNLDesign* design) {
   if (NLDB0::isDB0Primitive(design)) {
-    if (isDB0SequentialPrimitive(design) || NLDB0::isMemory(design) ||
-        NLDB0::isShift(design) || NLDB0::isMultiply(design) || NLDB0::isAddSub(design) ||
+    if (NLDB0::isCompare(design))
+      return NLDB0::getWordTruthTable(design, NLDB0::getCompareOutput(design)->getOrderID());
+    if ((NLDB0::isWordBitwiseGate(design) && NLDB0::getWordBitwiseGateSignature(design).width > 1) ||
+        isDB0SequentialPrimitive(design) || NLDB0::isMemory(design) ||
+        NLDB0::isShift(design) || NLDB0::isCompare(design) || NLDB0::isMultiply(design) || NLDB0::isAddSub(design) ||
         NLDB0::isDivMod(design) || NLDB0::isVectorSelect(design) || NLDB0::isVectorUpdate(design)) {
       return SNLTruthTable();
     }
@@ -3148,7 +3151,15 @@ SNLTruthTable SNLDesignModeling::getTruthTable(const SNLDesign* design,
                << design->getName().getString() << ">";
         throw NLException(reason.str());
       }
-      return NLDB0::getPrimitiveTruthTable(design);
+      const auto bit = static_cast<NLID::Bit>(outputCount - 1 - outputID);
+      const auto table = NLDB0::getPrimitiveTruthTable(design);
+      return SNLTruthTable(table.size(), static_cast<uint64_t>(table.bits()),
+          NLBitDependencies::encodeBits({
+              NLDB0::getMux2InputA(design)->getBit(bit)->getOrderID(),
+              NLDB0::getMux2InputB(design)->getBit(bit)->getOrderID(),
+              NLDB0::getMux2Select(design)->getOrderID()}));
+    } else if (NLDB0::isWordBitwiseGate(design)) {
+      return NLDB0::getWordBitwiseGateTruthTable(design, flatTermID);
     } else if (NLDB0::isVectorSelect(design)) {
       return NLDB0::getVectorSelectTruthTable(design, flatTermID);
     } else if (NLDB0::isVectorUpdate(design)) {
@@ -3171,7 +3182,7 @@ SNLTruthTable SNLDesignModeling::getTruthTable(const SNLDesign* design,
         throw NLException(reason.str());
       }
       return NLDB0::getDivModTruthTable(design, flatTermID);
-    } else if (NLDB0::isAddSub(design) || NLDB0::isMultiply(design) ||
+    } else if (NLDB0::isCompare(design) || NLDB0::isAddSub(design) || NLDB0::isMultiply(design) ||
                NLDB0::isShift(design)) {
       if (!isOutputTerm) {
         std::ostringstream reason;
@@ -3300,6 +3311,7 @@ SNLTruthTable SNLDesignModeling::getTruthTable(
     throw NLException("SNLDesignModeling::getTruthTable: null instance");
   }
   const auto* model = instance->getModel();
+  if (NLDB0::isCompare(model)) NLDB0::getCompareWidth(instance);
   if (NLDB0::isMemory(model) &&
       NLDB0::getMemorySignature(instance).writePorts == 0) {
     return NLDB0::getRomTruthTable(instance, flatTermID);

@@ -43,6 +43,7 @@
 #include "NLDB0.h"
 #include "SNLDesignModeling.h"
 #include "SNLRTLInfos.h"
+#include "SNLRTLPrimitives.h"
 #include "PySNLSourceReference.h"
 #include "NLBitDependencies.h"
 #include "SNLTruthTable.h"
@@ -792,6 +793,44 @@ GetBoolAttribute(SNLDesign, isMux)
 GetBoolAttributeWithFunction(SNLDesign, isAddSub, NLDB0::isAddSub)
 GetBoolAttributeWithFunction(SNLDesign, isSubtract, NLDB0::isSubtract)
 GetBoolAttributeWithFunction(SNLDesign, isMultiply, NLDB0::isMultiply)
+GetBoolAttributeWithFunction(SNLDesign, isCompare, NLDB0::isCompare)
+GetBoolAttributeWithFunction(SNLDesign, isEquality, NLDB0::isEquality)
+GetBoolAttributeWithFunction(SNLDesign, isSignedCompare, NLDB0::isSignedCompare)
+GetBoolAttributeWithFunction(SNLDesign, isScalarGate, NLDB0::isScalarGate)
+GetBoolAttributeWithFunction(SNLDesign, isWordBitwiseGate, NLDB0::isWordBitwiseGate)
+
+static PyObject* PySNLDesign_getWordBitwiseGateType(PySNLDesign* self) {
+  METHOD_HEAD("SNLDesign.getWordBitwiseGateType()")
+  TRY
+  return PyUnicode_FromString(NLDB0::getWordBitwiseGateType(selfObject).getString().c_str());
+  NLCATCH
+}
+
+static PyObject* PySNLDesign_getWordBitwiseGateSignature(PySNLDesign* self) {
+  METHOD_HEAD("SNLDesign.getWordBitwiseGateSignature()")
+  TRY
+  const auto signature = NLDB0::getWordBitwiseGateSignature(selfObject);
+  return Py_BuildValue("sKK", signature.type.getString().c_str(),
+      (unsigned long long)signature.nbOperands, (unsigned long long)signature.width);
+  NLCATCH
+}
+
+static PyObject* PySNLDesign_getWordBitwiseGateOperand(PySNLDesign* self, PyObject* arg) {
+  METHOD_HEAD("SNLDesign.getWordBitwiseGateOperand()")
+  const auto index = PyLong_AsSize_t(arg);
+  if (PyErr_Occurred()) return nullptr;
+  TRY
+  return PySNLBusTerm_Link(NLDB0::getWordBitwiseGateOperand(selfObject, index));
+  NLCATCH
+}
+
+static PyObject* PySNLDesign_getWordBitwiseGateOutput(PySNLDesign* self) {
+  METHOD_HEAD("SNLDesign.getWordBitwiseGateOutput()")
+  TRY
+  return PySNLBusTerm_Link(NLDB0::getWordBitwiseGateOutput(selfObject));
+  NLCATCH
+}
+
 GetBoolAttributeWithFunction(SNLDesign, isShift, NLDB0::isShift)
 GetBoolAttributeWithFunction(SNLDesign, isDivMod, NLDB0::isDivMod)
 
@@ -934,6 +973,13 @@ static PyObject* PySNLDesign_setRolesFromParameters(
   Py_RETURN_NONE;
 }
 
+static PyObject* PySNLDesign_lowerArithmetic(PySNLDesign* self) {
+  METHOD_HEAD("SNLDesign.lowerArithmetic()")
+  TRY
+  return PyLong_FromSize_t(SNLRTLPrimitives::lowerArithmetic(selfObject));
+  NLCATCH
+}
+
 static PyObject* PySNLDesign_getContentHash(PySNLDesign* self) {
   METHOD_HEAD("SNLDesign.getContentHash()")
   TRY
@@ -972,6 +1018,8 @@ PyMethodDef PySNLDesign_Methods[] = {
   {"getEndpoints", (PyCFunction)PySNLDesign_getEndpoints, METH_VARARGS|METH_KEYWORDS, "getEndpoints(check=None): setup data pins, recovery async pins, or both; excludes clock-gate controls."},
   {"getClockDomains", (PyCFunction)PySNLDesign_getClockDomains, METH_NOARGS, "Read the cached timing analysis (raises when missing or stale)."},
   {"getTimingDiagnostics", (PyCFunction)PySNLDesign_getTimingDiagnostics, METH_NOARGS, "Read the cached timing analysis (raises when missing or stale)."},
+  { "lowerArithmetic", (PyCFunction)PySNLDesign_lowerArithmetic, METH_NOARGS,
+    "Replace word arithmetic in the hierarchy with bit logic and return the number of replacements."},
   { "getContentHash", (PyCFunction)PySNLDesign_getContentHash, METH_NOARGS,
     "Return the versioned content SHA-256 as lowercase hex."},
 
@@ -1080,8 +1128,20 @@ PyMethodDef PySNLDesign_Methods[] = {
     "Returns True if this design is an NLDB0 add or subtract primitive"},
   { "isSubtract", (PyCFunction)PySNLDesign_isSubtract, METH_NOARGS,
     "Returns True if this design is an NLDB0 subtract primitive"},
+  { "isCompare", (PyCFunction)PySNLDesign_isCompare, METH_NOARGS,
+    "Returns True for a word comparison primitive"},
+  { "isEquality", (PyCFunction)PySNLDesign_isEquality, METH_NOARGS,
+    "Returns True for a word equality primitive"},
+  { "isSignedCompare", (PyCFunction)PySNLDesign_isSignedCompare, METH_NOARGS,
+    "Returns True for a signed word ordering primitive"},
   { "isMultiply", (PyCFunction)PySNLDesign_isMultiply, METH_NOARGS,
     "Returns True if this design is an NLDB0 multiply primitive"},
+  { "isScalarGate", (PyCFunction)PySNLDesign_isScalarGate, METH_NOARGS, "Is a canonical scalar gate."},
+  { "isWordBitwiseGate", (PyCFunction)PySNLDesign_isWordBitwiseGate, METH_NOARGS, "Is a canonical word-level gate."},
+  { "getWordBitwiseGateType", (PyCFunction)PySNLDesign_getWordBitwiseGateType, METH_NOARGS, "Return the lowercase gate type."},
+  { "getWordBitwiseGateSignature", (PyCFunction)PySNLDesign_getWordBitwiseGateSignature, METH_NOARGS, "Return (type, operands, width)."},
+  { "getWordBitwiseGateOperand", (PyCFunction)PySNLDesign_getWordBitwiseGateOperand, METH_O, "Return operand bus by zero-based index."},
+  { "getWordBitwiseGateOutput", (PyCFunction)PySNLDesign_getWordBitwiseGateOutput, METH_NOARGS, "Return output bus Y."},
   { "isShift", (PyCFunction)PySNLDesign_isShift, METH_NOARGS,
     "Returns True if this design is an NLDB0 shift primitive"},
   { "isDivMod", (PyCFunction)PySNLDesign_isDivMod, METH_NOARGS,

@@ -874,6 +874,36 @@ class SNLSVConstructorImpl {
       const std::string& reason,
       const std::optional<slang::SourceRange>& maybeRange) const;
 
+    struct DiagnosticContext {
+      SNLDesign* design;
+      std::string_view kind;
+      const Statement* statement;
+      const Expression* expression;
+    };
+    auto enterDiagnosticContext(SNLDesign* design, std::string_view kind,
+                                const Statement* statement, const Expression* expression) {
+      diagnosticContext_ = {design, kind, statement, expression};
+      return slang::ScopeGuard([this]() {
+        functionFailures_.clear();
+        diagnosticContext_ = {};
+      });
+    }
+    void collectSiblingFunctionFailures();
+
+    struct FunctionFailure {
+      slang::SourceRange range;
+      std::string construct;
+      std::string function;
+      std::vector<SNLSVCallFrame> chain;
+      const slang::ast::CallExpression* outerCall;
+    };
+    void noteFunctionFailure(slang::SourceRange range, const std::string& construct) const;
+    void reportFunctionFailure(const FunctionFailure& failure);
+    void recordUnsupportedError(
+      const std::string& reason,
+      const std::optional<slang::SourceRange>& range,
+      std::string code);
+
     void reportUnsupportedError(
       const std::string& reason,
       const std::optional<slang::SourceRange>& maybeRange = std::nullopt);
@@ -1577,6 +1607,17 @@ class SNLSVConstructorImpl {
                                     const std::vector<SNLNet*>& inputNets, SNLNet*& outNet,
                                     const std::optional<slang::SourceRange>& sourceRange = std::nullopt);
 
+    SNLInstance* createWordGateInstance(
+      SNLDesign* design, const NLDB0::GateType& type,
+      const std::vector<std::vector<SNLBitNet*>>& operands,
+      const std::vector<SNLBitNet*>& output,
+      const std::optional<slang::SourceRange>& sourceRange);
+
+    std::vector<SNLBitNet*> createWordGateResult(
+      SNLDesign* design, const NLDB0::GateType& type,
+      const std::vector<std::vector<SNLBitNet*>>& operands,
+      const std::optional<slang::SourceRange>& sourceRange);
+
     bool hasNonTransferableAliasMetadata(const SNLDesignObject* object) const;
 
     void retainAliasSourceLocation(
@@ -1801,6 +1842,15 @@ class SNLSVConstructorImpl {
       std::vector<SNLBitNet*>& bits,
       std::string& failureReason);
 
+    bool replayFunctionLoopTransfers(
+      SNLDesign* design,
+      const Statement& body,
+      const Expression& trackedLhs,
+      const std::vector<SNLBitNet*>& lhsBits,
+      std::vector<SNLBitNet*>& dataBits,
+      const std::unordered_set<const slang::ast::ValueSymbol*>& replaySymbols,
+      bool implicitResult);
+
     bool resolveSimpleProceduralReturnFunctionCallBits(
       SNLDesign* design,
       const slang::ast::CallExpression& callExpr,
@@ -1808,12 +1858,6 @@ class SNLSVConstructorImpl {
       std::vector<SNLBitNet*>& bits);
 
     bool resolveSimpleCaseReturnFunctionCallBits(
-      SNLDesign* design,
-      const slang::ast::CallExpression& callExpr,
-      size_t targetWidth,
-      std::vector<SNLBitNet*>& bits);
-
-    bool resolvePriorityForLoopReturnFunctionCallBits(
       SNLDesign* design,
       const slang::ast::CallExpression& callExpr,
       size_t targetWidth,
@@ -1843,6 +1887,12 @@ class SNLSVConstructorImpl {
       const Expression& valueExpr,
       SNLNet*& valueNet,
       std::vector<SNLBitNet*>& valueBits);
+
+    bool tryResolveExpressionBits(
+      SNLDesign* design,
+      const Expression& expr,
+      size_t targetWidth,
+      std::vector<SNLBitNet*>& bits);
 
     bool resolveExpressionBits(
       SNLDesign* design,
@@ -1994,15 +2044,8 @@ class SNLSVConstructorImpl {
       const Expression& leftExpr,
       const Expression& rightExpr,
       const std::optional<slang::SourceRange>& sourceRange = std::nullopt,
-      bool wildcardRhs = false);
-
-    bool createInequalityAssign(
-      SNLDesign* design,
-      SNLNet* lhsNet,
-      const Expression& leftExpr,
-      const Expression& rightExpr,
-      const std::optional<slang::SourceRange>& sourceRange = std::nullopt,
-      bool wildcardRhs = false);
+      bool wildcardRhs = false,
+      bool invert = false);
 
     bool createRelationalAssign(
       SNLDesign* design,
@@ -2050,6 +2093,54 @@ class SNLSVConstructorImpl {
       const Expression& valueExpr,
       const Expression& shiftAmountExpr,
       const std::optional<slang::SourceRange>& sourceRange = std::nullopt);
+
+    SNLBitNet* createLessThanBit(
+      SNLDesign* design,
+      const std::vector<SNLBitNet*>& left,
+      const std::vector<SNLBitNet*>& right,
+      bool signedCompare,
+      const std::optional<slang::SourceRange>& sourceRange);
+
+    bool tryResolveSumComparisonBits(
+      SNLDesign* design,
+      const Expression& sum,
+      const Expression& threshold,
+      size_t width,
+      std::vector<SNLBitNet*>& sumBits,
+      std::vector<SNLBitNet*>& thresholdBits,
+      const std::optional<slang::SourceRange>& sourceRange);
+
+    bool tryResolveLimitedPowerOfTwo(
+      SNLDesign* design,
+      const Expression& expr,
+      size_t lowWidth,
+      size_t shiftLimit,
+      std::vector<SNLBitNet*>& bits,
+      const std::optional<slang::SourceRange>& sourceRange);
+
+    bool isKnownOne(const Expression& expr) const;
+
+    bool resolveLeftShiftBits(
+      SNLDesign* design,
+      const Expression& valueExpr,
+      const Expression& shiftAmountExpr,
+      size_t width,
+      std::vector<SNLBitNet*>& bits,
+      const std::optional<slang::SourceRange>& sourceRange);
+
+    std::vector<SNLBitNet*> buildLeftShiftBits(
+      SNLDesign* design,
+      std::vector<SNLBitNet*> value,
+      std::vector<SNLBitNet*> count,
+      const std::optional<slang::SourceRange>& sourceRange);
+
+    bool tryResolveShiftMaskBits(
+      SNLDesign* design,
+      const Expression& left,
+      const Expression& right,
+      size_t width,
+      std::vector<SNLBitNet*>& bits,
+      const std::optional<slang::SourceRange>& sourceRange);
 
     SNLScalarNet* getConstNet(
       SNLDesign* design,
@@ -2307,29 +2398,18 @@ class SNLSVConstructorImpl {
       std::vector<SNLBitNet*>& outBits,
       const std::optional<slang::SourceRange>& sourceRange = std::nullopt);
 
-    bool createFAInstance(
-      SNLDesign* design,
-      SNLBitNet* inA,
-      SNLBitNet* inB,
-      SNLBitNet* inCI,
-      SNLBitNet* outS,
-      SNLBitNet* outCO,
-      const std::optional<slang::SourceRange>& sourceRange = std::nullopt);
-
     bool buildStepByOneBits(
       SNLDesign* design,
       const std::vector<SNLBitNet*>& inBits,
       int8_t stepDelta,
       std::vector<SNLBitNet*>& stepBits,
       const std::optional<slang::SourceRange>& sourceRange = std::nullopt,
-      const std::vector<SNLBitNet*>* sumOutBits = nullptr,
-      const std::vector<SNLBitNet*>* carryOutBits = nullptr);
+      const std::vector<SNLBitNet*>* sumOutBits = nullptr);
 
     std::vector<SNLBitNet*> buildIncrementer(
       SNLDesign* design,
       const std::vector<SNLBitNet*>& inBits,
       const std::vector<SNLBitNet*>& sumOutBits,
-      const std::vector<SNLBitNet*>& carryOutBits,
       const std::optional<slang::SourceRange>& sourceRange = std::nullopt);
 
     enum class ProceduralAssignmentScheduling { Blocking, NonBlocking, Unknown };
@@ -2649,7 +2729,8 @@ class SNLSVConstructorImpl {
       const slang::ast::ForLoopStatement& forStmt,
       const std::function<bool()>& bodyCallback,
       std::string& failureReason,
-      const std::function<void(const Symbol&, int64_t)>& normalExitCallback = {}) const;
+      const std::function<void(const Symbol&, int64_t)>& normalExitCallback = {},
+      const Expression* staticStop = nullptr) const;
 
     void updateProceduralReplayLoopSymbolFinalValue(
       SNLDesign* design,
@@ -2768,7 +2849,9 @@ class SNLSVConstructorImpl {
       SNLDesign* design,
       const Statement& stmt,
       const std::optional<slang::SourceRange>& sourceRange,
-      std::string& failureReason);
+      std::string& failureReason,
+      const std::unordered_set<SNLBitNet*>* retainedBits = nullptr,
+      const std::unordered_set<const slang::ast::ValueSymbol*>* ignoredSymbols = nullptr);
 
     bool extractAlwaysLatchPattern(
       const Statement& stmt,
@@ -3235,6 +3318,8 @@ class SNLSVConstructorImpl {
 
     bool readsEarlierSequentialBlockingWrite(
       const Statement& statement, const slang::ast::ValueSymbol& symbol);
+
+    bool tryLowerZeroIterationSequentialLoops(const Statement& statement);
 
     DirectSequentialConditionalLowering lowerSequentialProceduralScheduling(
       SNLDesign* design,
@@ -3737,6 +3822,9 @@ class SNLSVConstructorImpl {
     std::vector<std::string> warnings_;
     std::unordered_set<std::string> emittedWarnings_;
     std::unordered_set<std::string> loggedWarningCodes_;
+    std::vector<const slang::ast::CallExpression*> activeCallSites_;
+    DiagnosticContext diagnosticContext_ {};
+    mutable std::vector<FunctionFailure> functionFailures_;
     std::vector<std::string> unsupportedElements_;
     std::vector<SNLSVUnsupportedElement> unsupportedElementDetails_;
     std::vector<std::string> unsupportedWarnings_;

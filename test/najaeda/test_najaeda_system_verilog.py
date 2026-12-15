@@ -3,6 +3,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import os
+import shutil
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -25,6 +27,387 @@ if not najaeda_test_path:
 class NajaEDASystemVerilogTest(unittest.TestCase):
     def tearDown(self):
         netlist.reset()
+
+    def run_verilator(self, directory):
+        for command in (["verilator", "--binary", "--timing", "-Wno-fatal",
+                         "--top-module", "bench", "source.v", "naja_primitives.v", "bench.sv"],
+                        ["obj_dir/Vbench"]):
+            result = subprocess.run(command, cwd=directory, text=True,
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            self.assertEqual(0, result.returncode, result.stdout)
+
+    def test_word_compare_widths(self):
+        for expression, cell in (
+            ("a > b", "naja_lt__w3"),
+            ("a > 3'd5", "naja_lt__w3"),
+            ("a > 3'(P)", "naja_lt__w3"),
+            ("a > 5", "naja_lt__w3"),
+            ("a > P", "naja_lt__w3"),
+            ("int'(a) > P", "naja_lt__w3"),
+            ("a > 9", None),
+            ("int'(a) >= 0", None),
+            ("int'(a) > -1", None),
+            ("$signed(a) > -3'sd1", "naja_lt__w3_s"),
+            ("{29'b0, a} <= P", "naja_lt__w3"),
+            ("int'(a) == P", "naja_eq__w3"),
+            ("int'(a) != 9", None),
+        ):
+            with self.subTest(expression=expression), tempfile.TemporaryDirectory() as directory:
+                netlist.reset()
+                path = Path(directory) / "source.sv"
+                path.write_text(f"""module dut(input logic [2:0] a, b, output logic y);
+                  localparam int P = 5;
+                  assign y = {expression};
+                endmodule""")
+                netlist.load_system_verilog(str(path))
+                models = [i.getModel().getName()
+                          for i in naja.NLUniverse.get().getTopDesign().getInstances()
+                          if not i.getModel().isAssign()]
+                if cell is None:
+                    self.assertEqual([], models)
+                else:
+                    self.assertEqual([cell], [name for name in models if name.startswith(
+                        ("naja_lt__", "naja_eq__"))])
+
+    def test_narrow_word_operator_equivalence(self):
+        rtl = """module dut(input logic [2:0] a, b, output logic [175:0] y);
+          localparam int P = 5;
+          assign y[13:0] = {a > b, a > 3'd5, a > 3'(P), a > 5, a > P, int'(a) > P,
+                            a > 9, int'(a) >= 0, int'(a) > -1, $signed(a) > -3'sd1,
+                            int'(a) == P, a != 9, {29'b0, a} <= P,
+                            int'(3'($signed(a) + $signed(b))) >= 0};
+          assign y[45:14] = int'(a) + int'(b);
+          assign y[77:46] = int'(a) - int'(b);
+          assign y[109:78] = (32'd24 | {29'b0, a}) - int'(b);
+          assign y[141:110] = int'(a) << b;
+          assign y[144:142] = 3'(int'(a) - int'(b));
+          assign y[146:145] = 2'(int'(a) << b);
+          assign y[147] = (int'(a) + int'(b)) > 7;
+          assign y[148] = (int'(a) + (1 << b)) > 6;
+          assign y[149] = 4 >= ((1 << a) + int'(b));
+          assign y[150] = (int'(a) + (1 << {b, a})) > 6;
+          assign y[161:151] = (1 << (1 << b)) - 1;
+          assign y[164:162] = 3'(int'(a) + int'(b));
+          assign y[166:165] = {int'(a) - int'(b)}[2:1];
+          assign y[168:167] = {int'(a) + int'(b)}[0+:2];
+          assign y[169] = {int'(a) << b}[2];
+          always_comb begin
+            for (int j = 5; j < 8; ++j) begin
+              y[170+j-5] = int'(2'(j)) < 0;
+              y[173+j-5] = int'(2'(j)) == -1;
+            end
+          end
+        endmodule"""
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "source.sv"
+            path.write_text(rtl)
+            top = netlist.load_system_verilog(str(path))
+            models = [i.getModel().getName()
+                      for i in naja.NLUniverse.get().getTopDesign().getInstances()]
+            for model in ("naja_add__w4", "naja_add__w3", "naja_sub__w32",
+                          "naja_sub__w6", "naja_sub__w3",
+                          "naja_shift__w10_c3_r0_a0", "naja_shift__w2_c3_r0_a0"):
+                self.assertIn(model, models)
+            self.assertEqual(1, models.count("naja_add__w32"))
+            self.assertEqual(1, models.count("naja_sub__w32"))
+            self.assertIn("naja_add__w2", models)
+            with self.assertWarns(FutureWarning):
+                top.dump_verilog(str(path.with_suffix(".v")))
+            if not shutil.which("verilator"):
+                self.skipTest("Verilator is required for RTL comparison")
+            (Path(directory) / "bench.sv").write_text(
+                rtl.replace("module dut", "module reference_dut") + """
+                  module bench;
+                    logic [2:0] a, b;
+                    wire [175:0] actual, expected;
+                    dut lowered(a, b, actual);
+                    reference_dut original(a, b, expected);
+                    initial begin
+                      for (int i = 0; i < 64; ++i) begin
+                        {a, b} = 6'(i);
+                        #1;
+                        if (actual !== expected)
+                          $fatal(1, "a=%h b=%h actual=%h expected=%h", a, b, actual, expected);
+                      end
+                      $finish;
+                    end
+                  endmodule
+                """)
+            self.run_verilator(directory)
+
+    def test_function_loop_transfers(self):
+        # Exercise every input to all three package specializations in one run.
+        packages = []
+        calls = []
+        for width in (32, 64, 128):
+            packages.append(f"""
+              package p{width};
+                localparam int N = {width}/8;
+                localparam int K = $clog2(N);
+                localparam int W = $clog2(K+1);
+                function automatic logic [W-1:0] measure(input logic [N-1:0] v);
+                  int unsigned count;
+                  count = $countones(v);
+                  for (int unsigned k = 0; k <= K; ++k)
+                    if (count == (1 << k)) return W'(k);
+                  return '0;
+                endfunction
+              endpackage
+            """)
+            calls.append(f"p{width}::measure(x[{width//8-1}:0])")
+        rtl = "".join(packages) + f"""
+          module dut(input logic clk, input logic [15:0] x,
+                     output logic [6:0] sizes, output logic [2:0] acc,
+                     output logic [2:0] comb, registered, output logic [35:0] y);
+            function automatic logic [2:0] accumulate(input logic [15:0] v);
+              logic [2:0] r;
+              r = 0;
+              for (int k = 0; k <= 4; ++k)
+                if ($countones(v) == (1 << k)) r = 3'(k);
+              return r;
+            endfunction
+            function automatic logic [2:0] first(input logic [3:0] v);
+              for (int k = 0; k < 4; ++k) if (v[k]) return k;
+              return 4;
+            endfunction
+            function automatic logic signed [2:0] change(input logic [3:0] v);
+              logic signed [1:0] t;
+              t = v[2:1];
+              if (v[0]) return t;
+              t = ~t;
+              return t;
+            endfunction
+            function automatic logic signed [2:0] signed_pick(input logic [3:0] v);
+              logic signed [1:0] t;
+              t = v[3:2];
+              for (int i = 0; i < 2; ++i) begin
+                if (v[i]) return t;
+                t = ~t;
+              end
+              return -1;
+            endfunction
+            function automatic logic [2:0] pick(input logic [3:0] v);
+              case (v[1:0])
+                0: return 6;
+                1: return first(v);
+                default: v = ~v;
+              endcase
+              return v[2:0];
+            endfunction
+            function automatic logic [2:0] nested(input logic [3:0] v);
+              for (int i = 0; i < 2; ++i)
+                for (int j = 0; j < 2; ++j)
+                  if (v[2*i+j]) return 2*i+j;
+              return 4;
+            endfunction
+            function automatic logic [2:0] stop(input logic [3:0] v);
+              int n;
+              n = 0;
+              for (int i = 0; i < 4; ++i) begin
+                if (v[i]) break;
+                n = i + 1;
+              end
+              return n;
+            endfunction
+            function automatic logic [2:0] mixed(input logic [5:0] v);
+              logic [2:0] n;
+              n = 0;
+              for (int i = 0; i < 3; ++i) begin
+                case (v[2*i+:2])
+                  0: continue;
+                  1: break;
+                  2: return n;
+                  default: n = n + 1;
+                endcase
+                n = n + 1;
+              end
+              return n + 1;
+            endfunction
+            function logic [3:0] guarded(input logic [5:0] v);
+              integer i;
+              logic found;
+              logic [3:0] value;
+              begin
+                found = 0;
+                value = 0;
+                for (i = 5; i >= 0 && found == 0; i = i - 1) begin
+                  if (v[i]) found = 1;
+                  value = value + 1;
+                end
+                guarded = value;
+              end
+            endfunction
+            function automatic logic [3:0] prefix(input logic [5:0] v);
+              int i;
+              for (i = 0; v[i] && (4 > i && v[5]); ++i)
+                if (v[4] && i == 2) return 9;
+              return i;
+            endfunction
+            function automatic logic [2:0] position(input logic [3:0] v);
+              int i;
+              for (i = 0; i < 4; ++i) if (v[i]) break;
+              return i;
+            endfunction
+            function automatic logic [2:0] skip(input logic [3:0] v);
+              skip = 0;
+              for (int i = 0; i < 4; ++i) begin
+                if (v[i]) continue;
+                skip = i + 1;
+              end
+            endfunction
+            assign sizes = {{{', '.join(calls)}}};
+            assign acc = accumulate(x);
+            always_comb comb = pick(x[3:0]);
+            always_ff @(posedge clk) registered <= p128::measure(x);
+            wire signed [4:0] extended = change(x[3:0]);
+            wire signed [4:0] loop_extended = signed_pick(x[3:0]);
+            assign y = {{guarded(x[5:0]), prefix(x[5:0]), loop_extended, extended,
+                         first(x[3:0]), nested(x[3:0]), stop(x[3:0]),
+                         skip(x[3:0]), position(x[3:0]), mixed(x[5:0])}};
+          endmodule
+        """
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "source.sv"
+            path.write_text(rtl)
+            top = netlist.load_system_verilog(str(path))
+            with self.assertWarns(FutureWarning):
+                top.dump_verilog(str(path.with_suffix(".v")))
+            if not shutil.which("verilator"):
+                self.skipTest("Verilator is required for RTL comparison")
+            (path.parent / "bench.sv").write_text(rtl.replace("module dut", "module reference_dut") + """
+              module bench;
+                logic clk;
+                logic [15:0] x;
+                wire [6:0] sizes, rs;
+                wire [2:0] acc, comb, q, ra, rc, rq;
+                wire [35:0] y, ry;
+                dut netlist(clk, x, sizes, acc, comb, q, y);
+                reference_dut original(clk, x, rs, ra, rc, rq, ry);
+                initial begin
+                  for (int i = 0; i < 65536; ++i) begin
+                    clk = 0; x = 16'(i); #1; clk = 1; #1;
+                    if ({sizes,acc,comb,q,y} !== {rs,ra,rc,rq,ry} || sizes[2:0] !== acc)
+                      $fatal(1, "x=%h got %h expected %h", x,
+                             {sizes,acc,comb,q,y}, {rs,ra,rc,rq,ry});
+                  end
+                  $finish;
+                end
+              endmodule
+            """)
+            self.run_verilator(directory)
+
+    def test_function_loop_diagnostics(self):
+        for statement, reason in (
+            ("for (int i = 0; i < v; ++i) if (v[i]) return i;", "non-constant"),
+            ("for (int i = 0; i < v; ++i) n = i;", "non-constant"),
+            ("for (int i = 0; i < v && v[0]; ++i) n = i;", "non-constant"),
+            ("while (v[n]) n++;", "while loop is not supported"),
+            ("do n++; while (v[n]);", "do-while loop is not supported"),
+            ("forever if (v[n]) return n;", "forever loop is not supported"),
+            ("for (int i = 0; i < 4; ++i) if (v[i]) return $countbits(v, 1'b0);",
+             r"\$countbits is not supported"),
+        ):
+            with self.subTest(statement=statement), tempfile.TemporaryDirectory() as directory:
+                netlist.reset()
+                path = Path(directory) / "failure.sv"
+                path.write_text(f"""module top(input logic [3:0] x, output logic [2:0] y);
+                  function automatic logic [2:0] f(input logic [3:0] v);
+                    int n; n = 0;
+                    {statement}
+                    return n;
+                  endfunction
+                  assign y = f(x);
+                endmodule""")
+                with self.assertRaisesRegex(naja.SystemVerilogUnsupportedError,
+                                            rf"failure[.]sv:4:[0-9]+: .*{reason}"):
+                    netlist.load_system_verilog(str(path))
+
+    def test_constant_clog2(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "constant.sv"
+            path.write_text("""module top(output logic [$clog2(13)-1:0] y);
+              localparam int K = $clog2(29);
+              assign y = K;
+            endmodule""")
+            top = netlist.load_system_verilog(str(path))
+            self.assertEqual(4, top.get_term("y").get_width())
+            self.assertEqual([], [i for i in top.get_child_instances() if not i.is_assign()])
+            dump = path.with_suffix(".v")
+            top.dump_gate_level_verilog(str(dump))
+            self.assertIn("assign y = 4'b0101;", dump.read_text())
+
+    def test_runtime_clog2(self):
+        # Share a stimulus bus and one Verilator build across all widths.
+        widths = (1, 2, 3, 4, 5, 8)
+        direct = ", ".join(f"$clog2(x[{w-1}:0])" for w in widths)
+        functions = []
+        calls = []
+        result_width = 32 * len(widths)
+        for width in (4, 8, 16):
+            size = (width.bit_length() - 1).bit_length()
+            result_width += size
+            functions.append(f"""
+              function automatic logic [{size-1}:0] measure{width}(input logic [{width-1}:0] v);
+                int n;
+                n = $countones(v);
+                if (!n || (n & (n - 1)) != 0) return '0;
+                return {size}'($clog2(n));
+              endfunction""")
+            calls.append(f"measure{width}(x[{width-1}:0])")
+        rtl = f"""
+            module dut(input logic clk, input logic [64:0] x, input int i,
+                       output logic [{result_width - 1}:0] y,
+                       output logic [31:0] a, b, output logic [1:0] c,
+                       output logic [1:0] d, e, output logic [31:0] q, nested);
+              {''.join(functions)}
+              assign y = {{{direct}, {', '.join(calls)}}};
+              assign a = $clog2(i);
+              assign nested = $clog2($countones(x[7:0]));
+              always_comb b = $clog2(x);
+              assign c = 2'($clog2(x[3:0]));
+              always_comb d = measure8(x[7:0]);
+              always_ff @(posedge clk) e <= measure4(x[3:0]);
+              always_ff @(posedge clk) q <= $clog2(i);
+            endmodule
+        """
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "source.sv"
+            path.write_text(rtl)
+            top = netlist.load_system_verilog(str(path))
+            with self.assertWarns(FutureWarning):
+                top.dump_verilog(str(path.with_suffix(".v")))
+            if not shutil.which("verilator"):
+                self.skipTest("Verilator is required for RTL comparison")
+            bench = Path(directory) / "bench.sv"
+            bench.write_text(rtl.replace("module dut", "module reference_dut") + f"""
+                module bench;
+                  logic clk;
+                  logic [64:0] x;
+                  wire [{result_width - 1}:0] y, ry;
+                  wire [31:0] a, b, q, ra, rb, rq;
+                  wire [1:0] c, rc;
+                  wire [1:0] d, e, rd, re;
+                  wire [31:0] nested, rn;
+                  dut netlist(clk, x, x[31:0], y, a, b, c, d, e, q, nested);
+                  reference_dut original(clk, x, x[31:0], ry, ra, rb, rc, rd, re, rq, rn);
+                  task automatic check(input logic [64:0] value);
+                    clk = 0; x = value; #1; clk = 1; #1;
+                    if ({{y,a,b,c,d,e,q,nested}} !== {{ry,ra,rb,rc,rd,re,rq,rn}})
+                      $fatal(1, "clog2 mismatch for %h", x);
+                  endtask
+                  initial begin
+                    for (int j = 0; j < 65536; ++j) check(65'(j));
+                    for (int k = 0; k < 65; ++k) begin
+                      check((65'd1 << k) - 1);
+                      check(65'd1 << k);
+                      check((65'd1 << k) + 1);
+                    end
+                    check('1);
+                    $finish;
+                  end
+                endmodule
+            """)
+            self.run_verilator(directory)
 
     def test_assertion_preservation_is_opt_in(self):
         self.assertFalse(netlist.SystemVerilogConfig().preserve_assertions)

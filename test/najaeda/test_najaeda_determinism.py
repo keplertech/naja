@@ -56,7 +56,9 @@ module leaf(input logic [4:0] a, b, input logic [1:0] op,
     for (int k = 0; k < 5; k++) z[k] = third[k] ^ first[k];
     z *= second;
     z -= first;
+    z ^= 5'($clog2(b));
     y >>= op;
+    if ($signed(first) >= $signed(second) && first != second) y = first;
     if (first < second) z[{3'b0, op}] = ^(first + second);
     if (a ==? 5'b1?0xz) z = first;
   end
@@ -365,7 +367,22 @@ def worker(kind, source, output, run):
     universe = naja.NLUniverse.create()
     db = naja.NLDB.create(universe)
     universe.setTopDB(db)
-    if kind in ("sv_liberty", "vhd_liberty"):
+    if kind == "bitwise":
+        top = naja.SNLDesign.create(naja.NLLibrary.create(db, "designs"), "top")
+        universe.setTopDesign(top)
+        for gate in ("and", "nand", "or", "nor", "xor", "xnor", "buf", "not"):
+            for operands in ((1,) if gate in ("buf", "not") else (2, 3)):
+                for width in (1, 4, 33):
+                    model = naja.getOrCreateWordBitwiseGate(gate, operands, width)
+                    cell = naja.SNLInstance.create(top, model)
+                    assert cell.getModel().getWordBitwiseGateSignature() == (gate, operands, width)
+                    for term in model.getBusTerms():
+                        net = naja.SNLBusNet.create(top, width - 1, 0)
+                        port = naja.SNLBusTerm.create(top, term.getDirection(), width - 1, 0)
+                        port.setNet(net)
+                        for bit in range(width):
+                            cell.getInstTerm(term.getBusTermBit(bit)).setNet(net.getBit(bit))
+    elif kind in ("sv_liberty", "vhd_liberty"):
         db.loadLibertyPrimitives([str(Path(source).with_name("cells.lib"))])
         if kind == "sv_liberty":
             db.loadSystemVerilog([source], diagnostics_report_path=None)
@@ -373,6 +390,28 @@ def worker(kind, source, output, run):
             db.loadVHDL(source, top="top", diagnostics_report_path=None)
         top = universe.getTopDesign()
         assert top.getInstance("u").getModel() == db.getLibrary("CELL_LIB").getSNLDesign("CELL_A")
+    elif kind == "liberty_cp":
+        db.loadLibertyPrimitives([source])
+        top = naja.SNLDesign.create(naja.NLLibrary.create(db, "designs"), "top")
+        universe.setTopDesign(top)
+        model = db.getLibrary("binary").getSNLDesign("pair")
+        zero = naja.SNLScalarNet.create(top, "zero")
+        zero.setType(naja.SNLNet.Type.Assign0)
+        runtime = naja.SNLScalarNet.create(top, "runtime")
+        naja.SNLScalarTerm.create(top, naja.SNLTerm.Direction.Input, "a").setNet(runtime)
+        for index in range(4):
+            instance = naja.SNLInstance.create(top, model, "cell" + str(index))
+            instance.getInstTerm(model.getTerm("A")).setNet(zero)
+            instance.getInstTerm(model.getTerm("B")).setNet(runtime if index % 2 else zero)
+            for name in ("S", "C"):
+                net = naja.SNLScalarNet.create(top, name + str(index))
+                instance.getInstTerm(model.getTerm(name)).setNet(net)
+                naja.SNLScalarTerm.create(top, naja.SNLTerm.Direction.Output,
+                                         name + str(index)).setNet(net)
+        universe.applyConstantPropagation()
+        assert top.getTerm("C1").getNet().isConstant0()
+        assert not top.getTerm("S1").getNet().isConstant()
+        universe.applyDLE()
     elif kind == "liberty_cones":
         # Alternate serial and parallel bus extraction across fresh processes;
         # node IDs, adjacency order and artifacts must agree without sorting.
@@ -458,8 +497,12 @@ def worker(kind, source, output, run):
             obj.addAttribute(naja.SNLAttribute("tag", "23"))
             obj.addAttribute(naja.SNLAttribute("tag", 23))
             obj.addAttribute(naja.SNLAttribute("marker"))
-    elif kind in ("vhd", "vhd_intent"):
+    elif kind in ("vhd", "vhd_intent", "vhd_lowered"):
         db.loadVHDL(source, top="top", diagnostics_report_path=None, keep_ast_link=kind == "vhd_intent")
+        if kind == "vhd_lowered":
+            top = universe.getTopDesign()
+            assert top.lowerArithmetic() == 3
+            assert top.lowerArithmetic() == 0
         if kind == "vhd_intent":
             catalogue = []
             for library in db.getLibraries():
@@ -473,13 +516,18 @@ def worker(kind, source, output, run):
     else:
         raise ValueError(kind)
     output = Path(output)
+    if kind in ("sv", "vhd"):
+        for library in db.getLibraries():
+            for design in library.getSNLDesigns():
+                for instance in design.getInstances():
+                    assert not instance.getModel().isScalarGate()
     dump_state(output / "original", timing=kind in ("sv_timing", "sv_resets", "liberty_timing"), resets=kind == "sv_resets", graphs=kind == "v_graph", cones=kind == "liberty_cones", partial=kind == "liberty_timing")
     universe.destroy()
     if kind in ("sv_liberty", "vhd_liberty"):
         universe = naja.NLUniverse.create()
         db = naja.NLDB.create(universe)
         db.loadLibertyPrimitives([str(Path(source).with_name("cells.lib"))])
-    elif kind in ("liberty_cones", "liberty_timing"):
+    elif kind in ("liberty_cones", "liberty_timing", "liberty_cp"):
         db = naja.NLDB.create(naja.NLUniverse.create())
         db.loadLibertyPrimitives([source])
     naja.NLDB.loadNajaIF(str(output / "original" / "snapshot"))
@@ -569,6 +617,67 @@ class NajaEDADeterminismTest(unittest.TestCase):
                 else:
                     with self.subTest(language=kind, run=run, phase="fresh process"):
                         self.assert_artifacts_equal(baseline, original)
+
+    def test_word_arithmetic_and_explicit_lowering(self):
+        source = """
+library ieee; use ieee.std_logic_1164.all; use ieee.numeric_std.all;
+entity top is port (p: in signed(2 downto 0); q: in signed(4 downto 0);
+                    y: out signed(7 downto 0)); end;
+architecture rtl of top is begin
+  y <= (p * q) - resize(q + 2, 8);
+end;
+"""
+        for kind in ("vhd", "vhd_lowered"):
+            with self.subTest(kind=kind):
+                self.check_determinism(kind, source)
+
+    def test_systemverilog_narrow_word_operators(self):
+        self.check_determinism("sv", """
+module top(input logic [2:0] p, q, output logic [15:0] total,
+           output logic [9:0] low_ones, output logic above, below);
+  assign total = int'(p) + int'(q);
+  assign low_ones = (1 << (1 << q)) - 1;
+  assign above = (int'(p) + (1 << q)) > 7;
+  assign below = int'(q) <= 3;
+endmodule
+""")
+
+    def test_multi_output_constant_propagation(self):
+        self.check_determinism("liberty_cp", """
+library (binary) {
+  cell (low) { pin(Z) { direction : output; function : "0"; } }
+  cell (high) { pin(Z) { direction : output; function : "1"; } }
+  cell (pair) {
+    pin(A) { direction : input; }
+    pin(B) { direction : input; }
+    pin(S) { direction : output; function : "A ^ B"; }
+    pin(C) { direction : output; function : "A * B"; }
+  }
+}
+""")
+
+    def test_word_bitwise_primitives(self):
+        self.check_determinism("bitwise", "")
+
+    def test_frontend_word_bitwise_gates(self):
+        for width in (1, 4, 33):
+            with self.subTest(width=width, language="sv"):
+                self.check_determinism("sv", f"""
+module top(input [{width-1}:0] a,b,c, input select,
+           output [{width-1}:0] y, output flag);
+  assign y = select ? ~(a & b & c) : (a ~^ b ~^ c) | c;
+  assign flag = (|a) && (&b) || (^c);
+endmodule
+""")
+            with self.subTest(width=width, language="vhd"):
+                self.check_determinism("vhd", f"""
+entity top is port(a,b,c : in bit_vector(7 to {width+6}); select_value : in bit;
+ y : out bit_vector({width+3} downto 4); flag : out bit); end;
+architecture rtl of top is begin
+ y <= not (a and b and c) when select_value = '1' else (a xnor b xnor c) or c;
+ flag <= ((or a) and (and b)) or (xor c);
+end;
+""")
 
     def test_logic_cone_mixed_timing(self):
         self.check_determinism("liberty_cones", """
@@ -671,6 +780,101 @@ library (timing_cells) {
                     baseline = original
                 else:
                     self.assert_artifacts_equal(baseline, original)
+
+    def test_systemverilog_inferred_combinational_latches(self):
+        self.check_determinism("sv", """
+module top(input logic a, valid, input logic [1:0] select,
+           output logic y, output logic [5:3] bits);
+  typedef enum logic {LOW, HIGH} kind_t;
+  kind_t decoded;
+  always_comb begin
+    if (valid) begin
+      case (select)
+        0: decoded = a ? HIGH : LOW;
+        1: decoded = a ? LOW : HIGH;
+        default: ;
+      endcase
+    end
+    bits[3] = a;
+    if (valid) bits[5:4] = {a, ~a};
+    y = decoded;
+  end
+endmodule
+""")
+
+    def test_systemverilog_inferred_latches_with_pure_calls(self):
+        self.check_determinism("sv", """
+module top(input logic en, input logic [2:0] a, output logic [2:0] y);
+  logic [2:0] held;
+  function automatic logic [2:0] invert(input logic [2:0] x);
+    logic [2:0] value;
+    for (int k = 0; k < 3; k++) value[k] = ~x[k];
+    return value;
+  endfunction
+  function automatic logic [2:0] adjust(input logic [2:0] x);
+    return invert(x) ^ 3'b101;
+  endfunction
+  function automatic logic [2:0] read_held();
+    logic [2:0] value;
+    value = held;
+    return adjust(value);
+  endfunction
+  always_comb begin
+    if (en) held = adjust(a);
+    y = read_held();
+    if (en && a[0]) held = a;
+  end
+endmodule
+""")
+
+    def test_systemverilog_dynamic_latch_writes(self):
+        self.check_determinism("sv", """
+module top(input logic clk, en, input logic [1:0] index, data,
+           output wire [3:0] words_out, output logic [3:0] y, output wire clock_out,
+           output wire [23:0] matrix_out);
+  logic [1:0] words [1:0];
+  typedef struct packed { logic flag; logic [4:0] value; } entry_t;
+  entry_t [1:0][1:0] matrix;
+  localparam logic [79:0] MODE = 80'h10000000000000000005;
+  logic [1:0] branch_value, complete_value;
+  logic held, gate_enable;
+  function automatic int unsigned span(input int unsigned n);
+    automatic int unsigned size = n;
+    return size > 1 ? unsigned'($clog2(size)) : 1;
+  endfunction
+  function automatic logic classify(input logic [1:0] mode);
+    case (mode) inside
+      [1:2]: classify = 1;
+      default: classify = 0;
+    endcase
+  endfunction
+  always @(clk or en) if (!clk) gate_enable <= en;
+  assign clock_out = clk & gate_enable;
+  always_comb begin
+    automatic logic [1:0] temporary = $unsigned(data);
+    logic unused;
+    temporary++;
+    unused = en;
+    case (MODE)
+      0: ;
+      MODE: complete_value = data;
+      default: ;
+    endcase
+    if (en) begin words[index[span(4)-1:0]] = temporary; held = data[0]; end
+    if (en) begin
+      matrix = '0;
+      matrix[index[0]][index[1]].value[index +: 2] = temporary;
+    end
+    if (data[0]) begin branch_value[0] = held; branch_value[1] = branch_value[0]; end
+    else begin branch_value[1] = ~held; branch_value[0] = branch_value[1]; end
+    y = 4'b1010;
+    if (data[1]) y[index] = held;
+    y ^= {classify(index), branch_value, 1'b1} ^ {complete_value, complete_value};
+  end
+  assign words_out = {words[1], words[0]};
+  assign matrix_out = matrix;
+endmodule
+""")
 
     def test_systemverilog_initializers_async_blocking(self):
         self.check_determinism("sv", """
@@ -785,6 +989,37 @@ end;
 
     def test_systemverilog(self):
         self.check_determinism("sv", SYSTEMVERILOG)
+
+    def test_systemverilog_function_loop_transfers(self):
+        self.check_determinism("sv", """
+module top(input logic [4:0] x, output logic [2:0] y);
+  function automatic logic [2:0] choose(input logic [4:0] v);
+    logic [2:0] n;
+    n = 0;
+    for (int i = 0; i < 4 && n < 2; ++i) begin
+      if (!v[i]) continue;
+      if (v[i+1]) return n;
+      if (v[4]) break;
+      n = n + 1;
+    end
+    return n + 2;
+  endfunction
+  assign y = choose(x);
+endmodule
+""")
+
+    def test_systemverilog_zero_iteration_sequential_loops(self):
+        self.check_determinism("sv", """
+module top(input logic clk, reset, data, output logic sampled, output wire flag);
+  logic bits [-2:2];
+  integer index;
+  always @(posedge clk or posedge reset)
+    if (reset) for (index = 1; index < 0; index++) bits[index] <= 0;
+    else for (index = 1; index < 0; index++) bits[index] <= data;
+  assign flag = bits[-1];
+  always_ff @(posedge clk) sampled <= data;
+endmodule
+""")
 
     def test_systemverilog_multi_initial_registers(self):
         self.check_determinism("sv", """
@@ -2088,7 +2323,7 @@ if __name__ == "__main__":
         if len(sys.argv) > 4 and sys.argv[4] in ("sv_liberty", "vhd_liberty"):
             db = naja.NLDB.create(naja.NLUniverse.create())
             db.loadLibertyPrimitives([str(Path(sys.argv[2]).parents[2] / "cells.lib")])
-        elif len(sys.argv) > 4 and sys.argv[4] in ("liberty_cones", "liberty_timing"):
+        elif len(sys.argv) > 4 and sys.argv[4] in ("liberty_cones", "liberty_timing", "liberty_cp"):
             db = naja.NLDB.create(naja.NLUniverse.create())
             db.loadLibertyPrimitives([str(Path(sys.argv[2]).parents[2] / ("source." + sys.argv[4]))])
         naja.NLDB.loadNajaIF(sys.argv[2])

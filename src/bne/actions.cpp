@@ -259,6 +259,8 @@ void ReductionAction::replaceInstance(
     }
   }
   for (auto term : instance->getInstTerms()) {
+    // Model term order may place the output before its inputs.
+    if (term->getDirection() != SNLTerm::Direction::Input) continue;
     SNLBitNet* bitNet = term->getNet();
     term->setNet(nullptr);
     if (bitNet->isConstant0() || bitNet->isConstant1() ||

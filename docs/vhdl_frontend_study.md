@@ -662,7 +662,7 @@ compatibility, boolean conditional guards, equality operands, `not`, and matchin
 Unsupported operators, types and ambiguous character literals are diagnosed.
 
 The Naja adapter lowers nested scalar `bit` names, `'0'`/`'1'` literals and those
-logical operators through `SNLRTLPrimitives::createGate()`. Conditional branches
+logical operators through `SNLRTLPrimitives::createScalarGate()`. Conditional branches
 may contain the same expressions and still use the shared mux builder; the narrow
 condition profile remains `name = '1'`. A SystemVerilog fixture verifies use of
 the same canonical And, Not and Xor models, while NVC supplies the truth-table
@@ -684,7 +684,7 @@ differ because VHDL array assignment is positional; mismatched lengths,
 unconstrained or null arrays and non-binary vector types are rejected.
 
 The adapter creates SNL buses with the source bounds intact. Shared
-`createBitwiseGate()` lowering maps each rightmost source element to hardware
+`createScalarBitwiseGates()` lowering maps each rightmost source element to hardware
 position zero for both `to` and `downto`; `createMux()` consumes the same
 least-significant-bit-first boundary. NVC checks the positional mapping and an
 equivalent SystemVerilog fixture checks the canonical width-four mux model. This

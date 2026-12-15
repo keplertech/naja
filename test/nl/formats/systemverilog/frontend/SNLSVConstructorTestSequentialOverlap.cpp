@@ -150,7 +150,7 @@ SNLNet* getSingleDFFRNInputDriving(SNLBitNet* drivenNet) {
 }
 
 // Value of a net for given values of the module inputs and register outputs,
-// through the assigns, muxes and gates that drive it.
+// through the assigns, muxes, gates and equality tests that drive it.
 bool evaluateNet(
   SNLBitNet* net,
   const std::unordered_map<SNLBitNet*, bool>& leaves,
@@ -188,14 +188,14 @@ bool evaluateNet(
       ? NLDB0::getMux2InputB(model) : NLDB0::getMux2InputA(model);
     return read(term->getBit(driver->getBitTerm()->getBit()));
   }
-  if (NLDB0::isGate(model)) {
-    const auto name = NLDB0::getGateName(model);
+  if (NLDB0::isWordBitwiseGate(model)) {
+    const auto name = NLDB0::getWordBitwiseGateType(model).getString();
+    const auto bit = driver->getBitTerm()->getBit();
     bool result = name == "and" || name == "nand";
-    for (auto* term : model->getBitTerms()) {
-      if (term->getDirection() != SNLTerm::Direction::Input) {
-        continue;
-      }
-      const bool value = read(term);
+    for (size_t operand = 0;
+         operand < NLDB0::getWordBitwiseGateSignature(model).nbOperands; ++operand) {
+      const bool value =
+        read(NLDB0::getWordBitwiseGateOperand(model, operand)->getBit(bit));
       if (name == "and" || name == "nand") result &= value;
       else if (name == "or" || name == "nor") result |= value;
       else if (name == "xor" || name == "xnor") result ^= value;
@@ -203,6 +203,14 @@ bool evaluateNet(
     }
     return name == "nand" || name == "nor" || name == "xnor" || name == "not"
       ? !result : result;
+  }
+  if (NLDB0::isEquality(model)) {
+    bool equal = true;
+    for (size_t bit = 0; bit < NLDB0::getCompareWidth(model); ++bit) {
+      equal &= read(NLDB0::getCompareInputA(model)->getBit(bit)) ==
+        read(NLDB0::getCompareInputB(model)->getBit(bit));
+    }
+    return equal;
   }
   ADD_FAILURE() << "Unexpected primitive: " << model->getName().getString();
   return false;

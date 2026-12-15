@@ -110,6 +110,42 @@ PyObject* buildDiagnostics(const std::vector<SNLSVDiagnostic>& diagnostics) {
   return result;
 }
 
+PyObject* buildUnsupportedElement(const SNLSVUnsupportedElement& error) {
+  if (error.callChains.empty()) {
+    return Py_BuildValue("{s:s,s:s}", "message", error.message.c_str(), "code", error.code.c_str());
+  }
+  auto* chains = PyList_New(error.callChains.size());
+  if (!chains) return nullptr;
+  for (size_t i = 0; i < error.callChains.size(); ++i) {
+    const auto& chain = error.callChains[i];
+    auto* frames = PyList_New(chain.size());
+    if (!frames) {
+      Py_DECREF(chains);
+      return nullptr;
+    }
+    PyList_SET_ITEM(chains, i, frames);
+    for (size_t j = 0; j < chain.size(); ++j) {
+      const auto& frame = chain[j];
+      auto* item = Py_BuildValue(
+        "{s:s,s:n,s:n,s:s,s:s}", "file", frame.file.c_str(),
+        "line", static_cast<Py_ssize_t>(frame.line),
+        "column", static_cast<Py_ssize_t>(frame.column),
+        "caller", frame.caller.c_str(), "context", frame.context.c_str());
+      if (!item) {
+        Py_DECREF(chains);
+        return nullptr;
+      }
+      PyList_SET_ITEM(frames, j, item);
+    }
+  }
+  return Py_BuildValue(
+    "{s:s,s:s,s:s,s:n,s:n,s:s,s:N}",
+    "message", error.message.c_str(), "code", error.code.c_str(),
+    "file", error.file.c_str(), "line", static_cast<Py_ssize_t>(error.line),
+    "column", static_cast<Py_ssize_t>(error.column),
+    "function", error.function.c_str(), "call_chains", chains);
+}
+
 PyObject* buildUnsupportedElements(
   const std::vector<SNLSVUnsupportedElement>& unsupportedElements) {
   PyObject* result = PyList_New(static_cast<Py_ssize_t>(unsupportedElements.size()));
@@ -118,10 +154,7 @@ PyObject* buildUnsupportedElements(
   }
   for (size_t index = 0; index < unsupportedElements.size(); ++index) {
     const auto& unsupported = unsupportedElements[index];
-    PyObject* item = Py_BuildValue(
-      "{s:s,s:s}",
-      "message", unsupported.message.c_str(),
-      "code", unsupported.code.c_str());
+    PyObject* item = buildUnsupportedElement(unsupported);
     if (!item) {
       // LCOV_EXCL_START CPython allocation failure cleanup
       Py_DECREF(result);

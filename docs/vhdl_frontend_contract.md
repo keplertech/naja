@@ -86,7 +86,7 @@ SNL objects and no dependency on Naja's live AST registry.
 vectors and an existing output net. It preserves the input vector ordering and
 the output net's declared ordering, and returns the created canonical primitive
 instance. `createDFF()` takes a design and width-one clock/data/output nets and
-returns a positive-edge register. `createGate()` takes a canonical scalar gate
+returns a positive-edge register. `createScalarGate()` takes a canonical scalar gate
 kind, explicit width-one inputs and an existing output net. All three validate
 net ownership, widths and arity before creating an instance. None receives source
 AST objects or reads active frontend process state.
@@ -352,7 +352,7 @@ labels or direction, for positional assignment compatibility. The adapter keeps
 source bounds on SNL terms and nets while normalizing the rightmost source
 element to hardware position zero at the shared primitive boundary.
 
-`SNLRTLPrimitives::createBitwiseGate()` validates equal nonzero widths before
+`SNLRTLPrimitives::createScalarBitwiseGates()` validates equal nonzero widths before
 creating one canonical scalar gate per hardware position. Vector mux inputs use
 the same least-significant-bit-first convention. Unconstrained and non-binary
 vectors, null ranges, mismatched lengths, vector clocked state and vector selection operations

@@ -254,6 +254,37 @@ before the statement, including when the index is variable. Combinational cycles
 in the logic emitted for a single ``always_comb`` or ``always @*`` block are
 rejected with a ``combinational cycle inside procedural block`` diagnostic.
 
+Variables incompletely assigned in ``always_comb`` or ``always @*`` retain
+previous values through canonical D-latch primitives, with a separate enable
+for each retained bit. The warning
+``inferred_latch_in_combinational_block`` identifies the source location,
+variable and affected bits. Later blocking reads use the same retained values.
+A default assignment covering every bit avoids both the latch and this warning.
+Coverage of a constant case selector considers only its selected arm, including
+wildcard cases, case-inside ranges and constant indices in unrolled loops.
+Blocking reads within each conditional or case branch observe that branch's
+earlier writes. Branch values merge when control rejoins, avoiding false cycles
+between mutually exclusive assignments.
+Storage inference supports integral variables and fixed-size unpacked arrays,
+including supported dynamic bit and element writes, and indexed slices within
+nested packed elements and members. Each write's bit mask uses
+the same indexing and bounds semantics as its data update. Unselected latch data
+bits do not add feedback through retained outputs; later reads still see the
+retained values. Blocking assignments are replayed in statement order;
+nonblocking latch writes are accepted only
+when scheduling analysis proves that no pending value is read later in the block,
+including through function calls. Supported combinational statements can share
+a block with retained variables, including local declarations, automatic local
+initializers and standalone increment/decrement statements. Supported value
+system functions, including constant sizing queries, use the existing expression
+lowering. Constant sizing helpers may use nested automatic functions and local
+values. Calls to supported automatic functions proven free of side effects use
+the same blocking values as other expressions, including nested calls, case
+ranges and static loops. Unsupported
+patterns, including unsupported selection shapes, static function storage and
+calls with output arguments or other side effects, raise an unsupported-construct
+error instead of choosing a value.
+
 Sequential dynamic writes to packed struct fields drive only the selected
 field's bits; independent processes may drive disjoint fields. This also applies
 to fields inside dynamically selected packed array elements. Dynamic sequential
@@ -442,6 +473,13 @@ blocking targets retain storage. A register omitted from the reset branch holds
 its value while reset is asserted; only reset-branch assignments acquire the
 asynchronous control. Existing mixed-scheduling diagnostics still apply.
 
+When a clocked block consists entirely of ``for`` loops that provably execute
+zero times, including in both reset and update branches, Naja emits
+``zero_iteration_sequential_loops`` and creates no storage for the block.
+Targets with no other driver remain undriven. This requires loop counters
+whose initialization has no observable effect outside the block. A runtime
+bound alone cannot establish that a loop is empty.
+
 Constant out-of-range element writes in clocked and combinational blocks are
 ignored. Partially out-of-range constant slices update only their valid bits,
 retaining the original RHS bit positions. The warning
@@ -510,7 +548,7 @@ iteration for multiple indices and support for omitted indices. Named blocks
 and compound assignments use the same lowering as in ``for`` loops. Dynamically
 sized iterated dimensions are rejected; the unroll limit is 4096 body executions.
 
-SystemVerilog addition, subtraction, variable multiplication and dynamic shifts
+SystemVerilog addition, subtraction, multiplication and dynamic shifts
 use compact canonical NLDB0 primitives. Arithmetic operands are sized and
 sign-extended according to SystemVerilog before the primitive retains the low
 result-width bits. Addition and subtraction compute modulo ``2**WIDTH``; their
@@ -541,11 +579,18 @@ save/load. The VHDL loader uses the shared family for nonconstant vector bit
 reads whose index domain is provably in bounds. Formal consumers need a
 ``VECTOR_SELECT`` encoder that handles invalid selections explicitly; its
 binary evaluator returns no value for an out-of-range bit rather than inventing
-a Boolean value. Scalar constant propagation folds fully known, valid reads;
-other cases remain conservative.
+a Boolean value. Constant propagation folds fully known, valid reads per output
+bit, including windows wider than one bit; invalid bits remain dynamic.
+Vector updates likewise fold each output whose dependent inputs are fully known.
+Partially known vector operations remain conservative.
 
-VHDL arithmetic currently retains its scalar full-adder lowering; the compact
-add/subtract lowering described here applies to SystemVerilog.
+Both SystemVerilog and VHDL preserve word arithmetic in combinational and
+clocked logic, including counter updates. The Verilog dump uses ``naja_add``,
+``naja_sub`` and ``naja_mul`` with a ``WIDTH`` parameter and Verilog-2001
+operator models in ``naja_primitives.v``. For binary bit-level analysis, call
+:meth:`SNLDesign.lowerArithmetic() <najaeda.naja.SNLDesign.lowerArithmetic>`
+on the loaded design before building a flattened view. This changes the
+netlist in place.
 
 Combinational procedural lowering supports compound shifts (``<<=``, ``>>=``,
 ``<<<=``, ``>>>=``), preserving the full shift-count width and signed arithmetic
@@ -667,6 +712,20 @@ path or states that no report file was written.
    top = netlist.load_system_verilog("design.sv", diagnostics_report_path=None)
    # Or write all diagnostics to a chosen path:
    top = netlist.load_system_verilog("design.sv", diagnostics_report_path="logs/sv.log")
+
+When inlining fails inside a SystemVerilog function, the primary diagnostic
+points to the failing construct. Each distinct source location counts once
+in the exception header and ``count.naja_unsupported_error.occurrences``.
+The ``diagnostic`` record uses the inner ``file``, ``line`` and ``column``.
+Each ``function_frame`` record repeats these keys and names the failing
+``function``. Group frames by this location and ``chain``, then read them in
+``depth`` order. Both numbers start at one, with the module caller first.
+``caller_file``, ``caller_line`` and ``caller_column`` locate the call.
+``caller`` names its enclosing module or function and ``context`` identifies
+the construct, such as ``continuous assign``, ``always_ff`` or ``function``.
+Additional chains can appear later in the report. The summary retains
+``report.path``, ``count.naja_unsupported_error.codes`` and the escaped
+exception text in ``failure.reason``.
 
 C++ callers use ``SNLSVConstructor::ConstructOptions::diagnosticsReportPath``:
 a path selects the destination; ``std::nullopt`` or an empty path disables the
@@ -1149,17 +1208,16 @@ and ``std_logic_vector`` are supported. ``to_unsigned`` also accepts dynamic int
 representation, including enum positions. Signed arithmetic extends the sign bit.
 ``std_logic_signed`` vector addition, subtraction, multiplication and
 equality/inequality are also supported.
-Addition and subtraction use canonical ``naja_fa`` full adders, as in the
-SystemVerilog frontend. Multiplication forms partial products and accumulates
-them with the same full adders; zero partial products and the first accumulation
-need no adder. Supported ``std_logic_unsigned`` addition and subtraction use
-full adders too, including sources that also import ``std_logic_arith``.
+The loader extends each operand to the result width before creating a word
+operator. This also applies to ranged integer expressions and supported
+``std_logic_unsigned`` addition and subtraction, including sources that
+also import ``std_logic_arith``.
 Static ``resize(vector, size)`` calls support unsigned zero extension and
 truncation, and signed sign extension and sign-preserving truncation. Unsigned
 resize and static selections of expression results propagate the required width
 through arithmetic, conversions and nested expressions, so discarded high
 arithmetic bits are not elaborated. Signed resize retains the original sign bit,
-which may require the full arithmetic carry chain. Assignment alone does not
+which may require the full arithmetic result width. Assignment alone does not
 implicitly truncate numeric vectors: use ``resize`` or an explicit slice to
 match the target length.
 Loading preserves unused RTL signals and registers, and slicing an intermediate
@@ -1432,6 +1490,13 @@ payloads.
 Verilog output
 --------------
 
+Generated flop and memory read-register models omit initialization when the
+initial value is entirely unknown. Explicit known and partially unknown initial
+values are preserved. Unused memory control inputs receive neutral constants.
+A missing required input on an NLDB0 primitive raises an error identifying the
+instance and pin; connect those inputs before exporting. Unconnected outputs
+and unused ports on user modules remain permitted.
+
 Use native dump methods when you need Verilog output from the underlying SNL
 database.  The high-level package currently exposes Naja interchange directly;
 for raw Verilog dump control, see :doc:`raw_api`.
@@ -1700,3 +1765,14 @@ IDs. Source-loaded primitive libraries are reused only when their serialized
 interfaces agree with the snapshot; incompatible interfaces are rejected.
 Loading a snapshot alone retains its stored interfaces and truth tables but
 cannot restore Liberty sequential/timing modeling that was not serialized.
+
+Word comparisons
+----------------
+
+Supported binary equality and ordered comparisons are retained as word-level
+``naja_eq`` and ``naja_lt`` models by the SystemVerilog and VHDL frontends.
+Operand extension follows the source language. Verilog dumps include portable
+Verilog-2001 operator models, allowing downstream synthesis to choose the
+implementation. Formal consumers must support the corresponding comparison
+modeling metadata. Specialized wildcard and explicit nonbinary comparisons
+retain their frontend-specific handling and diagnostics.

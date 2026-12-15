@@ -146,6 +146,23 @@ hardware timing values or graph-specific allocation counts. Scopes close even
 when a pass raises an exception. Enable the report before importing the native
 module, for example ``NAJA_PERF=/tmp/timing_perf.log python analysis.py``.
 
+Constant propagation
+--------------------
+
+``NLUniverse.applyConstantPropagation()`` evaluates combinational cells per
+output bit when every output has a truth table. This includes word muxes, full
+adders, and multi-output Liberty cells. Each proven constant output is rewired
+independently; dynamic outputs retain their drivers. Vector select/update
+evaluators require all inputs in the output's dependency set to be constant.
+Metadata-only arithmetic, divmod and table-select tables currently remain
+dynamic because they have no constant-reduction evaluator. Sequential models
+and memories are excluded from this per-output path. Cells with a ``Q`` output
+retain the legacy dispatch.
+
+Multi-output cells are excluded from single-output cell reduction. Constant
+propagation retains the instance; ``NLUniverse.applyDLE()`` can remove it once
+all of its outputs are unused.
+
 Content hashes
 --------------
 
@@ -602,11 +619,12 @@ Accordingly, :meth:`SNLInstance.create(owner, model, name) <najaeda.naja.SNLInst
 ``model`` remains the normal way to instantiate that primitive in a
 non-primitive design.
 
-SystemVerilog loading can produce canonical ``naja_add__w...``,
+VHDL and SystemVerilog loading can produce canonical ``naja_add__w...``,
 ``naja_sub__w...``, ``naja_mul__w...`` and ``naja_shift__...`` models.
 Addition, subtraction and multiplication retain the low ``WIDTH`` result
-bits after frontend operand sizing. Add/subtract models have width-bit ``A``,
-``B`` and ``Y`` ports; their operation is fixed by their canonical family. These word-level models expose conservative
+bits after frontend operand sizing. All three have ``WIDTH``-bit ``A``,
+``B`` and ``Y`` ports. The model family identifies the operation.
+These word-level models expose conservative
 combinational dependencies through :meth:`SNLDesign.getCombinatorialInputs <najaeda.naja.SNLDesign.getCombinatorialInputs>` and
 :meth:`getCombinatorialOutputs <najaeda.naja.SNLDesign.getCombinatorialOutputs>`; they do not expose Boolean truth tables. Inspect
 these models through the raw API when working on primitive-level analysis;
@@ -614,6 +632,57 @@ normal loading and exporting use the high-level API.
 
 Sampled asynchronous loads
 ~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Gate terminology distinguishes the representation from the Boolean operation:
+SystemVerilog and VHDL RTL loading creates word-level bitwise primitives,
+including width-one control logic. A normalized vector operation shares one
+word gate across its lanes; constant folding and reuse of existing lane results
+may reduce the width of newly created hardware. Logical operators and reductions
+first form Boolean conditions, then use width-one word gates. Scalar gate
+primitives remain available through direct construction and structural Verilog
+loading. Gate-level Verilog export emits structural gates per lane, so a
+structural Verilog reload can contain scalar gates. Code inspecting RTL instances should use ``isWordBitwiseGate()`` and
+``getWordBitwiseGateSignature()`` instead of relying on scalar gate shapes.
+
+``design.isScalarGate()`` identifies the existing one-bit gate family. An
+``and_4`` reduces four individual bits to one bit; ``buf_4`` and ``not_4``
+replicate one input bit to four outputs. The bus term in this family groups
+separate one-bit operands or outputs. ``design.isWordBitwiseGate()`` identifies
+one operation on equally wide operand buses, producing an equally wide output.
+This remains the word family at width one. The C++ ``NLDB0::GateType`` is shared
+because AND, OR, NOT and the other Boolean operations apply to either family.
+
+``naja.getOrCreateWordBitwiseGate(type, nbOperands, width)`` creates or reuses a
+canonical word-level bitwise primitive in an existing universe. Types are the
+lowercase strings ``and``, ``nand``, ``or``, ``nor``, ``xor``, ``xnor`` (at least
+two operands), and ``buf``, ``not`` (exactly one). Width must be positive.
+Every pin is a bus ``[width-1:0]``, including width one. Output ``Y`` has term
+ID 0; operands ``A0``, ``A1``, ... have IDs 1, 2, ... . Each output bit depends
+only on the corresponding bit of each operand.
+
+Use ``design.isWordBitwiseGate()``, ``design.getWordBitwiseGateType()``, and
+``design.getWordBitwiseGateSignature()`` to identify these models; the signature
+is a tuple ``(type, nbOperands, width)``. ``design.getWordBitwiseGateOperand(index)``
+and ``design.getWordBitwiseGateOutput()`` return bus terms. Connect their bits using
+``instance.getInstTerm(term.getBusTermBit(bit)).setNet(net)``.
+Invalid native signatures
+raise ``RuntimeError``; nonpositive Python constructor dimensions raise
+``ValueError``. Width-one truth tables match the existing scalar gates;
+wider models expose a separate truth table for each output bit.
+
+The former gate API spellings are removed. Callers must use the explicit
+``ScalarGate`` and ``WordBitwiseGate`` names shown above.
+
+The terminology change preserves model and pin names, canonical IDs, signatures
+and netlist behavior. It does not introduce another snapshot identity version.
+
+These constructors are intended for experts building or inspecting primitive
+netlists through the raw API. A high-level wrapper is deferred until the HDL
+lowering adopts the family. Frontend lowering continues to create scalar gates.
+NajaIF snapshots reconstruct these models from their parameters. Canonical
+library identity version 9 supersedes version 8; existing snapshots must be
+regenerated, and the current exact-build producer check also rejects snapshots
+from other builds.
 
 ``naja.getOrCreateALDFF(width)`` returns a canonical NLDB0 primitive after an
 ``NLUniverse`` has been created. Use it directly when constructing or inspecting
@@ -1091,6 +1160,10 @@ The C++ SNL API remains the semantic source of truth.
       :meth:`getLibraries <najaeda.naja.NLLibrary.getLibraries>`.
 
 :class:`~najaeda.naja.SNLDesign`
+    * ``isScalarGate()``, ``isWordBitwiseGate()``, ``getWordBitwiseGateType()``,
+      ``getWordBitwiseGateSignature()``, ``getWordBitwiseGateOperand(index)``,
+      ``getWordBitwiseGateOutput()``; created by ``naja.getOrCreateWordBitwiseGate``.
+
     * :meth:`getTermCaseInsensitive <najaeda.naja.SNLDesign.getTermCaseInsensitive>`: unique ASCII case-insensitive name lookup.
 
     * :meth:`getContentHash <najaeda.naja.SNLDesign.getContentHash>`,
@@ -1192,18 +1265,24 @@ The C++ SNL API remains the semantic source of truth.
       :meth:`isAddSub <najaeda.naja.SNLDesign.isAddSub>`,
       :meth:`isSubtract <najaeda.naja.SNLDesign.isSubtract>`.
 
+    * :meth:`isCompare <najaeda.naja.SNLDesign.isCompare>`,
+      :meth:`isEquality <najaeda.naja.SNLDesign.isEquality>`,
+      :meth:`isSignedCompare <najaeda.naja.SNLDesign.isSignedCompare>`.
+
     * :meth:`isMultiply <najaeda.naja.SNLDesign.isMultiply>`,
       :meth:`isShift <najaeda.naja.SNLDesign.isShift>`,
       :meth:`isDivMod <najaeda.naja.SNLDesign.isDivMod>`,
       :meth:`isShiftRight <najaeda.naja.SNLDesign.isShiftRight>`,
       :meth:`isShiftArithmetic <najaeda.naja.SNLDesign.isShiftArithmetic>`.
 
-    * :meth:`dumpGateLevelVerilog <najaeda.naja.SNLDesign.dumpGateLevelVerilog>`,
+    * :meth:`lowerArithmetic <najaeda.naja.SNLDesign.lowerArithmetic>`,
+      :meth:`dumpGateLevelVerilog <najaeda.naja.SNLDesign.dumpGateLevelVerilog>`,
       :meth:`dumpFullDotFile <najaeda.naja.SNLDesign.dumpFullDotFile>`,
       :meth:`dumpContextDotFile <najaeda.naja.SNLDesign.dumpContextDotFile>`,
       :meth:`getClocks <najaeda.naja.SNLDesign.getClocks>`.
 
 :class:`~najaeda.naja.SNLInstance`
+
     * :meth:`getContentHash <najaeda.naja.SNLInstance.getContentHash>`,
       :meth:`create <najaeda.naja.SNLInstance.create>`,
       :meth:`destroy <najaeda.naja.SNLInstance.destroy>`,
@@ -1410,6 +1489,8 @@ The C++ SNL API remains the semantic source of truth.
       :meth:`getNodeCount <najaeda.naja.LogicCone.getNodeCount>`.
 
 Module functions
+    * Canonical word-level bitwise gates: ``getOrCreateWordBitwiseGate(type, nbOperands, width)``.
+
     * Canonical sampled storage: ``getOrCreateALDFF(width)``.
     * Build and snapshots: :func:`najaeda.naja.getVersion`,
       :func:`najaeda.naja.getGitHash`,
@@ -1477,6 +1558,13 @@ RTL subset. The normal high-level equivalents are :func:`netlist.load_gate_level
 :meth:`SNLDesign.dumpGateLevelVerilog <najaeda.naja.SNLDesign.dumpGateLevelVerilog>` export structural netlists rather than reconstructing
 the original behavioral RTL.
 
+Generated flop and memory read-register models omit initialization when the
+initial value is entirely unknown. Explicit known and partially unknown initial
+values are preserved. Unused memory control inputs receive neutral constants.
+A missing required input on an NLDB0 primitive raises an error identifying the
+instance and pin; connect those inputs before exporting. Unconnected outputs
+and unused ports on user modules remain permitted.
+
 :meth:`NLDB.loadSystemVerilog(..., preserve_assertions=False) <najaeda.naja.NLDB.loadSystemVerilog>` ignores concurrent
 assertions during netlist construction by default and reports discarded
 assertions with code ``ignored_concurrent_assertion``. Set
@@ -1517,6 +1605,15 @@ file output and keep console diagnostics. The logged summary names the report
 path or states that no report file was written. The high-level
 :func:`netlist.load_system_verilog <najaeda.netlist.load_system_verilog>` keyword and ``SystemVerilogConfig`` field provide
 the same option.
+
+Catch ``naja.SystemVerilogUnsupportedError`` and inspect its
+``unsupported_elements`` list to display errors without parsing text. Each
+dictionary has ``message`` and ``code``. For ``sv.unsupported.function_body``,
+``file``, ``line``, ``column`` and ``function`` identify the inner failure.
+``call_chains`` is a list of distinct paths to it. Each path is an outermost-first
+list of dictionaries with ``file``, ``line``, ``column``, ``caller`` and ``context``.
+Locations use one-based lines and columns. The high-level loader propagates
+the exception, so callers can use these fields at either API level.
 
 :meth:`NLDB.loadSystemVerilog <najaeda.naja.NLDB.loadSystemVerilog>` infers shared memories for direct nonblocking indexed
 writes from multiple clocked processes, with the same supported forms and
@@ -2657,6 +2754,7 @@ Module functions
 .. autosummary::
 
    getOrCreateALDFF
+   getOrCreateWordBitwiseGate
    getVersion
    getGitHash
    getContentHashVersion
@@ -2688,6 +2786,8 @@ Module functions
 .. autofunction:: najaeda.naja.getContentHashAttributeNames
 
 .. autofunction:: najaeda.naja.getContentHashPropertyNames
+
+.. autofunction:: najaeda.naja.getOrCreateWordBitwiseGate
 
 .. autofunction:: najaeda.naja.getOrCreateALDFF
 
@@ -2798,6 +2898,24 @@ Use the raw predicates when a viewer needs shift direction or arithmetic mode.
 For instance classification, the high-level API provides :meth:`Instance.is_add() <najaeda.netlist.Instance.is_add>`,
 :meth:`is_sub() <najaeda.netlist.Instance.is_sub>`, :meth:`is_mul() <najaeda.netlist.Instance.is_mul>`, :meth:`is_shift() <najaeda.netlist.Instance.is_shift>`, and :meth:`is_divmod() <najaeda.netlist.Instance.is_divmod>`.
 :meth:`is_add() <najaeda.netlist.Instance.is_add>` excludes subtraction.
+
+Explicit arithmetic lowering
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Use the raw :meth:`SNLDesign.lowerArithmetic() <najaeda.naja.SNLDesign.lowerArithmetic>`
+method when a binary analysis requires individual carry nets or partial
+products. Call it after loading and before creating a DNL view. For example,
+``replaced = top.lowerArithmetic()`` replaces reachable DB0 add, subtract
+and multiply instances with full adders, single-bit gates and wiring. It
+returns the number of instances replaced. A second call returns zero.
+
+This is an in-place edit to each reachable design, including models shared
+with other hierarchies. Handles to replaced instances and their pins become
+invalid. Save a snapshot first if you need both representations. The pass
+assumes binary signals and rejects disconnected inputs and explicit X/Z
+operands before making changes. It does not preserve four-state propagation.
+The high-level instance API provides operator queries. Use the raw design
+for this hierarchy-wide edit.
 
 Gate predicates and truth-table errors
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -3064,3 +3182,20 @@ high-level setter is unnecessary for this primitive-modeling operation.
 Written functions are retained in memory only and are not stored in NajaIF
 snapshots. Load the Liberty library to obtain them again. Existing truth-table
 snapshot behavior is unchanged.
+
+Word comparisons
+----------------
+
+SV and VHDL loading retain binary equality and ordering as canonical NLDB0
+primitives: ``naja_eq`` and ``naja_lt``. Both have equally sized ``A`` and ``B``
+inputs, a scalar ``Y`` output, and a ``WIDTH`` parameter. ``naja_lt`` additionally
+has ``SIGNED`` for two's-complement ordering. Frontends apply their own operand
+sizing before creating a comparison. Other relations use operand swapping and
+inversion; SV wildcard comparisons retain their specialized handling.
+
+Expert users inspecting raw models can call ``SNLDesign.isCompare()``,
+``isEquality()`` and ``isSignedCompare()``. No high-level wrapper is required
+for loading or dumping these operators. Formal consumers use the per-output
+modeling metadata to obtain the operation, width, signedness and ordered input
+dependencies; the supplied Verilog models also preserve comparison operators
+for downstream synthesis. NajaIF snapshots preserve the canonical models.

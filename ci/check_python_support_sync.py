@@ -22,7 +22,7 @@ PYPROJECT = Path("pyproject.toml")
 WHEEL_WORKFLOW = Path(".github/workflows/wheels.yml")
 DOCUMENTATION = (
     Path("README.md"),
-    Path("src/najaeda/README.rst"),
+    Path("src/najaeda/README.md"),
     Path("src/najaeda/najaeda/docs/source/introduction.rst"),
 )
 
@@ -136,6 +136,12 @@ def documented_support(path: Path) -> tuple[str | None, set[str], str]:
 
 def check(root: Path) -> list[str]:
     failures: list[str] = []
+    with (root / PYPROJECT).open("rb") as stream:
+        readme = tomllib.load(stream)["project"].get("readme")
+    if not isinstance(readme, dict) or readme.get("content-type") != "text/markdown":
+        failures.append(
+            "pyproject.toml must explicitly declare a Markdown package description for PyPI"
+        )
     minimum, classifier_versions = load_project_support(root)
     entries = parse_matrix_entries(root)
     workflow_text = (root / WHEEL_WORKFLOW).read_text(encoding="utf-8")

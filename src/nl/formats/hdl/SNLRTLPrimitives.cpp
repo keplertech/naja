@@ -4,6 +4,7 @@
 #include "SNLRTLPrimitives.h"
 
 #include <algorithm>
+#include <unordered_set>
 #include "NLDB0.h"
 #include "NLException.h"
 #include "SNLBitNet.h"
@@ -14,6 +15,8 @@
 #include "SNLDesign.h"
 #include "SNLInstance.h"
 #include "SNLInstParameter.h"
+#include "SNLInstTerm.h"
+#include "SNLScalarNet.h"
 #include "SNLScalarTerm.h"
 
 namespace naja::NL {
@@ -29,7 +32,7 @@ void connectBits(
   SNLInstance* instance, SNLBusTerm* term, const SNLRTLPrimitives::Bits& bits) {
   SNLInstance::Terms terms;
   terms.reserve(bits.size());
-  // Canonical mux terminals are [width-1:0].
+  // Canonical bus terminals are [width-1:0].
   for (size_t bit = 0; bit < bits.size(); ++bit) {
     terms.push_back(term->getBit(static_cast<NLID::Bit>(bit)));
   }
@@ -47,7 +50,7 @@ NLDB0::GateType gateType(SNLRTLPrimitives::GateKind kind) {
     case SNLRTLPrimitives::GateKind::Buf: return NLDB0::GateType::Buf;
     case SNLRTLPrimitives::GateKind::Not: return NLDB0::GateType::Not;
   }
-  throw NLException("SNLRTLPrimitives::createGate: invalid gate kind");
+  throw NLException("SNLRTLPrimitives: invalid gate kind");
 }
 
 SNLBitNet* bitAtHardwarePosition(SNLNet* net, size_t position) {
@@ -60,6 +63,162 @@ SNLBitNet* bitAtHardwarePosition(SNLNet* net, size_t position) {
 }
 
 }  // namespace
+
+SNLInstance* SNLRTLPrimitives::createArithmetic(
+  SNLDesign* design, ArithmeticKind kind, const Bits& a, const Bits& b, const Bits& output) {
+  const auto valid = [&](const Bits& bits) {
+    return bits.size() == output.size() && std::all_of(bits.begin(), bits.end(),
+        [design](auto* bit) { return validNet(design, bit, 1); });
+  };
+  if (output.empty() || !valid(a) || !valid(b) || !valid(output))
+    throw NLException("SNLRTLPrimitives::createArithmetic: invalid nets or widths");
+  const bool multiply = kind == ArithmeticKind::Multiply;
+  auto* model = multiply ? NLDB0::getOrCreateMultiply(output.size()) :
+      NLDB0::getOrCreateAddSub(output.size(), kind == ArithmeticKind::Subtract);
+  auto* instance = SNLInstance::create(design, model);
+  connectBits(instance, multiply ? NLDB0::getMultiplyInputA(model) : NLDB0::getAddSubInputA(model), a);
+  connectBits(instance, multiply ? NLDB0::getMultiplyInputB(model) : NLDB0::getAddSubInputB(model), b);
+  connectBits(instance, multiply ? NLDB0::getMultiplyOutput(model) : NLDB0::getAddSubOutput(model), output);
+  return instance;
+}
+
+namespace {
+
+using Bits = SNLRTLPrimitives::Bits;
+using GateKind = SNLRTLPrimitives::GateKind;
+
+struct ArithmeticCell {
+  SNLInstance* instance;
+  Bits a, b, y;
+};
+
+ArithmeticCell readArithmetic(SNLInstance* instance) {
+  auto* model = instance->getModel();
+  const bool multiply = NLDB0::isMultiply(model);
+  const auto width = multiply ? NLDB0::getMultiplyWidth(instance) : NLDB0::getAddSubWidth(instance);
+  auto read = [&](SNLBusTerm* term) {
+    Bits bits;
+    for (size_t bit = 0; bit < width; ++bit) {
+      auto* net = instance->getInstTerm(term->getBit(bit))->getNet();
+      if (term->getDirection() == SNLTerm::Direction::Input &&
+          (!net || net->isConstantX() || net->isConstantZ()))
+        throw NLException("lowerArithmetic requires connected binary operands");
+      bits.push_back(net);
+    }
+    return bits;
+  };
+  return {instance,
+      read(multiply ? NLDB0::getMultiplyInputA(model) : NLDB0::getAddSubInputA(model)),
+      read(multiply ? NLDB0::getMultiplyInputB(model) : NLDB0::getAddSubInputB(model)),
+      read(multiply ? NLDB0::getMultiplyOutput(model) : NLDB0::getAddSubOutput(model))};
+}
+
+class ArithmeticLowering {
+ public:
+  explicit ArithmeticLowering(SNLDesign* design): design_(design) {}
+
+  void lower(const ArithmeticCell& cell) {
+    auto* model = cell.instance->getModel();
+    if (NLDB0::isMultiply(model)) {
+      multiply(cell.a, cell.b, cell.y);
+    } else {
+      add(cell.a, cell.b, cell.y, NLDB0::isSubtract(model));
+    }
+    cell.instance->destroy();
+  }
+
+ private:
+  SNLBitNet* constant(bool value) {
+    auto*& net = value ? one_ : zero_;
+    if (!net) {
+      net = SNLScalarNet::create(design_);
+      net->setType(value ? SNLNet::Type::Assign1 : SNLNet::Type::Assign0);
+    }
+    return net;
+  }
+
+  void add(const Bits& a, const Bits& b, const Bits& y, bool subtract) {
+    auto* carry = constant(subtract);
+    for (size_t i = 0; i < a.size(); ++i) {
+      auto* rhs = b[i];
+      if (subtract) {
+        auto* inverted = SNLScalarNet::create(design_);
+        SNLRTLPrimitives::createWordBitwiseGate(design_, GateKind::Not, {rhs}, inverted);
+        rhs = inverted;
+      }
+      auto* next = i + 1 < a.size() ? SNLScalarNet::create(design_) : nullptr;
+      auto* fa = SNLInstance::create(design_, NLDB0::getFA());
+      fa->setTermNet(NLDB0::getFAInputA(), a[i]);
+      fa->setTermNet(NLDB0::getFAInputB(), rhs);
+      fa->setTermNet(NLDB0::getFAInputCI(), carry);
+      if (y[i]) fa->setTermNet(NLDB0::getFAOutputS(), y[i]);
+      if (next) fa->setTermNet(NLDB0::getFAOutputCO(), next);
+      carry = next;
+    }
+  }
+
+  void multiply(const Bits& a, const Bits& b, const Bits& y) {
+    // Drop partial products above the result width and skip zero rows.
+    auto* zero = constant(false);
+    Bits product;
+    for (size_t shift = 0; shift < b.size(); ++shift) {
+      if (b[shift]->isConstant0()) continue;
+      Bits row(y.size(), zero);
+      for (size_t i = shift; i < y.size(); ++i) {
+        auto* bit = a[i - shift];
+        if (bit->isConstant0()) continue;
+        if (b[shift]->isConstant1()) row[i] = bit;
+        else if (bit->isConstant1()) row[i] = b[shift];
+        else {
+          row[i] = SNLScalarNet::create(design_);
+          SNLRTLPrimitives::createWordBitwiseGate(design_, GateKind::And, {bit, b[shift]}, row[i]);
+        }
+      }
+      if (std::all_of(row.begin(), row.end(), [zero](auto* bit) { return bit == zero; })) continue;
+      if (product.empty()) {
+        product = std::move(row);
+      } else {
+        Bits sum(y.size());
+        for (auto*& bit : sum) bit = SNLScalarNet::create(design_);
+        add(product, row, sum, false);
+        product = std::move(sum);
+      }
+    }
+    for (size_t i = 0; i < y.size(); ++i)
+      if (y[i]) SNLRTLPrimitives::createAssign(design_, product.empty() ? zero : product[i], y[i]);
+  }
+
+  SNLDesign* design_;
+  SNLBitNet* zero_ = nullptr;
+  SNLBitNet* one_ = nullptr;
+};
+
+}  // namespace
+
+size_t SNLRTLPrimitives::lowerArithmetic(SNLDesign* design) {
+  if (!design) throw NLException("lowerArithmetic requires a design");
+  // Validate the entire hierarchy before editing. Traverse in instance order,
+  // using the set only for membership when models are shared.
+  std::vector<SNLDesign*> designs{design};
+  std::unordered_set<SNLDesign*> visited{design};
+  std::vector<ArithmeticCell> cells;
+  for (size_t i = 0; i < designs.size(); ++i) {
+    for (auto* instance : designs[i]->getInstances()) {
+      auto* model = instance->getModel();
+      if (NLDB0::isAddSub(model) || NLDB0::isMultiply(model))
+        cells.push_back(readArithmetic(instance));
+      else if (!model->isLeaf() && visited.insert(model).second)
+        designs.push_back(model);
+    }
+  }
+  size_t index = 0;
+  for (auto* current : designs) {
+    ArithmeticLowering lowering(current);
+    while (index < cells.size() && cells[index].instance->getDesign() == current)
+      lowering.lower(cells[index++]);
+  }
+  return cells.size();
+}
 
 SNLInstance* SNLRTLPrimitives::createVectorSelect(
   SNLDesign* design, const Bits& data, const Bits& offset, bool isSigned, SNLNet* output) {
@@ -222,31 +381,40 @@ SNLInstance* SNLRTLPrimitives::createDFFSRE(
   return instance;
 }
 
-SNLInstance* SNLRTLPrimitives::createGate(
+SNLInstance* SNLRTLPrimitives::createWordBitwiseGate(
   SNLDesign* design, GateKind kind,
-  const std::vector<SNLNet*>& inputs, SNLNet* output) {
-  if (!validNet(design, output, 1) || inputs.empty() ||
-      ((kind == GateKind::Buf || kind == GateKind::Not) && inputs.size() != 1) ||
-      std::any_of(inputs.begin(), inputs.end(), [design](auto* input) {
-        return !validNet(design, input, 1);
-      })) {
-    throw NLException("SNLRTLPrimitives::createGate: invalid nets, widths, or fan-in");
+  const std::vector<SNLNet*>& operands, SNLNet* output) {
+  const auto width = output ? size_t(output->getWidth()) : 0;
+  if (!width || !validNet(design, output, width) ||
+      std::any_of(operands.begin(), operands.end(), [design, width](auto* net) {
+        return !validNet(design, net, width);
+      }))
+    throw NLException("SNLRTLPrimitives::createWordBitwiseGate: invalid nets or widths");
+  std::vector<Bits> operandBits(operands.size());
+  Bits outputBits;
+  for (size_t position = 0; position < width; ++position) {
+    for (size_t operand = 0; operand < operands.size(); ++operand)
+      operandBits[operand].push_back(bitAtHardwarePosition(operands[operand], position));
+    outputBits.push_back(bitAtHardwarePosition(output, position));
   }
-  const auto type = gateType(kind);
-  const bool nOutput = kind == GateKind::Buf || kind == GateKind::Not;
-  auto* model = nOutput
-      ? NLDB0::getOrCreateNOutputGate(type, 1)
-      : NLDB0::getOrCreateNInputGate(type, inputs.size());
+  return createWordBitwiseGate(design, kind, operandBits, outputBits);
+}
+
+SNLInstance* SNLRTLPrimitives::createWordBitwiseGate(
+  SNLDesign* design, GateKind kind,
+  const std::vector<Bits>& operands, const Bits& output) {
+  const auto validBits = [design, width = output.size()](const Bits& bits) {
+    return bits.size() == width && std::all_of(bits.begin(), bits.end(),
+        [design](auto* bit) { return validNet(design, bit, 1); });
+  };
+  if (output.empty() || !validBits(output) ||
+      !std::all_of(operands.begin(), operands.end(), validBits))
+    throw NLException("SNLRTLPrimitives::createWordBitwiseGate: invalid bits or widths");
+  auto* model = NLDB0::getOrCreateWordBitwiseGate(gateType(kind), operands.size(), output.size());
   auto* instance = SNLInstance::create(design, model);
-  if (nOutput) {
-    instance->setTermNet(NLDB0::getGateSingleTerm(model), inputs.front());
-    instance->setTermNet(NLDB0::getGateNTerms(model)->getBitAtPosition(0), output);
-  } else {
-    auto* inputTerms = NLDB0::getGateNTerms(model);
-    for (size_t position = 0; position < inputs.size(); ++position)
-      instance->setTermNet(inputTerms->getBitAtPosition(position), inputs[position]);
-    instance->setTermNet(NLDB0::getGateSingleTerm(model), output);
-  }
+  for (size_t operand = 0; operand < operands.size(); ++operand)
+    connectBits(instance, NLDB0::getWordBitwiseGateOperand(model, operand), operands[operand]);
+  connectBits(instance, NLDB0::getWordBitwiseGateOutput(model), output);
   return instance;
 }
 
@@ -264,32 +432,6 @@ std::vector<SNLInstance*> SNLRTLPrimitives::createAssign(
     instance->setTermNet(NLDB0::getAssignInput(), bitAtHardwarePosition(input, position));
     instance->setTermNet(NLDB0::getAssignOutput(), bitAtHardwarePosition(output, position));
     instances.push_back(instance);
-  }
-  return instances;
-}
-
-std::vector<SNLInstance*> SNLRTLPrimitives::createBitwiseGate(
-  SNLDesign* design, GateKind kind,
-  const std::vector<SNLNet*>& inputs, SNLNet* output) {
-  const auto width = output ? static_cast<size_t>(output->getWidth()) : 0;
-  if (!validNet(design, output, width) || width == 0 || inputs.empty() ||
-      ((kind == GateKind::Buf || kind == GateKind::Not) && inputs.size() != 1) ||
-      std::any_of(inputs.begin(), inputs.end(), [design, width](auto* input) {
-        return !validNet(design, input, width);
-      })) {
-    throw NLException(
-      "SNLRTLPrimitives::createBitwiseGate: invalid nets, widths, or fan-in");
-  }
-  gateType(kind);
-  std::vector<SNLInstance*> instances;
-  instances.reserve(width);
-  for (size_t position = 0; position < width; ++position) {
-    std::vector<SNLNet*> inputBits;
-    inputBits.reserve(inputs.size());
-    for (auto* input : inputs)
-      inputBits.push_back(bitAtHardwarePosition(input, position));
-    instances.push_back(createGate(
-      design, kind, inputBits, bitAtHardwarePosition(output, position)));
   }
   return instances;
 }

@@ -96,10 +96,12 @@ if(VHDL_NVC_EXECUTABLE AND Python3_Interpreter_FOUND)
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/compare_reset_enable.py"
       --nvc "${VHDL_NVC_EXECUTABLE}" --adapter $<TARGET_FILE:snlVHDLConstructorTests>)
   set_tests_properties(VHDLPipelineReference VHDLVariableReference
-    VHDLRetainedVariableReference VHDLLogicalReference VHDLVectorReference
+    VHDLRetainedVariableReference VHDLLogicalReference
     VHDLHierarchyReference VHDLEnableReference VHDLResetReference
     VHDLResetEnableReference
     PROPERTIES TIMEOUT 180)
+  # Include NVC simulation and both adapter comparisons around the 180s word check.
+  set_tests_properties(VHDLVectorReference PROPERTIES TIMEOUT 300)
 endif()
 
 if(Python3_Interpreter_FOUND AND VHDL_NVC_EXECUTABLE AND VHDL_IVERILOG_EXECUTABLE AND VHDL_VVP_EXECUTABLE)

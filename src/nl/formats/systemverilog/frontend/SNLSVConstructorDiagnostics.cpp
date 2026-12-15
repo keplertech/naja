@@ -806,9 +806,132 @@ std::string SNLSVConstructorImpl::formatReasonWithSourceExcerpt(
   return message.str();
 }
 
+void SNLSVConstructorImpl::noteFunctionFailure(
+  slang::SourceRange range, const std::string& construct) const {
+  if (activeCallSites_.empty() || !diagnosticContext_.design || !getSourceInfo(range)) return;
+  FunctionFailure failure{range, construct, {}, {}, activeCallSites_.front()};
+  for (size_t i = 0; i < activeCallSites_.size(); ++i) {
+    auto site = getSourceInfo(getSourceRange(*activeCallSites_[i]));
+    if (!site) return;
+    failure.chain.push_back({site->file, site->line, site->column,
+      i ? failure.function : diagnosticContext_.design->getName().getString(),
+      i ? "function" : std::string(diagnosticContext_.kind)});
+    const auto& callee = *std::get<0>(activeCallSites_[i]->subroutine);
+    const auto* scope = callee.getParentScope();
+    failure.function = scope && scope->asSymbol().kind == SymbolKind::Package ?
+      callee.getLexicalPath() : std::string(callee.name);
+  }
+  functionFailures_.push_back(std::move(failure));
+}
+
+void SNLSVConstructorImpl::collectSiblingFunctionFailures() {
+  // A failed operand or assignment can stop replay of a whole block. Check
+  // other unconditional calls to the same functions, allowing constant calls
+  // to succeed independently. Do not descend into untaken branches or loops.
+  using namespace slang::ast;
+  std::unordered_set<const CallExpression*> visited;
+  std::unordered_set<const SubroutineSymbol*> failed;
+  for (const auto& failure : functionFailures_) {
+    visited.insert(failure.outerCall);
+    failed.insert(std::get<0>(failure.outerCall->subroutine));
+  }
+  auto visitor = makeVisitor(
+    [&](auto&, const CallExpression& call) {
+      if (call.isSystemCall() || !failed.contains(std::get<0>(call.subroutine)) ||
+          !visited.insert(&call).second) return;
+      if (auto width = getIntegralExpressionBitWidth(call)) {
+        std::vector<SNLBitNet*> ignored;
+        resolveExpressionBits(diagnosticContext_.design, call, *width, ignored);
+      }
+    },
+    [](auto&, const ConditionalExpression&) {},
+    [](auto& v, const BinaryExpression& binary) {
+      if (binary.op != BinaryOperator::LogicalAnd && binary.op != BinaryOperator::LogicalOr)
+        v.visitDefault(binary);
+    },
+    [](auto& v, const auto& stmt) requires std::derived_from<std::decay_t<decltype(stmt)>, Statement> {
+      if (stmt.kind == StatementKind::Block || stmt.kind == StatementKind::List ||
+          stmt.kind == StatementKind::ExpressionStatement || stmt.kind == StatementKind::Timed)
+        v.visitDefault(stmt);
+    });
+  if (diagnosticContext_.statement) diagnosticContext_.statement->visit(visitor);
+  if (diagnosticContext_.expression) diagnosticContext_.expression->visit(visitor);
+}
+
+void SNLSVConstructorImpl::reportFunctionFailure(const FunctionFailure& failure) {
+  const auto source = *getSourceInfo(failure.range);
+  size_t index = 0;
+  for (; index < unsupportedElementDetails_.size(); ++index) {
+    const auto& error = unsupportedElementDetails_[index];
+    if (error.file == source.file && error.line == source.line &&
+        error.column == source.column && error.function == failure.function) break;
+  }
+  if (index == unsupportedElementDetails_.size()) {
+    recordUnsupportedError(failure.construct + " is not supported in function '" +
+      failure.function + "'", failure.range, "sv.unsupported.function_body");
+    auto& error = unsupportedElementDetails_.back();
+    error.file = source.file;
+    error.line = source.line;
+    error.column = source.column;
+    error.function = failure.function;
+  }
+  auto& error = unsupportedElementDetails_[index];
+  auto& chains = error.callChains;
+  if (std::find(chains.begin(), chains.end(), failure.chain) != chains.end()) return;
+  chains.push_back(failure.chain);
+  std::ostringstream records;
+  size_t depth = 0;
+  for (const auto& frame : failure.chain) {
+    std::ostringstream line;
+    line << "\n   called from " << frame.file << ":" << frame.line << ":" << frame.column;
+    if (frame.context == "function") {
+      line << " in function '" << frame.caller << "'";
+    } else {
+      line << " in module '" << frame.caller << "' (" << frame.context << ")";
+    }
+    error.message += line.str();
+    records << "function_frame file=\"" << escapeDiagnosticValue(error.file)
+            << "\" line=" << error.line << " column=" << error.column
+            << " function=\"" << escapeDiagnosticValue(error.function)
+            << "\" chain=" << chains.size() << " depth=" << ++depth
+            << " caller_file=\"" << escapeDiagnosticValue(frame.file)
+            << "\" caller_line=" << frame.line << " caller_column=" << frame.column
+            << " caller=\"" << escapeDiagnosticValue(frame.caller)
+            << "\" context=\"" << escapeDiagnosticValue(frame.context) << "\"\n";
+  }
+  unsupportedElements_[index] = error.message;
+  appendDiagnosticsReport(records.str());
+}
+
 void SNLSVConstructorImpl::reportUnsupportedError(
   const std::string& reason,
   const std::optional<slang::SourceRange>& maybeRange) {
+  if (!functionFailures_.empty()) {
+    // A block can also fail for an unrelated reason after a speculative
+    // resolution. Only replace a wrapper that encloses the failed call.
+    collectSiblingFunctionFailures();
+    const auto outer = getSourceInfo(maybeRange);
+    bool replaced = false;
+    for (const auto& failure : functionFailures_) {
+      const auto& site = failure.chain.front();
+      if (outer && (site.file != outer->file ||
+          std::tie(site.line, site.column) < std::tie(outer->line, outer->column) ||
+          std::tie(site.line, site.column) > std::tie(outer->endLine, outer->endColumn))) {
+        continue;
+      }
+      reportFunctionFailure(failure);
+      replaced = true;
+    }
+    functionFailures_.clear();
+    if (replaced) return;
+  }
+  recordUnsupportedError(reason, maybeRange, makeUnsupportedCode(reason));
+}
+
+void SNLSVConstructorImpl::recordUnsupportedError(
+  const std::string& reason,
+  const std::optional<slang::SourceRange>& maybeRange,
+  std::string code) {
   std::ostringstream message;
   if (auto sourceInfo = getSourceInfo(maybeRange)) {
     message << sourceInfo->file << ":" << sourceInfo->line << ":" << sourceInfo->column
@@ -816,8 +939,10 @@ void SNLSVConstructorImpl::reportUnsupportedError(
   }
   message << reason;
   auto unsupported = message.str();
+  // Expression lowering can retry an inlined call at different widths.
+  if (!activeInlinedCallSubroutines_.empty() && !unsupportedElements_.empty() &&
+      unsupportedElements_.back() == unsupported) return;
   unsupportedElements_.push_back(unsupported);
-  auto code = makeUnsupportedCode(reason);
   if (code.empty()) {
     code = "sv.unsupported.error";
   }

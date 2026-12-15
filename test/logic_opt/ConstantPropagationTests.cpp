@@ -3940,3 +3940,103 @@ TEST_P(VectorSelectConstantPropagationTest, PreservesInvalidReadsAndFoldsValidRe
 }
 
 INSTANTIATE_TEST_SUITE_P(BinaryEngines, VectorSelectConstantPropagationTest, ::testing::Values(false, true));
+
+class ModelIdentityConstantPropagationTest : public ConstantPropagationTests,
+    public ::testing::WithParamInterface<std::tuple<bool, bool, bool>> {};
+
+TEST_P(ModelIdentityConstantPropagationTest, SeparatesCollidingModelIDs) {
+  const auto [differentDBs, allConstant, truthTableEngine] = GetParam();
+  auto* zero = SNLScalarNet::create(top);
+  zero->setType(SNLNet::Type::Assign0);
+  auto* other = SNLScalarNet::create(top);
+  if (allConstant) {
+    other->setType(SNLNet::Type::Assign1);
+  } else {
+    SNLScalarTerm::create(top, SNLTerm::Direction::Input)->setNet(other);
+  }
+
+  std::vector<SNLScalarTerm*> outputs;
+  std::vector<SNLDesign*> models;
+  for (const auto& name : {"AND", "NAND", "opaque"}) {
+    auto* modelDB = differentDBs ? NLDB::create(univ) : db;
+    auto* modelLibrary = differentDBs
+        ? NLLibrary::create(modelDB, 7, NLLibrary::Type::Primitives)
+        : NLLibrary::create(modelDB, NLLibrary::Type::Primitives);
+    auto* model = SNLDesign::create(
+        modelLibrary, 7, SNLDesign::Type::Primitive, NLName(name));
+    models.push_back(model);
+    auto* a = SNLScalarTerm::create(model, SNLTerm::Direction::Input, NLName("A"));
+    auto* b = SNLScalarTerm::create(model, SNLTerm::Direction::Input, NLName("B"));
+    // Q exercises the legacy evaluator even when the truth-table engine is on.
+    auto* q = SNLScalarTerm::create(model, SNLTerm::Direction::Output, NLName("Q"));
+    auto* instance = SNLInstance::create(top, model);
+    instance->setTermNet(a, zero);
+    instance->setTermNet(b, other);
+    auto* result = SNLScalarNet::create(top);
+    instance->setTermNet(q, result);
+    auto* output = SNLScalarTerm::create(top, SNLTerm::Direction::Output, NLName(name));
+    output->setNet(result);
+    outputs.push_back(output);
+  }
+  ASSERT_EQ(models[0]->getID(), models[1]->getID());
+  ASSERT_EQ(models[1]->getID(), models[2]->getID());
+  if (differentDBs) {
+    ASSERT_EQ(models[0]->getLibrary()->getID(), models[1]->getLibrary()->getID());
+    ASSERT_NE(models[0]->getDB(), models[1]->getDB());
+  } else {
+    ASSERT_NE(models[0]->getLibrary()->getID(), models[1]->getLibrary()->getID());
+  }
+
+  ConstantPropagation propagation;
+  propagation.setTruthTableEngine(truthTableEngine);
+  propagation.run();
+  ASSERT_NE(nullptr, outputs[0]->getNet());
+  ASSERT_NE(nullptr, outputs[1]->getNet());
+  ASSERT_NE(nullptr, outputs[2]->getNet());
+  EXPECT_TRUE(outputs[0]->getNet()->isConstant0());
+  EXPECT_TRUE(outputs[1]->getNet()->isConstant1());
+  EXPECT_FALSE(outputs[2]->getNet()->isConstant());
+  EXPECT_FALSE(outputs[2]->getNet()->getInstTerms().empty());
+}
+
+INSTANTIATE_TEST_SUITE_P(CollidingIDs, ModelIdentityConstantPropagationTest,
+    ::testing::Combine(::testing::Bool(), ::testing::Bool(), ::testing::Bool()));
+
+TEST_F(ConstantPropagationTests, DB0FlopDoesNotInheritLibraryGateType) {
+  auto* flop = NLDB0::getDFF();
+  auto* gate = SNLDesign::create(
+      NLLibrary::create(db, NLLibrary::Type::Primitives),
+      flop->getID(), SNLDesign::Type::Primitive, NLName("NAND"));
+  auto* a = SNLScalarTerm::create(gate, SNLTerm::Direction::Input, NLName("A"));
+  auto* b = SNLScalarTerm::create(gate, SNLTerm::Direction::Input, NLName("B"));
+  auto* y = SNLScalarTerm::create(gate, SNLTerm::Direction::Output, NLName("Y"));
+  SNLDesignModeling::setTruthTable(
+      gate, SNLTruthTable(2, 0x7, SNLTruthTable::fullDependencies(2)));
+  NLLibraryTruthTables::construct(gate->getLibrary());
+
+  auto* zero = SNLScalarNet::create(top);
+  zero->setType(SNLNet::Type::Assign0);
+  auto* clock = SNLScalarNet::create(top);
+  SNLScalarTerm::create(top, SNLTerm::Direction::Input)->setNet(clock);
+  auto* flopInstance = SNLInstance::create(top, flop);
+  flopInstance->setTermNet(NLDB0::getDFFData(), zero);
+  flopInstance->setTermNet(NLDB0::getDFFClock(), clock);
+  auto* qNet = SNLScalarNet::create(top);
+  flopInstance->setTermNet(NLDB0::getDFFOutput(), qNet);
+  auto* q = SNLScalarTerm::create(top, SNLTerm::Direction::Output, NLName("q"));
+  q->setNet(qNet);
+
+  auto* gateInstance = SNLInstance::create(top, gate);
+  gateInstance->setTermNet(a, clock);
+  gateInstance->setTermNet(b, clock);
+  auto* yNet = SNLScalarNet::create(top);
+  gateInstance->setTermNet(y, yNet);
+  SNLScalarTerm::create(top, SNLTerm::Direction::Output, NLName("y"))->setNet(yNet);
+
+  ConstantPropagation propagation;
+  propagation.setTruthTableEngine(true);
+  propagation.run();
+  EXPECT_EQ(qNet, q->getNet());
+  EXPECT_FALSE(q->getNet()->isConstant());
+  EXPECT_EQ(qNet, flopInstance->getInstTerm(NLDB0::getDFFOutput())->getNet());
+}
