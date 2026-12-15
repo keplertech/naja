@@ -31,9 +31,23 @@ struct SNLSVDiagnostic {
   std::string message;
 };
 
+struct SNLSVCallFrame {
+  std::string file;
+  size_t line;
+  size_t column;
+  std::string caller;
+  std::string context;
+  bool operator==(const SNLSVCallFrame&) const = default;
+};
+
 struct SNLSVUnsupportedElement {
   std::string message;
   std::string code;
+  std::string file {};
+  size_t line {0};
+  size_t column {0};
+  std::string function {};
+  std::vector<std::vector<SNLSVCallFrame>> callChains {};
 };
 
 struct SNLSVSyntaxError: public SNLSVConstructorException {

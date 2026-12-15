@@ -713,6 +713,20 @@ path or states that no report file was written.
    # Or write all diagnostics to a chosen path:
    top = netlist.load_system_verilog("design.sv", diagnostics_report_path="logs/sv.log")
 
+When inlining fails inside a SystemVerilog function, the primary diagnostic
+points to the failing construct. Each distinct source location counts once
+in the exception header and ``count.naja_unsupported_error.occurrences``.
+The ``diagnostic`` record uses the inner ``file``, ``line`` and ``column``.
+Each ``function_frame`` record repeats these keys and names the failing
+``function``. Group frames by this location and ``chain``, then read them in
+``depth`` order. Both numbers start at one, with the module caller first.
+``caller_file``, ``caller_line`` and ``caller_column`` locate the call.
+``caller`` names its enclosing module or function and ``context`` identifies
+the construct, such as ``continuous assign``, ``always_ff`` or ``function``.
+Additional chains can appear later in the report. The summary retains
+``report.path``, ``count.naja_unsupported_error.codes`` and the escaped
+exception text in ``failure.reason``.
+
 C++ callers use ``SNLSVConstructor::ConstructOptions::diagnosticsReportPath``:
 a path selects the destination; ``std::nullopt`` or an empty path disables the
 file. The default remains ``naja_sv_diagnostics.log`` for every entry point.

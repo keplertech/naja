@@ -229,6 +229,19 @@ void SNLSVConstructorImpl::createSequentialLogic(SNLDesign* design, const Instan
 #endif
     const auto& block = *blockPtr;
     auto blockSourceRange = getSourceRange(block);
+    const auto context = [](slang::ast::ProceduralBlockKind kind) {
+      using BlockKind = slang::ast::ProceduralBlockKind;
+      switch (kind) {
+        case BlockKind::AlwaysComb: return "always_comb";
+        case BlockKind::AlwaysFF: return "always_ff";
+        case BlockKind::AlwaysLatch: return "always_latch";
+        case BlockKind::Initial: return "initial";
+        case BlockKind::Final: return "final";
+        default: return "always";
+      }
+    };
+    const auto diagnosticGuard = enterDiagnosticContext(
+      design, context(block.procedureKind), &block.getBody(), nullptr);
     auto lowerCombinationalBlock = [
       &](const Statement& combinationalStmt,
          bool allowNonBlockingAssignments = false) {
@@ -1845,6 +1858,9 @@ void SNLSVConstructorImpl::createContinuousAssigns(SNLDesign* design, const Inst
       ++svPerfReport_.continuousAssignsVisited;
       noteSVPerfProgress();
 #endif
+    const auto diagnosticGuard = enterDiagnosticContext(
+      design, sym.kind == SymbolKind::Net ? "net initializer" : "continuous assign",
+      nullptr, rhsExpression);
     auto lhsNet = resolveExpressionNet(design, *lhsExpression);
     std::vector<SNLBitNet*> lhsBits;
     bool lhsResolvedAsBitSlice = false;

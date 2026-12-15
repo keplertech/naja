@@ -874,6 +874,36 @@ class SNLSVConstructorImpl {
       const std::string& reason,
       const std::optional<slang::SourceRange>& maybeRange) const;
 
+    struct DiagnosticContext {
+      SNLDesign* design;
+      std::string_view kind;
+      const Statement* statement;
+      const Expression* expression;
+    };
+    auto enterDiagnosticContext(SNLDesign* design, std::string_view kind,
+                                const Statement* statement, const Expression* expression) {
+      diagnosticContext_ = {design, kind, statement, expression};
+      return slang::ScopeGuard([this]() {
+        functionFailures_.clear();
+        diagnosticContext_ = {};
+      });
+    }
+    void collectSiblingFunctionFailures();
+
+    struct FunctionFailure {
+      slang::SourceRange range;
+      std::string construct;
+      std::string function;
+      std::vector<SNLSVCallFrame> chain;
+      const slang::ast::CallExpression* outerCall;
+    };
+    void noteFunctionFailure(slang::SourceRange range, const std::string& construct) const;
+    void reportFunctionFailure(const FunctionFailure& failure);
+    void recordUnsupportedError(
+      const std::string& reason,
+      const std::optional<slang::SourceRange>& range,
+      std::string code);
+
     void reportUnsupportedError(
       const std::string& reason,
       const std::optional<slang::SourceRange>& maybeRange = std::nullopt);
@@ -1857,6 +1887,12 @@ class SNLSVConstructorImpl {
       const Expression& valueExpr,
       SNLNet*& valueNet,
       std::vector<SNLBitNet*>& valueBits);
+
+    bool tryResolveExpressionBits(
+      SNLDesign* design,
+      const Expression& expr,
+      size_t targetWidth,
+      std::vector<SNLBitNet*>& bits);
 
     bool resolveExpressionBits(
       SNLDesign* design,
@@ -3715,6 +3751,9 @@ class SNLSVConstructorImpl {
     std::vector<std::string> warnings_;
     std::unordered_set<std::string> emittedWarnings_;
     std::unordered_set<std::string> loggedWarningCodes_;
+    std::vector<const slang::ast::CallExpression*> activeCallSites_;
+    DiagnosticContext diagnosticContext_ {};
+    mutable std::vector<FunctionFailure> functionFailures_;
     std::vector<std::string> unsupportedElements_;
     std::vector<SNLSVUnsupportedElement> unsupportedElementDetails_;
     std::vector<std::string> unsupportedWarnings_;

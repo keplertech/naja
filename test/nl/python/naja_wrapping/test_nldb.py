@@ -802,6 +802,165 @@ endmodule
     if naja.NLUniverse.get():
       naja.NLUniverse.get().destroy()
 
+  def checkFunctionDiagnostics(self, files, expected):
+    with tempfile.TemporaryDirectory() as directory:
+      paths = []
+      for name, text in files.items():
+        paths.append(os.path.join(directory, name))
+        with open(paths[-1], "w", encoding="utf-8") as source:
+          source.write(text)
+      report = os.path.join(directory, "report.log")
+      db = naja.NLDB.create(naja.NLUniverse.get())
+      with self.assertRaises(naja.SystemVerilogUnsupportedError) as caught:
+        db.loadSystemVerilog(paths, diagnostics_report_path=report)
+      error = caught.exception
+      with open(report, encoding="utf-8") as stream:
+        log = stream.read()
+      header = f"Unsupported SystemVerilog elements encountered ({len(expected)}):"
+      self.assertIn(header, str(error))
+      self.assertNotIn("Unsupported RHS", str(error))
+      self.assertIn(f'failure.reason="{header}', log)
+      self.assertIn(f'report.path="{report}"', log)
+      self.assertIn(f'count.naja_unsupported_error.occurrences={len(expected)}\n', log)
+      self.assertIn('count.naja_unsupported_error.codes=1\n', log)
+      self.assertEqual(len(expected), len(error.unsupported_elements))
+      for item, (file, line, column, function, construct, chains) in zip(
+          error.unsupported_elements, expected):
+        self.assertEqual("sv.unsupported.function_body", item["code"])
+        self.assertEqual((file, line, column, function),
+          (os.path.basename(item["file"]), item["line"], item["column"], item["function"]))
+        message = f"{item['file']}:{line}:{column}: {construct} is not supported in function '{function}'"
+        location = f'file="{item["file"]}" line={line} column={column}'
+        self.assertIn(f'code="sv_unsupported_function_body" {location}', log)
+        self.assertEqual(len(chains), len(item["call_chains"]))
+        for index, (chain, frames) in enumerate(zip(chains, item["call_chains"]), 1):
+          self.assertEqual(len(chain), len(frames))
+          for depth, ((name, row, col, caller, context), frame) in enumerate(zip(chain, frames), 1):
+            self.assertEqual((name, row, col, caller, context), (os.path.basename(frame["file"]),
+              frame["line"], frame["column"], frame["caller"], frame["context"]))
+            message += f"\n   called from {frame['file']}:{row}:{col} in "
+            message += (f"function '{caller}'" if context == "function" else
+                        f"module '{caller}' ({context})")
+            self.assertIn(
+              f'function_frame {location} function="{function}" chain={index} depth={depth} '
+              f'caller_file="{frame["file"]}" caller_line={row} caller_column={col} '
+              f'caller="{caller}" context="{context}"', log)
+        self.assertEqual(message, item["message"])
+        self.assertIn(message, str(error))
+        self.assertIn(message.replace("\n", "\\n"), log)
+
+  def testFunctionLoopReturnDiagnostics(self):
+    self.checkFunctionDiagnostics({"loop.sv": """\
+module top(input logic x, output logic y);
+  function automatic logic choose(input logic v);
+    for (int i=0; i<3; ++i) begin
+      if (v == i) return $urandom_range(v);
+    end
+    return 0;
+  endfunction
+  assign y = choose(x);
+endmodule
+"""}, [("loop.sv", 4, 26, "choose", "$urandom_range",
+        [[("loop.sv", 8, 14, "top", "continuous assign")]])])
+
+  def testPackageFunctionDiagnostics(self):
+    self.checkFunctionDiagnostics({"functions.sv": """\
+package pkg;
+  function automatic logic f(input logic x);
+    return $urandom_range(x);
+  endfunction
+endpackage
+""", "calls.sv": """\
+module first(input logic x, output logic y);
+  assign y = pkg::f(x);
+endmodule
+module second(input logic x, output logic y);
+  always_comb y = pkg::f(x);
+endmodule
+module top(input logic x, output logic a,b);
+  first u(x,a);
+  second v(x,b);
+endmodule
+"""}, [("functions.sv", 3, 12, "pkg::f", "$urandom_range",
+        [[("calls.sv", 2, 14, "first", "continuous assign")],
+         [("calls.sv", 5, 19, "second", "always_comb")]])])
+
+  def testNestedFunctionDiagnostics(self):
+    self.checkFunctionDiagnostics({"nested.sv": """\
+module top(input logic clk, input logic [7:0] x, output logic [7:0] y);
+  function automatic logic [7:0] f(input logic [7:0] v);
+    return v ** v;
+  endfunction
+  function automatic logic [7:0] g(input logic [7:0] v);
+    return f(v);
+  endfunction
+  always_ff @(posedge clk) y <= g(x);
+endmodule
+"""}, [("nested.sv", 3, 12, "f", "binary operator '**'",
+        [[("nested.sv", 8, 33, "top", "always_ff"),
+          ("nested.sv", 6, 12, "g", "function")]])])
+
+  def testSiblingFunctionDiagnostics(self):
+    self.checkFunctionDiagnostics({"siblings.sv": """\
+module top(input logic [7:0] x, y, output logic [7:0] a,b,c);
+  function automatic logic [7:0] f(input logic [7:0] v);
+    return v ** v;
+  endfunction
+  always_comb begin
+    a = f(x) | f(y);
+    b = f(y);
+    c = f(2);
+  end
+endmodule
+"""}, [("siblings.sv", 3, 12, "f", "binary operator '**'",
+        [[("siblings.sv", 6, 9, "top", "always_comb")],
+         [("siblings.sv", 6, 16, "top", "always_comb")],
+         [("siblings.sv", 7, 9, "top", "always_comb")]])])
+
+  def testFunctionAssignmentDiagnostics(self):
+    chains = [[("values.sv", 8, 14, "top", "continuous assign")]]
+    self.checkFunctionDiagnostics({"values.sv": """\
+module top(input [7:0] x, output [7:0] y);
+  function automatic logic [7:0] f(input logic [7:0] v);
+    logic [7:0] a, b;
+    a = $urandom_range(v);
+    b = $countbits(v, 1'b0);
+    return a + b;
+  endfunction
+  assign y = f(x);
+endmodule
+"""}, [("values.sv", 4, 9, "f", "$urandom_range", chains),
+       ("values.sv", 5, 9, "f", "$countbits", chains)])
+
+  def testFunctionCaseDiagnosticsAtPort(self):
+    chains = [[("arms.sv", 9, 10, "top", "port connection")]]
+    self.checkFunctionDiagnostics({"arms.sv": """\
+module sink(input logic x, output logic y); assign y = x; endmodule
+module top(input [1:0] x, output logic y);
+  function automatic logic f(input logic [1:0] v);
+    case(v)
+      0: return $urandom_range(v);
+      default: return $countbits(v,1'b0);
+    endcase
+  endfunction
+  sink u(f(x), y);
+endmodule
+"""}, [("arms.sv", 6, 23, "f", "$countbits", chains),
+       ("arms.sv", 5, 17, "f", "$urandom_range", chains)])
+
+  def testDistinctFunctionDiagnostics(self):
+    chains = [[("branches.sv", 6, 14, "top", "continuous assign")]]
+    self.checkFunctionDiagnostics({"branches.sv": """\
+module top(input logic x, output logic y);
+  function automatic logic f(input logic v);
+    if (v) return $urandom_range(v);
+    return 1'($countbits(v, 1'b0));
+  endfunction
+  assign y = f(x);
+endmodule
+"""}, [("branches.sv", 3, 19, "f", "$urandom_range", chains),
+       ("branches.sv", 4, 15, "f", "$countbits", chains)])
+
   def test(self):
     u = naja.NLUniverse.get()
     self.assertIsNotNone(u)

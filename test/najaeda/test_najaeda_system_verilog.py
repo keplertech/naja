@@ -202,11 +202,11 @@ class NajaEDASystemVerilogTest(unittest.TestCase):
             ("for (int i = 0; i < v; ++i) if (v[i]) return i;", "non-constant"),
             ("for (int i = 0; i < v; ++i) n = i;", "non-constant"),
             ("for (int i = 0; i < v && v[0]; ++i) n = i;", "non-constant"),
-            ("while (v[n]) n++;", "unsupported function loop"),
-            ("do n++; while (v[n]);", "unsupported function loop"),
-            ("forever if (v[n]) return n;", "unsupported function loop"),
+            ("while (v[n]) n++;", "while loop is not supported"),
+            ("do n++; while (v[n]);", "do-while loop is not supported"),
+            ("forever if (v[n]) return n;", "forever loop is not supported"),
             ("for (int i = 0; i < 4; ++i) if (v[i]) return $countbits(v, 1'b0);",
-             "unsupported function return expression"),
+             r"\$countbits is not supported"),
         ):
             with self.subTest(statement=statement), tempfile.TemporaryDirectory() as directory:
                 netlist.reset()

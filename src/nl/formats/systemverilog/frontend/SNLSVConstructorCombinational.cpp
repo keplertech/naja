@@ -178,6 +178,7 @@ bool SNLSVConstructorImpl::buildCombinationalAssignBits(
       }
       return false;
     };
+    const auto failureMark = functionFailures_.size();
     if (!resolveCompoundRhs(*compoundRhsExpr)) {
       const auto* strippedCompoundRhs = stripConversions(*action.rhs);
       if (action.lhs &&
@@ -270,6 +271,8 @@ bool SNLSVConstructorImpl::buildCombinationalAssignBits(
       return false;
     }
 
+    // Discard failed probes of Slang's synthetic LValueReference.
+    functionFailures_.resize(failureMark);
     auto sourceRange = getSourceRange(*compoundRhsExpr);
     if (usedCompoundUnknownLiteralFallback) {
       reportWarning( // LCOV_EXCL_LINE: Legacy fallback warning; four-state RHS values resolve directly.
@@ -307,6 +310,10 @@ bool SNLSVConstructorImpl::buildCombinationalAssignBits(
     auto gateType = gateTypeFromBinary(*action.compoundOp);
     if (!gateType) {
       std::ostringstream reason;
+      if (!activeCallSites_.empty()) {
+        noteFunctionFailure(action.rhs->sourceRange, "compound assignment operator '" +
+          std::string(slang::ast::OpInfo::getText(*action.compoundOp)) + "='");
+      }
       reason << "unsupported compound assignment operator in always_comb: "
              << slang::ast::OpInfo::getText(*action.compoundOp);
       failureReason = reason.str();
@@ -849,14 +856,14 @@ bool SNLSVConstructorImpl::tryApplyOutputFunctionCallForLhs(
     activeFunctionArgumentNets_.pop_back();
   });
 
-  std::string lowerFailureReason;
-  if (!lowerCombinationalProceduralBlock(
-        design,
-        subroutine->getBody(),
-        getSourceRange(stmt),
-        lowerFailureReason)) {
-    failureReason = lowerFailureReason;
-    return false;
+  // Copy-out selectors belong to the caller, outside the inlined body.
+  {
+    activeCallSites_.push_back(callExpr);
+    const auto callGuard = slang::ScopeGuard([&]() { activeCallSites_.pop_back(); });
+    if (!lowerCombinationalProceduralBlock(
+          design, subroutine->getBody(), getSourceRange(stmt), failureReason)) {
+      return false;
+    }
   }
 
   for (const auto& outputActual : outputActuals) {
@@ -989,7 +996,8 @@ bool SNLSVConstructorImpl::applyCombinationalStatementForLhs(
   if (current->kind == slang::ast::StatementKind::ForLoop ||
       current->kind == slang::ast::StatementKind::ForeachLoop) {
     const auto& forStmt = *current;
-    const bool success = unrollStaticLoopStatement(
+    const auto mark = functionFailures_.size();
+    const bool unrolled = unrollStaticLoopStatement(
       forStmt,
       [&]() {
         return applyCombinationalStatementForLhs(
@@ -1013,10 +1021,10 @@ bool SNLSVConstructorImpl::applyCombinationalStatementForLhs(
           loopValue,
           replaySymbols);
       });
-    if (!success && !activeInlinedCallSubroutines_.empty() && !failureReason.empty()) {
-      reportUnsupportedError(failureReason, getSourceRange(forStmt));
+    if (!unrolled && functionFailures_.size() == mark && !activeCallSites_.empty()) {
+      noteFunctionFailure(forStmt.sourceRange, "loop (" + failureReason + ")");
     }
-    return success;
+    return unrolled;
   }
 
   if (current->kind == slang::ast::StatementKind::Conditional) {
@@ -1458,6 +1466,7 @@ bool SNLSVConstructorImpl::applyCombinationalStatementForLhs(
       std::vector<SNLBitNet*> initial;
       if (!width || !resolveUnpackedConstantBits(
             design, type.getDefaultValue(), type, *width, initial)) {
+        noteFunctionFailure(current->sourceRange, "default initialization of this automatic array");
         failureReason = "unable to initialize automatic function array storage";
         return false;
       }
@@ -1706,6 +1715,11 @@ bool SNLSVConstructorImpl::applyCombinationalStatementForLhs(
   }
 
   std::ostringstream reason;
+  if (!activeCallSites_.empty()) {
+    noteFunctionFailure(current->sourceRange,
+      current->kind == slang::ast::StatementKind::WhileLoop ?
+        "while loop" : std::string(toString(current->kind)));
+  }
   reason << "unsupported statement kind while lowering always_comb block"
          << " (kind=" << current->kind << ")";
   failureReason = reason.str();

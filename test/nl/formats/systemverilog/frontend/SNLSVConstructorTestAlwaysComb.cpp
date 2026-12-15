@@ -2488,7 +2488,8 @@ TEST_F(SNLSVConstructorTestAlwaysComb, rejectReturnFunctionWideCaseWithoutDefaul
     always_comb q = f(a);
   endmodule)";
   SNLSVConstructor constructor(library_);
-  expectUnsupportedConstruct(constructor, path, {"unable to resolve always_comb RHS bits for Call"});
+  expectUnsupportedConstruct(constructor, path,
+    {"case statement with a path that does not return is not supported in function 'f'"});
 }
 
 TEST_F(SNLSVConstructorTestAlwaysComb, rejectReturnFunctionUnsupportedDefaultCoverage) {
@@ -2503,7 +2504,7 @@ TEST_F(SNLSVConstructorTestAlwaysComb, rejectReturnFunctionUnsupportedDefaultCov
     always_comb q = f(a);
   endmodule)";
   SNLSVConstructor constructor(library_);
-  expectUnsupportedConstruct(constructor, path, {"unable to resolve always_comb RHS bits for Call"});
+  expectUnsupportedConstruct(constructor, path, {"while loop is not supported in function 'f'"});
 }
 
 TEST_F(SNLSVConstructorTestAlwaysComb, rejectStreamingUnresolvedRHSCoverage) {
@@ -2518,7 +2519,7 @@ TEST_F(SNLSVConstructorTestAlwaysComb, rejectStreamingUnresolvedRHSCoverage) {
     end
   endmodule)";
   SNLSVConstructor constructor(library_);
-  expectUnsupportedConstruct(constructor, path, {"unable to resolve streaming assignment RHS"});
+  expectUnsupportedConstruct(constructor, path, {"while loop is not supported in function 'f'"});
 }
 
 TEST_F(SNLSVConstructorTestAlwaysComb, rejectCompoundShiftUnresolvedCountCoverage) {
@@ -2534,7 +2535,7 @@ TEST_F(SNLSVConstructorTestAlwaysComb, rejectCompoundShiftUnresolvedCountCoverag
     end
   endmodule)";
   SNLSVConstructor constructor(library_);
-  expectUnsupportedConstruct(constructor, path, {"failed to resolve shift amount bits"});
+  expectUnsupportedConstruct(constructor, path, {"while loop is not supported in function 'f'"});
 }
 
 TEST_F(SNLSVConstructorTestAlwaysComb, rejectStreamingNonblockingAssignmentCoverage) {

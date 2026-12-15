@@ -1606,6 +1606,15 @@ path or states that no report file was written. The high-level
 :func:`netlist.load_system_verilog <najaeda.netlist.load_system_verilog>` keyword and ``SystemVerilogConfig`` field provide
 the same option.
 
+Catch ``naja.SystemVerilogUnsupportedError`` and inspect its
+``unsupported_elements`` list to display errors without parsing text. Each
+dictionary has ``message`` and ``code``. For ``sv.unsupported.function_body``,
+``file``, ``line``, ``column`` and ``function`` identify the inner failure.
+``call_chains`` is a list of distinct paths to it. Each path is an outermost-first
+list of dictionaries with ``file``, ``line``, ``column``, ``caller`` and ``context``.
+Locations use one-based lines and columns. The high-level loader propagates
+the exception, so callers can use these fields at either API level.
+
 :meth:`NLDB.loadSystemVerilog <najaeda.naja.NLDB.loadSystemVerilog>` infers shared memories for direct nonblocking indexed
 writes from multiple clocked processes, with the same supported forms and
 collision restrictions as :doc:`loading`. No opt-in flag is required. Experts
