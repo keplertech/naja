@@ -153,11 +153,14 @@ void ReductionOptimization::reducPartialConstantInstance(
   printf("reducPartialConstantInstance Reducing partial constant instance\n");
   // LCOV_EXCL_STOP
 #endif
-  auto library = *(NLUniverse::get()
-                       ->getTopDesign()
-                       ->getDB()
-                       ->getPrimitiveLibraries()
-                       .begin());
+  auto primitiveLibraries =
+      NLUniverse::get()->getTopDesign()->getDB()->getPrimitiveLibraries();
+  if (primitiveLibraries.empty()) {
+    // No primitive library to build a reduced cell from (an elaborated
+    // SystemVerilog design keeps its gates in NLDB0): keep the instance.
+    return;
+  }
+  auto library = *primitiveLibraries.begin();
   SNLUniquifier uniquifier(std::get<0>(candidate), std::get<2>(candidate));
   uniquifier.process();
   SNLInstance* uniquifiedCandidate = uniquifier.getPathUniq().back();
@@ -233,11 +236,14 @@ void ReductionOptimization::
   printf("reducPartialConstantInstance Reducing partial constant instance\n");
   // LCOV_EXCL_STOP
 #endif
-  auto library = *(NLUniverse::get()
-                       ->getTopDesign()
-                       ->getDB()
-                       ->getPrimitiveLibraries()
-                       .begin());
+  auto primitiveLibraries =
+      NLUniverse::get()->getTopDesign()->getDB()->getPrimitiveLibraries();
+  if (primitiveLibraries.empty()) {
+    // No primitive library to build a reduced cell from (an elaborated
+    // SystemVerilog design keeps its gates in NLDB0): keep the instance.
+    return;
+  }
+  auto library = *primitiveLibraries.begin();
   auto inst = getInstanceForPath(std::get<0>(candidate));
   SNLTruthTable invTruthTable =
       SNLDesignModeling::getTruthTable(inst);

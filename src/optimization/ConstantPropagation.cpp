@@ -144,20 +144,14 @@ void ConstantPropagation::initializeTypesID() {
 }
 
 void ConstantPropagation::collectConstants() {
+  // nullptr without a primitive library: constants then come only from
+  // constant (Assign or Supply) nets, collected below.
   auto logic0 = NLLibraryTruthTables::getDesignForTruthTable(
-                    *(dnl_->getTop()
-                          .getSNLModel()
-                          ->getDB()
-                          ->getPrimitiveLibraries()
-                          .begin()),
+                    dnl_->getTop().getSNLModel()->getDB(),
                     SNLTruthTable::Logic0())
                     .first;
   auto logic1 = NLLibraryTruthTables::getDesignForTruthTable(
-                    *(dnl_->getTop()
-                          .getSNLModel()
-                          ->getDB()
-                          ->getPrimitiveLibraries()
-                          .begin()),
+                    dnl_->getTop().getSNLModel()->getDB(),
                     SNLTruthTable::Logic1())
                     .first;
   for (DNLID leaf : dnl_->getLeaves()) {
@@ -238,6 +232,13 @@ unsigned ConstantPropagation::computeOutputValue(DNLID instanceID) {
     return (unsigned)-1;
     // LCOV_EXCL_STOP
   }
+  // A generic word table (adder, shift, multiplier, ...) carries metadata, not
+  // enumerated bits: reduceTruthTable then sees an all-zero table and a 1-bit
+  // `a + 1` folded to constant 0. Evaluate it as the multi-output path does,
+  // which keeps the families it cannot evaluate dynamic.
+  if (truthTable.isGeneric()) {
+    return computeOutputBitValue(instance, truthTable);
+  }
   std::vector<std::pair<NLID::DesignObjectID, int>> constTerms;
   for (DNLID termId = instance.getTermIndexes().first;
        termId != DNLID_MAX and termId <= instance.getTermIndexes().second;
@@ -252,10 +253,6 @@ unsigned ConstantPropagation::computeOutputValue(DNLID instanceID) {
       constTerms.push_back({term.getSnlTerm()->getBitTerm()->getID(), 1});
     }
   }
-  // Canonical vector updates return through the dedicated branch above;
-  // stored non-DB0 truth tables do not preserve vector-update metadata.
-  if (truthTable.getGenericType() == SNLTruthTable::GenericType::VECTOR_UPDATE &&
-      constTerms.size() != truthTable.size()) return (unsigned)-1; // LCOV_EXCL_LINE
   SNLTruthTable reducedTruthTable = ReductionOptimization::reduceTruthTable(
       instance.getSNLInstance(), truthTable, constTerms);
   if (reducedTruthTable.all0()) {
@@ -1076,10 +1073,17 @@ void ConstantPropagation::changeDriverToLocal0(SNLInstTerm* term, DNLID id) {
   term->setNet(assign0);
   SNLTruthTable tt(0, 0, SNLTruthTable::fullDependencies(0));
   // find primitives library
-  if (term->getDB()->getPrimitiveLibraries().size() != 1) {
+  if (term->getDB()->getPrimitiveLibraries().size() > 1) {
     // LCOV_EXCL_START
     throw NLException("There should be only one primitive library");
     // LCOV_EXCL_STOP
+  }
+  // Without a primitive library (an elaborated SystemVerilog design keeps its
+  // gates in NLDB0) there is no logic0 cell: make the net an Assign0
+  // constant, as the SystemVerilog elaborator does.
+  if (term->getDB()->getPrimitiveLibraries().empty()) {
+    assign0->setType(naja::NL::SNLNet::Type::Assign0);
+    return;
   }
   auto primitives = *term->getDB()->getPrimitiveLibraries().begin();
   auto logic0 =
@@ -1111,10 +1115,17 @@ void ConstantPropagation::changeDriverToLocal1(SNLInstTerm* term, DNLID id) {
   SNLTruthTable tt(0, 1, SNLTruthTable::fullDependencies(0));
 
   // find primitives library
-  if (term->getDB()->getPrimitiveLibraries().size() != 1) {
+  if (term->getDB()->getPrimitiveLibraries().size() > 1) {
     // LCOV_EXCL_START
     throw NLException("There should be only one primitive library");
     // LCOV_EXCL_STOP
+  }
+  // Without a primitive library (an elaborated SystemVerilog design keeps its
+  // gates in NLDB0) there is no logic1 cell: make the net an Assign1
+  // constant, as the SystemVerilog elaborator does.
+  if (term->getDB()->getPrimitiveLibraries().empty()) {
+    assign1->setType(naja::NL::SNLNet::Type::Assign1);
+    return;
   }
   auto primitives = *term->getDB()->getPrimitiveLibraries().begin();
   auto logic1 =
@@ -1239,9 +1250,15 @@ void ConstantPropagation::propagateConstants() {
       }
       assign0->setType(naja::NL::SNLNet::Type::Supply0);
       term->setNet(assign0);
+      if (term->getDB()->getPrimitiveLibraries().empty()) {
+        // No logic0 cell without a primitive library (SystemVerilog
+        // elaboration): an Assign0 net, as the elaborator emits.
+        assign0->setType(naja::NL::SNLNet::Type::Assign0);
+        continue;
+      }
       SNLTruthTable tt(0, 0, SNLTruthTable::fullDependencies(0));
       auto logic0 = NLLibraryTruthTables::getDesignForTruthTable(
-                        *(term->getDB()->getPrimitiveLibraries().begin()), tt)
+                        term->getDB(), tt)
                         .first;
       SNLInstance* logic0Inst = term->getDesign()->getInstance(NLName(name));
       if (nullptr == logic0Inst) {
@@ -1268,9 +1285,15 @@ void ConstantPropagation::propagateConstants() {
       }
       assign1->setType(naja::NL::SNLNet::Type::Supply1);
       term->setNet(assign1);
+      if (term->getDB()->getPrimitiveLibraries().empty()) {
+        // No logic1 cell without a primitive library (SystemVerilog
+        // elaboration): an Assign1 net, as the elaborator emits.
+        assign1->setType(naja::NL::SNLNet::Type::Assign1);
+        continue;
+      }
       SNLTruthTable tt(0, 1, SNLTruthTable::fullDependencies(0));
       auto logic1 = NLLibraryTruthTables::getDesignForTruthTable(
-                        *(term->getDB()->getPrimitiveLibraries().begin()), tt)
+                        term->getDB(), tt)
                         .first;
       SNLInstance* logic1Inst = term->getDesign()->getInstance(NLName(name));
       if (nullptr == logic1Inst) {

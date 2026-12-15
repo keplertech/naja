@@ -433,3 +433,85 @@ endmodule
     assertWordGates(assertWordGates, top);
   }
 }
+
+// An elaborated SystemVerilog design has no primitive library: its gates live
+// in NLDB0 and its constants are Assign0/Assign1 nets. Constant
+// propagation dereferenced the first primitive library unconditionally and
+// crashed (najaeda's applyConstantPropagation segfaulted on any SV load).
+TEST(ConstantPropagationWithoutPrimitives, SystemVerilogDesign) {
+  for (bool normalized : {false, true}) {
+    SCOPED_TRACE(normalized);
+    auto* universe = NLUniverse::create();
+    auto* db = NLDB::create(universe);
+    auto* library = NLLibrary::create(db);
+    const auto path = std::filesystem::path(
+        "no_primitives_" + std::to_string(normalized) + ".sv");
+    { std::ofstream out(path); out << R"(
+module leaf(input [3:0] a, input en, output [3:0] y, output z);
+ assign y = a & {4{en}};
+ assign z = en | a[0];
+endmodule
+module top(input [3:0] a, output [3:0] y0, y1, output z0, z1, k, output logic inc,
+           output [4:0] s);
+ leaf off(.a(a), .en(1'b0), .y(y0), .z(z0));
+ leaf on(.a(a), .en(1'b1), .y(y1), .z(z1));
+ assign k = a[3] < 1'b0;
+ assign s = {1'b0, a} + 5'd0;
+ // A 1-bit adder with a constant operand, as in CVA6's lsu_bypass
+ // (read_pointer++): it is ~a[2], not a constant.
+ always_comb begin
+  automatic logic r;
+  r = a[2];
+  r++;
+  inc = r;
+ end
+endmodule
+)"; }
+    SNLSVConstructor(library).construct(path);
+    std::filesystem::remove(path);
+    auto* top = library->getSNLDesign(NLName("top"));
+    ASSERT_NE(nullptr, top);
+    universe->setTopDesign(top);
+    ASSERT_TRUE(db->getPrimitiveLibraries().empty());
+
+    const std::vector<std::string> outputs{"y0", "y1", "z0", "z1", "k", "inc", "s"};
+    const auto sampleTop = [&] {
+      std::vector<std::vector<bool>> result;
+      for (unsigned sample = 0; sample < 16; ++sample) {
+        std::unordered_map<SNLBitNet*, bool> values;
+        std::unordered_set<SNLBitNet*> visiting;
+        for (size_t bit = 0; bit < 4; ++bit)
+          values[top->getBusTerm(NLName("a"))->getBit(bit)->getNet()] = (sample >> bit) & 1;
+        std::vector<bool> row;
+        for (const auto& name : outputs)
+          for (auto* bit : top->getTerm(NLName(name))->getBits())
+            row.push_back(test::evaluateRTL(bit->getNet(), values, visiting));
+        result.push_back(row);
+      }
+      return result;
+    };
+    const auto before = sampleTop();
+    ConstantPropagation propagation;
+    propagation.setTruthTableEngine(true);
+    propagation.setNormalizedUniquification(normalized);
+    propagation.run();
+    ReductionOptimization reduction(propagation.getPartialConstantReaders());
+    reduction.setNormalizedUniquification(normalized);
+    reduction.run();
+    LoadlessLogicRemover remover;
+    remover.setNormalizedUniquification(normalized);
+    remover.process();
+    EXPECT_EQ(before, sampleTop());
+    // The constant outputs are now Assign0/Assign1 nets, as the elaborator
+    // emits them (the Verilog dumper writes them as literals), not new cells.
+    EXPECT_TRUE(db->getPrimitiveLibraries().empty());
+    for (const auto* name : {"z1", "k"}) {
+      auto* net = top->getScalarTerm(NLName(name))->getNet();
+      EXPECT_TRUE(net->isAssign0() || net->isAssign1()) << name;
+    }
+    auto* inc = top->getScalarTerm(NLName("inc"))->getNet();
+    EXPECT_FALSE(inc->isConstant0() || inc->isConstant1());
+    naja::DNL::destroy();
+    universe->destroy();
+  }
+}
