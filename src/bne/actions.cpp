@@ -37,10 +37,17 @@ void DriveWithConstantAction::changeDriverToLocal0(SNLInstTerm* term) {
   assign0->setType(naja::NL::SNLNet::Type::Supply0);
   term->setNet(assign0);
   // find primitives library
-  if (term->getDB()->getPrimitiveLibraries().size() != 1) {
+  if (term->getDB()->getPrimitiveLibraries().size() > 1) {
     // LCOV_EXCL_START
     throw NLException("There should be only one primitive library");
     // LCOV_EXCL_STOP
+  }
+  // Without a primitive library (an elaborated SystemVerilog design keeps its
+  // gates in NLDB0) there is no logic0 cell: make the net an Assign0
+  // constant, as the SystemVerilog elaborator does.
+  if (term->getDB()->getPrimitiveLibraries().empty()) {
+    assign0->setType(naja::NL::SNLNet::Type::Assign0);
+    return;
   }
   auto primitives = *term->getDB()->getPrimitiveLibraries().begin();
   auto logic0 =
@@ -70,10 +77,17 @@ void DriveWithConstantAction::changeDriverToLocal1(SNLInstTerm* term) {
   term->setNet(assign1);
 
   // find primitives library
-  if (term->getDB()->getPrimitiveLibraries().size() != 1) {
+  if (term->getDB()->getPrimitiveLibraries().size() > 1) {
     // LCOV_EXCL_START
     throw NLException("There should be only one primitive library");
     // LCOV_EXCL_STOP
+  }
+  // Without a primitive library (an elaborated SystemVerilog design keeps its
+  // gates in NLDB0) there is no logic1 cell: make the net an Assign1
+  // constant, as the SystemVerilog elaborator does.
+  if (term->getDB()->getPrimitiveLibraries().empty()) {
+    assign1->setType(naja::NL::SNLNet::Type::Assign1);
+    return;
   }
   auto primitives = *term->getDB()->getPrimitiveLibraries().begin();
   auto logic1 =
@@ -100,8 +114,15 @@ void DriveWithConstantAction::changeDriverto0Top(SNLBitTerm* term) {
   }
   assign0->setType(naja::NL::SNLNet::Type::Supply0);
   term->setNet(assign0);
+  // Without a primitive library (an elaborated SystemVerilog design keeps its
+  // gates in NLDB0) there is no logic0 cell: make the net an Assign0
+  // constant, as the SystemVerilog elaborator does.
+  if (term->getDB()->getPrimitiveLibraries().empty()) {
+    assign0->setType(naja::NL::SNLNet::Type::Assign0);
+    return;
+  }
   auto logic0 = NLLibraryTruthTables::getDesignForTruthTable(
-                    *(term->getDB()->getPrimitiveLibraries().begin()), SNLTruthTable::Logic0())
+                    term->getDB(), SNLTruthTable::Logic0())
                     .first;
   SNLInstance* logic0Inst = term->getDesign()->getInstance(NLName(name));
   if (nullptr == logic0Inst) {
@@ -120,8 +141,15 @@ void DriveWithConstantAction::changeDriverto1Top(SNLBitTerm* term) {
   }
   assign1->setType(naja::NL::SNLNet::Type::Supply1);
   term->setNet(assign1);
+  // Without a primitive library (an elaborated SystemVerilog design keeps its
+  // gates in NLDB0) there is no logic1 cell: make the net an Assign1
+  // constant, as the SystemVerilog elaborator does.
+  if (term->getDB()->getPrimitiveLibraries().empty()) {
+    assign1->setType(naja::NL::SNLNet::Type::Assign1);
+    return;
+  }
   auto logic1 = NLLibraryTruthTables::getDesignForTruthTable(
-                    *(term->getDB()->getPrimitiveLibraries().begin()), SNLTruthTable::Logic1())
+                    term->getDB(), SNLTruthTable::Logic1())
                     .first;
   SNLInstance* logic1Inst = term->getDesign()->getInstance(NLName(name));
   if (nullptr == logic1Inst) {

@@ -8,6 +8,7 @@
 
 #include "NajaPrivateProperty.h"
 
+#include "NLDB.h"
 #include "NLDB0.h"
 #include "NLLibrary.h"
 #include "NLException.h"
@@ -172,6 +173,9 @@ NLLibraryTruthTables::LibraryTruthTables NLLibraryTruthTables::getTruthTables(co
 
 std::pair<SNLDesign*, NLLibraryTruthTables::Indexes>
 NLLibraryTruthTables::getDesignForTruthTable(const NLLibrary* library, const SNLTruthTable& tt) {
+  if (library == nullptr) {
+    return std::pair(nullptr, Indexes());
+  }
   NLLibraryTruthTables::LibraryTruthTables truthTables = NLLibraryTruthTables::getTruthTables(library);
   if (truthTables.empty()) {
     return std::pair(nullptr, Indexes());
@@ -200,6 +204,19 @@ NLLibraryTruthTables::getDesignForTruthTable(const NLLibrary* library, const SNL
     return std::pair(nullptr, Indexes());
   }
   return std::pair(primitives[0], indexes);
+}
+
+std::pair<SNLDesign*, NLLibraryTruthTables::Indexes>
+NLLibraryTruthTables::getDesignForTruthTable(const NLDB* db, const SNLTruthTable& tt) {
+  if (db != nullptr) {
+    for (auto library: db->getPrimitiveLibraries()) {
+      auto result = getDesignForTruthTable(library, tt);
+      if (result.first != nullptr) {
+        return result;
+      }
+    }
+  }
+  return std::pair(nullptr, Indexes());
 }
 
 }  // namespace naja::NL
