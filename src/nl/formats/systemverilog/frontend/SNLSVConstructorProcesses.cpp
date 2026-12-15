@@ -31,22 +31,42 @@ void SNLSVConstructorImpl::createFormalProperties(SNLDesign* design, const Insta
     const auto& block = symbol.as<slang::ast::ProceduralBlockSymbol>();
     ConcurrentAssertionVisitor statements;
     statements.visit(block.getBody());
-    for (const auto* assertion : statements.assertions) {
+    // An immediate assertion is captured like a concurrent one, with the
+    // references of its condition, of the conditions of the statements around
+    // it and of the event control of its block. The reader of the property
+    // gives it its meaning.
+    ImmediateAssertionVisitor immediates;
+    if (options_.preserveAssertions &&
+        block.procedureKind != slang::ast::ProceduralBlockKind::Initial &&
+        block.procedureKind != slang::ast::ProceduralBlockKind::Final)
+      immediates.visit(block.getBody());
+    const auto capture = [&](const auto* assertion, const std::vector<const Statement*>& around) {
+      constexpr bool immediate = std::is_same_v<
+          std::remove_cvref_t<decltype(*assertion)>, slang::ast::ImmediateAssertionStatement>;
       if (!options_.preserveAssertions) {
         reportUnsupportedWarning("ignored_concurrent_assertion",
             "discarding concurrent assertion because preserve_assertions is disabled",
             getSourceRange(*assertion));
-        continue;
+        return;
       }
       bool failed = false;
       const auto fail = [&](const std::string& reason) {
+        if (immediate) {
+          // Designs with immediate assertions loaded before these were
+          // captured: what cannot be bound is left out and the load goes on.
+          reportUnsupportedWarning("incomplete_immediate_assertion",
+              "immediate assertion is not fully captured: " + reason,
+              getSourceRange(*assertion));
+          return;
+        }
         failed = true;
         reportUnsupportedError("Cannot capture concurrent assertion: " + reason,
             getSourceRange(*assertion));
       };
-      if (!block.isFromAssertion || !assertion->syntax) {
-        fail("only module-level concurrent assertions have source-context capture");
-        continue;
+      if ((!immediate && !block.isFromAssertion) || !assertion->syntax) {
+        fail(immediate ? "it has no source text"
+                       : "only module-level concurrent assertions have source-context capture");
+        return;
       }
       P property;
       property.sourceFormat = "systemverilog";
@@ -54,17 +74,34 @@ void SNLSVConstructorImpl::createFormalProperties(SNLDesign* design, const Insta
         case slang::ast::AssertionKind::Assert: property.kind = P::Kind::Assert; break;
         case slang::ast::AssertionKind::Assume: property.kind = P::Kind::Assume; break;
         case slang::ast::AssertionKind::CoverProperty: property.kind = P::Kind::Cover; break;
-        default: fail("only assert, assume and cover property are captured"); continue;
+        default: fail("only assert, assume and cover property are captured"); return;
       }
-      const auto& syntax = assertion->syntax->as<slang::syntax::ConcurrentAssertionStatementSyntax>();
-      if (auto text = sourceSlice(slang::SourceRange(syntax.openParen.range().end(), syntax.closeParen.location())))
+      using Syntax = std::conditional_t<immediate,
+          slang::syntax::ImmediateAssertionStatementSyntax,
+          slang::syntax::ConcurrentAssertionStatementSyntax>;
+      const auto& syntax = assertion->syntax->template as<Syntax>();
+      // The text between the parentheses: a property, or a condition.
+      slang::parsing::Token openParen, closeParen;
+      const slang::syntax::SyntaxNode* inner = nullptr;
+      if constexpr (immediate) {
+        openParen = syntax.expr->openParen;
+        closeParen = syntax.expr->closeParen;
+        inner = syntax.expr->expression;
+      } else {
+        openParen = syntax.openParen;
+        closeParen = syntax.closeParen;
+        inner = syntax.propertySpec;
+      }
+      if (auto text = sourceSlice(slang::SourceRange(openParen.range().end(), closeParen.location())))
         property.text = *text;
       else {
         property.textOrigin = P::TextOrigin::MacroExpansion;
-        property.text = print(*syntax.propertySpec, true);
+        property.text = print(*inner, true);
       }
       property.statementText = print(syntax, true);
       property.originalText = verbatim(syntax).value_or(print(syntax, false));
+      // A macro that expands to several statements is printed with the first.
+      if (property.originalText.empty()) property.originalText = property.statementText;
       std::vector<SNLBitNet*> data;
       std::unordered_set<const Symbol*> declarations;
       std::unordered_set<const Symbol*> references;
@@ -115,6 +152,24 @@ void SNLSVConstructorImpl::createFormalProperties(SNLDesign* design, const Insta
             bits.size(), value.getType().isSigned(), value.getType().isFourState()});
         data.insert(data.end(), bits.begin(), bits.end());
       };
+      if constexpr (immediate) {
+        // No default clocking or disable condition applies: the block gives
+        // the clock, and the statements around the assertion its conditions.
+        if (block.getBody().kind == slang::ast::StatementKind::Timed)
+          visitor.visit(block.getBody().template as<slang::ast::TimedStatement>().timing);
+        for (const auto* statement : around) {
+          if (statement->kind == slang::ast::StatementKind::Conditional) {
+            for (const auto& condition : statement->template as<slang::ast::ConditionalStatement>().conditions)
+              visitor.visit(*condition.expr);
+          } else if (statement->kind == slang::ast::StatementKind::Case) {
+            const auto& choice = statement->template as<slang::ast::CaseStatement>();
+            visitor.visit(choice.expr);
+            for (const auto& item : choice.items)
+              for (const auto* expression : item.expressions) visitor.visit(*expression);
+          }
+        }
+        visitor.visit(assertion->cond);
+      } else {
       // Preserve inherited contexts as text and connect their signal references.
       if (const auto* clocking = compilation_->getDefaultClocking(*block.getParentScope())) {
         declaration(*clocking);
@@ -128,7 +183,8 @@ void SNLSVConstructorImpl::createFormalProperties(SNLDesign* design, const Insta
         visitor.visit(*disable);
       }
       visitor.visit(*assertion);
-      if (failed) continue;
+      }
+      if (failed) return;
       if (data.empty()) data.push_back(static_cast<SNLBitNet*>(getConstNet(design, false)));
       auto* model = NLDB0::getOrCreateFormalProperty(data.size());
       NLName name;
@@ -137,13 +193,17 @@ void SNLSVConstructorImpl::createFormalProperties(SNLDesign* design, const Insta
         if (isInsideGenerateScope(block))
           label = sanitizeName(block.getParentScope()->asSymbol().getHierarchicalPath() + "." + label);
         name = NLName(label);
+        // Two blocks may hold a statement of the same label.
+        if (immediate && design->getInstance(name)) name = NLName();
       }
       auto* instance = SNLInstance::create(design, model, name);
       NLDB0::setFormalProperty(instance, property);
       connectInstanceTermBits(instance, NLDB0::getFormalPropertyData(model), data);
       annotateSourceInfo(instance, getSourceRange(*assertion));
       bindLiveASTLink(instance, block);
-    }
+    };
+    for (const auto* assertion : statements.assertions) capture(assertion, {});
+    for (const auto& site : immediates.sites) capture(site.assertion, site.around);
   };
   visitElaboratedNonGenerateMembers(body, collect);
 }

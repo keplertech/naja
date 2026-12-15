@@ -3174,6 +3174,10 @@ class SNLSVConstructorImpl {
       std::string& failureReason,
       bool& handled);
 
+    const std::vector<SNLBitNet*>& getActiveProceduralReplayValue(
+      const Expression& trackedLhs,
+      const std::vector<SNLBitNet*>& lhsBits) const;
+
     bool mergeProceduralReplayEnvs(
       SNLDesign* design,
       SNLBitNet* selectBit,
@@ -3310,6 +3314,9 @@ class SNLSVConstructorImpl {
       std::string& failureReason);
 
     bool isSequentialBlockingTemporary(
+      const Statement& statement, const slang::ast::ValueSymbol& symbol);
+
+    bool readsEarlierSequentialBlockingWrite(
       const Statement& statement, const slang::ast::ValueSymbol& symbol);
 
     bool tryLowerZeroIterationSequentialLoops(const Statement& statement);
@@ -3633,6 +3640,29 @@ class SNLSVConstructorImpl {
         else if constexpr (std::is_same_v<T, slang::ast::ConcurrentAssertionStatement>)
           assertions.push_back(&stmt);
         else if constexpr (requires { stmt.visitStmts(*this); }) stmt.visitStmts(*this);
+      }
+    };
+
+    // Immediate assertions of a procedural block, each with the statements
+    // around it: their conditions decide whether it is reached.
+    struct ImmediateAssertionVisitor {
+      struct Site {
+        const slang::ast::ImmediateAssertionStatement* assertion {nullptr};
+        std::vector<const Statement*> around;
+      };
+      std::vector<Site> sites;
+      std::vector<const Statement*> around;
+      template<typename T> void visit(const T& stmt) {
+        if constexpr (std::is_same_v<T, Statement>) stmt.visit(*this);
+        else {
+          if constexpr (std::is_same_v<T, slang::ast::ImmediateAssertionStatement>)
+            sites.push_back({&stmt, around});
+          if constexpr (requires { stmt.visitStmts(*this); }) {
+            around.push_back(&stmt);
+            stmt.visitStmts(*this);
+            around.pop_back();
+          }
+        }
       }
     };
 

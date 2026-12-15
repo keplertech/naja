@@ -60,6 +60,12 @@ else(BUILD_NAJA_PYTHON)
 endif(BUILD_NAJA_PYTHON)
 
 target_compile_definitions(naja_python PRIVATE NAJA_PYTHON_EXPORTS)
+if(BUILD_NAJA_PYTHON AND NOT WIN32 AND CMAKE_VERSION VERSION_GREATER_EQUAL 3.24)
+  # Keep all of slang, not only what the frontend itself calls: see the
+  # visibility setting in thirdparty/CMakeLists.txt.
+  set_property(TARGET naja_python PROPERTY
+    LINK_LIBRARY_OVERRIDE "WHOLE_ARCHIVE,slang_slang")
+endif()
 
 target_include_directories(naja_python
   PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}

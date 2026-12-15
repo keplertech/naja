@@ -34565,6 +34565,150 @@ TEST_F(SNLSVConstructorTestSimple, RawFormalPropertyVerbatimAndMacroSource) {
   for (const auto& binding : first.bindings) EXPECT_TRUE(binding.isFourState);
 }
 
+TEST_F(SNLSVConstructorTestSimple, FormalPropertiesFromImmediateAssertions) {
+  const std::string text =
+      "`define BOTH(x) assert (x); assume (x);\n"
+      R"(module top(input logic clk, reset_n, a, b, input logic [3:0] data, output logic q);
+  always_ff @(posedge clk or negedge reset_n) begin
+    if (!reset_n) q <= 1'b0;
+    else begin
+      q <= a;
+      out_of_reset: assert (a || b);
+    end
+  end
+  always_comb begin
+    if (a) begin
+      case (data[1:0])
+        2'd1: chosen: assume (b);
+        default: ;
+      endcase
+    end
+    reached: cover (data == 4'd3);
+    deferred: assert #0 (!(a && b));
+    last: assert final (data != 4'd9);
+    `BOTH(data[0] || !data[0])
+    assert (q || !q);
+  end
+  always_comb begin : other
+    reached: cover (b);
+  end
+  for (genvar g = 0; g < 2; g++) begin : lanes
+    always_comb begin
+      check_bit: assert (data[g] || !data[g]);
+    end
+  end
+  always_comb begin
+    for (int i = 0; i < 2; i++) begin
+      in_loop: assert (data[i] || !a);
+    end
+  end
+  initial begin
+    start: assert (1'b1);
+  end
+endmodule
+)";
+  const auto source = writeSVTestFile("formal_immediate_assertions", text);
+  using P = NLDB0::FormalProperty;
+  const auto properties = [](SNLDesign* design) {
+    std::vector<SNLInstance*> found;
+    for (auto* instance : design->getInstances())
+      if (NLDB0::isFormalProperty(instance->getModel())) found.push_back(instance);
+    return found;
+  };
+  SNLSVConstructor::ConstructOptions options;
+  options.preserveAssertions = true;
+  options.diagnosticsReportPath = source.parent_path() / "diagnostics.log";
+  SNLSVConstructor constructor(library_);
+  constructor.construct(source, options);
+  auto* top = library_->getSNLDesign(NLName("top"));
+  ASSERT_NE(nullptr, top);
+  // Every assertion of an always block is captured; the one of the initial
+  // block is not.
+  EXPECT_EQ(12u, properties(top).size());
+  EXPECT_EQ(nullptr, top->getInstance(NLName("start")));
+  const auto boundNets = [&](SNLInstance* check) {
+    std::set<SNLBitNet*> nets;
+    const auto* data = NLDB0::getFormalPropertyData(check->getModel());
+    for (const auto& binding : NLDB0::getFormalProperty(check).bindings)
+      for (size_t bit = 0; bit < binding.width; ++bit)
+        nets.insert(check->getInstTerm(data->getBit(binding.offset + bit))->getNet());
+    return nets;
+  };
+  const auto scalar = [&](const char* name) -> SNLBitNet* { return top->getScalarNet(NLName(name)); };
+
+  // The condition is the text; the event control of the block and the
+  // conditions around the statement are bound with it.
+  auto* check = top->getInstance(NLName("out_of_reset"));
+  ASSERT_NE(nullptr, check);
+  auto property = NLDB0::getFormalProperty(check);
+  EXPECT_EQ(P::Kind::Assert, property.kind);
+  EXPECT_EQ("a || b", property.text);
+  EXPECT_EQ("systemverilog", property.sourceFormat);
+  EXPECT_TRUE(property.contextText.empty());
+  EXPECT_NE(nullptr, check->getRTLInfos());
+  auto nets = boundNets(check);
+  for (const char* name : {"clk", "reset_n", "a", "b"}) EXPECT_TRUE(nets.contains(scalar(name))) << name;
+
+  check = top->getInstance(NLName("chosen"));
+  ASSERT_NE(nullptr, check);
+  property = NLDB0::getFormalProperty(check);
+  EXPECT_EQ(P::Kind::Assume, property.kind);
+  EXPECT_EQ("b", property.text);
+  nets = boundNets(check);
+  EXPECT_TRUE(nets.contains(scalar("a")));
+  EXPECT_TRUE(nets.contains(scalar("b")));
+  EXPECT_TRUE(nets.contains(top->getBusNet(NLName("data"))->getBit(1)));
+  EXPECT_FALSE(nets.contains(scalar("clk")));
+
+  // The label of a second block is already taken by the first one.
+  check = top->getInstance(NLName("reached"));
+  ASSERT_NE(nullptr, check);
+  property = NLDB0::getFormalProperty(check);
+  EXPECT_EQ(P::Kind::Cover, property.kind);
+  EXPECT_EQ("data == 4'd3", property.text);
+  EXPECT_NE(std::string::npos, NLDB0::getFormalProperty(top->getInstance(NLName("deferred"))).statementText.find("#0"));
+  EXPECT_NE(std::string::npos, NLDB0::getFormalProperty(top->getInstance(NLName("last"))).statementText.find("final"));
+  EXPECT_NE(nullptr, top->getInstance(NLName("top_lanes_0_check_bit")));
+  EXPECT_NE(nullptr, top->getInstance(NLName("top_lanes_1_check_bit")));
+
+  // Without a label: the plain statement, the two statements of the macro and
+  // the second `reached`. Each statement of the macro has a text of its own.
+  size_t unnamed = 0, fromMacro = 0, secondCover = 0;
+  for (auto* instance : properties(top)) {
+    if (!instance->isUnnamed()) continue;
+    ++unnamed;
+    property = NLDB0::getFormalProperty(instance);
+    EXPECT_FALSE(property.originalText.empty());
+    if (property.textOrigin == P::TextOrigin::MacroExpansion) {
+      ++fromMacro;
+      EXPECT_NE(std::string::npos, property.text.find("data[0] || !data[0]"));
+      EXPECT_NE(std::string::npos,
+          property.statementText.find(property.kind == P::Kind::Assert ? "assert" : "assume"));
+    } else if (property.kind == P::Kind::Cover) {
+      ++secondCover;
+      EXPECT_EQ("b", property.text);
+    } else EXPECT_EQ("q || !q", property.text);
+  }
+  EXPECT_EQ(4u, unnamed);
+  EXPECT_EQ(2u, fromMacro);
+  EXPECT_EQ(1u, secondCover);
+
+  // What cannot be bound is left out with a warning, and the load goes on.
+  ASSERT_NE(nullptr, top->getInstance(NLName("in_loop")));
+  EXPECT_NE(std::string::npos, readTextFile(*options.diagnosticsReportPath).find(
+      "immediate assertion is not fully captured: missing net for i"));
+
+  // Not captured unless asked for, and without a warning.
+  auto* otherLibrary = NLLibrary::create(library_->getDB(), NLName("IGNORED"));
+  SNLSVConstructor plain(otherLibrary);
+  SNLSVConstructor::ConstructOptions defaults;
+  defaults.diagnosticsReportPath = source.parent_path() / "ignored.log";
+  plain.construct(source, defaults);
+  ASSERT_NE(nullptr, otherLibrary->getSNLDesign(NLName("top")));
+  EXPECT_TRUE(properties(otherLibrary->getSNLDesign(NLName("top"))).empty());
+  EXPECT_EQ(std::string::npos, readTextFile(*defaults.diagnosticsReportPath).find("immediate assertion"));
+}
+
 TEST_F(SNLSVConstructorTestSimple, ConcurrentAssertionsIgnoredByDefault) {
   const auto source = writeSVTestFile("ignored_concurrent_assertions", R"(
 module top(input logic clk, reset, a, b, output logic y);

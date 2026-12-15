@@ -16,6 +16,27 @@ if(BUILD_NAJA_PYTHON)
     DESTINATION najaeda/sdk/include/naja/verilog)
   install(DIRECTORY ${SPDLOG_DIR}/spdlog ${ARGPARSE_DIR}/argparse
     DESTINATION najaeda/sdk/include)
+  if(NOT WIN32 AND CMAKE_VERSION VERSION_GREATER_EQUAL 3.24)
+    # slang's headers and the definitions it was built with, for a consumer of
+    # the elaborated design the SystemVerilog frontend keeps (keepASTLink).
+    # They stay apart from the Naja headers: only such a consumer needs them.
+    get_target_property(slang_source_dir slang_slang SOURCE_DIR)
+    get_target_property(slang_binary_dir slang_slang BINARY_DIR)
+    install(DIRECTORY ${slang_source_dir}/../include/slang ${slang_binary_dir}/slang
+      DESTINATION najaeda/sdk/slang/include
+      FILES_MATCHING PATTERN "*.h")
+    install(FILES
+      ${slang_source_dir}/../external/boost_unordered.hpp
+      ${slang_source_dir}/../external/boost_concurrent.hpp
+      ${slang_source_dir}/../external/expected.hpp
+      ${slang_source_dir}/../external/BS_thread_pool.hpp
+      DESTINATION najaeda/sdk/slang/include)
+    # One file per configuration: the definitions differ between them.
+    file(GENERATE OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/slang_definitions_$<CONFIG>.txt
+      CONTENT "$<JOIN:$<TARGET_PROPERTY:slang_slang,INTERFACE_COMPILE_DEFINITIONS>,\n>\n")
+    install(FILES ${CMAKE_CURRENT_BINARY_DIR}/slang_definitions_$<CONFIG>.txt
+      DESTINATION najaeda/sdk/slang RENAME slang_definitions.txt)
+  endif()
   if(WIN32)
     foreach(runtime IN ITEMS naja_nl naja_dnl naja_bne naja_opt naja_metrics naja_python)
       install(FILES "$<TARGET_LINKER_FILE:${runtime}>" DESTINATION najaeda/sdk/lib)

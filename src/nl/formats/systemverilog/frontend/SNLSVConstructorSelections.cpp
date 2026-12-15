@@ -2890,6 +2890,22 @@ bool SNLSVConstructorImpl::tryApplyCombinationalFixedSubAssignmentForLhs(
   return true;
 }
 
+const std::vector<SNLBitNet*>& SNLSVConstructorImpl::getActiveProceduralReplayValue(
+  const Expression& trackedLhs,
+  const std::vector<SNLBitNet*>& lhsBits) const {
+  // The value a read of the tracked variable observes when assignment
+  // scheduling is preserved: its stored value, updated by blocking writes
+  // only. Writes scheduled so far by non-blocking assignments are not in it.
+  const slang::ast::ValueSymbol* symbol = nullptr;
+  if (activeProceduralReplayEnv_ && tryGetRootValueSymbolReference(trackedLhs, symbol)) {
+    auto found = activeProceduralReplayEnv_->find(symbol);
+    if (found != activeProceduralReplayEnv_->end()) {
+      return found->second;
+    }
+  }
+  return lhsBits;
+}
+
 bool SNLSVConstructorImpl::applyCombinationalConcatenationAssignment(
   SNLDesign* design,
   const AssignAction& action,
@@ -2911,14 +2927,7 @@ bool SNLSVConstructorImpl::applyCombinationalConcatenationAssignment(
   // writes accumulated in dataBits. The replay environment retains that
   // active value when the block also contains blocking assignments.
   if (preserveAssignmentScheduling && !assignmentUpdatesActiveProceduralValue(action)) {
-    activeProceduralReplayBits_ = &lhsBits;
-    const slang::ast::ValueSymbol* symbol = nullptr;
-    if (activeProceduralReplayEnv_ && tryGetRootValueSymbolReference(trackedLhs, symbol)) {
-      auto found = activeProceduralReplayEnv_->find(symbol);
-      if (found != activeProceduralReplayEnv_->end()) {
-        activeProceduralReplayBits_ = &found->second;
-      }
-    }
+    activeProceduralReplayBits_ = &getActiveProceduralReplayValue(trackedLhs, lhsBits);
   }
   const auto guard = slang::ScopeGuard([&]() {
     activeProceduralReplayLHS_ = savedLhs;

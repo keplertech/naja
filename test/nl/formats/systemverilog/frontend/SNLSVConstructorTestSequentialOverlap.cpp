@@ -6,7 +6,9 @@
 
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "NLDB0.h"
@@ -22,6 +24,7 @@
 #include "SNLInstance.h"
 #include "SNLInstTerm.h"
 #include "SNLNet.h"
+#include "SNLScalarNet.h"
 #include "SNLScalarTerm.h"
 
 #include "SNLSVConstructor.h"
@@ -144,6 +147,102 @@ SNLNet* getSingleDFFRNInputDriving(SNLBitNet* drivenNet) {
     return nullptr;
   }
   return dffrnDriverInputs.front();
+}
+
+// Value of a net for given values of the module inputs and register outputs,
+// through the assigns, muxes, gates and equality tests that drive it.
+bool evaluateNet(
+  SNLBitNet* net,
+  const std::unordered_map<SNLBitNet*, bool>& leaves,
+  unsigned depth = 0) {
+  if (!net || depth > 100) {
+    ADD_FAILURE() << "Missing net or cyclic logic";
+    return false;
+  }
+  if (auto leaf = leaves.find(net); leaf != leaves.end()) {
+    return leaf->second;
+  }
+  if (net->isConstant0() || net->isConstant1()) {
+    return net->isConstant1();
+  }
+  SNLInstTerm* driver = nullptr;
+  for (auto* term : net->getInstTerms()) {
+    if (term->getDirection() == SNLTerm::Direction::Output) {
+      driver = term;
+    }
+  }
+  if (!driver) {
+    ADD_FAILURE() << "Undriven net: " << net->getString();
+    return false;
+  }
+  auto* instance = driver->getInstance();
+  auto* model = instance->getModel();
+  const auto read = [&](SNLBitTerm* term) {
+    return evaluateNet(instance->getInstTerm(term)->getNet(), leaves, depth + 1);
+  };
+  if (NLDB0::isAssign(model)) {
+    return read(NLDB0::getAssignInput());
+  }
+  if (NLDB0::isMux2(model)) {
+    auto* term = read(NLDB0::getMux2Select(model))
+      ? NLDB0::getMux2InputB(model) : NLDB0::getMux2InputA(model);
+    return read(term->getBit(driver->getBitTerm()->getBit()));
+  }
+  if (NLDB0::isWordBitwiseGate(model)) {
+    const auto name = NLDB0::getWordBitwiseGateType(model).getString();
+    const auto bit = driver->getBitTerm()->getBit();
+    bool result = name == "and" || name == "nand";
+    for (size_t operand = 0;
+         operand < NLDB0::getWordBitwiseGateSignature(model).nbOperands; ++operand) {
+      const bool value =
+        read(NLDB0::getWordBitwiseGateOperand(model, operand)->getBit(bit));
+      if (name == "and" || name == "nand") result &= value;
+      else if (name == "or" || name == "nor") result |= value;
+      else if (name == "xor" || name == "xnor") result ^= value;
+      else result = value;
+    }
+    return name == "nand" || name == "nor" || name == "xnor" || name == "not"
+      ? !result : result;
+  }
+  if (NLDB0::isEquality(model)) {
+    bool equal = true;
+    for (size_t bit = 0; bit < NLDB0::getCompareWidth(model); ++bit) {
+      equal &= read(NLDB0::getCompareInputA(model)->getBit(bit)) ==
+        read(NLDB0::getCompareInputB(model)->getBit(bit));
+    }
+    return equal;
+  }
+  ADD_FAILURE() << "Unexpected primitive: " << model->getName().getString();
+  return false;
+}
+
+// Checks the next value of scalar registers of `top` for every value of the
+// scalar nets named in `leaves` (module inputs and register outputs). The
+// argument given to an expected function holds the leaf values, the first
+// leaf in its lowest bit.
+void expectNextValues(
+  SNLDesign* top,
+  const std::vector<std::string>& leaves,
+  const std::vector<std::pair<std::string, std::function<bool(unsigned)>>>& expected) {
+  ASSERT_NE(nullptr, top);
+  std::vector<SNLBitNet*> leafNets;
+  for (const auto& name : leaves) {
+    leafNets.push_back(top->getScalarNet(NLName(name)));
+    ASSERT_NE(nullptr, leafNets.back()) << name;
+  }
+  for (const auto& [name, next] : expected) {
+    auto* data = dynamic_cast<SNLBitNet*>(
+      getSingleDFFInputDriving(top->getScalarNet(NLName(name))));
+    ASSERT_NE(nullptr, data) << name;
+    for (unsigned values = 0; values < (1u << leaves.size()); ++values) {
+      std::unordered_map<SNLBitNet*, bool> leafValues;
+      for (size_t leaf = 0; leaf < leafNets.size(); ++leaf) {
+        leafValues[leafNets[leaf]] = (values >> leaf) & 1u;
+      }
+      EXPECT_EQ(next(values), evaluateNet(data, leafValues))
+        << name << " for leaf values " << values;
+    }
+  }
 }
 
 } // namespace
@@ -301,4 +400,172 @@ endmodule
   EXPECT_EQ(b->getBit(1), getSingleDFFRNInputDriving(y->getBit(1)));
   EXPECT_EQ(b->getBit(2), getSingleDFFRNInputDriving(y->getBit(2)));
   EXPECT_EQ(a->getBit(2), getSingleDFFRNInputDriving(y->getBit(3)));
+}
+
+TEST_F(
+  SNLSVConstructorTestSequentialOverlap,
+  parseSequentialBlockingWriteInOneBranchKeepsStoredValue) {
+  // A blocking write under one branch only: a later read by another variable
+  // sees the written value on that branch and the stored value on the other.
+  SNLSVConstructor constructor(library_);
+  const auto svPath =
+    createTestDirectory("sequential_blocking_one_branch_keeps_stored") / "top.sv";
+  std::ofstream svFile(svPath);
+  ASSERT_TRUE(svFile.good());
+  svFile << R"(module top (
+  input  logic clk, sel, d,
+  output logic a, b, c, e, f, g
+);
+  always_ff @(posedge clk) begin
+    if (sel) a = d;
+    b = a;
+    if (sel) begin end else c = d;
+    e = c;
+    case (sel)
+      1'b1: f = d;
+    endcase
+    g = f;
+  end
+endmodule
+)";
+  svFile.close();
+
+  constructor.construct(svPath);
+  const auto sel = [](unsigned v) { return (v & 1u) != 0; };
+  const auto d = [](unsigned v) { return (v & 2u) != 0; };
+  const auto a = [](unsigned v) { return (v & 4u) != 0; };
+  const auto c = [](unsigned v) { return (v & 8u) != 0; };
+  const auto f = [](unsigned v) { return (v & 16u) != 0; };
+  expectNextValues(
+    library_->getSNLDesign(NLName("top")), {"sel", "d", "a", "c", "f"},
+    {{"a", [&](unsigned v) { return sel(v) ? d(v) : a(v); }},
+     {"b", [&](unsigned v) { return sel(v) ? d(v) : a(v); }},
+     {"c", [&](unsigned v) { return sel(v) ? c(v) : d(v); }},
+     {"e", [&](unsigned v) { return sel(v) ? c(v) : d(v); }},
+     {"f", [&](unsigned v) { return sel(v) ? d(v) : f(v); }},
+     {"g", [&](unsigned v) { return sel(v) ? d(v) : f(v); }}});
+}
+
+TEST_F(
+  SNLSVConstructorTestSequentialOverlap,
+  parseSequentialBlockingReadOfOwnEarlierWrite) {
+  // A variable read after its own blocking write of the same activation,
+  // with no other variable reading it: on the right side and in a condition.
+  SNLSVConstructor constructor(library_);
+  const auto svPath =
+    createTestDirectory("sequential_blocking_own_earlier_write") / "top.sv";
+  std::ofstream svFile(svPath);
+  ASSERT_TRUE(svFile.good());
+  svFile << R"(module top (
+  input  logic clk, sel, d,
+  output logic a, b
+);
+  always_ff @(posedge clk) begin
+    if (sel) a = d;
+    a = ~a;
+  end
+  always_ff @(posedge clk) begin
+    if (sel) b = d;
+    if (b) b = 1'b0;
+    else b = 1'b1;
+  end
+endmodule
+)";
+  svFile.close();
+
+  constructor.construct(svPath);
+  const auto sel = [](unsigned v) { return (v & 1u) != 0; };
+  const auto d = [](unsigned v) { return (v & 2u) != 0; };
+  const auto a = [](unsigned v) { return (v & 4u) != 0; };
+  const auto b = [](unsigned v) { return (v & 8u) != 0; };
+  expectNextValues(
+    library_->getSNLDesign(NLName("top")), {"sel", "d", "a", "b"},
+    {{"a", [&](unsigned v) { return !(sel(v) ? d(v) : a(v)); }},
+     {"b", [&](unsigned v) { return !(sel(v) ? d(v) : b(v)); }}});
+}
+
+TEST_F(
+  SNLSVConstructorTestSequentialOverlap,
+  parseSequentialBlockingReadOfOwnEarlierWriteInCaseLoopAndCompound) {
+  // The read of the earlier write sits in a case selector, in a loop body
+  // and in a compound assignment.
+  SNLSVConstructor constructor(library_);
+  const auto svPath =
+    createTestDirectory("sequential_blocking_own_earlier_write_forms") / "top.sv";
+  std::ofstream svFile(svPath);
+  ASSERT_TRUE(svFile.good());
+  svFile << R"(module top (
+  input  logic clk, sel, d,
+  output logic a, b, c
+);
+  always_ff @(posedge clk) begin
+    case (sel)
+      1'b1: a = d;
+      default: ;
+    endcase
+    case (a)
+      1'b1: a = 1'b0;
+      default: a = 1'b1;
+    endcase
+  end
+  always_ff @(posedge clk) begin
+    if (sel) b = d;
+    for (int step = 0; step < 3; step++) b = ~b;
+  end
+  always_ff @(posedge clk) begin
+    if (sel) c = d;
+    c ^= 1'b1;
+  end
+endmodule
+)";
+  svFile.close();
+
+  constructor.construct(svPath);
+  const auto sel = [](unsigned v) { return (v & 1u) != 0; };
+  const auto d = [](unsigned v) { return (v & 2u) != 0; };
+  const auto a = [](unsigned v) { return (v & 4u) != 0; };
+  const auto b = [](unsigned v) { return (v & 8u) != 0; };
+  const auto c = [](unsigned v) { return (v & 16u) != 0; };
+  expectNextValues(
+    library_->getSNLDesign(NLName("top")), {"sel", "d", "a", "b", "c"},
+    {{"a", [&](unsigned v) { return !(sel(v) ? d(v) : a(v)); }},
+     {"b", [&](unsigned v) { return !(sel(v) ? d(v) : b(v)); }},
+     {"c", [&](unsigned v) { return !(sel(v) ? d(v) : c(v)); }}});
+}
+
+TEST_F(
+  SNLSVConstructorTestSequentialOverlap,
+  parseSequentialReplayNonBlockingReadsStoredValue) {
+  // In a block replayed for its blocking assignment, a non-blocking variable
+  // read after its own non-blocking write still has its stored value: on the
+  // right side and in a condition.
+  SNLSVConstructor constructor(library_);
+  const auto svPath =
+    createTestDirectory("sequential_replay_nonblocking_reads_stored") / "top.sv";
+  std::ofstream svFile(svPath);
+  ASSERT_TRUE(svFile.good());
+  svFile << R"(module top (
+  input  logic clk, d,
+  output logic t, q, r
+);
+  always_ff @(posedge clk) begin
+    t = d;
+    q <= 1'b0;
+    if (t) q <= ~q;
+    r <= 1'b1;
+    if (r & t) r <= 1'b0;
+  end
+endmodule
+)";
+  svFile.close();
+
+  constructor.construct(svPath);
+  const auto d = [](unsigned v) { return (v & 1u) != 0; };
+  const auto q = [](unsigned v) { return (v & 2u) != 0; };
+  const auto r = [](unsigned v) { return (v & 4u) != 0; };
+  expectNextValues(
+    library_->getSNLDesign(NLName("top")), {"d", "q", "r"},
+    {{"t", [&](unsigned v) { return d(v); }},
+     {"q", [&](unsigned v) { return d(v) && !q(v); }},
+     {"r", [&](unsigned v) { return !(r(v) && d(v)); }}});
 }
