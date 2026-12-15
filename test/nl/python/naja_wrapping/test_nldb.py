@@ -1873,11 +1873,17 @@ endmodule
       models = {instance.getModel().getName(): instance.getModel()
                 for instance in top.getInstances()
                 if instance.getModel().getName().startswith(("naja_mul__", "naja_shift__", "naja_add__", "naja_sub__"))}
-      self.assertEqual(4, len(models))
+      dependencies = {
+          "naja_mul__w11": 22,
+          "naja_add__w6": 12,
+          "naja_sub__w11": 22,
+          "naja_shift__w5_c80_r1_a0": 85,
+      }
+      self.assertEqual(dependencies.keys(), models.keys())
       for name, model in models.items():
-        expected = 85 if name.startswith("naja_shift__") else 22
         for output in model.getBusTerm("Y").getBits():
-          self.assertEqual(expected, sum(1 for _ in naja.SNLDesign.getCombinatorialInputs(output)))
+          self.assertEqual(dependencies[name],
+                           sum(1 for _ in naja.SNLDesign.getCombinatorialInputs(output)))
 
   def testSystemVerilog(self):
     u = naja.NLUniverse.get()

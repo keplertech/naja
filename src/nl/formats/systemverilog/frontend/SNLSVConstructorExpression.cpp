@@ -620,6 +620,26 @@ std::string SNLSVConstructorImpl::formatQuotedDescriptionFailure(
 
 bool SNLSVConstructorImpl::getConstantInt64(const Expression& expr, int64_t& value) const {
   if (auto loopValue = getActiveForLoopConstant(expr)) {
+    if (expr.kind == slang::ast::ExpressionKind::Conversion) {
+      const auto& conversion = expr.as<slang::ast::ConversionExpression>();
+      const auto& operandType = conversion.operand().type->getCanonicalType();
+      const auto& targetType = expr.type->getCanonicalType();
+      if (operandType.isIntegral() && targetType.isIntegral()) {
+        // Replay stores the loop variable's value before any enclosing cast.
+        // Apply each cast in order before using it in a constant comparison.
+        int64_t operandValue = 0;
+        if (!getConstantInt64(conversion.operand(), operandValue)) {
+          return false;
+        }
+        auto bits = slang::SVInt(64, static_cast<uint64_t>(operandValue), operandValue < 0)
+          .resize(operandType.getBitWidth());
+        bits.setSigned(conversion.conversionKind == slang::ast::ConversionKind::Propagated
+          ? targetType.isSigned() : operandType.isSigned());
+        bits = bits.resize(targetType.getBitWidth());
+        bits.setSigned(targetType.isSigned());
+        return tryGetInt64FromSVInt(bits, value);
+      }
+    }
     value = *loopValue;
     return true;
   }
