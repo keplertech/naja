@@ -6242,7 +6242,8 @@ class RTLConstructor {
       if (NLDB0::isAssign(model) || NLDB0::isScalarGate(model) || NLDB0::isMux2(model) ||
           NLDB0::isFA(model) || NLDB0::isTableSelect(model) || NLDB0::isShift(model) || NLDB0::isCompare(model)) {
         for (auto* term : model->getBitTerms()) if (term->getDirection() == SNLTerm::Direction::Input) result.insert(term);
-      } else if (NLDB0::isMemory(model) || NLDB0::isWordBitwiseGate(model)) {
+      } else if (NLDB0::isMemory(model) || NLDB0::isWordBitwiseGate(model) ||
+                 NLDB0::isAddSub(model) || NLDB0::isMultiply(model)) {
         for (auto* term : SNLDesignModeling::getCombinatorialInputs(output)) result.insert(term);
       } else if (!SNLDesignModeling::isSequential(model)) {
         if (model->isLeaf()) fail("cannot prove an acyclic combinational self-read through instance model: " + model->getName().getString());
