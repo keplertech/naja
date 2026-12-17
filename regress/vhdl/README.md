@@ -52,3 +52,20 @@ array, changed-file cache validation, and fresh-process snapshot reload. Optiona
 NVC and Icarus checks compare reference VHDL and exported Verilog behavior. Run
 `ctest -R '^VHDLMemoryInitialization$'` or
 `bazel test //regress/vhdl:memory_initialization_tests`.
+
+## Microwatt CPU
+
+The [external VHDL workflow](../../.github/workflows/vhdl-regress.yml) fetches
+the pinned Microwatt revision into `build/vhdl-regress/microwatt`. The regression
+uses the `core_files` list from the upstream Makefile and the synthesis random
+implementation, then checks that Naja elaborates `core` with its default
+generics and populates the fetch, execute, cache, and writeback hierarchy.
+
+Run the same check locally against a checkout of the workflow revision, using
+the Python interpreter configured in your CMake build:
+
+```sh
+cmake --build build --target naja
+PYTHONPATH="$PWD/build/src/nl/python/naja_wrapping" \
+  python3 regress/vhdl/test_microwatt.py /path/to/microwatt
+```

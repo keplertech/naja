@@ -92,6 +92,19 @@ jobs:
             --gtest_filter=VHDLExternalTest.AESDecryptBenchmark \
             --gtest_output=xml:build/vhdl-regress/results.xml
 
+      - name: Check out pinned Microwatt RTL
+        uses: actions/checkout@v7
+        with:
+          repository: antonblanchard/microwatt
+          ref: 0a93a0562b752b9b7fad30fad94106a0478bd6ef
+          path: build/vhdl-regress/microwatt
+          persist-credentials: false
+
+      - name: Elaborate the Microwatt CPU
+        run: |
+          PYTHONPATH="$PWD/build/src/nl/python/naja_wrapping" \
+            python3 regress/vhdl/test_microwatt.py build/vhdl-regress/microwatt
+
       - name: Upload VHDL regression results
         uses: actions/upload-artifact@v7
         if: always()
