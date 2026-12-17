@@ -6711,13 +6711,44 @@ end;
 }
 
 
+TEST_F(VHDLConstructorTest, UnsupportedSubprogramParameterClassesHaveLocatedDiagnostics) {
+  const std::string source =
+      "entity example is port(a : in bit; y : out bit); end;\n"
+      "use std.textio.all; architecture rtl of example is\n";
+  const std::vector<std::pair<std::string, std::string>> cases{
+    {"  procedure copy(SIGNAL v : in bit; variable result : out bit) is begin result := v; end;\n"
+     "begin process(all) variable temp : bit; begin copy(a, temp); y <= temp; end process; end;",
+     "line 3, column 18: signal"},
+    {"  procedure copy(constant v : in bit; signal result : out bit) is begin result <= v; end;\n"
+     "begin copy(a, y); end;",
+     "line 3, column 39: signal"},
+    {"  function invert(signal v : in bit) return bit is begin return not v; end;\n"
+     "begin y <= invert(a); end;",
+     "line 3, column 19: signal"},
+    {"  procedure inspect(file stream : text) is begin null; end;\n"
+     "begin y <= a; end;",
+     "line 3, column 21: file"},
+  };
+  for (const auto& [body, locationAndClass] : cases) {
+    SCOPED_TRACE(body);
+    try {
+      VHDLConstructor(library_).construct(source + body);
+      FAIL() << "accepted unsupported parameter class";
+    } catch (const NLException& error) {
+      EXPECT_NE(std::string(error.what()).find(locationAndClass +
+          " class subprogram parameters are not supported"), std::string::npos) << error.what();
+    }
+    EXPECT_TRUE(library_->getSNLDesigns().empty());
+  }
+}
+
 TEST_F(VHDLConstructorTest, ProceduresUpdateRecordFieldsAndPreserveOtherValues) {
   auto* design = VHDLConstructor(library_).construct(R"(
 entity updates is port(a, b, en : in bit; y : out bit_vector(2 downto 0)); end;
 architecture rtl of updates is
   type inner_t is record first, second : bit; end record;
   type packet_t is record fields : inner_t; unchanged : bit; end record;
-  procedure replace(variable value : inout inner_t; incoming : in bit) is
+  procedure replace(variable value : inout inner_t; constant incoming : in bit) is
   begin value.first := incoming; end;
   procedure adjust(value : inout packet_t; enabled, incoming : in bit) is
   begin
