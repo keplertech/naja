@@ -41,6 +41,19 @@ struct SNLSourceReference {
   bool operator==(const SNLSourceReference& other) const;
 };
 
+/** The source statement an object was built from, such as a continuous
+ * assignment: its kind (an empty name means unknown) and a reference spanning
+ * the whole statement. Every object a frontend builds from one statement
+ * carries the same statement, so a design's objects from one statement are
+ * those with equal statements.
+ */
+struct SNLSourceStatement {
+  NLName kind {};
+  SNLSourceReference reference;
+
+  bool operator==(const SNLSourceStatement& other) const;
+};
+
 /**
  * Shared per-object RTL and language-neutral source metadata storage.
  *
@@ -74,7 +87,11 @@ class SNLRTLInfos {
     void addSourceOrigin(const SNLSourceReference& reference);
     const std::vector<SNLSourceReference>& getSourceOrigins() const;
     void clearSourceOrigins();
-    // Check for an explicit declaration or origins without allocating.
+    // The statement the object was built from, if a frontend recorded one.
+    void setSourceStatement(const SNLSourceStatement& statement);
+    const std::optional<SNLSourceStatement>& getSourceStatement() const;
+    void clearSourceStatement();
+    // Check for an explicit declaration, origins or statement without allocating.
     bool hasSourceReferences() const;
 
     void setInfo(const InfoName& name, const InfoValue& value);
@@ -103,6 +120,8 @@ class SNLRTLInfos {
     struct SourceReferences {
       std::optional<SNLSourceReference> declaration;
       std::vector<SNLSourceReference> origins;
+      std::optional<SNLSourceStatement> statement;
+      bool empty() const { return !declaration && origins.empty() && !statement; }
     };
     std::unique_ptr<SourceReferences> sourceReferences_ {};
     std::optional<SNLSourceLoc> sourceLoc_ {};

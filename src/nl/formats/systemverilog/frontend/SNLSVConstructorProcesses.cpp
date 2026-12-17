@@ -1914,6 +1914,13 @@ void SNLSVConstructorImpl::createContinuousAssigns(SNLDesign* design, const Inst
       } else {
         continue;
       }
+      // The whole statement: `lhs = rhs`, or a net declaration's `name = rhs`.
+      std::optional<slang::SourceRange> statementRange = assignSourceRange;
+      if (sym.kind == SymbolKind::Net) {
+        if (const auto* syntax = sym.getSyntax()) statementRange = syntax->sourceRange();
+      }
+      const StatementScope statementScope(currentStatement_,
+        makeSourceStatement("continuous_assignment", statementRange));
 #ifdef NAJA_ENABLE_SV_CONSTRUCTOR_PERF_REPORT
       ++svPerfReport_.continuousAssignsVisited;
       noteSVPerfProgress();

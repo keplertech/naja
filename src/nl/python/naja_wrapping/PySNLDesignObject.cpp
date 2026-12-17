@@ -43,6 +43,11 @@ static PyObject* PySNLDesignObject_getSourceOrigins(PySNLDesignObject* self) {
   return PYNAJA::getSourceOrigins(selfObject->getRTLInfos());
 }
 
+static PyObject* PySNLDesignObject_getSourceStatement(PySNLDesignObject* self) {
+  METHOD_HEAD("SNLDesignObject.getSourceStatement()")
+  return PYNAJA::getSourceStatement(selfObject->getRTLInfos());
+}
+
 static PyObject* PySNLDesignObject_hasSourceReferences(
   PySNLDesignObject* self, PyObject*) {
   METHOD_HEAD("SNLDesignObject.hasSourceReferences()")
@@ -94,6 +99,8 @@ PyMethodDef PySNLDesignObject_Methods[] = {
     "getSourceDeclaration: language-neutral source metadata; independent of legacy source location."},
   {"getSourceOrigins", (PyCFunction)PySNLDesignObject_getSourceOrigins, METH_NOARGS,
     "getSourceOrigins: language-neutral source metadata; independent of legacy source location."},
+  {"getSourceStatement", (PyCFunction)PySNLDesignObject_getSourceStatement, METH_NOARGS,
+    "getSourceStatement: (kind, reference) of the source statement the object was built from, or None."},
   {"getDesign", (PyCFunction)PySNLDesignObject_getDesign, METH_NOARGS,
     "Returns the SNLDesignObject owner design."},
   {"getNLID", (PyCFunction)PySNLDesignObject_getNLID, METH_NOARGS,

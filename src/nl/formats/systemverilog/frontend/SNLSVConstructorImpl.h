@@ -1022,6 +1022,13 @@ class SNLSVConstructorImpl {
         NLName("systemverilog"), NLName("rtl")};
       if (declaration) rtlInfos->setSourceDeclaration(reference);
       else rtlInfos->addSourceOrigin(reference);
+      // A gate shared by several statements (a cached output) keeps the first.
+      if constexpr (std::is_base_of_v<SNLDesignObject, TObject>) {
+        if (!declaration && currentStatement_ && !rtlInfos->getSourceStatement() &&
+            dynamic_cast<SNLInstance*>(object)) {
+          rtlInfos->setSourceStatement(*currentStatement_);
+        }
+      }
 #ifdef NAJA_ENABLE_SV_CONSTRUCTOR_PERF_REPORT
       svPerfReport_.rtlInfoSetCalls += 5;
       noteSVPerfProgress();
@@ -1032,6 +1039,39 @@ class SNLSVConstructorImpl {
       NLObject* object,
       const std::optional<slang::SourceRange>& maybeRange,
       bool declaration = false) const;
+
+    // A statement of `kind` spanning maybeRange, if the range is known.
+    std::optional<SNLSourceStatement> makeSourceStatement(
+      const char* kind,
+      const std::optional<slang::SourceRange>& maybeRange) const {
+      const auto sourceInfo = getSourceInfo(maybeRange);
+      if (!sourceInfo) return std::nullopt;
+      if (sourceInfo->column > std::numeric_limits<std::uint32_t>::max() ||
+          sourceInfo->endColumn > std::numeric_limits<std::uint32_t>::max()) {
+        throw NLException("SystemVerilog source column exceeds the 32-bit coordinate limit");
+      }
+      const SNLSourceLoc location {
+        NLName(sourceInfo->file),
+        static_cast<std::uint32_t>(sourceInfo->line),
+        static_cast<std::uint32_t>(sourceInfo->endLine),
+        static_cast<std::uint32_t>(sourceInfo->column),
+        static_cast<std::uint32_t>(sourceInfo->endColumn)};
+      return SNLSourceStatement {NLName(kind), SNLSourceReference {location,
+        NLName("slang"), NLName("systemverilog"), NLName("rtl")}};
+    }
+
+    // Stamps statement on the instances annotated until it goes out of scope.
+    class StatementScope {
+      public:
+        StatementScope(std::optional<SNLSourceStatement>& slot,
+                       std::optional<SNLSourceStatement> statement):
+          slot_(slot) { slot_ = std::move(statement); }
+        ~StatementScope() { slot_.reset(); }
+        StatementScope(const StatementScope&) = delete;
+        StatementScope& operator=(const StatementScope&) = delete;
+      private:
+        std::optional<SNLSourceStatement>& slot_;
+    };
 
     const Expression* stripConnectionLValueArgConversions(
       const Expression& expr,
@@ -3789,6 +3829,9 @@ class SNLSVConstructorImpl {
                        BitVectorExpressionCacheKeyHash> bitVectorExpressionCache_ {};
     std::unordered_map<GateOutputCacheKey, SNLNet*, GateOutputCacheKeyHash>
       gateOutputCache_ {};
+    // The statement being lowered (a continuous assignment), stamped on every
+    // instance given an origin meanwhile (annotateSourceInfo()).
+    std::optional<SNLSourceStatement> currentStatement_ {};
     std::unordered_map<SNLBitNet*, EqualitySelectorInfo> equalitySelectorsByNet_ {};
     std::vector<SNLInstance*> anonymousAssignAliasCandidates_ {};
     std::unique_ptr<SNLHDLPrimitives> primitives_;

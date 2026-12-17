@@ -2615,7 +2615,7 @@ crossing classification remain outside this initial API.
 Attributes
 ~~~~~~~~~~
 
-NajaIF schema 0.3.0 preserves :class:`SNLAttribute <najaeda.naja.SNLAttribute>` values on designs, terms, nets,
+Since schema 0.3.0, NajaIF preserves :class:`SNLAttribute <najaeda.naja.SNLAttribute>` values on designs, terms, nets,
 bus bits, instances, and instance terminals. Attribute order, duplicate names,
 and string/number types survive :meth:`NLDB.dumpNajaIF() <najaeda.naja.NLDB.dumpNajaIF>` / :meth:`NLDB.loadNajaIF() <najaeda.naja.NLDB.loadNajaIF>`.
 As in the live SNL model, empty string values and valueless attributes both have
@@ -2985,11 +2985,13 @@ bits) expose the following expert APIs. These require no retained source or AST.
    * - Method
      - Contract
    * - :meth:`hasSourceReferences() <najaeda.naja.SNLDesign.hasSourceReferences>`
-     - Allocation-free presence check for a declaration or origins.
+     - Allocation-free presence check for a declaration, origins or a statement.
    * - :meth:`getSourceDeclaration() <najaeda.naja.SNLDesign.getSourceDeclaration>`
      - Reference for this object's declaration, or ``None``.
    * - :meth:`getSourceOrigins() <najaeda.naja.SNLDesign.getSourceOrigins>`
      - List of upstream references, in insertion order.
+   * - ``getSourceStatement()`` (design objects only)
+     - ``(kind, reference)`` of the source statement the object was built from, or ``None``.
 
 A reference is ``((file, line, column, end_line, end_column), provider, language,
 representation)``. All identifiers are strings; empty strings mean unknown.
@@ -3022,6 +3024,31 @@ Verilog export does not synthesize source-reference carriers from declarations,
 origins, bus-bit references, or instance-terminal references. Use NajaIF for source
 metadata persistence. Existing raw attributes are exported normally, and legacy
 source locations retain their established compact/verbose export behavior.
+
+Source statements
+~~~~~~~~~~~~~~~~~
+
+A loader records, on every instance it builds from one source statement, the
+same ``(kind, reference)`` pair: the reference spans the whole statement, and
+``kind`` says what the statement is (an empty string means unknown). The
+instances of a design built from one statement are those with equal statements,
+so a tool can gather the gates lowered from one assignment without comparing
+the ranges of their sub-expression origins. Statements are recorded per design:
+two instances of a module share its statements, and a tool scopes them to the
+instance path itself. Both HDL loaders record continuous assignments, with the
+language-neutral kind ``continuous_assignment``: SystemVerilog ``assign``
+statements and net declaration assignments, and VHDL concurrent signal
+assignments outside processes. Assignments inside procedural blocks and
+processes are not recorded yet. An instance shared by several statements keeps
+the first one. For example::
+
+   statement = gate.getSourceStatement()
+   if statement:
+       kind, ((file, line, column, end_line, end_column), provider, language, _) = statement
+
+Statements are preserved by NajaIF (schema revision 0.4.0) and supported clones.
+No high-level ``najaeda.netlist`` wrapper is provided yet: the raw query is meant
+for tools that group lowered logic, such as schematic viewers.
 
 Custom source-reference attributes have no special import or export handling.
 Native loaders populate the source queries used by viewers such as naja-schematic.

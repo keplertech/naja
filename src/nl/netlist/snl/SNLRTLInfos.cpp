@@ -148,6 +148,10 @@ bool SNLSourceReference::operator==(const SNLSourceReference& other) const {
     language == other.language && representation == other.representation;
 }
 
+bool SNLSourceStatement::operator==(const SNLSourceStatement& other) const {
+  return kind == other.kind && reference == other.reference;
+}
+
 void SNLRTLInfos::setSourceDeclaration(const SNLSourceReference& reference) {
   if (!sourceReferences_) sourceReferences_ = std::make_unique<SourceReferences>();
   sourceReferences_->declaration = reference;
@@ -161,7 +165,7 @@ const std::optional<SNLSourceReference>& SNLRTLInfos::getSourceDeclaration() con
 void SNLRTLInfos::clearSourceDeclaration() {
   if (sourceReferences_) {
     sourceReferences_->declaration.reset();
-    if (sourceReferences_->origins.empty()) sourceReferences_.reset();
+    if (sourceReferences_->empty()) sourceReferences_.reset();
   }
 }
 
@@ -181,7 +185,24 @@ const std::vector<SNLSourceReference>& SNLRTLInfos::getSourceOrigins() const {
 void SNLRTLInfos::clearSourceOrigins() {
   if (sourceReferences_) {
     sourceReferences_->origins.clear();
-    if (!sourceReferences_->declaration) sourceReferences_.reset();
+    if (sourceReferences_->empty()) sourceReferences_.reset();
+  }
+}
+
+void SNLRTLInfos::setSourceStatement(const SNLSourceStatement& statement) {
+  if (!sourceReferences_) sourceReferences_ = std::make_unique<SourceReferences>();
+  sourceReferences_->statement = statement;
+}
+
+const std::optional<SNLSourceStatement>& SNLRTLInfos::getSourceStatement() const {
+  static const std::optional<SNLSourceStatement> empty;
+  return sourceReferences_ ? sourceReferences_->statement : empty;
+}
+
+void SNLRTLInfos::clearSourceStatement() {
+  if (sourceReferences_) {
+    sourceReferences_->statement.reset();
+    if (sourceReferences_->empty()) sourceReferences_.reset();
   }
 }
 

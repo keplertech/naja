@@ -37,4 +37,13 @@ inline PyObject* getSourceOrigins(const naja::NL::SNLRTLInfos* infos) {
   return result;
 }
 
+// (kind, reference) for the statement the object was built from, else None.
+inline PyObject* getSourceStatement(const naja::NL::SNLRTLInfos* infos) {
+  if (!infos || !infos->getSourceStatement()) Py_RETURN_NONE;
+  const auto& statement = *infos->getSourceStatement();
+  auto* reference = sourceReferenceToPython(statement.reference);
+  if (!reference) return nullptr;
+  return Py_BuildValue("(sN)", statement.kind.getString().c_str(), reference);
+}
+
 }  // namespace PYNAJA

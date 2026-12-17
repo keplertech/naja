@@ -89,6 +89,7 @@ class SNLCapnPRTLInfosTest: public ::testing::Test {
         infos->addSourceOrigin({{NLName("C:/rtl/other.vhd"), 0, 0, 0, 0}, NLName(), NLName(), NLName()});
         infos->addSourceOrigin(origin());
       }
+      instanceInfos->setSourceStatement(statement());
     }
     void TearDown() override {
       if (NLUniverse::get()) {
@@ -102,6 +103,10 @@ class SNLCapnPRTLInfosTest: public ::testing::Test {
     static SNLSourceReference origin() {
       return {{NLName("rtl/top.sv"), 10, 12, 1, UINT32_MAX},
         NLName("yosys"), NLName(), NLName()};
+    }
+    static SNLSourceStatement statement() {
+      return {NLName("continuous_assignment"), {{NLName("rtl/top.sv"), 10, 11, 3, 40},
+        NLName("slang"), NLName("systemverilog"), NLName("rtl")}};
     }
     static SNLSourceLoc makeSourceLoc(const std::string& file, std::uint32_t line) {
       SNLSourceLoc sourceLoc;
@@ -206,6 +211,11 @@ TEST_F(SNLCapnPRTLInfosTest, testRoundTrip) {
     EXPECT_TRUE(unknown.representation.getString().empty());
   }
   EXPECT_FALSE(busTerm->getBit(1)->hasRTLInfos());
+  // Only the instance has a statement.
+  ASSERT_TRUE(instance->getRTLInfos()->getSourceStatement());
+  EXPECT_EQ(statement(), *instance->getRTLInfos()->getSourceStatement());
+  EXPECT_FALSE(top->getRTLInfos()->getSourceStatement());
+  EXPECT_FALSE(scalarNet->getRTLInfos()->getSourceStatement());
 }
 
 TEST_F(SNLCapnPRTLInfosTest, fullWidthLegacyColumnsRoundTrip) {

@@ -9451,3 +9451,50 @@ TEST_F(VHDLConstructorTest, WordComparisonsMatchAcrossFrontends) {
     }
   }
 }
+
+TEST_F(VHDLConstructorTest, ConcurrentAssignmentsRecordTheirStatement) {
+  const std::string source =
+      "library ieee;\nuse ieee.std_logic_1164.all;\n"
+      "entity leaf is\n"
+      "  port(a, b : in std_logic_vector(3 downto 0); s, clk : in std_logic;\n"
+      "       y, z, q : out std_logic);\n"
+      "end;\n"
+      "architecture rtl of leaf is\n"
+      "  signal w : std_logic;\n"
+      "begin\n"
+      "  y <= (a(0) and a(1)) or (b(2) xor s);\n"
+      "  w <= a(3) xor b(3);\n"
+      "  z <= w when s = '1' else not w;\n"
+      "  process (clk) begin\n"
+      "    if rising_edge(clk) then q <= a(1) and b(1); end if;\n"
+      "  end process;\n"
+      "end;\n";
+  auto* design = VHDLConstructor(library_).construct(source);
+  ASSERT_NE(nullptr, design);
+  std::map<std::uint32_t, size_t> gatesByLine;
+  size_t withoutStatement = 0;
+  for (auto* instance : design->getInstances()) {
+    const auto* infos = instance->getRTLInfos();
+    if (!infos || !infos->getSourceStatement()) {
+      ++withoutStatement;
+      continue;
+    }
+    const auto& statement = *infos->getSourceStatement();
+    EXPECT_EQ(NLName("continuous_assignment"), statement.kind);
+    EXPECT_EQ(NLName("naja-vhdl"), statement.reference.provider);
+    EXPECT_EQ(NLName("vhdl"), statement.reference.language);
+    const auto& range = statement.reference.range;
+    ++gatesByLine[range.line];
+    if (range.line == 10) {
+      EXPECT_EQ(3u, range.column);    // y <= ... ;
+      EXPECT_EQ(39u, range.endColumn);
+      // Its gates have narrower origins of their own.
+      ASSERT_FALSE(infos->getSourceOrigins().empty());
+    }
+  }
+  EXPECT_GE(gatesByLine[10], 3u);
+  EXPECT_GE(gatesByLine[11], 1u);
+  EXPECT_GE(gatesByLine[12], 2u);
+  EXPECT_EQ(0u, gatesByLine.count(14));
+  EXPECT_GE(withoutStatement, 2u);  // the process's flop and AND
+}
