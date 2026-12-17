@@ -52,3 +52,37 @@ array, changed-file cache validation, and fresh-process snapshot reload. Optiona
 NVC and Icarus checks compare reference VHDL and exported Verilog behavior. Run
 `ctest -R '^VHDLMemoryInitialization$'` or
 `bazel test //regress/vhdl:memory_initialization_tests`.
+
+## Microwatt CPU
+
+The [external VHDL workflow](../../.github/workflows/vhdl-regress.yml) fetches
+the pinned Microwatt revision into `build/vhdl-regress/microwatt`. The regression
+uses the `core_files` list from the upstream Makefile and the synthesis random
+implementation, then checks that Naja elaborates `core` with its default
+generics and populates the fetch, execute, cache, and writeback hierarchy.
+
+Run the same check locally against a checkout of the workflow revision, using
+the Python interpreter configured in your CMake build:
+
+```sh
+cmake --build build --target naja
+PYTHONPATH="$PWD/build/src/nl/python/naja_wrapping" \
+  python3 regress/vhdl/test_microwatt.py /path/to/microwatt
+```
+
+## Microwatt SoC
+
+The same workflow also elaborates `soc` through a small VHDL wrapper that
+configures 4 KiB of block RAM, Microwatt's VHDL UART, 16 GPIO pins, and SPI flash.
+The sources and firmware come from the same pinned checkout as the CPU. The
+runner generates `git.vhdl` in that checkout using Microwatt's version script.
+
+The standalone check returns an error when the frontend cannot elaborate the
+design. CI reports that error in a non-blocking step. The current diagnostic is
+the unsupported implicit initial value of a retained integer counter in
+`spi_rxtx.vhdl`.
+
+```sh
+PYTHONPATH="$PWD/build/src/nl/python/naja_wrapping" \
+  python3 regress/vhdl/test_microwatt.py --soc /path/to/microwatt
+```
