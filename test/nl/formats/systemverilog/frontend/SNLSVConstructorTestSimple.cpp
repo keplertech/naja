@@ -42428,6 +42428,91 @@ endmodule
   }
 }
 
+TEST_F(SNLSVConstructorTestSimple, functionForLoopWithRuntimeArgumentBound) {
+  const auto path = writeSVTestFile("runtime_function_bound", R"(
+module runtime_function_bound(input logic [5:0] a, output logic [2:0] y, z, w);
+  function automatic logic [2:0] accumulate(input logic [2:0] seed, count);
+    logic [2:0] value;
+    value = seed;
+    for (int unsigned i = 0; i < count; i++)
+      value = value + 3'(i + 1);
+    return value;
+  endfunction
+  function automatic logic [2:0] select_value(input logic [2:0] seed, count);
+    select_value = seed;
+    for (int i = 1; count >= i; ++i) begin
+      if (i == 2) continue;
+      if (i == 5) break;
+      select_value = select_value ^ 3'(i);
+    end
+  endfunction
+  function automatic logic [2:0] narrow_index(input logic [2:0] count);
+    int unsigned start;
+    logic [2:0] value;
+    start = 9;
+    value = 0;
+    for (bit [2:0] i = start; i < count; ++i)
+      value = value + 1;
+    return value;
+  endfunction
+  always_comb y = accumulate(a[5:3], a[2:0]);
+  assign z = select_value(a[5:3], a[2:0]);
+  assign w = narrow_index(a[2:0]);
+endmodule
+)");
+  SNLSVConstructor constructor(library_);
+  ASSERT_NO_THROW(constructor.construct(path));
+  auto* top = library_->getSNLDesign(NLName("runtime_function_bound"));
+  ASSERT_NE(nullptr, top);
+  for (unsigned input = 0; input < 64; ++input) {
+    SCOPED_TRACE(input);
+    const unsigned count = input & 7;
+    const unsigned seed = input >> 3;
+    const unsigned sum = seed + count * (count + 1) / 2;
+    unsigned selected = seed;
+    for (unsigned i = 1; i <= count && i < 5; ++i) {
+      if (i != 2) selected ^= i;
+    }
+    for (auto* bit : top->getTerm(NLName("y"))->getBits()) {
+      EXPECT_EQ(bool((sum >> bit->getBit()) & 1u),
+        evaluateFunctionResultBit(top, bit->getNet(), input));
+    }
+    for (auto* bit : top->getTerm(NLName("z"))->getBits()) {
+      EXPECT_EQ(bool((selected >> bit->getBit()) & 1u),
+        evaluateFunctionResultBit(top, bit->getNet(), input));
+    }
+    const unsigned narrow = count > 0 ? count - 1 : 0;
+    for (auto* bit : top->getTerm(NLName("w"))->getBits()) {
+      EXPECT_EQ(bool((narrow >> bit->getBit()) & 1u),
+        evaluateFunctionResultBit(top, bit->getNet(), input));
+    }
+  }
+}
+
+TEST_F(SNLSVConstructorTestSimple, runtimeFunctionLoopRejectsUnsafeControlVariables) {
+  for (const std::string variant : {"wrap", "assignment", "reference"}) {
+    SCOPED_TRACE(variant);
+    const auto name = "unsafe_loop_index_" + variant;
+    const bool wraps = variant == "wrap";
+    const bool writesByReference = variant == "reference";
+    const auto path = writeSVTestFile(name,
+      "module " + name + "(input logic [2:0] a, output logic y);\n" +
+      (writesByReference ? "function automatic void reset_index(ref int unsigned i); "
+                           "i = 0; endfunction\n" : "") +
+      "function automatic logic f(input logic [2:0] n);\n"
+      "logic value; value = 0;\n"
+      "for (" + (wraps ? "bit [2:0] i = 0; i <= n" : "int unsigned i = 0; i < n") +
+      "; i++) begin\n" + (wraps ? "" :
+        writesByReference ? "if (value) reset_index(i);\n" : "if (value) i = 0;\n") +
+      "value = !value; end\nreturn value; endfunction\n"
+      "assign y = f(a); endmodule\n");
+    SNLSVConstructor constructor(library_);
+    expectUnsupportedConstruct(constructor, path,
+      {wraps ? "unsupported non-constant for-loop bound expression" :
+               "unsupported write to the control variable of a runtime-bounded for-loop"});
+  }
+}
+
 TEST_F(SNLSVConstructorTestSimple, priorityLoopReturnUnsupportedArgumentsAndBounds) {
   for (const auto& variant : {"const_ref", "unresolved_argument", "dynamic_bound", "unsupported_return"}) {
     SCOPED_TRACE(variant);
