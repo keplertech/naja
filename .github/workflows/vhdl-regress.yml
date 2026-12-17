@@ -105,6 +105,17 @@ jobs:
           PYTHONPATH="$PWD/build/src/nl/python/naja_wrapping" \
             python3 regress/vhdl/test_microwatt.py build/vhdl-regress/microwatt
 
+      - name: Elaborate the Microwatt SoC
+        id: microwatt-soc
+        continue-on-error: true
+        run: |
+          PYTHONPATH="$PWD/build/src/nl/python/naja_wrapping" \
+            python3 regress/vhdl/test_microwatt.py --soc build/vhdl-regress/microwatt
+
+      - name: Report Microwatt SoC failure
+        if: steps.microwatt-soc.outcome == 'failure'
+        run: echo '::warning::Microwatt SoC elaboration failed. See the Microwatt SoC step for the frontend diagnostic.'
+
       - name: Upload VHDL regression results
         uses: actions/upload-artifact@v7
         if: always()

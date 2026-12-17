@@ -10,7 +10,7 @@ SPDX-License-Identifier: Apache-2.0
   shared helpers in `sv/common/`, and runner unit tests in `sv/tests/`.
 - [`vhdl/`](vhdl/README.md): synthetic VHDL frontend and RAM initialization
   regressions, optional reference and exported-Verilog simulation checks, and
-  pinned Microwatt CPU elaboration.
+  pinned Microwatt CPU and SoC elaboration.
 - `designs/verilog/`: legacy design regressions using `Makefile.inc`.
 - `liberty/`: machine-local Liberty regression inputs, when available.
 
