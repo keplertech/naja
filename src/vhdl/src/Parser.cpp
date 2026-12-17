@@ -587,6 +587,10 @@ private:
         function.name = *name;
         if (acceptSymbol("(")) {
             do {
+                if (word("signal") || word("file")) {
+                    error(current().canonical + " class subprogram parameters are not supported", current().span);
+                    return std::nullopt;
+                }
                 auto parameter = parseGenericDeclaration(function.procedure);
                 if (!parameter) return std::nullopt;
                 function.parameters.push_back(std::move(*parameter));

@@ -1017,6 +1017,7 @@ bit strings, based integer exponents, bounded subtype aliases, static while
 functions, logic reductions, process constants and scope restoration,
 expression input actuals, enabled clock guards, labeled cases and loops,
 variable-parameter procedures, nominal enum overload resolution and enum ports.
+Subprogram parameters declared with the `signal` or `file` class are unsupported.
 Integer temporaries retain signed comparisons and static loop-derived slice
 bounds. Numeric functions include static `to_signed`, constant-count shifts and
 rotates, signed unary operators, scalar logic carry addition/subtraction, and
