@@ -2732,6 +2732,11 @@ class SNLSVConstructorImpl {
       const std::function<void(const Symbol&, int64_t)>& normalExitCallback = {},
       const Expression* staticStop = nullptr) const;
 
+    bool unrollMultiVariableForLoop(
+      const slang::ast::ForLoopStatement& forStmt,
+      const std::function<bool()>& bodyCallback,
+      std::string& failureReason) const;
+
     void updateProceduralReplayLoopSymbolFinalValue(
       SNLDesign* design,
       const Symbol& loopSymbol,
@@ -3737,7 +3742,8 @@ class SNLSVConstructorImpl {
     void createFormalProperties(SNLDesign* design, const InstanceBodySymbol& body);
 
     // The bits of a signal that an assertion of `design` reads. A signal of an
-    // instance below comes up through one output port per level. `byPath`
+    // instance below comes up through one output port per level, and a signal
+    // of a module above comes down through one input port per level. `byPath`
     // tells a signal named with its path from one named alone.
     std::vector<SNLBitNet*> getFormalReferenceBits(
       SNLDesign* design,
@@ -3746,6 +3752,32 @@ class SNLSVConstructorImpl {
       bool byPath);
     std::map<std::pair<SNLDesign*, std::vector<SNLBitNet*>>, std::vector<SNLBitTerm*>>
       formalReferencePorts_;
+
+    // A signal of a module above, or of an instance of it: the input port that
+    // brings it down is connected once the modules above are built.
+    struct UpperFormalReference {
+      SNLDesign* design {nullptr};
+      const InstanceBodySymbol* above {nullptr};
+      size_t levels {0};
+      const slang::ast::ValueSymbol* value {nullptr};
+      std::vector<SNLBitTerm*> ports {};
+      std::vector<SNLBitNet*> bits {};
+      std::optional<slang::SourceRange> range {};
+    };
+    std::vector<UpperFormalReference> upperFormalReferences_;
+
+    std::vector<SNLBitNet*> createUpperFormalReference(
+      SNLDesign* design,
+      const InstanceBodySymbol* above,
+      size_t levels,
+      const slang::ast::ValueSymbol& value);
+
+    void connectUpperFormalReferences();
+
+    bool evaluateSelfContainedInitialBlock(
+      const slang::ast::ProceduralBlockSymbol& block,
+      const InstanceBodySymbol& body,
+      const std::unordered_set<const slang::ast::ValueSymbol*>& assigned) const;
 
     void createSequentialLogic(SNLDesign* design, const InstanceBodySymbol& body);
 

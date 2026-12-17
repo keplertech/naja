@@ -18636,40 +18636,53 @@ endmodule
     {"unsupported non-constant for-loop initializer for control variable 'i'"});
 }
 
-TEST_F(
-  SNLSVConstructorTestSimple,
-  parseAlwaysCombForLoopInitializerStructureMultipleDeclaredControlsReportedUnsupported) {
+TEST_F(SNLSVConstructorTestSimple, parseForLoopWithTwoVariablesSupported) {
   SNLSVConstructor constructor(library_);
-  std::filesystem::path outPath(SNL_SV_DUMPER_TEST_PATH);
-  outPath =
-    outPath / "always_comb_for_loop_initializer_structure_multiple_declared_controls_reported_unsupported";
-  if (std::filesystem::exists(outPath)) {
-    std::filesystem::remove_all(outPath);
-  }
-  std::filesystem::create_directory(outPath);
-
-  const auto svPath =
-    outPath / "always_comb_for_loop_initializer_structure_multiple_declared_controls_reported_unsupported.sv";
-  std::ofstream svFile(svPath);
-  ASSERT_TRUE(svFile.good());
-  svFile
-    << R"(module always_comb_for_loop_initializer_structure_multiple_declared_controls_reported_unsupported(
-  output logic y
-);
+  const auto svPath = writeSVTestFile("for_loop_two_variables", R"(
+module for_loop_two_variables(input logic [1:0] a, output logic y);
   always_comb begin
     y = 1'b0;
-    for (int i = 0, j = 0; i < 1; i++) begin
-      y = j[0];
+    for (int i = 0, j = 1; i < 1; i++, j++) begin
+      y = a[j];
     end
   end
 endmodule
-)";
-  svFile.close();
+)");
+  ASSERT_NO_THROW(constructor.construct(svPath));
+  library_->getDB()->mergeAssigns();
+  auto* top = library_->getSNLDesign(NLName("for_loop_two_variables"));
+  ASSERT_NE(top, nullptr);
+  for (unsigned input = 0; input < 4; ++input) {
+    EXPECT_EQ(bool(input & 2u),
+      evaluateFunctionResultBit(top, top->getScalarTerm(NLName("y"))->getNet(), input));
+  }
+}
 
-  expectUnsupportedConstruct(
-    constructor,
-    svPath,
-    {"unsupported for-loop initializer structure"});
+// A function walks the values of an enum with a counter beside it, and starts
+// from a method of the enum.
+TEST_F(SNLSVConstructorTestSimple, parseEnumWalkInFunctionSupported) {
+  SNLSVConstructor constructor(library_);
+  const auto svPath = writeSVTestFile("enum_walk_in_function", R"(
+module enum_walk_in_function(input logic [1:0] a, output logic y);
+  typedef enum logic [1:0] {Zero = 2'd0, One = 2'd1, Three = 2'd3} level_e;
+  function automatic logic is_level(level_e value);
+    logic known = 1'b0;
+    for (int i = 0, level_e l = l.first(); i < l.num(); i += 1, l = l.next()) begin
+      known |= (value == l);
+    end
+    return known;
+  endfunction
+  assign y = is_level(level_e'(a));
+endmodule
+)");
+  ASSERT_NO_THROW(constructor.construct(svPath));
+  library_->getDB()->mergeAssigns();
+  auto* top = library_->getSNLDesign(NLName("enum_walk_in_function"));
+  ASSERT_NE(top, nullptr);
+  for (unsigned input = 0; input < 4; ++input) {
+    EXPECT_EQ(input != 2u,
+      evaluateFunctionResultBit(top, top->getScalarTerm(NLName("y"))->getNet(), input));
+  }
 }
 
 TEST_F(
@@ -41471,7 +41484,7 @@ endmodule
   EXPECT_EQ(2u, countSubstring(report, "code=\"lowered_initial_register_init\""));
 }
 
-TEST_F(SNLSVConstructorTestSimple, parseDuplicateBitInInitialBlockUnsupported) {
+TEST_F(SNLSVConstructorTestSimple, parseDuplicateBitInInitialBlockLaterWins) {
   SNLSVConstructor constructor(library_);
   const auto svPath = writeSVTestFile(
     "duplicate_bit_initial_block",
@@ -41479,6 +41492,28 @@ TEST_F(SNLSVConstructorTestSimple, parseDuplicateBitInInitialBlockUnsupported) {
   initial begin
     q = '0;
     begin q[1] = 1'b1; end
+  end
+  always_ff @(posedge clk) q <= {d, d};
+endmodule
+)");
+  constructor.construct(svPath);
+  auto* top = library_->getSNLDesign(NLName("duplicate_bit_initial_block"));
+  ASSERT_NE(top, nullptr);
+  const auto* dff = findOnlyPrimitiveInstance(top, NLDB0::isDFF);
+  ASSERT_NE(dff, nullptr);
+  auto* init = dff->getInstParameter(NLName("INIT"));
+  ASSERT_NE(init, nullptr);
+  EXPECT_EQ("2'b10", init->getValue());
+}
+
+TEST_F(SNLSVConstructorTestSimple, parseNonblockingOverlapInInitialBlockUnsupported) {
+  SNLSVConstructor constructor(library_);
+  const auto svPath = writeSVTestFile(
+    "nonblocking_overlap_initial_block",
+    R"(module nonblocking_overlap_initial_block(input logic clk, d, output logic [1:0] q);
+  initial begin
+    q = '0;
+    q[1] <= 1'b1;
   end
   always_ff @(posedge clk) q <= {d, d};
 endmodule
@@ -41986,6 +42021,94 @@ endmodule
     {"Unsupported initial block in module "
      "'initial_failed_immediate_assertion_unsupported'",
      "statically reachable $error in configuration-check initial block"});
+}
+
+// An initial block that checks constants with variables of its own runs
+// once at load.
+TEST_F(SNLSVConstructorTestSimple, parseInitialSelfCheckBlock) {
+  const auto write = [](const std::string& name, const std::string& step) {
+    return writeSVTestFile(name, "module " + name +
+      R"( #(parameter int N = 4) (input logic a, output logic y);
+  logic [N-1:0] seen;
+  initial begin
+    seen = '0;
+    for (int k = 0; k < N; k++) begin
+      seen[)" + step + R"(] = 1'b1;
+    end
+    all_seen: assert (&seen) else $error("missing position");
+  end
+  assign y = a;
+endmodule
+)");
+  };
+  {
+    SNLSVConstructor constructor(library_);
+    const auto svPath = write("initial_self_check_holds", "(k + 1) % N");
+    const auto reportPath = svPath.parent_path() / "diagnostics.txt";
+    SNLSVConstructor::ConstructOptions options;
+    options.diagnosticsReportPath = reportPath;
+    EXPECT_NO_THROW(constructor.construct(svPath, options));
+    EXPECT_NE(std::string::npos,
+              readTextFile(reportPath).find("its checks hold, it adds no logic"));
+  }
+  {
+    SNLSVConstructor constructor(library_);
+    const auto svPath = write("initial_self_check_fails", "(k * 2) % N");
+    expectUnsupportedConstruct(constructor, svPath,
+      {"Unsupported initial block in module 'initial_self_check_fails'"});
+  }
+}
+
+// An assertion reads a signal of the module above it: the signal comes down
+// through one input port per level.
+TEST_F(SNLSVConstructorTestSimple, FormalPropertyBindsSignalsOfModulesAbove) {
+  const auto source = writeSVTestFile("formal_upward_reference", R"(
+module checker_leaf(input bit clk, a);
+  near: assert property (@(posedge clk) a |=> holder.flag);
+  far: assert property (@(posedge clk) a |=> outer.level);
+endmodule
+module holder(input bit clk, a, output bit flag);
+  always_ff @(posedge clk) flag <= a;
+  checker_leaf check(.clk, .a);
+endmodule
+module outer(input bit clk, a, output bit level);
+  always_ff @(posedge clk) level <= !a;
+  holder inner(.clk, .a, .flag());
+endmodule
+)");
+  SNLSVConstructor::ConstructOptions options;
+  options.preserveAssertions = true;
+  SNLSVConstructor constructor(library_);
+  constructor.construct(source, options);
+  auto* outer = library_->getSNLDesign(NLName("outer"));
+  auto* holder = library_->getSNLDesign(NLName("holder"));
+  auto* leaf = library_->getSNLDesign(NLName("checker_leaf"));
+  ASSERT_NE(nullptr, outer);
+  ASSERT_NE(nullptr, holder);
+  ASSERT_NE(nullptr, leaf);
+  auto* near = leaf->getInstance(NLName("near"));
+  auto* far = leaf->getInstance(NLName("far"));
+  ASSERT_NE(nullptr, near);
+  ASSERT_NE(nullptr, far);
+  EXPECT_EQ((std::set<std::string>{"clk", "a", "outer.inner.flag"}), formalBindingNames(near));
+  EXPECT_EQ((std::set<std::string>{"clk", "a", "outer.level"}), formalBindingNames(far));
+  // One level up: the port of the checker takes the net of the holder.
+  auto* flagPort = leaf->getScalarTerm(NLName("flag_formal_ref"));
+  ASSERT_NE(nullptr, flagPort);
+  EXPECT_EQ(SNLTerm::Direction::Input, flagPort->getDirection());
+  EXPECT_EQ(flagPort->getNet(), formalBindingNet(near, "outer.inner.flag"));
+  auto* check = holder->getInstance(NLName("check"));
+  ASSERT_NE(nullptr, check);
+  EXPECT_EQ(holder->getNet(NLName("flag")), check->getInstTerm(flagPort)->getNet());
+  // Two levels up: the holder gets a port of its own.
+  auto* levelPort = leaf->getScalarTerm(NLName("level_formal_ref"));
+  auto* passPort = holder->getScalarTerm(NLName("level_formal_ref"));
+  ASSERT_NE(nullptr, levelPort);
+  ASSERT_NE(nullptr, passPort);
+  EXPECT_EQ(passPort->getNet(), check->getInstTerm(levelPort)->getNet());
+  auto* inner = outer->getInstance(NLName("inner"));
+  ASSERT_NE(nullptr, inner);
+  EXPECT_EQ(outer->getNet(NLName("level")), inner->getInstTerm(passPort)->getNet());
 }
 
 TEST_F(SNLSVConstructorTestSimple, parseInitialRuntimeValidationAssertionIgnoredSupported) {

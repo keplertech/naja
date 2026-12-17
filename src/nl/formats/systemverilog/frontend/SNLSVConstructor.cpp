@@ -346,6 +346,7 @@ void SNLSVConstructorImpl::construct(const SNLSVConstructor::Paths& paths) {
 #endif
       }
     }
+    connectUpperFormalReferences();
 #ifdef NAJA_ENABLE_SV_CONSTRUCTOR_PERF_REPORT
     maybeWriteSVPerfReportSnapshot();
 #endif

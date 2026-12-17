@@ -2393,6 +2393,9 @@ bool SNLSVConstructorImpl::unrollForLoopStatement(
   std::string& failureReason,
   const std::function<void(const Symbol&, int64_t)>& normalExitCallback,
   const Expression* staticStop) const {
+  if (forStmt.loopVars.size() > 1 && !staticStop) {
+    return unrollMultiVariableForLoop(forStmt, bodyCallback, failureReason);
+  }
   const Symbol* loopSymbol = nullptr;
   int64_t loopValue = 0;
   if (!extractForLoopControl(forStmt, loopSymbol, loopValue, failureReason)) {
@@ -2487,6 +2490,88 @@ bool SNLSVConstructorImpl::unrollForLoopStatement(
           failureReason)) {
       popBreakContext();
       return false;
+    }
+  }
+}
+
+// A loop that declares several variables, for instance a counter and an enum
+// that walks its values. Slang evaluates the initializers, the stop condition
+// and the steps over the variables, which do not exist after the loop.
+bool SNLSVConstructorImpl::unrollMultiVariableForLoop(
+  const slang::ast::ForLoopStatement& forStmt,
+  const std::function<bool()>& bodyCallback,
+  std::string& failureReason) const {
+  if (!forStmt.stopExpr) {
+    failureReason = "unsupported for-loop without stop condition";
+    return false;
+  }
+  slang::ast::EvalContext context(*forStmt.loopVars.front());
+  context.pushEmptyFrame();
+  for (const auto& [symbol, value] : activeForLoopConstants_) {
+    // The variables of the loops around this one.
+    const auto& variable = symbol->as<slang::ast::ValueSymbol>();
+    const auto& type = variable.getType().getCanonicalType();
+    if (!type.isIntegral() || !context.createLocal(&variable, slang::SVInt(
+          type.getBitWidth(), static_cast<uint64_t>(value), type.isSigned()))) {
+      failureReason = "unsupported type of a for-loop variable"; // LCOV_EXCL_LINE
+      return false; // LCOV_EXCL_LINE
+    }
+  }
+  for (const auto* variable : forStmt.loopVars) {
+    const auto* initializer = variable->getInitializer();
+    auto value = initializer ? initializer->eval(context) : slang::ConstantValue {};
+    if (!value.isInteger() || value.integer().hasUnknown() ||
+        !context.createLocal(variable, std::move(value))) {
+      failureReason = "unsupported non-constant for-loop initializer for control variable '" +
+                      std::string(variable->name) + "'";
+      return false;
+    }
+  }
+
+  const size_t constantsSize = activeForLoopConstants_.size();
+  activeForLoopBreaks_.push_back(false);
+  const auto guard = slang::ScopeGuard([&]() {
+    activeForLoopConstants_.resize(constantsSize);
+    activeForLoopBreaks_.pop_back();
+  });
+  constexpr size_t kMaxForLoopUnrollIterations = 4096;
+  for (size_t iteration = 0;; ++iteration) {
+    const auto execute = forStmt.stopExpr->eval(context);
+    if (!execute) {
+      failureReason = "unsupported non-constant for-loop stop expression";
+      return false;
+    }
+    if (!execute.isTrue()) {
+      return true;
+    }
+    if (iteration >= kMaxForLoopUnrollIterations) {
+      failureReason = "for-loop unroll iteration limit exceeded (" +
+                      std::to_string(kMaxForLoopUnrollIterations) + ")";
+      return false;
+    }
+    activeForLoopConstants_.resize(constantsSize);
+    for (const auto* variable : forStmt.loopVars) {
+      const auto* value = context.findLocal(variable);
+      int64_t number = 0;
+      if (!value || !value->isInteger() || !tryGetInt64FromSVInt(value->integer(), number)) {
+        failureReason = "unsupported value of for-loop variable '" +
+                        std::string(variable->name) + "'";
+        return false;
+      }
+      activeForLoopConstants_.emplace_back(variable, number);
+    }
+    setCurrentForLoopBreakRequested(false);
+    if (!bodyCallback()) {
+      return false;
+    }
+    if (isCurrentForLoopBreakRequested()) {
+      return true;
+    }
+    for (const auto* step : forStmt.steps) {
+      if (!step->eval(context)) {
+        failureReason = "unsupported for-loop step expression: " + describeExpression(*step);
+        return false;
+      }
     }
   }
 }

@@ -46,7 +46,27 @@ std::vector<SNLBitNet*> SNLSVConstructorImpl::getFormalReferenceBits(
     }
     return net ? collectBits(net) : std::vector<SNLBitNet*>();
   };
-  if (!below) return byPath ? std::vector<SNLBitNet*>() : bitsIn(design);
+  if (!below) {
+    if (!byPath) return bitsIn(design);
+    // The closest module above that holds the signal or the instance it is in.
+    size_t levels = 1;
+    for (const auto* instance = body.parentInstance; instance; ++levels) {
+      const auto* scope = instance->getParentScope();
+      while (scope && scope->asSymbol().kind != SymbolKind::InstanceBody)
+        scope = scope->asSymbol().getParentScope();
+      if (!scope) break;
+      const auto& above = scope->asSymbol().as<InstanceBodySymbol>();
+      for (const auto* holder = value.getParentScope(); holder;) {
+        const auto& symbol = holder->asSymbol();
+        if (&symbol == &above) return createUpperFormalReference(design, &above, levels, value);
+        const auto* parent = symbol.kind == SymbolKind::InstanceBody
+          ? symbol.as<InstanceBodySymbol>().parentInstance : nullptr;
+        holder = parent ? parent->getParentScope() : symbol.getParentScope();
+      }
+      instance = above.parentInstance;
+    }
+    return {};
+  }
   std::vector<SNLInstance*> instances;
   auto* model = design;
   for (auto it = path.rbegin(); it != path.rend(); ++it) {
@@ -93,6 +113,79 @@ std::vector<SNLBitNet*> SNLSVConstructorImpl::getFormalReferenceBits(
     bits = std::move(above);
   }
   return bits;
+}
+
+std::vector<SNLBitNet*> SNLSVConstructorImpl::createUpperFormalReference(
+  SNLDesign* design,
+  const InstanceBodySymbol* above,
+  size_t levels,
+  const slang::ast::ValueSymbol& value) {
+  for (const auto& known : upperFormalReferences_)
+    if (known.design == design && known.value == &value) return known.bits;
+  const auto width = getRepresentableTypeBitWidth(value.getType());
+  if (!width || !*width) return {};
+  UpperFormalReference reference {design, above, levels, &value, {}, {}, getSourceRange(value)};
+  auto name = sanitizeName(std::string(value.name)) + "_formal_ref";
+  while (design->getTerm(NLName(name)) || design->getNet(NLName(name))) name += "_";
+  if (*width == 1) {
+    auto* term = SNLScalarTerm::create(design, SNLTerm::Direction::Input, NLName(name));
+    auto* net = SNLScalarNet::create(design, NLName(name));
+    term->setNet(net);
+    reference.ports = {term};
+    reference.bits = {net};
+  } else {
+    const auto msb = static_cast<NLID::Bit>(*width - 1);
+    auto* term = SNLBusTerm::create(design, SNLTerm::Direction::Input, msb, 0, NLName(name));
+    auto* net = SNLBusNet::create(design, msb, 0, NLName(name));
+    for (NLID::Bit bit = 0; bit <= msb; ++bit) {
+      term->getBit(bit)->setNet(net->getBit(bit));
+      reference.ports.push_back(term->getBit(bit));
+      reference.bits.push_back(net->getBit(bit));
+    }
+  }
+  upperFormalReferences_.push_back(reference);
+  return reference.bits;
+}
+
+void SNLSVConstructorImpl::connectUpperFormalReferences() {
+  std::unordered_set<SNLBitNet*> missing;
+  // A level in between gets a reference of its own, at the end of the list.
+  for (size_t i = 0; i < upperFormalReferences_.size(); ++i) {
+    const auto reference = upperFormalReferences_[i];
+    std::vector<SNLInstance*> instances;
+    for (auto* instance : reference.design->getSlaveInstances()) instances.push_back(instance);
+    for (auto* instance : instances) {
+      auto* upper = instance->getDesign();
+      const auto bits = reference.levels == 1
+        ? getFormalReferenceBits(upper, *reference.above, *reference.value, true)
+        : createUpperFormalReference(upper, reference.above, reference.levels - 1, *reference.value);
+      if (bits.size() != reference.bits.size()) {
+        missing.insert(reference.bits.begin(), reference.bits.end());
+        continue;
+      }
+      for (size_t bit = 0; bit < bits.size(); ++bit)
+        instance->getInstTerm(reference.ports[bit])->setNet(bits[bit]);
+    }
+  }
+  // An assertion that reads a signal without a net loses the binding of it,
+  // and its reader reports that it cannot be checked.
+  for (const auto& reference : upperFormalReferences_) {
+    if (!missing.contains(reference.bits.front())) continue;
+    reportUnsupportedWarning("incomplete_concurrent_assertion",
+        "concurrent assertion is not fully captured: missing net for " +
+          std::string(reference.value->name), reference.range);
+    for (auto* instance : reference.design->getInstances()) {
+      if (!NLDB0::isFormalProperty(instance->getModel())) continue;
+      auto property = NLDB0::getFormalProperty(instance);
+      const auto* data = NLDB0::getFormalPropertyData(instance->getModel());
+      std::erase_if(property.bindings, [&](const auto& binding) {
+        auto* net = instance->getInstTerm(
+            data->getBit(static_cast<NLID::Bit>(binding.offset)))->getNet();
+        return missing.contains(static_cast<SNLBitNet*>(net));
+      });
+      NLDB0::setFormalProperty(instance, property);
+    }
+  }
 }
 
 void SNLSVConstructorImpl::createFormalProperties(SNLDesign* design, const InstanceBodySymbol& body) {
@@ -257,6 +350,7 @@ void SNLSVConstructorImpl::createFormalProperties(SNLDesign* design, const Insta
         // Only an operand made of signals and constants of this module: a
         // variable of a block or of the assertion has no net of its own.
         bool plain = true;
+        std::vector<const slang::ast::ValueSymbol*> elsewhere;
         expr.visit(slang::ast::makeVisitor(
           [&](auto&, const slang::ast::NamedValueExpression& named) {
             const auto& value = named.symbol;
@@ -268,19 +362,33 @@ void SNLSVConstructorImpl::createFormalProperties(SNLDesign* design, const Insta
             if ((value.kind != SymbolKind::Net && value.kind != SymbolKind::Variable) ||
                 !scope || &scope->asSymbol() != &body) plain = false;
           },
-          [&](auto&, const slang::ast::HierarchicalValueExpression&) { plain = false; },
+          [&](auto&, const slang::ast::HierarchicalValueExpression& named) {
+            elsewhere.push_back(&named.symbol);
+          },
           [&](auto&, const slang::ast::CallExpression&) { plain = false; }));
         if (!plain) return false;
+        // The select is made here, from the bits of the signal elsewhere.
+        ProceduralReplayEnv known;
+        for (const auto* value : elsewhere) {
+          auto flat = getFormalReferenceBits(design, body, *value, true);
+          if (flat.empty()) return false;
+          known.emplace(value, std::move(flat));
+        }
         // Parentheses keep the name apart from the path of a signal.
         auto text = print(*expr.syntax, true);
         text.erase(0, text.find_first_not_of(" \t\r\n"));
         text.erase(text.find_last_not_of(" \t\r\n") + 1);
         auto name = "(" + text + ")";
-        if (auto [known, added] = operands.emplace(name, &expr); !added) {
-          if (known->second == &expr) return true;
+        if (auto [same, added] = operands.emplace(name, &expr); !added) {
+          if (same->second == &expr) return true;
           name += " #" + std::to_string(operands.size());
           operands.emplace(name, &expr);
         }
+        auto* savedReplayEnv = activeProceduralReplayEnv_;
+        if (!known.empty()) activeProceduralReplayEnv_ = &known;
+        const auto replayEnvGuard = slang::ScopeGuard([&]() {
+          activeProceduralReplayEnv_ = savedReplayEnv;
+        });
         std::vector<SNLBitNet*> bits;
         if (!resolveExpressionBits(design, expr, width, bits) || bits.size() != width) {
           fail("operand of an unpacked value cannot be bound: " + name);
@@ -345,6 +453,35 @@ void SNLSVConstructorImpl::createFormalProperties(SNLDesign* design, const Insta
     for (const auto& site : immediates.sites) capture(site.assertion, site.around);
   };
   visitElaboratedNonGenerateMembers(body, collect);
+}
+
+// Runs an initial block that checks constants with variables of its own, which
+// nothing else in the module reads or writes. False when it is not such a
+// block, or when a check of it does not hold.
+bool SNLSVConstructorImpl::evaluateSelfContainedInitialBlock(
+  const slang::ast::ProceduralBlockSymbol& block,
+  const InstanceBodySymbol& body,
+  const std::unordered_set<const slang::ast::ValueSymbol*>& assigned) const {
+  bool selfContained = !assigned.empty();
+  for (const auto* variable : assigned)
+    selfContained = selfContained && variable->kind == SymbolKind::Variable &&
+                    !variable->getFirstPortBackref();
+  if (!selfContained) return false;
+  const auto use = [&](const slang::ast::ValueExpressionBase& expr) {
+    if (assigned.contains(&expr.symbol)) selfContained = false;
+  };
+  body.visit(slang::ast::makeVisitor(
+    [&](auto& visitor, const slang::ast::ProceduralBlockSymbol& other) {
+      if (&other != &block) visitor.visitDefault(other);
+    },
+    [&](auto&, const slang::ast::NamedValueExpression& expr) { use(expr); },
+    [&](auto&, const slang::ast::HierarchicalValueExpression& expr) { use(expr); }));
+  if (!selfContained) return false;
+  slang::ast::EvalContext context(block);
+  context.pushEmptyFrame();
+  for (const auto* variable : assigned)
+    context.createLocal(variable, variable->getType().getDefaultValue());
+  return block.getBody().eval(context) == Statement::EvalResult::Success;
 }
 
 void SNLSVConstructorImpl::createSequentialLogic(SNLDesign* design, const InstanceBodySymbol& body) {
@@ -951,14 +1088,21 @@ void SNLSVConstructorImpl::createSequentialLogic(SNLDesign* design, const Instan
         handledInitialBlocks_.insert(&block); // LCOV_EXCL_LINE - successful init blocks are handled in the prepass
         continue; // LCOV_EXCL_LINE
       }
+      std::unordered_set<const slang::ast::ValueSymbol*> assignmentRoots;
+      collectInitialAssignmentRoots(block.getBody(), assignmentRoots);
+      if (evaluateSelfContainedInitialBlock(block, body, assignmentRoots)) {
+        reportUnsupportedWarning(
+          "evaluated_initial_check",
+          "initial block reads only what it assigns: its checks hold, it adds no logic",
+          blockSourceRange);
+        continue;
+      }
       size_t evaluatedIterations = 0;
       std::string initialFailureReason;
       if (!analyzeConfigurationInitialStatement(
             block.getBody(), evaluatedIterations, initialFailureReason)) {
         std::ostringstream reason;
         reason << "Unsupported initial block in module '" << moduleName << "'";
-        std::unordered_set<const slang::ast::ValueSymbol*> assignmentRoots;
-        collectInitialAssignmentRoots(block.getBody(), assignmentRoots);
         if (!assignmentRoots.empty() && !dffInitFailureReason.empty()) {
           reason << ": " << dffInitFailureReason;
         } else if (!initialFailureReason.empty()) {

@@ -303,14 +303,10 @@ bool SNLSVConstructorImpl::tryResolveExpressionBits(
   // can evaluate them. Its constant evaluator then checks argument values,
   // scope access, side effects and evaluation limits; failures use inlining.
   slang::ConstantValue compilationEvaluatedConstant;
+  // A method of an enum, such as first(), is not user-defined.
   const bool isUserDefinedCall =
     stripped->kind == slang::ast::ExpressionKind::Call &&
-    [&]() -> bool {
-      const auto& callExpr =
-        stripped->as<slang::ast::CallExpression>();
-      const auto nm = callExpr.getSubroutineName();
-      return nm.empty() || nm[0] != '$';
-    }();
+    !stripped->as<slang::ast::CallExpression>().isSystemCall();
   if ((!constant || !constant->isInteger()) &&
       compilation_ && !skipMixedLoopRuntimeEval &&
       (!isUserDefinedCall || canEvaluateConstantFunctionCall(
