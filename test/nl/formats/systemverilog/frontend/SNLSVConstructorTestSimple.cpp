@@ -26184,23 +26184,22 @@ endmodule
 
 TEST_F(
   SNLSVConstructorTestSimple,
-  parseAlwaysCombLHSElementSelectNonIntegralSliceUnsupported) {
+  parseAlwaysCombCopiesFixedUnpackedRow) {
   SNLSVConstructor constructor(library_);
   std::filesystem::path outPath(SNL_SV_DUMPER_TEST_PATH);
-  outPath = outPath / "always_comb_lhs_element_select_non_integral_slice_unsupported";
+  outPath = outPath / "always_comb_copies_fixed_unpacked_row";
   if (std::filesystem::exists(outPath)) {
     std::filesystem::remove_all(outPath);
   }
   std::filesystem::create_directory(outPath);
 
   const auto svPath =
-    outPath / "always_comb_lhs_element_select_non_integral_slice_unsupported.sv";
+    outPath / "always_comb_copies_fixed_unpacked_row.sv";
   std::ofstream svFile(svPath);
   ASSERT_TRUE(svFile.good());
   svFile
-    << R"(module always_comb_lhs_element_select_non_integral_slice_unsupported;
-  logic [7:0] mem_q [0:1][0:1];
-  logic [7:0] mem_n [0:1][0:1];
+    << R"(module top(input logic [7:0] mem_q [0:1][0:1],
+           output logic [7:0] mem_n [0:1][0:1]);
   always_comb begin
     mem_n = mem_q;
     mem_n[0] = mem_q[1];
@@ -26209,10 +26208,19 @@ endmodule
 )";
   svFile.close();
 
-  expectUnsupportedConstruct(
-    constructor,
-    svPath,
-    {"unable to resolve always_comb element-select assignment width"});
+  constructor.construct(svPath);
+  auto* top = library_->getSNLDesign(NLName("top"));
+  ASSERT_NE(nullptr, top);
+  auto* input = top->getBusNet(NLName("mem_q"));
+  auto* output = top->getBusNet(NLName("mem_n"));
+  ASSERT_NE(nullptr, input);
+  ASSERT_NE(nullptr, output);
+  ASSERT_EQ(32, input->getWidth());
+  ASSERT_EQ(32, output->getWidth());
+  for (int bit = 0; bit < 16; ++bit) {
+    EXPECT_EQ(input->getBit(bit), getSingleAssignInputDriving(output->getBit(bit)));
+    EXPECT_EQ(input->getBit(bit), getSingleAssignInputDriving(output->getBit(bit + 16)));
+  }
 }
 
 TEST_F(
