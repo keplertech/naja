@@ -296,10 +296,52 @@ class NajaEDASystemVerilogTest(unittest.TestCase):
             """)
             self.run_verilator(directory)
 
+    def test_function_runtime_loop_bounds(self):
+        rtl = """
+          module dut(input logic [3:0] x, output logic [2:0] first, last);
+            function automatic logic [2:0] first_set(input logic [3:0] v);
+              for (int i = 0; i < v; ++i) if (v[i]) return 3'(i);
+              return 0;
+            endfunction
+            function automatic logic [2:0] last_index(input logic [3:0] v);
+              int n;
+              n = 0;
+              for (int i = 0; i < v; ++i) n = i;
+              return 3'(n);
+            endfunction
+            assign first = first_set(x);
+            assign last = last_index(x);
+          endmodule
+        """
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "source.sv"
+            path.write_text(rtl)
+            top = netlist.load_system_verilog(str(path))
+            top.dump_gate_level_verilog(str(path.with_suffix(".v")))
+            if not shutil.which("verilator"):
+                self.skipTest("Verilator is required for RTL comparison")
+            (path.parent / "bench.sv").write_text(rtl.replace("module dut", "module reference_dut") + """
+              module bench;
+                logic [3:0] x;
+                wire [2:0] first, last, expected_first, expected_last;
+                dut lowered(x, first, last);
+                reference_dut original(x, expected_first, expected_last);
+                initial begin
+                  for (int i = 0; i < 16; ++i) begin
+                    x = 4'(i);
+                    #1;
+                    if ({first,last} !== {expected_first,expected_last})
+                      $fatal(1, "x=%h got %h expected %h", x,
+                             {first,last}, {expected_first,expected_last});
+                  end
+                  $finish;
+                end
+              endmodule
+            """)
+            self.run_verilator(directory)
+
     def test_function_loop_diagnostics(self):
         for statement, reason in (
-            ("for (int i = 0; i < v; ++i) if (v[i]) return i;", "non-constant"),
-            ("for (int i = 0; i < v; ++i) n = i;", "non-constant"),
             ("for (int i = 0; i < v && v[0]; ++i) n = i;", "non-constant"),
             ("while (v[n]) n++;", "while loop is not supported"),
             ("do n++; while (v[n]);", "do-while loop is not supported"),
