@@ -52,6 +52,11 @@ void dumpRTLInfos(::RTLInfos::Builder rtlInfosBuilder, const SNLRTLInfos* rtlInf
       dumpReference(builders[id++], origin);
     }
   }
+  if (const auto& statement = rtlInfos->getSourceStatement()) {
+    auto statementBuilder = rtlInfosBuilder.initStatement();
+    statementBuilder.setKind(statement->kind.getString());
+    dumpReference(statementBuilder.initReference(), statement->reference);
+  }
   const auto& infos = rtlInfos->getInfos();
   if (not infos.empty()) {
     auto infosBuilder = rtlInfosBuilder.initInfos(infos.size());
@@ -84,6 +89,11 @@ void loadRTLInfos(SNLRTLInfos* rtlInfos, const ::RTLInfos::Reader& reader) {
   }
   for (auto origin: reader.getOrigins()) {
     rtlInfos->addSourceOrigin(loadReference(origin));
+  }
+  if (reader.hasStatement()) {
+    auto statement = reader.getStatement();
+    rtlInfos->setSourceStatement({NLName(statement.getKind()),
+      loadReference(statement.getReference())});
   }
   if (reader.hasInfos()) {
     for (auto info: reader.getInfos()) {

@@ -663,6 +663,15 @@ class NajaEDASystemVerilogTest(unittest.TestCase):
                 term_declaration = top.get_term("a").get_source_declaration()
                 model_declaration = instance.get_model_source_declaration()
                 gate_origins = {gate.getName(): gate.getSourceOrigins() for gate in gates}
+                # Every gate of the continuous assignment carries its statement.
+                gate_statements = {gate.getName(): gate.getSourceStatement() for gate in gates}
+                for statement in gate_statements.values():
+                    self.assertIsNotNone(statement)
+                    kind, (location, provider, language, representation) = statement
+                    self.assertEqual("continuous_assignment", kind)
+                    self.assertEqual(2, location[1])
+                    self.assertEqual(("slang", "systemverilog", "rtl"), (provider, language, representation))
+                self.assertEqual(1, len(set(gate_statements.values())))
                 snapshot = os.path.join(directory, "source.snl")
                 netlist.dump_naja_if(snapshot)
                 netlist.reset()
@@ -680,6 +689,7 @@ class NajaEDASystemVerilogTest(unittest.TestCase):
                 for gate in model.getInstances():
                     self.assertIsNone(gate.getSourceDeclaration())
                     self.assertEqual(gate_origins[gate.getName()], gate.getSourceOrigins())
+                    self.assertEqual(gate_statements[gate.getName()], gate.getSourceStatement())
 
                 # Verilog exports legacy attributes, not the new source roles.
                 # Reloading records declarations in the exported structural input.

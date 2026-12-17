@@ -301,6 +301,48 @@ TEST_F(SNLRTLInfosTest, sourceRolesAreIndependentAndOriginsAreOrderedUnique) {
   EXPECT_NO_THROW(infos->getDumpAttributes());
 }
 
+TEST_F(SNLRTLInfosTest, sourceStatementIsIndependentOfOtherRoles) {
+  auto* design = SNLDesign::create(library_, NLName("TOP"));
+  auto* model = SNLDesign::create(library_, NLName("MODEL"));
+  auto* instance = SNLInstance::create(design, model, NLName("u"));
+  auto* infos = SNLRTLInfos::create(instance);
+  EXPECT_FALSE(infos->getSourceStatement());
+  const SNLSourceStatement statement {NLName("continuous_assignment"),
+    {{NLName("rtl.sv"), 4, 5, 3, 20}, NLName("slang"), NLName("systemverilog"), NLName("rtl")}};
+  auto other = statement;
+  other.reference.range.line = 6;
+  EXPECT_FALSE(statement == other);
+  auto otherKind = statement;
+  otherKind.kind = NLName();
+  EXPECT_FALSE(statement == otherKind);
+
+  infos->setSourceStatement(statement);
+  EXPECT_TRUE(infos->hasSourceReferences());
+  EXPECT_FALSE(infos->getSourceDeclaration());
+  EXPECT_TRUE(infos->getSourceOrigins().empty());
+  EXPECT_EQ(statement, *infos->getSourceStatement());
+  // Clearing the other roles keeps the statement, and the reverse.
+  infos->addSourceOrigin(statement.reference);
+  infos->clearSourceOrigins();
+  infos->clearSourceDeclaration();
+  ASSERT_TRUE(infos->getSourceStatement());
+  EXPECT_TRUE(infos->hasSourceReferences());
+
+  auto* clone = design->clone(NLName("CLONE"));
+  auto* clonedInstance = clone->getInstance(NLName("u"));
+  ASSERT_NE(nullptr, clonedInstance->getRTLInfos());
+  EXPECT_EQ(statement, *clonedInstance->getRTLInfos()->getSourceStatement());
+
+  infos->addSourceOrigin(statement.reference);
+  infos->clearSourceStatement();
+  EXPECT_FALSE(infos->getSourceStatement());
+  EXPECT_TRUE(infos->hasSourceReferences());
+  infos->clearSourceOrigins();
+  EXPECT_FALSE(infos->hasSourceReferences());
+  infos->clearSourceStatement();
+  EXPECT_FALSE(infos->hasSourceReferences());
+}
+
 TEST_F(SNLRTLInfosTest, designClonePreservesObjectAndBitReferences) {
   auto* design = SNLDesign::create(library_, NLName("TOP"));
   auto* model = SNLDesign::create(library_, NLName("MODEL"));

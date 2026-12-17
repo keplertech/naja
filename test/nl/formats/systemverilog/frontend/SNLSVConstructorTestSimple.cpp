@@ -46464,3 +46464,53 @@ endmodule
       evaluateFunctionResultBit(top, top->getScalarNet(NLName("y")), input, 0, &memo));
   }
 }
+
+TEST_F(SNLSVConstructorTestSimple, continuousAssignmentsRecordTheirStatement) {
+  const auto path = writeSVTestFile("continuous_assignment_statements", R"(module top(
+    input logic [3:0] a, input logic [3:0] b, input logic s, input logic clk,
+    output logic y, output logic z, output logic q);
+    assign y = (|a) & (^b) | s;
+    wire w = a[0] ^ b[1];
+    assign z = w & ~s;
+    always_ff @(posedge clk) q <= a[2] & b[2];
+  endmodule)");
+  SNLSVConstructor(library_).construct(path);
+  auto* top = library_->getSNLDesign(NLName("top"));
+  ASSERT_NE(top, nullptr);
+  // Every gate of a statement carries the same statement, whatever the range
+  // of its own sub-expression; logic in a procedural block carries none.
+  std::map<std::uint32_t, size_t> gatesByLine;
+  size_t withoutStatement = 0;
+  size_t subExpressionGates = 0;
+  for (auto* instance : top->getInstances()) {
+    const auto* infos = instance->getRTLInfos();
+    if (!infos || !infos->getSourceStatement()) {
+      ++withoutStatement;
+      continue;
+    }
+    const auto& statement = *infos->getSourceStatement();
+    EXPECT_EQ(NLName("continuous_assignment"), statement.kind);
+    EXPECT_EQ(NLName("slang"), statement.reference.provider);
+    EXPECT_EQ(NLName("systemverilog"), statement.reference.language);
+    EXPECT_EQ(NLName("rtl"), statement.reference.representation);
+    const auto& range = statement.reference.range;
+    EXPECT_EQ(range.line, range.endLine);
+    ++gatesByLine[range.line];
+    if (range.line == 4) {
+      EXPECT_EQ(12u, range.column);   // y = (|a) & (^b) | s
+      EXPECT_EQ(30u, range.endColumn);
+      for (const auto& origin : infos->getSourceOrigins())
+        if (origin.range.column > range.column) ++subExpressionGates;
+    }
+    if (range.line == 5) {
+      EXPECT_EQ(10u, range.column);   // w = a[0] ^ b[1]
+      EXPECT_EQ(24u, range.endColumn);
+    }
+  }
+  EXPECT_GE(gatesByLine[4], 4u);
+  EXPECT_GE(subExpressionGates, 3u);  // (|a), (^b), their AND: narrower origins
+  EXPECT_GE(gatesByLine[5], 1u);
+  EXPECT_GE(gatesByLine[6], 2u);
+  EXPECT_EQ(0u, gatesByLine.count(7));
+  EXPECT_GE(withoutStatement, 2u);  // the flop and its AND
+}

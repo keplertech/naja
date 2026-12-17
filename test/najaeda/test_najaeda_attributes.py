@@ -43,7 +43,7 @@ class NajaEDANetlistTestAttributes(unittest.TestCase):
             netlist.reset()
             netlist.load_naja_if(snapshot)
             self.assertEqual(before, attributes())
-            self.assertEqual((0, 3, 0), naja.snapshotManifest(snapshot)["schema_version"])
+            self.assertEqual((0, 4, 0), naja.snapshotManifest(snapshot)["schema_version"])
 
     def test_source_references(self):
         top = netlist.get_top()

@@ -952,7 +952,16 @@ class RTLConstructor {
 
   template<typename T>
   T* origin(T* object) const {
-    return libraryContext_.sourceMap.annotate(object, diagnosticSpan);
+    libraryContext_.sourceMap.annotate(object, diagnosticSpan);
+    // An instance built while a concurrent assignment is lowered carries its
+    // statement; one shared by several statements keeps the first.
+    if constexpr (std::is_base_of_v<SNLInstance, T>) {
+      if (object && statement_) {
+        auto* infos = object->getRTLInfos();
+        if (infos && !infos->getSourceStatement()) infos->setSourceStatement(*statement_);
+      }
+    }
+    return object;
   }
   std::vector<SNLInstance*> origin(std::vector<SNLInstance*> instances) const {
     for (auto* instance : instances) origin(instance);
@@ -5631,6 +5640,14 @@ class RTLConstructor {
   void concurrent(const vhdl::Assignment& assignment, const State& state) {
     if (libraryContext_.progress) libraryContext_.progress->checkpoint(entity_.name.spelling);
     DiagnosticScope location(assignment.span);
+    // A concurrent signal assignment is a statement; one in a process isn't.
+    struct StatementScope {
+      std::optional<SNLSourceStatement>& slot;
+      ~StatementScope() { slot.reset(); }
+    } statementScope{statement_};
+    if (!sensitivity_)
+      statement_ = SNLSourceStatement{NLName("continuous_assignment"),
+          libraryContext_.sourceMap.reference(assignment.span)};
     auto target = selection(assignment);
     const auto& object = objects_.at(target.name);
     if (object.input || object.constant || object.variable || assignment.kind != vhdl::AssignmentKind::Signal)
@@ -6688,6 +6705,7 @@ class RTLConstructor {
   std::set<SNLBitNet*> initializedFlops_;
   std::set<std::string> libraries_{"std", "work"};
   const Sensitivity* sensitivity_ = nullptr;
+  std::optional<SNLSourceStatement> statement_;
   std::set<SNLBitNet*>* processReads_ = nullptr;
   bool combinational_ = false;
   bool stdLogic_ = false;

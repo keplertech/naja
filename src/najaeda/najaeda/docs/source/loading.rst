@@ -1476,7 +1476,7 @@ Naja interchange
    netlist.dump_naja_if("roundtrip.naja")
 
 Naja interchange preserves the SNL database more directly than Verilog and is
-useful for round-tripping internal analyses and transformations. Schema 0.3.0
+useful for round-tripping internal analyses and transformations. Since schema 0.3.0, it
 preserves attributes on designs, scalar/bus ports and nets, individual bus bits,
 instances, and instance terminals, including attribute order, duplicate names,
 and string/number value types. This also preserves the attributes returned by
