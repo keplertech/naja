@@ -8,6 +8,7 @@
 #include "NLException.h"
 #include "NajaProgress.h"
 #include <cstddef>
+#include <functional>
 #include <vector>
 
 namespace naja::NL {
@@ -30,6 +31,9 @@ struct VHDLLibrarySource {
   size_t size;
 };
 
+using VHDLRTLWarning = std::function<void(
+    std::string_view code, std::string_view message, const vhdl::SourceSpan& span)>;
+
 // Statically indexed, two-state RTL profile. This path performs its own
 // elaboration and type checks before returning a completed design.
 bool requiresVHDLRTL(const vhdl::DesignFile& syntax);
@@ -37,6 +41,7 @@ SNLDesign* constructVHDLRTL(NLLibrary* library, const vhdl::DesignFile& syntax,
                           std::string_view top, std::string_view source,
                           const std::vector<VHDLLibrarySource>& libraries,
                           const VHDLSourceMap& sourceMap,
+                          const VHDLRTLWarning& warn,
                           const VHDLIntent::SessionPtr& intentSession = {},
                           NajaProgressReporter* progress = nullptr);
 }
