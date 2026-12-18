@@ -88,12 +88,15 @@ struct PortDeclaration {
     std::unique_ptr<Expression> defaultValue;
 };
 
+enum class InterfaceClass { Constant, Variable, Signal };
+
 struct GenericDeclaration {
     std::vector<Name> names;
     TypeMark type;
     std::unique_ptr<Expression> defaultValue;
     SourceSpan span;
     PortMode mode = PortMode::In;
+    InterfaceClass objectClass = InterfaceClass::Constant;
 };
 
 struct ObjectDeclaration {
@@ -222,6 +225,7 @@ struct ClockedProcess {
     std::vector<std::vector<Name>> sensitivityFields;
     bool combinational = false;
     bool allSensitivity = false;
+    bool concurrentCall = false;
     bool asynchronousReset = false;
     std::vector<SequentialStatement> resetStatements;
     std::optional<Name> label;

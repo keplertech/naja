@@ -682,7 +682,7 @@ class RTLConstructor {
                  architecture_.signals, architecture_.enumerationTypes, architecture_.functions, architecture_.subtypes,
                  &architectureBindings, architecture_.aliases);
     inferMemories();
-    checkLabels(architecture_.generates, architecture_.instantiations);
+    checkLabels(architecture_);
     State empty;
     for (const auto& assignment : architecture_.assignments)
       concurrent(assignment, empty);
@@ -1798,17 +1798,18 @@ class RTLConstructor {
       objects_.emplace(key(id), Object{value, false, false, false, true});
   }
 
-  void checkLabels(const std::vector<vhdl::GenerateStatement>& generates,
-                   const std::vector<vhdl::EntityInstantiation>& instances) {
+  void checkLabels(const auto& scope) {
     std::set<std::string> labels;
-    for (const auto& instance : instances)
+    for (const auto& instance : scope.instantiations)
       if (!labels.insert(key(instance.label)).second) fail("duplicate concurrent label");
-    for (const auto& generate : generates) {
+    for (const auto& process : scope.processes)
+      if (process.label && !labels.insert(key(*process.label)).second) fail("duplicate concurrent label");
+    for (const auto& generate : scope.generates) {
       if (!generate.label.spelling.empty() && !labels.insert(key(generate.label)).second)
         fail("duplicate concurrent label");
-      checkLabels(generate.generates, generate.instantiations);
+      checkLabels(generate);
       for (const auto& branch : generate.alternatives)
-        checkLabels(branch.generates, branch.instantiations);
+        checkLabels(branch);
     }
   }
 
@@ -2622,10 +2623,12 @@ class RTLConstructor {
       for (const auto& name : parameter.names) declared.emplace_back(key(name), &parameter.type);
     for (const auto& parameter : found->parameters)
       for (const auto& name : parameter.names) defined.emplace_back(key(name), &parameter.type);
-    std::vector<vhdl::PortMode> declaredModes, definedModes;
-    for (const auto& parameter : declaration.parameters) for (const auto& name : parameter.names) declaredModes.push_back(parameter.mode);
-    for (const auto& parameter : found->parameters) for (const auto& name : parameter.names) definedModes.push_back(parameter.mode);
-    match &= declaredModes == definedModes;
+    std::vector<std::pair<vhdl::PortMode, vhdl::InterfaceClass>> declaredInterfaces, definedInterfaces;
+    for (const auto& parameter : declaration.parameters) for (const auto& name : parameter.names)
+      declaredInterfaces.emplace_back(parameter.mode, parameter.objectClass);
+    for (const auto& parameter : found->parameters) for (const auto& name : parameter.names)
+      definedInterfaces.emplace_back(parameter.mode, parameter.objectClass);
+    match &= declaredInterfaces == definedInterfaces;
     match &= declared.size() == defined.size();
     if (match) for (size_t i = 0; i < declared.size(); ++i)
       match &= declared[i].first == defined[i].first && sameStaticType(*declared[i].second, *defined[i].second);
@@ -2964,9 +2967,9 @@ class RTLConstructor {
         callRuntime(*statement.procedureCall, state, &state);
       } else if (statement.kind == Statement::Kind::Assignment) {
         const auto& assignment = statement.assignment;
-        const auto found = objects_.find(key(assignment.target));
-        if (assignment.kind != vhdl::AssignmentKind::Variable || found == objects_.end() || !found->second.variable)
-          fail("runtime function assignments require local variables");
+        if (assignment.kind == vhdl::AssignmentKind::Signal &&
+            !state.scheduled.contains(selection(key(assignment.target)).name))
+          fail("subprogram signal assignments require a writable signal parameter");
         assign(assignment, state);
       } else if (statement.kind == Statement::Kind::Case) {
         if (auto result = caseStatement(statement, state, true, tail)) return result;
@@ -3172,7 +3175,8 @@ class RTLConstructor {
     return {};
   }
 
-  Value callRuntime(const Expr& call, const State& callerState, State* updatedState = nullptr) {
+  Value callRuntime(const Expr& call, const State& callerState, State* updatedState = nullptr,
+      Sensitivity* implicitSensitivity = nullptr) {
     const auto& prefix = call.kind == Expr::Kind::Name ? call : *call.left;
     const auto binding = staticFunction(key(prefix), nullptr);
     if (!binding.second) fail("no visible function: " + key(prefix));
@@ -3192,6 +3196,7 @@ class RTLConstructor {
     frame.runtimeControlDepth_ = runtimeControlDepth_;
     frame.zero_ = zero_;
     frame.one_ = one_;
+    frame.callerReadContext_ = this;
     if (binding.first) {
       frame.work_ = libraryContext_.owner(binding.first->name.span.start.offset);
       frame.context(binding.first->context);
@@ -3223,6 +3228,7 @@ class RTLConstructor {
       frame.functions_ = environment.functions;
       frame.localFunctionEnvironments_ = localFunctionEnvironments_;
       frame.objects_ = environment.constants;
+      frame.integerTables_ = environment.arrays;
       for (const auto& [name, value] : environment.values) {
         if (value.boolean) frame.booleans_[name] = value.value;
         else frame.integers_[name] = value.value;
@@ -3276,7 +3282,30 @@ class RTLConstructor {
       if (!argument) fail("missing function argument: " + formals[i].first);
       auto& evaluator = actuals[i] ? *this : frame;
       const auto& argumentState = actuals[i] ? callerState : empty;
-      if (key(frame.resolveSubtype(formal.type).name) == "string") {
+      if (formal.objectClass == vhdl::InterfaceClass::Signal) {
+        DiagnosticScope location(argument->span);
+        if (initializerContext_) fail("signal parameters require a process or concurrent procedure call");
+        const auto selected = selection(*argument);
+        const auto& object = objects_.at(selected.name);
+        if (object.variable || object.constant) fail("signal parameter requires a signal actual");
+        if (memories_.contains(selected.name)) fail("inferred memories cannot be signal actuals");
+        const auto first = object.value.bits.begin() + selected.offset;
+        Bits bits(first, first + selected.shape.size());
+        if (std::any_of(bits.begin(), bits.end(), [&](auto* bit) { return memoryStorageBits_.contains(bit); }))
+          fail("inferred memories cannot be signal actuals");
+        const auto type = frame.functionShape(formal.type, &selected.shape);
+        if (!compatible(type, selected.shape) || type.size() != selected.shape.size() ||
+            (type.integerWidth && type.signedInteger != selected.shape.signedInteger))
+          fail("signal parameter type or length mismatch");
+        if (formal.mode != vhdl::PortMode::Out && implicitSensitivity)
+          implicitSensitivity->bits.insert(bits.begin(), bits.end());
+        if (formal.mode != vhdl::PortMode::In) {
+          if (!updatedState || !updatedState->scheduled.contains(selected.name))
+            fail("procedure output requires a writable signal actual");
+          outputs.emplace(i, selected);
+        }
+        values[i] = Value{type, std::move(bits)};
+      } else if (key(frame.resolveSubtype(formal.type).name) == "string") {
         if (!initializerContext_ || formal.mode != vhdl::PortMode::In || formal.type.constraint)
           fail("string function arguments require a static initializer and unconstrained mode in");
         texts[i] = evaluator.stringValue(*argument);
@@ -3284,10 +3313,6 @@ class RTLConstructor {
         if (!updatedState || !actuals[i]) fail("procedure output requires a variable actual");
         const auto selected = selection(*argument);
         if (!objects_.at(selected.name).variable) fail("procedure output requires a variable actual");
-        for (const auto& [prior, output] : outputs) {
-          if (output.name == selected.name && output.offset < selected.offset + selected.shape.size() &&
-              selected.offset < output.offset + output.shape.size()) fail("aliased procedure outputs are unsupported");
-        }
         outputs.emplace(i, selected);
         const auto type = frame.functionShape(formal.type, &selected.shape);
         if (!compatible(type, selected.shape) || type.size() != selected.shape.size())
@@ -3308,12 +3333,28 @@ class RTLConstructor {
         values[i] = evaluator.expression(*argument, argumentState, type ? &*type : nullptr);
       }
     }
+    std::map<std::string, std::map<size_t, size_t>> outputRanges;
+    for (const auto& [position, output] : outputs) {
+      auto& ranges = outputRanges[output.name];
+      const auto end = output.offset + output.shape.size();
+      const auto next = ranges.lower_bound(output.offset);
+      if ((next != ranges.end() && next->first < end) ||
+          (next != ranges.begin() && std::prev(next)->second > output.offset))
+        fail("aliased procedure outputs are unsupported");
+      ranges.emplace_hint(next, output.offset, end);
+    }
+    if (implicitSensitivity) {
+      implicitSensitivity->bits.insert(processReads_->begin(), processReads_->end());
+      frame.sensitivity_ = implicitSensitivity;
+      frame.combinational_ = true;
+    }
     State state;
     state.assumptions = callerState.assumptions;
     for (size_t i = 0; i < formals.size(); ++i) {
       const auto& [name, formal] = formals[i];
       frame.functions_.erase(name);
       frame.enumLiterals_.erase(name);
+      frame.integerTables_.erase(name);
       if (!actuals[i] && !formal->defaultValue) fail("missing function argument: " + name);
       if (texts[i]) {
         frame.objects_.erase(name);
@@ -3335,7 +3376,18 @@ class RTLConstructor {
         value.shape = type;
         frame.integers_.erase(name);
         frame.booleans_.erase(name);
-        if (formal->mode != vhdl::PortMode::In) {
+        if (formal->objectClass == vhdl::InterfaceClass::Signal) {
+          // Reads use the actual's current nets. Seed the separate schedule
+          // from the caller so unwritten paths retain its pending values.
+          if (const auto output = outputs.find(i); output != outputs.end()) {
+            const auto& [actual, shape, offset] = output->second;
+            const auto& pending = callerState.scheduled.at(actual);
+            const auto& written = callerState.written.at(actual);
+            state.scheduled[name] = Bits(pending.begin() + offset, pending.begin() + offset + shape.size());
+            state.written[name] = std::vector<bool>(written.begin() + offset, written.begin() + offset + shape.size());
+          }
+          frame.objects_.insert_or_assign(name, Object{std::move(value), formal->mode == vhdl::PortMode::In});
+        } else if (formal->mode != vhdl::PortMode::In) {
           state.variables[name] = value.bits;
           frame.objects_.insert_or_assign(name, Object{std::move(value), false, false, true});
         } else frame.objects_.insert_or_assign(name, Object{std::move(value), true});
@@ -3390,8 +3442,20 @@ class RTLConstructor {
       const bool variable = std::any_of(body.variables.begin(), body.variables.end(),
           [&](const auto& candidate) { return &candidate == &object; });
       if (!variable) {
+        DiagnosticScope location(object.span);
         for (const auto& name : object.names) declareLocal(name);
-        frame.addConstant(*std::find_if(body.constants.begin(), body.constants.end(),
+        const auto type = frame.resolveSubtype(object.type);
+        const auto name = key(type.name);
+        const bool unboundedVector = !type.constraint && (name == "bit_vector" || name == "std_logic_vector" ||
+            name == "std_ulogic_vector" || name == "unsigned" || name == "signed");
+        const bool runtimeScalar = frame.scalarFunctionType(object.type) && !frame.isStatic(*entry.second);
+        if (declaration.procedure && !initializerContext_ && (unboundedVector || runtimeScalar)) {
+          const auto target = unboundedVector ? std::nullopt : std::optional<Shape>{frame.functionShape(object.type)};
+          auto value = frame.expression(*entry.second, state, target ? &*target : nullptr);
+          if (unboundedVector) value.shape = frame.functionShape(object.type, &value.shape);
+          for (const auto& id : object.names)
+            frame.objects_.emplace(key(id), Object{value, false, false, false, true});
+        } else frame.addConstant(*std::find_if(body.constants.begin(), body.constants.end(),
             [&](const auto& constant) { return &constant.object == &object; }));
         continue;
       }
@@ -3415,7 +3479,17 @@ class RTLConstructor {
     if (declaration.procedure) {
       if (result) fail("procedure cannot return a value");
       for (const auto& [position, output] : outputs) {
-        const auto& bits = state.variables.at(formals[position].first);
+        const auto& [name, formal] = formals[position];
+        if (formal->objectClass == vhdl::InterfaceClass::Signal) {
+          const auto& bits = state.scheduled.at(name);
+          const auto& written = state.written.at(name);
+          auto& actual = updatedState->scheduled.at(output.name);
+          auto& actualWritten = updatedState->written.at(output.name);
+          std::copy(bits.begin(), bits.end(), actual.begin() + output.offset);
+          std::copy(written.begin(), written.end(), actualWritten.begin() + output.offset);
+          continue;
+        }
+        const auto& bits = state.variables.at(name);
         if (std::any_of(bits.begin(), bits.end(), [](auto* bit) { return !bit; }))
           fail("procedure output is not definitely assigned");
         auto& actual = updatedState->variables.at(output.name);
@@ -6137,6 +6211,7 @@ class RTLConstructor {
       fail("process sensitivity omits a signal bit read outside the clock guard: " + sensitivity_->signals.at(bit));
     reads_.insert(bit);
     if (processReads_) processReads_->insert(bit);
+    if (callerReadContext_) callerReadContext_->readBit(bit);
   }
 
   struct LocalBindings {
@@ -6299,7 +6374,7 @@ class RTLConstructor {
   void lowerCombinationalProcess(const vhdl::ClockedProcess& process) {
     if (!process.allSensitivity && process.sensitivityList.empty())
       fail("process without sensitivity is not synthesizable");
-    const auto sensitivity = processSensitivity(process);
+    auto sensitivity = processSensitivity(process);
     LocalBindings bindings(*this);
     addProcessDeclarations(process, bindings);
     State state;
@@ -6341,6 +6416,10 @@ class RTLConstructor {
     if (latchGuard) {
       latchEnable = conditionValue(expression(*latchGuard->condition, state)).bits.front();
       statements(latchGuard->statements, state);
+    } else if (process.concurrentCall) {
+      const auto& call = *process.statements.front().procedureCall;
+      DiagnosticScope location(call.span);
+      callRuntime(call, state, &state, &sensitivity);
     } else statements(process.statements, state);
     sensitivity_ = nullptr;
     combinational_ = false;
@@ -6707,6 +6786,7 @@ class RTLConstructor {
   const Sensitivity* sensitivity_ = nullptr;
   std::optional<SNLSourceStatement> statement_;
   std::set<SNLBitNet*>* processReads_ = nullptr;
+  RTLConstructor* callerReadContext_ = nullptr;
   bool combinational_ = false;
   bool stdLogic_ = false;
   size_t steps_ = 0;
