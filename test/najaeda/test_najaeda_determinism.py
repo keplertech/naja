@@ -2310,6 +2310,23 @@ begin
 end;
 """, files={"words.hex": "0d\n12\n01\n"})
 
+    def test_vhdl_signal_procedure_calls(self):
+        self.check_determinism("vhd", """
+entity top is port(a, b : in bit_vector(2 downto 0); y : out bit_vector(5 downto 0)); end;
+architecture rtl of top is
+  procedure combine(signal left, right : in bit_vector; signal result : out bit_vector) is
+    constant mask : bit_vector := left xor right;
+  begin
+    result <= mask and left;
+  end procedure;
+begin
+  combine(a, b, y(5 downto 3));
+  process(all) begin
+    combine(b, a, y(2 downto 0));
+  end process;
+end;
+""")
+
     def test_vhdl_soc_language_features(self):
         self.check_determinism("vhd", """
 entity leaf is generic(filename : string); port(clk, en : in bit;

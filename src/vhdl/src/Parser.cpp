@@ -247,7 +247,8 @@ private:
         std::vector<Name> names;
         // Constants are the default interface class for entity generics.
         const bool constantClass = acceptWord("constant");
-        if (procedure && !constantClass) acceptWord("variable");
+        const bool signalClass = procedure && !constantClass && acceptWord("signal");
+        const bool variableClass = procedure && !constantClass && !signalClass && acceptWord("variable");
         do {
             auto name = parseName();
             if (!name)
@@ -284,9 +285,15 @@ private:
             if (!defaultValue)
                 return std::nullopt;
         }
+        if (signalClass && defaultValue) {
+            error("default values for signal procedure parameters are not supported", start);
+            return std::nullopt;
+        }
         const auto end = defaultValue ? defaultValue->span : type.name.span;
+        const auto objectClass = signalClass ? InterfaceClass::Signal :
+            variableClass || mode != PortMode::In ? InterfaceClass::Variable : InterfaceClass::Constant;
         return GenericDeclaration{
-            std::move(names), std::move(type), std::move(defaultValue), join(start, end), mode};
+            std::move(names), std::move(type), std::move(defaultValue), join(start, end), mode, objectClass};
     }
 
     std::optional<PortDeclaration> parsePortDeclaration() {
@@ -587,7 +594,7 @@ private:
         function.name = *name;
         if (acceptSymbol("(")) {
             do {
-                if (word("signal") || word("file")) {
+                if ((!function.procedure && word("signal")) || word("file")) {
                     error(current().canonical + " class subprogram parameters are not supported", current().span);
                     return std::nullopt;
                 }
@@ -847,6 +854,8 @@ private:
                 auto process = parseClockedProcess(processLabel);
                 if (!process) return false;
                 generate.processes.push_back(std::move(*process));
+            } else if (auto call = parseConcurrentProcedureCall()) {
+                generate.processes.push_back(std::move(*call));
             } else if (isNameToken() && look().text == ":") {
                 auto instance = parseEntityInstantiation();
                 if (!instance) return false;
@@ -1033,6 +1042,9 @@ private:
                 auto generate = parseGenerate();
                 if (!generate) return std::nullopt;
                 architecture.generates.push_back(std::move(*generate));
+            }
+            else if (auto call = parseConcurrentProcedureCall()) {
+                architecture.processes.push_back(std::move(*call));
             }
             else if (isNameToken() && look().text == ":") {
                 auto instantiation = parseEntityInstantiation();
@@ -1471,6 +1483,48 @@ private:
         return process;
     }
 
+    std::optional<SequentialStatement> parseProcedureCall() {
+        const auto start = current().span;
+        const auto saved = index_;
+        const auto savedDiagnostics = result_.diagnostics.size();
+        auto call = parseExpression(0);
+        if (call && symbol(";") && (call->kind == Expression::Kind::Call ||
+                call->kind == Expression::Kind::Indexed || call->kind == Expression::Kind::Name)) {
+            advance();
+            SequentialStatement statement;
+            statement.kind = SequentialStatement::Kind::Call;
+            statement.procedureCall = std::move(call);
+            statement.span = join(start, lexed_.tokens[index_ - 1].span);
+            return statement;
+        }
+        index_ = saved;
+        result_.diagnostics.resize(savedDiagnostics);
+        return std::nullopt;
+    }
+
+    std::optional<ClockedProcess> parseConcurrentProcedureCall() {
+        if (!isNameToken() || word("process")) return std::nullopt;
+        const auto saved = index_;
+        const auto start = current().span;
+        ClockedProcess process;
+        if (look().text == ":") {
+            process.label = parseName();
+            advance();
+        }
+        auto call = parseProcedureCall();
+        if (!call) {
+            index_ = saved;
+            return std::nullopt;
+        }
+        process.span = join(start, call->span);
+        process.combinational = true;
+        // The implicit sensitivity set is resolved from the actuals during elaboration.
+        process.allSensitivity = true;
+        process.concurrentCall = true;
+        process.statements.push_back(std::move(*call));
+        return process;
+    }
+
     bool parseStatements(std::vector<SequentialStatement>& statements, bool functionBody = false) {
         while (!atEnd() && !word("end") && !word("else") && !word("elsif") && !word("when")) {
             SequentialStatement statement;
@@ -1573,20 +1627,10 @@ private:
                 statement.returnValue = parseExpression(0);
                 if (!statement.returnValue || !expectSymbol(";")) return false;
             } else {
-                const auto saved = index_;
-                const auto savedDiagnostics = result_.diagnostics.size();
-                auto call = parseExpression(0);
-                if (call && symbol(";") && (call->kind == Expression::Kind::Call ||
-                    call->kind == Expression::Kind::Indexed || call->kind == Expression::Kind::Name)) {
-                    advance();
-                    statement.kind = SequentialStatement::Kind::Call;
-                    statement.procedureCall = std::move(call);
-                    statement.span = join(start, lexed_.tokens[index_ - 1].span);
-                    statements.push_back(std::move(statement));
+                if (auto call = parseProcedureCall()) {
+                    statements.push_back(std::move(*call));
                     continue;
                 }
-                index_ = saved;
-                result_.diagnostics.resize(savedDiagnostics);
                 auto assignment = parseAssignment(true, false, true);
                 if (!assignment) return false;
                 auto* tail = assignment->value.get();

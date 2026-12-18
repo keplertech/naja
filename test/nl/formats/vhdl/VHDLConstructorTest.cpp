@@ -6716,12 +6716,6 @@ TEST_F(VHDLConstructorTest, UnsupportedSubprogramParameterClassesHaveLocatedDiag
       "entity example is port(a : in bit; y : out bit); end;\n"
       "use std.textio.all; architecture rtl of example is\n";
   const std::vector<std::pair<std::string, std::string>> cases{
-    {"  procedure copy(SIGNAL v : in bit; variable result : out bit) is begin result := v; end;\n"
-     "begin process(all) variable temp : bit; begin copy(a, temp); y <= temp; end process; end;",
-     "line 3, column 18: signal"},
-    {"  procedure copy(constant v : in bit; signal result : out bit) is begin result <= v; end;\n"
-     "begin copy(a, y); end;",
-     "line 3, column 39: signal"},
     {"  function invert(signal v : in bit) return bit is begin return not v; end;\n"
      "begin y <= invert(a); end;",
      "line 3, column 19: signal"},
@@ -6739,6 +6733,130 @@ TEST_F(VHDLConstructorTest, UnsupportedSubprogramParameterClassesHaveLocatedDiag
           " class subprogram parameters are not supported"), std::string::npos) << error.what();
     }
     EXPECT_TRUE(library_->getSNLDesigns().empty());
+  }
+}
+
+TEST_F(VHDLConstructorTest, ConcurrentProceduresBindRecordSignalsAndSelectedOutputs) {
+  auto* design = VHDLConstructor(library_).construct(R"(
+library ieee;
+use ieee.std_logic_1164.all;
+use ieee.numeric_std.all;
+entity example is port(a : in std_logic_vector(1 downto 0); y : out std_logic_vector(2 downto 0)); end;
+architecture rtl of example is
+  type sample_t is record data : std_logic_vector(1 downto 0); end record;
+  type limit_table is array (0 to 2) of natural;
+  constant limits : limit_table := (2, 0, 1);
+  signal sample : sample_t;
+  signal code, unused_code : natural;
+  procedure decode(SIGNAL data : in sample_t; signal flag : out std_logic; signal value : out natural) is
+    constant bits : std_logic_vector := data.data;
+    constant number : natural := to_integer(unsigned(bits));
+    variable result : natural range 0 to limits'length;
+  begin
+    result := number;
+    flag <= bits(0);
+    value <= result;
+  end procedure;
+begin
+  sample.data <= a;
+  decode(sample, y(0), code);
+  extra: if true generate
+    call_decode: decode(value => unused_code, flag => y(1), data => sample);
+  end generate;
+  y(2) <= '1' when code = 2 else '0';
+end;
+)");
+  for (unsigned pattern = 0; pattern < 4; ++pattern) {
+    std::unordered_map<SNLBitNet*, bool> values{
+        {design->getBusTerm(NLName("a"))->getBit(0)->getNet(), bool(pattern & 1)},
+        {design->getBusTerm(NLName("a"))->getBit(1)->getNet(), bool(pattern & 2)}};
+    std::unordered_set<SNLBitNet*> visiting;
+    auto* output = design->getBusTerm(NLName("y"));
+    EXPECT_EQ(evaluateRTL(output->getBit(0)->getNet(), values, visiting), bool(pattern & 1));
+    EXPECT_EQ(evaluateRTL(output->getBit(1)->getNet(), values, visiting), bool(pattern & 1));
+    EXPECT_EQ(evaluateRTL(output->getBit(2)->getNet(), values, visiting), pattern == 2);
+  }
+}
+
+TEST_F(VHDLConstructorTest, ProcedureSignalAssignmentsPreservePendingAndCurrentValues) {
+  auto* design = VHDLConstructor(library_).construct(R"(
+entity example is port(clk, en, a : in bit; q, previous : out bit); end;
+architecture rtl of example is
+  procedure update(signal target : inout bit; incoming : in bit; signal enable : in bit) is
+  begin
+    if enable = '1' then target <= incoming; end if;
+  end procedure;
+  procedure apply(signal target : inout bit; signal old_value : out bit; signal data, enable : in bit) is
+    variable temp : bit;
+  begin
+    temp := not data;
+    update(target, temp, enable);
+    old_value <= target;
+  end procedure;
+begin
+  process(clk) begin
+    if clk'event and clk = '1' then
+      q <= a;
+      apply(q, previous, a, en);
+    end if;
+  end process;
+end;
+)");
+  auto* q = design->getScalarTerm(NLName("q"))->getNet();
+  auto* previous = design->getScalarTerm(NLName("previous"))->getNet();
+  const auto dataPin = [](SNLBitNet* output) -> SNLBitNet* {
+    for (auto* term : output->getInstTerms()) if (term->getDirection() == SNLTerm::Direction::Output) {
+      auto* flop = term->getInstance();
+      EXPECT_TRUE(NLDB0::isDFF(flop->getModel()));
+      return flop->getInstTerm(flop->getModel()->getScalarTerm(NLName("D")))->getNet();
+    }
+    return nullptr;
+  };
+  EXPECT_EQ(dataPin(previous), q);
+  auto* next = dataPin(q);
+  ASSERT_NE(next, nullptr);
+  for (unsigned pattern = 0; pattern < 4; ++pattern) {
+    const bool a = pattern & 1, en = pattern & 2;
+    std::unordered_map<SNLBitNet*, bool> values{
+        {design->getScalarTerm(NLName("a"))->getNet(), a},
+        {design->getScalarTerm(NLName("en"))->getNet(), en}};
+    std::unordered_set<SNLBitNet*> visiting;
+    EXPECT_EQ(evaluateRTL(next, values, visiting), a != en);
+  }
+}
+
+TEST_F(VHDLConstructorTest, SignalProcedureCallsCheckActualsAndProcessSensitivity) {
+  const std::string source = R"(
+entity example is port(a, b : in bit; y : out bit); end;
+architecture rtl of example is
+  procedure pass(signal data : in bit; variable result : out bit) is
+  begin result := data; end procedure;
+begin
+)";
+  for (const auto& [actual, sensitivity, expected] : std::vector<std::tuple<std::string, std::string, std::string>>{
+      {"a", "all", ""},
+      {"a", "b", "process sensitivity omits a signal bit"},
+      {"temp", "all", "signal parameter requires a signal actual"}}) {
+    SCOPED_TRACE(actual + " " + sensitivity);
+    const auto body = "process(" + sensitivity + ") variable temp : bit; begin pass(" +
+        actual + ", temp); y <= temp; end process; end;";
+    if (expected.empty()) {
+      auto* design = VHDLConstructor(library_).construct(source + body);
+      for (bool input : {false, true}) {
+        std::unordered_map<SNLBitNet*, bool> values{{design->getScalarTerm(NLName("a"))->getNet(), input}};
+        std::unordered_set<SNLBitNet*> visiting;
+        EXPECT_EQ(evaluateRTL(design->getScalarTerm(NLName("y"))->getNet(), values, visiting), input);
+      }
+      design->destroy();
+    } else {
+      try {
+        VHDLConstructor(library_).construct(source + body);
+        FAIL() << "accepted invalid signal procedure call";
+      } catch (const NLException& error) {
+        EXPECT_NE(std::string(error.what()).find(expected), std::string::npos) << error.what();
+      }
+      EXPECT_TRUE(library_->getSNLDesigns().empty());
+    }
   }
 }
 

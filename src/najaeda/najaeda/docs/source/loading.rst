@@ -1126,11 +1126,19 @@ and ``maximum`` accept integer and boolean operands. Logic-vector reduction
 operators preserve their scalar element type.
 
 Entity interfaces, architecture signals, and subprogram locals can hide imported
-names. Duplicate direct declarations remain errors. Pure procedures inline
-variable ``in``, ``out``, and ``inout`` parameters,
-including record fields. Writable actuals must be definitely assigned when read, and procedure outputs
-must be assigned before returning;
-overlapping output actuals and signal-class parameters are rejected.
+names. Duplicate direct declarations remain errors. Procedures support
+constant inputs and variable or signal parameters in modes ``in``, ``out``,
+and ``inout``. Variable writes take effect immediately. Writable variable
+actuals must be definitely assigned when read, and variable outputs must be
+assigned before returning. Signal parameters bind to signals, including record
+fields and static selections. A signal assignment schedules a write to the
+actual, and reads still see the current signal value. A concurrent procedure
+call uses a combinational process with sensitivity derived from its input
+actuals. Overlapping writable actuals are rejected. Signal-class function
+parameters and file-class subprogram parameters remain unsupported.
+Procedures can initialize local unconstrained logic-vector constants from
+vector values and local scalar constants from runtime integer or boolean
+expressions.
 Unconstrained integer process temporaries use signed 32-bit arithmetic; static
 values assigned during loop unrolling may supply slice bounds. Numeric-vector
 unary plus, minus, and ``abs`` and addition/subtraction with a scalar logic carry
