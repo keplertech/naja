@@ -1008,6 +1008,20 @@ module top(input logic [4:0] x, output logic [2:0] y);
 endmodule
 """)
 
+    def test_systemverilog_function_runtime_loop_bound(self):
+        self.check_determinism("sv", """
+module top(input logic [3:0] a, input logic [1:0] count, output logic [3:0] y);
+  function automatic logic [3:0] adjust(input logic [3:0] data, input logic [1:0] limit);
+    logic [3:0] value;
+    value = data;
+    for (int unsigned i = 0; i < limit; ++i)
+      value = value ^ (4'b0001 << i);
+    return value;
+  endfunction
+  always_comb y = adjust(a, count);
+endmodule
+""")
+
     def test_systemverilog_zero_iteration_sequential_loops(self):
         self.check_determinism("sv", """
 module top(input logic clk, reset, data, output logic sampled, output wire flag);

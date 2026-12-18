@@ -2367,10 +2367,14 @@ bool SNLSVConstructorImpl::unrollForLoopStatement(
   const std::function<bool()>& bodyCallback,
   std::string& failureReason,
   const std::function<void(const Symbol&, int64_t)>& normalExitCallback,
-  const Expression* staticStop) const {
+  const Expression* staticStop,
+  std::optional<ForLoopRange> runtimeRange) const {
   const Symbol* loopSymbol = nullptr;
   int64_t loopValue = 0;
-  if (!extractForLoopControl(forStmt, loopSymbol, loopValue, failureReason)) {
+  if (runtimeRange) {
+    loopSymbol = forStmt.loopVars.front();
+    loopValue = runtimeRange->initial;
+  } else if (!extractForLoopControl(forStmt, loopSymbol, loopValue, failureReason)) {
     return false;
   }
 
@@ -2391,14 +2395,15 @@ bool SNLSVConstructorImpl::unrollForLoopStatement(
     }
   };
 
-  constexpr size_t kMaxForLoopUnrollIterations = 4096;
   size_t iterationCount = 0;
   while (true) {
     setCurrentForLoopBreakRequested(false);
 
     bool shouldExecuteBody = false;
     std::string stopFailureReason;
-    if (!evaluateForLoopStopCondition(
+    if (runtimeRange) {
+      shouldExecuteBody = loopValue < runtimeRange->exclusiveUpperBound;
+    } else if (!evaluateForLoopStopCondition(
           *staticStop,
           *loopSymbol,
           loopValue,

@@ -3093,6 +3093,62 @@ static bool isLoopConjunction(const Expression* expr) {
     expr->as<slang::ast::BinaryExpression>().op == slang::ast::BinaryOperator::LogicalAnd;
 }
 
+std::optional<int64_t> SNLSVConstructorImpl::getFunctionRuntimeLoopCeiling(
+  const slang::ast::ForLoopStatement& loop) const {
+  using namespace slang::ast;
+  if (loop.loopVars.size() != 1 || !loop.stopExpr || loop.steps.size() != 1) {
+    return std::nullopt;
+  }
+  const auto& index = *loop.loopVars.front();
+  const auto& indexType = index.getType();
+  const auto* stop = stripConversions(*loop.stopExpr);
+  const auto* step = stripConversions(*loop.steps.front());
+  if (!indexType.isIntegral() || stop->kind != ExpressionKind::BinaryOp ||
+      step->kind != ExpressionKind::UnaryOp) return std::nullopt;
+  const auto& increment = step->as<UnaryExpression>();
+  if ((increment.op != UnaryOperator::Preincrement && increment.op != UnaryOperator::Postincrement) ||
+      !isForLoopControlSymbolRef(increment.operand(), index)) return std::nullopt;
+
+  const auto& comparison = stop->as<BinaryExpression>();
+  const bool reversed = comparison.op == BinaryOperator::GreaterThan ||
+    comparison.op == BinaryOperator::GreaterThanEqual;
+  const bool inclusive = comparison.op == BinaryOperator::LessThanEqual ||
+    comparison.op == BinaryOperator::GreaterThanEqual;
+  if (!reversed && !inclusive && comparison.op != BinaryOperator::LessThan) return std::nullopt;
+
+  const auto unpromotedOperand = [](const Expression& operand, bool requireUnsigned) {
+    const auto* expr = &operand;
+    while (expr->kind == ExpressionKind::Conversion) {
+      const auto& conversion = expr->as<ConversionExpression>();
+      const auto& inner = conversion.operand();
+      if (!conversion.isImplicit() || !expr->type->isIntegral() || !inner.type->isIntegral() ||
+          expr->type->getBitWidth() < inner.type->getBitWidth() ||
+          (requireUnsigned && expr->type->isSigned())) return static_cast<const Expression*>(nullptr);
+      expr = &inner;
+    }
+    return expr;
+  };
+  const auto* control = unpromotedOperand(reversed ? comparison.right() : comparison.left(), false);
+  const auto* bound = unpromotedOperand(reversed ? comparison.left() : comparison.right(), true);
+  if (!control || !isForLoopControlSymbolRef(*control, index) ||
+      !bound || !ValueExpressionBase::isKind(bound->kind)) return std::nullopt;
+  const auto& symbol = bound->as<ValueExpressionBase>().symbol;
+  if (symbol.kind != SymbolKind::FormalArgument ||
+      symbol.as<FormalArgumentSymbol>().direction != ArgumentDirection::In ||
+      !bound->type->isIntegral() || bound->type->isSigned()) return std::nullopt;
+
+  // Use the formal's width before Slang widens the operands for comparison.
+  const auto width = bound->type->getBitWidth();
+  if (width > std::bit_width(static_cast<uint64_t>(kMaxForLoopUnrollIterations)) - 1) {
+    return std::nullopt;
+  }
+  const auto ceiling = (int64_t{1} << width) - (inclusive ? 0 : 1);
+  // The index must be able to reach the first failing value without wrapping.
+  if (std::bit_width(static_cast<uint64_t>(ceiling)) + indexType.isSigned() >
+      indexType.getBitWidth()) return std::nullopt;
+  return ceiling;
+}
+
 bool SNLSVConstructorImpl::replayFunctionLoopTransfers(
   SNLDesign* design,
   const Statement& body,
@@ -3221,6 +3277,8 @@ bool SNLSVConstructorImpl::replayFunctionLoopTransfers(
         const auto* loop = current->kind == Kind::ForLoop ?
           &current->as<slang::ast::ForLoopStatement>() : nullptr;
         const Expression* bound = nullptr;
+        std::optional<ForLoopRange> runtimeRange;
+        const auto ceiling = loop ? getFunctionRuntimeLoopCeiling(*loop) : std::nullopt;
         std::vector<const Expression*> guards;
         if (loop && loop->stopExpr && isLoopConjunction(stripConversions(*loop->stopExpr))) {
           // A conjunct can bound the entire loop. Keep every other operand
@@ -3249,6 +3307,73 @@ bool SNLSVConstructorImpl::replayFunctionLoopTransfers(
             reason = "unsupported non-constant for-loop bound in conjunction";
             return false;
           }
+        } else if (ceiling) {
+          const auto* index = loop->loopVars.front();
+          const auto* initializer = index->getInitializer();
+          const auto indexWidth = getValueSymbolBitWidth(*index);
+          std::vector<SNLBitNet*> initialBits;
+          if (!initializer || !indexWidth || !*indexWidth || !isPureProceduralValue(*initializer) ||
+              !resolveExpressionBits(design, *initializer, *indexWidth, initialBits) ||
+              initialBits.size() != *indexWidth) {
+            reason = "unsupported initializer for a runtime-bounded for-loop";
+            return false;
+          }
+          // Read the stored index value after the initializer's conversions.
+          // Values at or above the ceiling all take the zero-iteration path.
+          const auto ceilingWidth = std::bit_width(static_cast<uint64_t>(*ceiling));
+          int64_t initial = 0;
+          for (size_t bit = 0; bit < initialBits.size(); ++bit) {
+            const auto* value = initialBits[bit];
+            if (value && value->isConstant1()) {
+              initial = bit < ceilingWidth ? initial | (int64_t{1} << bit) : *ceiling;
+            } else if (!value || !value->isConstant0()) {
+              reason = "unsupported non-constant initializer for a runtime-bounded for-loop";
+              return false;
+            }
+          }
+          if (index->getType().isSigned() && initialBits.back()->isConstant1()) {
+            reason = "unsupported negative initializer for a runtime-bounded for-loop";
+            return false;
+          }
+          runtimeRange = ForLoopRange{initial, *ceiling};
+          bool writesIndex = false;
+          const auto checkWrite = [&](const Expression& lhs) {
+            const ValueSymbol* root = nullptr;
+            if (tryGetRootValueSymbolReference(lhs, root)) {
+              writesIndex |= root == index;
+            } else {
+              std::unordered_set<const ValueSymbol*> symbols;
+              collectExpressionRootValueSymbols(lhs, symbols);
+              writesIndex |= symbols.contains(index);
+            }
+          };
+          auto writes = slang::ast::makeVisitor(
+            [&](auto& visitor, const slang::ast::AssignmentExpression& assignment) {
+              checkWrite(assignment.left());
+              visitor.visitDefault(assignment);
+            },
+            [&](auto& visitor, const slang::ast::UnaryExpression& unary) {
+              using Op = slang::ast::UnaryOperator;
+              if (unary.op == Op::Preincrement || unary.op == Op::Postincrement ||
+                  unary.op == Op::Predecrement || unary.op == Op::Postdecrement) {
+                checkWrite(unary.operand());
+              }
+              visitor.visitDefault(unary);
+            },
+            [&](auto& visitor, const slang::ast::ExpressionStatement& statement) {
+              std::vector<const Expression*> outputs;
+              if (appendOutputFunctionCallAssignedLHSExpressions(
+                    statement, outputs, false, false, nullptr)) {
+                for (const auto* output : outputs) checkWrite(*output);
+              }
+              visitor.visitDefault(statement);
+            });
+          loopBody.visit(writes);
+          if (writesIndex) {
+            reason = "unsupported write to the control variable of a runtime-bounded for-loop";
+            return false;
+          }
+          guards.push_back(loop->stopExpr);
         }
         const auto iteration = [&]() {
           if (externalIndex) {
@@ -3269,7 +3394,7 @@ bool SNLSVConstructorImpl::replayFunctionLoopTransfers(
           if (state.broken == one || state.returned == one) requestCurrentForLoopBreak();
           return true;
         };
-        if (loop ? !unrollForLoopStatement(*loop, iteration, reason, updateIndex, bound) :
+        if (loop ? !unrollForLoopStatement(*loop, iteration, reason, updateIndex, bound, runtimeRange) :
                    !unrollStaticLoopStatement(*current, iteration, reason, updateIndex)) return false;
         state.broken = state.continued = zero;
         return true;
@@ -3456,7 +3581,8 @@ bool SNLSVConstructorImpl::resolveSimpleProceduralReturnFunctionCallBits(
   const Statement* unsupportedLoop = nullptr;
   auto transfers = slang::ast::makeVisitor(
     [&](auto& visitor, const slang::ast::ForLoopStatement& loop) {
-      if (loop.stopExpr && isLoopConjunction(stripConversions(*loop.stopExpr))) loopTransfer = true;
+      if (loop.stopExpr && (isLoopConjunction(stripConversions(*loop.stopExpr)) ||
+                           getFunctionRuntimeLoopCeiling(loop))) loopTransfer = true;
       visitLoop(visitor, loop);
     },
     [&](auto& visitor, const slang::ast::ForeachLoopStatement& loop) { visitLoop(visitor, loop); },

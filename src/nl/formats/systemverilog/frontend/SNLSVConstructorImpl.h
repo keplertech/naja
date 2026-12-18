@@ -2738,6 +2738,11 @@ class SNLSVConstructorImpl {
       bool& shouldExecuteBody,
       std::string& failureReason) const;
 
+    static constexpr int64_t kMaxForLoopUnrollIterations = 4096;
+
+    std::optional<int64_t> getFunctionRuntimeLoopCeiling(
+      const slang::ast::ForLoopStatement& loop) const;
+
     bool evaluateForLoopStepRHS(
       const Expression& rhsExpr,
       const Symbol& loopSymbol,
@@ -2765,12 +2770,18 @@ class SNLSVConstructorImpl {
       std::string& failureReason,
       const std::function<void(const Symbol&, int64_t)>& normalExitCallback = {}) const;
 
+    struct ForLoopRange {
+      int64_t initial;
+      int64_t exclusiveUpperBound;
+    };
+
     bool unrollForLoopStatement(
       const slang::ast::ForLoopStatement& forStmt,
       const std::function<bool()>& bodyCallback,
       std::string& failureReason,
       const std::function<void(const Symbol&, int64_t)>& normalExitCallback = {},
-      const Expression* staticStop = nullptr) const;
+      const Expression* staticStop = nullptr,
+      std::optional<ForLoopRange> runtimeRange = std::nullopt) const;
 
     void updateProceduralReplayLoopSymbolFinalValue(
       SNLDesign* design,
