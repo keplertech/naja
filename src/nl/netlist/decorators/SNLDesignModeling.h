@@ -163,6 +163,9 @@ class SNLDesignModeling {
       // must be present together; clear/preset cannot be combined with them.
       std::optional<BooleanExpression> asyncLoad {};
       std::optional<BooleanExpression> asyncLoadData {};
+      // Rising edges of clear and preset independently sample the state
+      // using the same priority as a clock event. Falling edges alone hold.
+      bool sampleClearPresetOnAssertion {false};
     };
     struct SequentialOutput {
       SNLBitTerm* term {nullptr};
@@ -172,12 +175,15 @@ class SNLDesignModeling {
       enum class Kind { FlipFlop, Latch };
       Kind kind {Kind::FlipFlop};
       // For a flip-flop, rising(clockedOn) samples every state. Each state's
-      // optional asyncLoad supplies a separate rising-edge sampling event;
-      // do not replace the two events with rising(clockedOn | asyncLoad).
+      // optional asyncLoad or sampled clear/preset supplies additional
+      // independent rising-edge sampling events.
       // Consumers must implement every event or report the model unsupported.
       BooleanExpression clockedOn {};
       std::vector<SequentialState> states {};
       std::vector<SequentialOutput> outputs {};
+      // Require a known zero-to-one transition on each sampling expression.
+      // Applies to the clock and both sampled clear/preset controls.
+      bool binaryEdges {false};
 
       bool isValid() const {
         return clockedOn.isValid() && !states.empty() && !outputs.empty();

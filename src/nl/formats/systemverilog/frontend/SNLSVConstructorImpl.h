@@ -2892,6 +2892,9 @@ class SNLSVConstructorImpl {
     bool hasDynamicLHSSelection(const Expression& expr) const;
 
     bool extractAlwaysFFChain(const Statement& stmt, AlwaysFFChain& chain) const;
+    bool lowerAsyncSetResetDFF(
+      SNLDesign* design, const TimingControl& timing, const Statement& stmt,
+      const std::optional<slang::SourceRange>& sourceRange, const Symbol& block);
 
     // Lower independent guarded writes, including statically unrolled array writes.
     // Keep data and write enables separate so untouched bits retain their value

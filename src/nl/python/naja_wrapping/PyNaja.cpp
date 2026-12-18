@@ -977,11 +977,42 @@ static PyObject* getOrCreateALDFF(PyObject*, PyObject* args) {
   }
 }
 
+static PyObject* getOrCreateAsyncSetResetDFF(PyObject*, PyObject* args, PyObject* keywords) {
+  Py_ssize_t width = 0;
+  int fallingClock = 0, activeLowSet = 0, activeLowReset = 0, setDominates = 0;
+  int binaryEdges = 0;
+  static const char* names[] = {"width", "falling_clock", "active_low_set",
+      "active_low_reset", "set_dominates", "binary_edges", nullptr};
+  if (!PyArg_ParseTupleAndKeywords(args, keywords, "n|$ppppp:getOrCreateAsyncSetResetDFF",
+          const_cast<char**>(names), &width, &fallingClock, &activeLowSet, &activeLowReset,
+          &setDominates, &binaryEdges)) return nullptr;
+  if (width <= 0) {
+    PyErr_SetString(PyExc_ValueError, "getOrCreateAsyncSetResetDFF: width must be positive");
+    return nullptr;
+  }
+  if (!naja::NL::NLUniverse::get()) {
+    PyErr_SetString(PyExc_RuntimeError, "getOrCreateAsyncSetResetDFF: create an NLUniverse first");
+    return nullptr;
+  }
+  try {
+    return PySNLDesign_Link(naja::NL::NLDB0::getOrCreateAsyncSetResetDFF(size_t(width),
+        {bool(fallingClock), bool(activeLowSet), bool(activeLowReset), bool(setDominates),
+         bool(binaryEdges)}));
+  } catch (const naja::NL::NLException& error) {
+    PyErr_SetString(PyExc_ValueError, error.what());
+    return nullptr;
+  }
+}
+
 static PyMethodDef NajaMethods[] = {
   { "getOrCreateWordBitwiseGate", getOrCreateWordBitwiseGate, METH_VARARGS,
     "Return a canonical word-level gate (lowercase type, operand count, width)."},
   { "getOrCreateALDFF", getOrCreateALDFF, METH_VARARGS,
     "Return the canonical sampled asynchronous-load D flip-flop of the given width."},
+  { "getOrCreateAsyncSetResetDFF", (PyCFunction)getOrCreateAsyncSetResetDFF, METH_VARARGS|METH_KEYWORDS,
+    "getOrCreateAsyncSetResetDFF(width, *, falling_clock=False, active_low_set=False, "
+    "active_low_reset=False, set_dominates=False, binary_edges=False)\n\n"
+    "Return a canonical D flip-flop sampled on clock, set assertion, and reset assertion."},
   { "getContentHashVersion", getContentHashVersion, METH_NOARGS, "Return the content hash format version." },
   { "getContentHashAttributeNames", getContentHashAttributeNames, METH_NOARGS, "Return the fixed content attribute registry." },
   { "getContentHashPropertyNames", getContentHashPropertyNames, METH_NOARGS, "Return the fixed content property registry." },

@@ -617,6 +617,23 @@ cells and held bits retain ordinary flops. Initialization is retained in ``INIT`
 This represents event-sampled RTL behavior, without assuming that reset data is
 stable or converting it to level-sensitive asynchronous set/reset logic.
 
+A SystemVerilog process with one clock edge and separate set and reset assertion edges
+can lower to ``naja_dff_async_sr``. The two leading branches must
+nonblocking-assign all ones and all zeros to the same packed target, with
+branch conditions matching the corresponding assertion edges. Either branch
+can take priority. Releasing the dominant control while the other is still
+asserted holds the output until the next listed edge.
+
+VHDL can use the same event-sampled flop with three explicit ``'event`` and level
+predicates in one guard, joined by ``or``. The clock must be an input, and all
+three signals must be scalar ``bit`` signals in the sensitivity list. Inside
+the guard, an ``if``/``elsif`` priority chain checks the two asserted control
+levels and assigns opposite uniform values to the same whole binary signal.
+Its ``else`` branch assigns the normal data.
+The flop requires known binary transitions, so an initially low clock does
+not produce a falling edge. A VHDL process that checks set and reset levels
+outside the edge guard has different behavior when a control is released.
+
 Asynchronous writes without a faithful mapping are rejected with an
 ``unable to preserve asynchronous reset`` diagnostic, including X/Z reset values
 and reset conditions that do not match the asynchronous event polarity.

@@ -6,6 +6,7 @@
 
 #include <sstream>
 
+#include "NLDB0.h"
 #include "NLException.h"
 
 #include "SNLInstance.h"
@@ -15,12 +16,24 @@
 
 namespace naja::NL {
 
+namespace {
+void checkAsyncSetResetDFFParameter(const SNLParameter* parameter, const std::string& value) {
+  const auto name = parameter->getName();
+  if ((name == NLName("WIDTH") || name == NLName("MODE")) &&
+      NLDB0::isAsyncSetResetDFF(parameter->getDesign()) && value != parameter->getValue()) {
+    throw NLException("Cannot override structural asynchronous set/reset DFF parameter " +
+        name.getString());
+  }
+}
+}
+
 SNLInstParameter::SNLInstParameter(SNLInstance* instance, SNLParameter* parameter, const std::string& value):
   instance_(instance), parameter_(parameter), value_(value)
 {}
 
 SNLInstParameter* SNLInstParameter::create(SNLInstance* instance, SNLParameter* parameter, const std::string& value) {
   preCreate(instance, parameter);
+  checkAsyncSetResetDFFParameter(parameter, value);
   SNLInstParameter* instanceParameter = new SNLInstParameter(instance, parameter, value);
   instanceParameter->postCreate();
   return instanceParameter;
@@ -63,6 +76,7 @@ NLName SNLInstParameter::getName() const {
 }
 
 void SNLInstParameter::setValue(const std::string& value) {
+  checkAsyncSetResetDFFParameter(parameter_, value);
   value_ = value;
   SNLDesignModeling::invalidateTruthTableCache(instance_);
   SNLDesignModeling::invalidateSequentialModelCache(instance_);

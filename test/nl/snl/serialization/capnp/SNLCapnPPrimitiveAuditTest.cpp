@@ -79,6 +79,9 @@ std::vector<PrimitiveCase> primitiveCases(bool wide = true) {
     if (!wide && width == 65) continue;
     for (const auto& [name, create] : sized)
       cases.push_back({name + std::to_string(width), [=] { return create(width); }});
+    cases.push_back({"async_set_reset" + std::to_string(width), [=] {
+      return NLDB0::getOrCreateAsyncSetResetDFF(width, {true, false, true, width != 1, width != 1});
+    }});
     cases.push_back({"equal" + std::to_string(width), [=] { return NLDB0::getOrCreateCompare(width, true); }});
     for (bool sign : {false, true})
       cases.push_back({std::string(sign ? "signed_less" : "unsigned_less") + std::to_string(width),
@@ -238,14 +241,15 @@ std::string state(SNLDesign* top) {
     }
     if (Modeling::hasSequentialModel(model)) {
       const auto& sequential = Modeling::getSequentialModel(instance);
-      out << "sequential " << int(sequential.kind) << '\n';
+      out << "sequential " << int(sequential.kind) << ' ' << sequential.binaryEdges << '\n';
       expression(out, sequential.clockedOn);
       for (const auto& item : sequential.states) {
         expression(out, item.nextState);
         out << bool(item.asyncLoad) << ' ' << bool(item.asyncLoadData) << '\n';
         if (item.asyncLoad) expression(out, *item.asyncLoad);
         if (item.asyncLoadData) expression(out, *item.asyncLoadData);
-        out << bool(item.clear) << ' ' << bool(item.preset) << ' ' << int(item.clearPresetValue) << '\n';
+        out << bool(item.clear) << ' ' << bool(item.preset) << ' ' << int(item.clearPresetValue)
+            << ' ' << item.sampleClearPresetOnAssertion << '\n';
         if (item.clear) expression(out, *item.clear);
         if (item.preset) expression(out, *item.preset);
       }

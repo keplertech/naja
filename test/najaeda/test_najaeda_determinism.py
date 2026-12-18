@@ -1770,6 +1770,17 @@ module top(input logic clk, clear_n, set, d, output logic [1:0] q,
 endmodule
 """)
 
+    def test_systemverilog_async_set_reset(self):
+        self.check_determinism("sv", """
+module top(input logic c, r_n, s, input logic [2:0] d,
+           output logic q, output logic [0:2] p);
+  always_ff @(posedge s or negedge r_n or posedge c)
+    if (!r_n) q <= '0; else if (s) q <= '1; else q <= d[0];
+  always_ff @(negedge c or posedge s or negedge r_n)
+    if (r_n == 1'b0) p <= '1; else if (s) p <= '0; else p <= d ^ 3'b101;
+endmodule
+""")
+
     def test_systemverilog_constant_driven_async_reset(self):
         self.check_determinism("sv", """
 module top(input logic clk, rst, rst_n, enable, input logic [4:0] data,
@@ -2008,6 +2019,28 @@ architecture rtl of top is begin
   process(clk) begin if rising_edge(clk) then
     if en='1' then held<=b; end if;
   end if; end process;
+end;
+""")
+
+    def test_vhdl_sampled_set_reset(self):
+        self.check_determinism("vhd", """
+entity top is
+  port(c, r_n, s : in bit; d : in bit_vector(2 downto 0);
+       q : out bit; p : out bit_vector(0 to 2));
+end;
+architecture rtl of top is begin
+  process(s, c, r_n) begin
+    if (s'event and s = '1') or (r_n'event and r_n = '0') or (c'event and c = '1') then
+      if r_n = '0' then q <= '0'; elsif s = '1' then q <= '1'; else q <= d(0); end if;
+    end if;
+  end process;
+  process(c, r_n, s) begin
+    if (c'event and c = '0') or (s'event and s = '1') or (r_n'event and r_n = '0') then
+      if '0' = r_n then p <= (others => '1');
+      elsif s = '1' then p <= (others => '0');
+      else p <= d xor "101"; end if;
+    end if;
+  end process;
 end;
 """)
 

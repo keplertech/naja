@@ -931,6 +931,58 @@ void SNLSVConstructorImpl::createSequentialLogic(SNLDesign* design, const Instan
         uninferredMemoryWarningThreshold);
     }
 
+    auto markSequentialBlockLowered = [&]() {
+#ifdef NAJA_ENABLE_SV_CONSTRUCTOR_PERF_REPORT
+      ++svPerfReport_.sequentialBlocksLowered;
+      noteSVPerfProgress();
+#endif
+    };
+
+    auto getTopSequentialStatement = [&](const Statement& root) -> const Statement* {
+      const Statement* current = unwrapStatement(root);
+      while (current && current->kind == slang::ast::StatementKind::List) {
+        const Statement* onlyStatement = nullptr;
+        bool sawMultipleStatements = false;
+        const auto& list = current->as<slang::ast::StatementList>().list;
+        for (const auto* item : list) {
+          const Statement* candidate = item ? unwrapStatement(*item) : nullptr;
+          if (!candidate ||
+              isIgnorableSequentialTimingStatement(*candidate) ||
+              candidate->kind == slang::ast::StatementKind::Empty) {
+            continue;
+          }
+          if (candidate->kind == slang::ast::StatementKind::VariableDeclaration) {
+            const auto& declStmt =
+              candidate->as<slang::ast::VariableDeclStatement>();
+            if (declStmt.symbol.getInitializer() == nullptr) {
+              continue;
+            }
+          }
+          if (onlyStatement) {
+            sawMultipleStatements = true;
+            break;
+          }
+          onlyStatement = candidate;
+        }
+        if (!onlyStatement || sawMultipleStatements) {
+          return current;
+        }
+        current = onlyStatement;
+      }
+      return current;
+    };
+    const Statement* topSequentialStmt =
+      stmt ? getTopSequentialStatement(*stmt) : nullptr;
+
+    if (timing && timing->kind == slang::ast::TimingControlKind::EventList &&
+        timing->as<slang::ast::EventListControl>().events.size() == 3) {
+      if (topSequentialStmt && lowerAsyncSetResetDFF(
+            design, *timing, *topSequentialStmt, statementSourceRange, block)) {
+        markSequentialBlockLowered();
+        continue;
+      }
+    }
+
     SNLBitNet* clkNet = nullptr;
     auto clockEdge = slang::ast::EdgeKind::PosEdge;
     const Expression* asyncResetEventExpr = nullptr;
@@ -975,49 +1027,6 @@ void SNLSVConstructorImpl::createSequentialLogic(SNLDesign* design, const Instan
       reportUnsupportedError(reason.str(), blockSourceRange);
       continue;
     }
-
-    auto markSequentialBlockLowered = [&]() {
-#ifdef NAJA_ENABLE_SV_CONSTRUCTOR_PERF_REPORT
-      ++svPerfReport_.sequentialBlocksLowered;
-      noteSVPerfProgress();
-#endif
-    };
-
-    auto getTopSequentialStatement = [&](const Statement& root) -> const Statement* {
-      const Statement* current = unwrapStatement(root);
-      while (current && current->kind == slang::ast::StatementKind::List) {
-        const Statement* onlyStatement = nullptr;
-        bool sawMultipleStatements = false;
-        const auto& list = current->as<slang::ast::StatementList>().list;
-        for (const auto* item : list) {
-          const Statement* candidate = item ? unwrapStatement(*item) : nullptr;
-          if (!candidate ||
-              isIgnorableSequentialTimingStatement(*candidate) ||
-              candidate->kind == slang::ast::StatementKind::Empty) {
-            continue;
-          }
-          if (candidate->kind == slang::ast::StatementKind::VariableDeclaration) {
-            const auto& declStmt =
-              candidate->as<slang::ast::VariableDeclStatement>();
-            if (declStmt.symbol.getInitializer() == nullptr) {
-              continue;
-            }
-          }
-          if (onlyStatement) {
-            sawMultipleStatements = true;
-            break;
-          }
-          onlyStatement = candidate;
-        }
-        if (!onlyStatement || sawMultipleStatements) {
-          return current;
-        }
-        current = onlyStatement;
-      }
-      return current;
-    };
-    const Statement* topSequentialStmt =
-      stmt ? getTopSequentialStatement(*stmt) : nullptr;
 
     if (topSequentialStmt) {
       std::string schedulingFailureReason;

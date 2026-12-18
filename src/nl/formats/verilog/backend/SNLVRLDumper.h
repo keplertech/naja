@@ -266,6 +266,7 @@ class SNLVRLDumper {
     void dumpNajaTableSelectModel(std::ostream& o);
     void dumpNajaDFFModel(std::ostream& o);
     void dumpNajaALDFFModel(std::ostream& o);
+    void dumpNajaAsyncSetResetDFFModel(std::ostream& o);
     void dumpNajaDLatchModel(std::ostream& o);
     void dumpNajaDFFNModel(std::ostream& o);
     void dumpNajaDFFRNModel(std::ostream& o);

@@ -1181,7 +1181,8 @@ class RTLConstructor {
         owner = process;
         const bool partial = a.indices.size() > firstIndex + 1;
         masked |= partial;
-        supported &= process && !process->combinational && !process->asynchronousReset && (!loop || partial) &&
+        supported &= process && !process->combinational && !process->asynchronousReset &&
+            process->sampledEdges.empty() && (!loop || partial) &&
             a.kind == vhdl::AssignmentKind::Signal && a.indices.size() > firstIndex &&
             a.indices[firstIndex]->kind != Expr::Kind::Range && !isStatic(*a.indices[firstIndex]);
       };
@@ -6363,9 +6364,115 @@ class RTLConstructor {
     removeProcessDeclarations(process);
   }
 
+  void lowerSampledSetReset(const vhdl::ClockedProcess& process) {
+    if (!process.variables.empty() || !process.assignments.empty() ||
+        process.statements.size() != 1 || process.statements.front().kind != Statement::Kind::If)
+      fail("sampled set/reset requires one priority chain inside the edge guard");
+    const auto& first = process.statements.front();
+    if (first.alternative.size() != 1 || first.alternative.front().kind != Statement::Kind::If)
+      fail("sampled set/reset requires two priority branches");
+    const auto& second = first.alternative.front();
+    const auto directWrite = [&](const std::vector<Statement>& branch) -> const vhdl::Assignment& {
+      if (branch.size() != 1 || branch.front().kind != Statement::Kind::Assignment ||
+          branch.front().assignment.kind != vhdl::AssignmentKind::Signal ||
+          !branch.front().assignment.indices.empty() ||
+          branch.front().assignment.selector || !branch.front().assignment.value)
+        fail("each sampled set/reset branch must assign one whole signal");
+      return branch.front().assignment;
+    };
+    const auto& firstWrite = directWrite(first.statements);
+    const auto& secondWrite = directWrite(second.statements);
+    const auto& dataWrite = directWrite(second.alternative);
+    if (key(firstWrite.target) != key(dataWrite.target) || key(secondWrite.target) != key(dataWrite.target))
+      fail("sampled set/reset branches must assign the same signal");
+
+    const auto matchingEdge = [&](const Expr& condition) -> const vhdl::ProcessEdge* {
+      if (condition.kind != Expr::Kind::Binary || condition.text != "=") return nullptr;
+      const auto* signal = condition.left.get();
+      const auto* level = condition.right.get();
+      if (signal->kind == Expr::Kind::CharacterLiteral) std::swap(signal, level);
+      if (signal->kind != Expr::Kind::Name || level->kind != Expr::Kind::CharacterLiteral) return nullptr;
+      for (const auto& edge : process.sampledEdges)
+        if (key(edge.signal) == key(*signal) && edge.level == level->text) return &edge;
+      return nullptr;
+    };
+    const auto* firstEdge = matchingEdge(*first.condition);
+    const auto* secondEdge = matchingEdge(*second.condition);
+    if (!firstEdge || !secondEdge || firstEdge == secondEdge)
+      fail("sampled set/reset priority conditions must match two assertion edges");
+    const auto sensitivity = processSensitivity(process);
+    const vhdl::ProcessEdge* clock = nullptr;
+    std::set<SNLBitNet*> edgeNets;
+    for (const auto& edge : process.sampledEdges) {
+      const auto name = key(edge.signal);
+      const auto selected = selection(name);
+      const auto& object = objects_.at(selected.name);
+      if (!sensitivity.names.contains(name) || selected.shape.types != std::vector<std::string>{"bit"} ||
+          selected.shape.size() != 1 || !selected.shape.ranges.empty() ||
+          !edgeNets.insert(object.value.bits[selected.offset]).second)
+        fail("sampled set/reset edges must name distinct scalar bit signals in the sensitivity list");
+      if (&edge != firstEdge && &edge != secondEdge) {
+        clock = &edge;
+        if (!object.input) fail("sampled set/reset clock must be an input");
+      }
+    }
+
+    LocalBindings bindings(*this);
+    addProcessDeclarations(process, bindings);
+    const auto target = selection(dataWrite);
+    const auto& object = objects_.at(target.name);
+    if (object.input || object.constant || object.variable || !target.shape.size() ||
+        target.shape.types.empty() || target.shape.types.back() != "bit" || !target.shape.fields.empty())
+      fail("sampled set/reset requires a writable bit signal or packed bit array");
+    const auto read = [&](const vhdl::Assignment& assignment) {
+      const auto value = expression(*assignment.value, State{}, &target.shape);
+      if (!compatible(target.shape, value.shape)) fail("sampled set/reset assignment target type mismatch");
+      return value.bits;
+    };
+    const auto controlValue = [&](const vhdl::Assignment& assignment) {
+      const auto bits = read(assignment);
+      const auto value = constantValue(bits.front());
+      if (!value || !std::all_of(bits.begin(), bits.end(), [&](auto* bit) {
+            return constantValue(bit) == value;
+          })) fail("sampled set/reset requires uniform binary control values");
+      return *value;
+    };
+    const bool setFirst = controlValue(firstWrite);
+    if (setFirst == controlValue(secondWrite)) fail("sampled set/reset requires opposite control values");
+    const auto data = read(dataWrite);
+    const auto* set = setFirst ? firstEdge : secondEdge;
+    const auto* reset = setFirst ? secondEdge : firstEdge;
+    auto* model = NLDB0::getOrCreateAsyncSetResetDFF(data.size(),
+        {clock->level == "'0'", set->level == "'0'", reset->level == "'0'", setFirst, true});
+    auto* flop = origin(SNLInstance::create(design_, model));
+    const auto connect = [&](const char* pin, const vhdl::ProcessEdge& edge) {
+      const auto selected = selection(key(edge.signal));
+      flop->setTermNet(model->getScalarTerm(NLName(pin)), objects_.at(selected.name).value.bits[selected.offset]);
+    };
+    connect("C", *clock);
+    connect("S", *set);
+    connect("R", *reset);
+    auto* d = model->getBusTerm(NLName("D"));
+    auto* q = model->getBusTerm(NLName("Q"));
+    std::string init;
+    for (size_t i = 0; i < data.size(); ++i) {
+      auto* bit = object.value.bits[target.offset + i];
+      if (!drivers_.insert(bit).second) fail("multiple drivers for clocked signal");
+      flop->setTermNet(d->getBitAtPosition(i), data[i]);
+      flop->setTermNet(q->getBitAtPosition(i), bit);
+      const auto initial = initialValues_.try_emplace(bit, constant(false)).first;
+      init += initial->second->isConstant1() ? '1' : '0';
+      initializedFlops_.insert(bit);
+    }
+    SNLInstParameter::create(flop, model->getParameter(NLName("INIT")),
+        NLDB0::formatDFFInitValue(data.size(), init));
+    removeProcessDeclarations(process);
+  }
+
   void lowerProcess(const vhdl::ClockedProcess& process) {
     DiagnosticScope location(process.span);
     if (process.combinational) { lowerCombinationalProcess(process); return; }
+    if (!process.sampledEdges.empty()) { lowerSampledSetReset(process); return; }
     const auto clockName = key(process.eventSignal);
     auto clock = selection(clockName);
     if (!objects_.at(clockName).input || clock.shape.size() != 1 ||

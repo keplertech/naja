@@ -3877,6 +3877,103 @@ SNLSVConstructorImpl::AsyncEventInfo SNLSVConstructorImpl::getSingleAsyncEventEx
   return info;
 }
 
+bool SNLSVConstructorImpl::lowerAsyncSetResetDFF(
+  SNLDesign* design, const TimingControl& timing, const Statement& stmt,
+  const std::optional<slang::SourceRange>& sourceRange, const Symbol& block) {
+  using Edge = slang::ast::EdgeKind;
+  using Event = slang::ast::SignalEventControl;
+  using BinaryOp = slang::ast::BinaryOperator;
+  AlwaysFFChain chain;
+  if (!extractAlwaysFFChain(stmt, chain) || !chain.resetCond || !chain.enableCond) {
+    return false;
+  }
+  const auto isDirectNBA = [](const AssignAction& action) {
+    return action.rhs && !action.compoundOp && !action.stepDelta &&
+        action.scheduling == ProceduralAssignmentScheduling::NonBlocking;
+  };
+  if (!isDirectNBA(chain.resetAction) || !isDirectNBA(chain.enableAction) ||
+      (chain.hasDefault && !isDirectNBA(chain.defaultAction))) {
+    return false;
+  }
+
+  const auto matchesAssertion = [&](const Expression& condition, const Event& event) {
+    const auto* expr = stripConversions(condition);
+    if (expr && expr->kind == slang::ast::ExpressionKind::BinaryOp) {
+      const auto& binary = expr->as<slang::ast::BinaryExpression>();
+      // Case inequality can select a branch for X or Z. Widened comparisons
+      // can also depend on signedness. Neither is a one-bit polarity test.
+      if ((binary.op != BinaryOp::Equality && binary.op != BinaryOp::Inequality &&
+           binary.op != BinaryOp::CaseEquality) ||
+          getIntegralExpressionBitWidth(binary.left()) != 1 ||
+          getIntegralExpressionBitWidth(binary.right()) != 1) {
+        return false;
+      }
+    }
+    const auto activeHigh = getControlConditionActiveLevel(condition, event.expr);
+    return activeHigh && event.edge == (*activeHigh ? Edge::PosEdge : Edge::NegEdge);
+  };
+  const Event* first = nullptr;
+  const Event* second = nullptr;
+  const Event* clock = nullptr;
+  for (const auto* control : timing.as<slang::ast::EventListControl>().events) {
+    if (!control || control->kind != slang::ast::TimingControlKind::SignalEvent) return false;
+    const auto& event = control->as<Event>();
+    if (event.iffCondition || (event.edge != Edge::PosEdge && event.edge != Edge::NegEdge) ||
+        getIntegralExpressionBitWidth(event.expr) != 1) return false;
+    const bool isFirst = matchesAssertion(*chain.resetCond, event);
+    const bool isSecond = matchesAssertion(*chain.enableCond, event);
+    if (isFirst && isSecond) return false;
+    auto*& slot = isFirst ? first : isSecond ? second : clock;
+    if (slot) return false;
+    slot = &event;
+  }
+  if (!first || !second || !clock) return false;
+
+  auto* clkNet = getSingleBitNet(resolveExpressionNet(design, clock->expr));
+  auto* firstNet = getSingleBitNet(resolveExpressionNet(design, first->expr));
+  auto* secondNet = getSingleBitNet(resolveExpressionNet(design, second->expr));
+  if (!clkNet || !firstNet || !secondNet ||
+      clkNet == firstNet || clkNet == secondNet || firstNet == secondNet) {
+    return false;
+  }
+
+  std::vector<SNLBitNet*> outputBits;
+  PackedNetRef outputRef;
+  if (!resolveAssignmentLHSBits(design, *chain.lhs, outputBits) ||
+      !tryGetPackedNetRef(outputBits, outputRef)) return false;
+  const auto constantControlValue = [&](const AssignAction& action) -> std::optional<bool> {
+    std::vector<SNLBitNet*> bits;
+    if (!resolveConstantExpressionBits(design, *action.rhs, outputBits.size(), bits) ||
+        bits.size() != outputBits.size() || bits.empty()) return std::nullopt;
+    for (const bool value : {false, true}) {
+      auto* constant = getConstNet(design, value);
+      if (std::all_of(bits.begin(), bits.end(), [&](auto* bit) { return bit == constant; })) {
+        return value;
+      }
+    }
+    return std::nullopt;
+  };
+  const auto firstValue = constantControlValue(chain.resetAction);
+  const auto secondValue = constantControlValue(chain.enableAction);
+  if (!firstValue || !secondValue || *firstValue == *secondValue) return false;
+
+  auto dataBits = chain.hasDefault ? buildAssignBits(
+      design, chain.defaultAction, outputRef.net, outputBits, nullptr, sourceRange) : outputBits;
+  if (dataBits.size() != outputBits.size()) return false;
+
+  const bool setFirst = *firstValue;
+  auto* model = NLDB0::getOrCreateAsyncSetResetDFF(outputBits.size(), {
+      clock->edge == Edge::NegEdge,
+      (setFirst ? first : second)->edge == Edge::NegEdge,
+      (setFirst ? second : first)->edge == Edge::NegEdge,
+      setFirst});
+  const slang::ast::ValueSymbol* outputSymbol = nullptr;
+  tryGetRootValueSymbolReference(*chain.lhs, outputSymbol);
+  return createVectorSequentialInstance(design, model, clkNet, "C", dataBits, outputBits,
+      sourceRange, setFirst ? firstNet : secondNet, "S", setFirst ? secondNet : firstNet, "R",
+      outputSymbol ? static_cast<const Symbol*>(outputSymbol) : &block);
+}
+
 bool SNLSVConstructorImpl::isActiveLowResetConditionForSignal(
   const Expression& resetConditionExpr,
   const Expression& resetSignalExpr) const {

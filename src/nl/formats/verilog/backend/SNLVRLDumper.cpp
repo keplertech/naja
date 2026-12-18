@@ -211,7 +211,8 @@ bool isZeroVerilogIntegerLiteral(const std::string& value) {
 
 bool isNajaSequentialModel(const naja::NL::SNLDesign* model) {
   using namespace naja::NL;
-  return NLDB0::isALDFF(model) || NLDB0::isDFF(model) || NLDB0::isDLatch(model) || NLDB0::isDFFN(model) ||
+  return NLDB0::isAsyncSetResetDFF(model) || NLDB0::isALDFF(model) ||
+      NLDB0::isDFF(model) || NLDB0::isDLatch(model) || NLDB0::isDFFN(model) ||
       NLDB0::isDFFRN(model) || NLDB0::isDFFR(model) || NLDB0::isDFFS(model) ||
       NLDB0::isDFFE(model) || NLDB0::isDFFRE(model) ||
       NLDB0::isDFFSE(model) ||
@@ -276,6 +277,9 @@ std::string getEmittedDefaultParameterValue(
       const auto width = instance->getModel()->getTerm(NLName("Q"))->getWidth();
       return NLDB0::getUndefinedDFFInitValue(width);
     }
+  }
+  if (NLDB0::isAsyncSetResetDFF(instance->getModel()) && parameterName == NLName("MODE")) {
+    return "0";
   }
   return parameter->getValue();
 }
@@ -2774,6 +2778,47 @@ void SNLVRLDumper::dumpNajaALDFFModel(std::ostream& o) {
   o << "endmodule //naja_aldff\n";
 }
 
+void SNLVRLDumper::dumpNajaAsyncSetResetDFFModel(std::ostream& o) {
+  o << "module naja_dff_async_sr #(\n";
+  o << "  parameter WIDTH = 1,\n";
+  o << "  parameter [4:0] MODE = 5'b0,\n";
+  o << "  parameter INIT = {WIDTH{1'bx}}\n";
+  o << ") (\n";
+  o << "  input C, S, R,\n";
+  o << "  input [WIDTH-1:0] D,\n";
+  o << "  output reg [WIDTH-1:0] Q\n";
+  o << ");\n";
+  o << "  generate if (INIT !== {WIDTH{1'bx}}) begin : g_init\n";
+  o << "    initial Q = INIT;\n";
+  o << "  end endgenerate\n";
+  o << "  task sample_state;\n";
+  o << "    begin\n";
+  o << "      if (MODE[3] && (S ^ MODE[1])) Q <= {WIDTH{1'b1}};\n";
+  o << "      else if (R ^ MODE[2]) Q <= {WIDTH{1'b0}};\n";
+  o << "      else if (S ^ MODE[1]) Q <= {WIDTH{1'b1}};\n";
+  o << "      else Q <= D;\n";
+  o << "    end\n";
+  o << "  endtask\n";
+  o << "  generate if (MODE[4]) begin : binary_edges\n";
+  o << "    reg [2:0] previous, current;\n";
+  o << "    initial begin\n";
+  o << "      previous = {R, S, C} ^ MODE[2:0];\n";
+  o << "      forever begin\n";
+  o << "        @(C or S or R);\n";
+  o << "        current = {R, S, C} ^ MODE[2:0];\n";
+  o << "        if ((previous[0] === 1'b0 && current[0] === 1'b1) ||\n";
+  o << "            (previous[1] === 1'b0 && current[1] === 1'b1) ||\n";
+  o << "            (previous[2] === 1'b0 && current[2] === 1'b1)) sample_state;\n";
+  o << "        previous = current;\n";
+  o << "      end\n";
+  o << "    end\n";
+  o << "  end else begin : verilog_edges\n";
+  o << "    always @(posedge (C ^ MODE[0]) or posedge (S ^ MODE[1]) or posedge (R ^ MODE[2]))\n";
+  o << "      sample_state;\n";
+  o << "  end endgenerate\n";
+  o << "endmodule //naja_dff_async_sr\n";
+}
+
 void SNLVRLDumper::dumpNajaDFFModel(std::ostream& o) {
   o << "module naja_dff #(\n";
   o << "  parameter WIDTH = 1,\n";
@@ -3278,6 +3323,8 @@ void SNLVRLDumper::dumpNajaPrimitiveFile(const std::filesystem::path& path) {
   dumpNajaTableSelectModel(outFile);
   outFile << '\n';
   dumpNajaALDFFModel(outFile);
+  outFile << '\n';
+  dumpNajaAsyncSetResetDFFModel(outFile);
   outFile << '\n';
   dumpNajaDFFModel(outFile);
   outFile << '\n';
