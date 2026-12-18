@@ -3544,6 +3544,8 @@ class SNLSVConstructorImpl {
       const Expression& conditionExpr,
       const Expression& controlExpr) const;
 
+    SNLBitNet* resolveAsyncResetEventNet(SNLDesign* design, const Expression& expr);
+
     const Expression* getTopLevelSequentialCondition(const Statement* stmt) const;
 
     const Expression* getClockExpression(

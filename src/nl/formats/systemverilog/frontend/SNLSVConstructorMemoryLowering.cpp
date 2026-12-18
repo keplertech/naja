@@ -1570,8 +1570,18 @@ void SNLSVConstructorImpl::finalizeInferredMemories(SNLDesign* design) {
 
     SNLBitNet* rstNet = static_cast<SNLBitNet*>(getConstNet(design, false));
     if (memory.resetSignalExpr) {
-      if (auto* resolved = getSingleBitNet(resolveExpressionNet(design, *memory.resetSignalExpr))) {
+      const bool asyncReset = signature.resetMode == NLDB0::MemoryResetMode::AsyncLow ||
+                              signature.resetMode == NLDB0::MemoryResetMode::AsyncHigh;
+      auto* resolved = asyncReset
+        ? resolveAsyncResetEventNet(design, *memory.resetSignalExpr)
+        : getSingleBitNet(resolveExpressionNet(design, *memory.resetSignalExpr));
+      if (resolved) {
         rstNet = resolved;
+      } else if (asyncReset) {
+        reportUnsupportedError(
+          "Unable to resolve inferred memory asynchronous reset net",
+          getSourceRange(*memory.resetSignalExpr));
+        continue;
       }
     }
     inst->setTermNet(rstTerm, rstNet);
