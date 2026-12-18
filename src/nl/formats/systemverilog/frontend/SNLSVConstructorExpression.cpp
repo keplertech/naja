@@ -1011,14 +1011,23 @@ std::optional<bool> SNLSVConstructorImpl::resolveUnbasedOrStructuredPatternBits(
     return true;
   }
 
-  if (stripped.kind == slang::ast::ExpressionKind::SimpleAssignmentPattern ||
-      stripped.kind == slang::ast::ExpressionKind::ReplicatedAssignmentPattern) {
-    const auto& pattern = stripped.kind == slang::ast::ExpressionKind::SimpleAssignmentPattern
-      ? static_cast<const slang::ast::AssignmentPatternExpressionBase&>(
-          stripped.as<slang::ast::SimpleAssignmentPatternExpression>())
-      : static_cast<const slang::ast::AssignmentPatternExpressionBase&>(
-          stripped.as<slang::ast::ReplicatedAssignmentPatternExpression>());
-    auto elements = pattern.elements();
+  const auto& canonical = stripped.type->getCanonicalType();
+  const slang::ast::AssignmentPatternExpressionBase* pattern = nullptr;
+  if (stripped.kind == slang::ast::ExpressionKind::SimpleAssignmentPattern) {
+    pattern = &stripped.as<slang::ast::SimpleAssignmentPatternExpression>();
+  } else if (stripped.kind == slang::ast::ExpressionKind::ReplicatedAssignmentPattern) {
+    pattern = &stripped.as<slang::ast::ReplicatedAssignmentPatternExpression>();
+  } else if (stripped.kind == slang::ast::ExpressionKind::StructuredAssignmentPattern &&
+             canonical.isUnpackedArray()) {
+    if (!allowUnpackedArrayPatterns || !canonical.hasFixedRange()) {
+      return std::nullopt;
+    }
+    // Slang resolves keyed and default setters to one expression per
+    // element in declaration order, with the element's assignment type.
+    pattern = &stripped.as<slang::ast::StructuredAssignmentPatternExpression>();
+  }
+  if (pattern) {
+    auto elements = pattern->elements();
     std::vector<const Expression*> replicatedElements;
     if (stripped.kind == slang::ast::ExpressionKind::ReplicatedAssignmentPattern) {
       const auto& replicated =
@@ -1035,7 +1044,6 @@ std::optional<bool> SNLSVConstructorImpl::resolveUnbasedOrStructuredPatternBits(
       }
       elements = replicatedElements;
     }
-    const auto& canonical = pattern.type->getCanonicalType();
     if (allowUnpackedArrayPatterns &&
         canonical.isUnpackedArray() && canonical.hasFixedRange()) {
       if (elements.empty()) {
@@ -1045,30 +1053,16 @@ std::optional<bool> SNLSVConstructorImpl::resolveUnbasedOrStructuredPatternBits(
       if (!elementType) {
         return std::nullopt; // LCOV_EXCL_LINE
       }
-      std::optional<size_t> elementWidthBits;
-      if (auto elementRange = getRangeFromType(*elementType)) {
-        elementWidthBits = static_cast<size_t>(elementRange->width());
+      const auto elementWidth = getRepresentableTypeBitWidth(*elementType);
+      if (!elementWidth || !*elementWidth) {
+        return std::nullopt; // LCOV_EXCL_LINE
       }
-      // LCOV_EXCL_START
-      // Legal fixed-size unpacked array element types seen by slang have a
-      // range here; keep the integral fallback for robustness if that changes.
-      if (!elementWidthBits) {
-        const auto& elementCanonical = elementType->getCanonicalType();
-        if (!elementCanonical.isIntegral()) {
-          return std::nullopt;
-        }
-        const auto rawElementWidth = elementCanonical.getBitWidth();
-        if (rawElementWidth <= 0) {
-          return std::nullopt; // LCOV_EXCL_LINE
-        }
-        elementWidthBits = static_cast<size_t>(rawElementWidth);
-      }
-      // LCOV_EXCL_STOP
+      const auto elementWidthBits = static_cast<size_t>(*elementWidth);
 
       const auto arrayRange = canonical.getFixedRange();
       const auto arrayWidth = static_cast<size_t>(arrayRange.width());
       if (arrayWidth != elements.size() ||
-          arrayWidth * *elementWidthBits != targetWidth) {
+          arrayWidth * elementWidthBits != targetWidth) {
         return std::nullopt; // LCOV_EXCL_LINE: slang type checking rejects this shape.
       }
 
@@ -1082,9 +1076,9 @@ std::optional<bool> SNLSVConstructorImpl::resolveUnbasedOrStructuredPatternBits(
         if (!resolveExpressionBits(
               design,
               *elements[patternIndex],
-              *elementWidthBits,
+              elementWidthBits,
               elementBits) ||
-            elementBits.size() != *elementWidthBits) {
+            elementBits.size() != elementWidthBits) {
           return std::nullopt; // LCOV_EXCL_LINE: element type width was checked above.
         }
 
@@ -1093,7 +1087,7 @@ std::optional<bool> SNLSVConstructorImpl::resolveUnbasedOrStructuredPatternBits(
             translated >= static_cast<int32_t>(arrayWidth)) {
           return std::nullopt; // LCOV_EXCL_LINE
         }
-        const auto offset = static_cast<size_t>(translated) * *elementWidthBits;
+        const auto offset = static_cast<size_t>(translated) * elementWidthBits;
         std::copy(elementBits.begin(), elementBits.end(), bits.begin() + offset);
         index += step;
         ++patternIndex;

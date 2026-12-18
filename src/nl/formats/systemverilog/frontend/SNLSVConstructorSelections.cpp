@@ -2266,6 +2266,7 @@ bool SNLSVConstructorImpl::tryApplyCombinationalElementSelectAssignmentForLhs(
   if (!baseExpr || !sameLhs(baseExpr, &trackedLhs)) {
     return true;
   }
+
   handled = true;
 
   const auto& baseType = baseExpr->type->getCanonicalType();
@@ -2279,8 +2280,17 @@ bool SNLSVConstructorImpl::tryApplyCombinationalElementSelectAssignmentForLhs(
     // LCOV_EXCL_STOP
   } // LCOV_EXCL_LINE
 
+  int32_t selectedIndex = 0;
+  const bool hasConstantIndex = getConstantInt32(elementExpr.selector(), selectedIndex);
+  const auto& selectedType = elementExpr.type->getCanonicalType();
   auto elementWidth =
     getElementSelectAssignmentPackedWidth(*baseExpr->type, lhsBits.size());
+  if (!elementWidth && hasConstantIndex && selectedType.isUnpackedArray() &&
+      selectedType.hasFixedRange()) {
+    // A fixed unpacked row occupies one contiguous slice of the flattened
+    // storage. Its width includes all elements of the selected row.
+    elementWidth = getRepresentableTypeBitWidth(selectedType);
+  }
   if ((!elementWidth || !*elementWidth) &&
       !selectsNonBitstreamUnpackedElement(*baseExpr->type)) {
     elementWidth = getIntegralExpressionBitWidth(assignedLHS); // LCOV_EXCL_LINE
@@ -2363,8 +2373,7 @@ bool SNLSVConstructorImpl::tryApplyCombinationalElementSelectAssignmentForLhs(
     return true;
   };
 
-  int32_t selectedIndex = 0;
-  if (getConstantInt32(elementExpr.selector(), selectedIndex)) {
+  if (hasConstantIndex) {
     const auto translated = baseType.getFixedRange().translateIndex(selectedIndex);
     if (translated < 0 || translated >= static_cast<int32_t>(baseType.getFixedRange().width())) {
       std::ostringstream reason;

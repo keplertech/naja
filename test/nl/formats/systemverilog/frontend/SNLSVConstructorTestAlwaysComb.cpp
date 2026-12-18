@@ -2798,6 +2798,45 @@ std::string readLatchReport(const std::filesystem::path& path) {
 }
 }
 
+TEST_F(SNLSVConstructorTestAlwaysComb, unpackedRowAssignmentsPreserveWriteOrder) {
+  const auto directory = createTestDirectory("unpacked_row_write_order");
+  const auto source = directory / "top.sv";
+  std::ofstream(source) << R"(module top(input logic a, b, output logic [7:0] y);
+  typedef struct packed { logic flag; logic value; } item_t;
+  localparam item_t Default = '{flag: 1'b0, value: 1'b1};
+  item_t items [2:1][-1:0];
+  always_comb begin
+    items[2] = '{default: Default};
+    items[1] = items[2];
+    items[2][-1] = '{flag: a, value: b};
+    items[2][-1].value = a;
+    items[1][0].flag = b;
+    y = {items[2][-1], items[2][0], items[1][-1], items[1][0]};
+  end
+endmodule
+)";
+  SNLSVConstructor constructor(library_);
+  constructor.construct(source);
+  auto* top = library_->getSNLDesign(NLName("top"));
+  ASSERT_NE(nullptr, top);
+  auto* a = top->getScalarNet(NLName("a"));
+  auto* b = top->getScalarNet(NLName("b"));
+  auto* y = top->getBusNet(NLName("y"));
+  ASSERT_NE(nullptr, a);
+  ASSERT_NE(nullptr, b);
+  ASSERT_NE(nullptr, y);
+  for (bool aValue : {false, true}) {
+    for (bool bValue : {false, true}) {
+      const std::unordered_map<SNLBitNet*, bool> values {{a, aValue}, {b, bValue}};
+      const unsigned expected = (aValue ? 0xC0 : 0) | 0x15 | (bValue ? 0x02 : 0);
+      for (unsigned bit = 0; bit < 8; ++bit) {
+        EXPECT_EQ(bool(expected & (1u << bit)), evaluateLatchLogic(y->getBit(bit), values))
+          << "a=" << aValue << ", b=" << bValue << ", bit=" << bit;
+      }
+    }
+  }
+}
+
 TEST_F(SNLSVConstructorTestAlwaysComb, inferIncompleteCaseLatchAndReplayReads) {
   const auto directory = createTestDirectory("incomplete_case_latch");
   const auto source = directory / "top.sv";

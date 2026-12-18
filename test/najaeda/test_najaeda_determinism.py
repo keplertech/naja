@@ -1609,6 +1609,23 @@ module top(input logic [2:0] a, b, output logic [11:0] y);
 endmodule
 """)
 
+    def test_systemverilog_combinational_unpacked_rows(self):
+        self.check_determinism("sv", """
+module top(input logic [2:0] data, input logic row, input logic [1:0] col,
+           output logic [2:0] y);
+  typedef struct packed { logic flag; logic [1:0] value; } item_t;
+  localparam item_t Default = '{flag: 1'b0, value: 2'b01};
+  item_t items [0:1][3:1];
+  always_comb begin
+    items[0] = '{default: Default};
+    items[1] = '{item_t'(data), item_t'(3'b010), item_t'(3'b100)};
+    for (int c = 1; c < 3; c++) items[0][c].flag = data[c];
+    items[1][2].value = data[1:0];
+  end
+  assign y = items[row][col];
+endmodule
+""")
+
     def test_systemverilog_indexed_vector_updates(self):
         self.check_determinism("sv", """
 module top(input logic [3:0] index, input logic [3:0] data,
