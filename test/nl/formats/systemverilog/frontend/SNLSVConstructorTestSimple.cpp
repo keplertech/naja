@@ -43981,11 +43981,17 @@ TEST_F(SNLSVConstructorTestSimple, sequentialAsyncConstantResetMatrix) {
         for (const auto& mode : {std::string("direct"), std::string("enabled"),
                                 std::string("explicit_hold"), std::string("partial"),
                                 std::string("ascending"), std::string("partial_reset"),
-                                std::string("assigned"), std::string("assigned_struct")}) {
+                                std::string("assigned"), std::string("assigned_struct"),
+                                std::string("member_control")}) {
           const auto name = "async_constant_" + value + (activeLow ? "_low" : "_high") +
             (negativeClock ? "_neg_" : "_pos_") + mode;
           SCOPED_TRACE(name);
-          const bool enabled = mode != "direct";
+          const bool memberControl = mode == "member_control";
+          const bool enabled = mode != "direct" && !memberControl;
+          const std::string resetControl = memberControl ? "controls.reset" : "rst";
+          const std::string controlDeclarations = memberControl ?
+            "typedef struct packed { logic reset; logic spare; } controls_t;\n"
+            "controls_t controls; assign controls = {rst, enable};\n" : "";
           const std::string target = mode == "partial" ? "q[4:2]" : "q";
           const std::string shape = mode == "partial" ? "[6:0]" :
             mode == "ascending" ? "[0:2]" : "[2:0]";
@@ -43999,10 +44005,10 @@ TEST_F(SNLSVConstructorTestSimple, sequentialAsyncConstantResetMatrix) {
             mode == "assigned" ? "wire [2:0] reset_value; assign reset_value=" + resetValue + ";\n" : "";
           const auto source = "module " + name +
             "(input logic clk,rst,enable, input logic [2:0] data, output logic " + shape + " q);\n"
-            + resetDeclarations +
+            + controlDeclarations + resetDeclarations +
             "always_ff @(" + (negativeClock ? std::string("negedge") : "posedge") +
-            " clk or " + (activeLow ? "negedge" : "posedge") + " rst) begin\n"
-            "if (" + (activeLow ? "!rst" : "rst") + ") " + resetTarget + " <= " +
+            " clk or " + (activeLow ? "negedge " : "posedge ") + resetControl + ") begin\n"
+            "if (" + (activeLow ? "!" : "") + resetControl + ") " + resetTarget + " <= " +
             (resetDeclarations.empty() ? resetValue : "reset_value") + ";\n"
             "else " + (enabled ? "if (enable) " : "") + target + " <= data;\n" +
             (mode == "explicit_hold" ? "else q <= q;\n" : "") + "end endmodule\n";

@@ -1621,6 +1621,7 @@ bool SNLSVConstructorImpl::emitSequentialConditionalAssignment(
   bool useAsyncResetDFFS = false;
   bool useAsyncResetDFFRN = false;
   SNLBitNet* asyncResetControlNet = nullptr;
+  SNLBitNet* candidateResetNet = nullptr;
   if (asyncResetEventExpr && asyncResetEventEdge && !resetBits.empty()) {
     auto* constZero = static_cast<SNLBitNet*>(getConstNet(design, false));
     auto* constOne = static_cast<SNLBitNet*>(getConstNet(design, true));
@@ -1637,8 +1638,7 @@ bool SNLSVConstructorImpl::emitSequentialConditionalAssignment(
         break;
       }
     }
-    auto* candidateResetNet =
-      getSingleBitNet(resolveExpressionNet(design, *asyncResetEventExpr));
+    candidateResetNet = resolveAsyncResetEventNet(design, *asyncResetEventExpr);
     if (candidateResetNet) {
       if (*asyncResetEventEdge == slang::ast::EdgeKind::NegEdge &&
           resetToZero &&
@@ -1684,7 +1684,7 @@ bool SNLSVConstructorImpl::emitSequentialConditionalAssignment(
       const bool activeHighLoad = asyncResetEventEdge &&
         *asyncResetEventEdge == slang::ast::EdgeKind::PosEdge &&
         isActiveHighResetConditionForSignal(resetConditionExpr, *asyncResetEventExpr);
-      auto* load = getSingleBitNet(resolveExpressionNet(design, *asyncResetEventExpr));
+      auto* load = candidateResetNet;
       if (load && (activeLowLoad || activeHighLoad)) {
         if (activeLowLoad) load = createNotBitGate(design, load, resetSourceRange);
         if (clockEdge == slang::ast::EdgeKind::NegEdge)
@@ -3610,6 +3610,28 @@ std::optional<bool> SNLSVConstructorImpl::getControlConditionActiveLevel(
     return equality ? constantBit : !constantBit;
   }
   return std::nullopt;
+}
+
+SNLBitNet* SNLSVConstructorImpl::resolveAsyncResetEventNet(
+  SNLDesign* design,
+  const Expression& expr) {
+  if (auto* bit = getSingleBitNet(resolveExpressionNet(design, expr))) {
+    return bit;
+  }
+
+  // An edge on a fixed one-bit selection uses the selected signal bit.
+  const auto* base = getSelectionBaseExpression(expr);
+  if (!base || base == stripConversions(expr) ||
+      !slang::ast::ValueExpressionBase::isKind(base->kind) ||
+      getIntegralExpressionBitWidth(expr) != 1 || hasDynamicSelectionInLHS(expr)) {
+    return nullptr;
+  }
+  std::vector<SNLBitNet*> bits;
+  if (resolveExpressionBits(design, expr, 1, bits) &&
+      bits.size() == 1 && !bits.front()->isConstant()) {
+    return bits.front();
+  }
+  return nullptr;
 }
 
 const Expression* SNLSVConstructorImpl::getTopLevelSequentialCondition(const Statement* stmt) const {

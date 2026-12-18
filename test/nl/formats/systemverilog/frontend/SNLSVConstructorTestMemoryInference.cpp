@@ -4202,9 +4202,13 @@ TEST_F(
   std::ofstream svFile(svPath);
   ASSERT_TRUE(svFile.good());
   svFile
-    << R"(module direct_sequential_memory_async_low_reset_init_supported(
+    << R"(typedef struct packed {
+  logic clear_n;
+  logic other;
+} controls_t;
+module direct_sequential_memory_async_low_reset_init_supported(
   input  logic       clk_i,
-  input  logic       rst_ni,
+  input  controls_t  controls,
   input  logic       w_v_i,
   input  logic [1:0] w_addr_i,
   input  logic [7:0] w_data_i,
@@ -4212,8 +4216,8 @@ TEST_F(
 );
   logic [7:0] mem [0:3];
 
-  always_ff @(posedge clk_i or negedge rst_ni) begin
-    if (~rst_ni) begin
+  always_ff @(posedge clk_i or negedge controls.clear_n) begin
+    if (~controls.clear_n) begin
       mem <= '{default: '0};
     end else begin
       for (int i = 0; i < 4; i++) begin
@@ -4256,6 +4260,12 @@ endmodule
   EXPECT_EQ("1", rstAsyncParam->getValue());
   EXPECT_EQ("1", rstActiveLowParam->getValue());
   EXPECT_EQ("32'b00000000000000000000000000000000", initParam->getValue());
+  auto* controls = top->getBusTerm(NLName("controls"));
+  ASSERT_NE(nullptr, controls);
+  auto* reset = memoryInst->getModel()->getScalarTerm(NLName("RST"));
+  ASSERT_NE(nullptr, reset);
+  ASSERT_NE(nullptr, controls->getBit(1)->getNet());
+  EXPECT_EQ(controls->getBit(1)->getNet(), memoryInst->getInstTerm(reset)->getNet());
 }
 
 TEST_F(

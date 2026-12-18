@@ -1350,7 +1350,7 @@ void SNLSVConstructorImpl::createSequentialLogic(SNLDesign* design, const Instan
     }
     if (chain.resetCond && asyncResetEventExpr && asyncResetEventEdge && !resetBits.empty()) {
       auto* candidateResetNet =
-        getSingleBitNet(resolveExpressionNet(design, *asyncResetEventExpr));
+        resolveAsyncResetEventNet(design, *asyncResetEventExpr);
       if (candidateResetNet) {
         if (*asyncResetEventEdge == slang::ast::EdgeKind::NegEdge &&
             resetToZero &&

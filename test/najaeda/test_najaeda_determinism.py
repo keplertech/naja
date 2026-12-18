@@ -1754,6 +1754,22 @@ module top(input logic clk, rst, rst_n, enable, input logic [4:0] data,
 endmodule
 """)
 
+    def test_systemverilog_packed_member_async_reset(self):
+        self.check_determinism("sv", """
+typedef struct packed {
+  logic clear_n;
+  logic set;
+} controls_t;
+module top(input logic clk, clear_n, set, d, output logic [1:0] q,
+           output controls_t controls);
+  assign controls = {clear_n, set};
+  always_ff @(negedge controls.clear_n or negedge clk)
+    if (!controls.clear_n) q[0] <= 1'b0; else q[0] <= d;
+  always_ff @(posedge clk or posedge controls.set)
+    if (controls.set == 1'b1) q[1] <= 1'b1; else q[1] <= d;
+endmodule
+""")
+
     def test_systemverilog_constant_driven_async_reset(self):
         self.check_determinism("sv", """
 module top(input logic clk, rst, rst_n, enable, input logic [4:0] data,
