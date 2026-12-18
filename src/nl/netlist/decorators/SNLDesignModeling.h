@@ -157,15 +157,15 @@ class SNLDesignModeling {
       std::optional<BooleanExpression> clear {};
       std::optional<BooleanExpression> preset {};
       ClearPresetValue clearPresetValue {ClearPresetValue::Unknown};
+      // Rising edges of clear and preset independently sample the state
+      // using the same priority as a clock event. Falling edges alone hold.
+      bool sampleClearPresetOnAssertion {false};
       // A rising edge of asyncLoad also samples this state. On either that
       // event or the clock event, active asyncLoad selects asyncLoadData over
       // nextState. Data changes alone do not trigger an update. Both fields
       // must be present together; clear/preset cannot be combined with them.
       std::optional<BooleanExpression> asyncLoad {};
       std::optional<BooleanExpression> asyncLoadData {};
-      // Rising edges of clear and preset independently sample the state
-      // using the same priority as a clock event. Falling edges alone hold.
-      bool sampleClearPresetOnAssertion {false};
     };
     struct SequentialOutput {
       SNLBitTerm* term {nullptr};
@@ -174,6 +174,10 @@ class SNLDesignModeling {
     struct SequentialModel {
       enum class Kind { FlipFlop, Latch };
       Kind kind {Kind::FlipFlop};
+      // Keep the flag beside kind so the inline model does not grow.
+      // Require a known zero-to-one transition on each sampling expression.
+      // Applies to the clock and both sampled clear/preset controls.
+      bool binaryEdges {false};
       // For a flip-flop, rising(clockedOn) samples every state. Each state's
       // optional asyncLoad or sampled clear/preset supplies additional
       // independent rising-edge sampling events.
@@ -181,9 +185,6 @@ class SNLDesignModeling {
       BooleanExpression clockedOn {};
       std::vector<SequentialState> states {};
       std::vector<SequentialOutput> outputs {};
-      // Require a known zero-to-one transition on each sampling expression.
-      // Applies to the clock and both sampled clear/preset controls.
-      bool binaryEdges {false};
 
       bool isValid() const {
         return clockedOn.isValid() && !states.empty() && !outputs.empty();
