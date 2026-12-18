@@ -940,6 +940,19 @@ void SNLSVConstructorImpl::createSequentialLogic(SNLDesign* design, const Instan
       if (clockEvent) {
         clockEdge = clockEvent->edge;
         clkNet = getSingleBitNet(resolveExpressionNet(design, *clockEvent->expr));
+        const auto* clockExpr = stripConversions(*clockEvent->expr);
+        if (!clkNet && clockExpr &&
+            clockExpr->kind == slang::ast::ExpressionKind::MemberAccess &&
+            getIntegralExpressionBitWidth(*clockExpr) == 1) {
+          const auto& member = clockExpr->as<slang::ast::MemberAccessExpression>();
+          if (member.value().type->getCanonicalType().kind == SymbolKind::PackedStructType) {
+            std::vector<SNLBitNet*> clockBits;
+            if (resolveExpressionBits(design, *clockExpr, 1, clockBits) &&
+                clockBits.size() == 1) {
+              clkNet = clockBits.front();
+            }
+          }
+        }
         auto asyncEvent = getSingleAsyncEventExpression(*timing, *clockEvent->expr, clockEvent->edge);
         if (asyncEvent.multiple) {
           std::ostringstream reason;
@@ -952,7 +965,7 @@ void SNLSVConstructorImpl::createSequentialLogic(SNLDesign* design, const Instan
         asyncResetEventEdge = asyncEvent.edge;
       }
     }
-    if (!clkNet) {
+    if (!timing) {
       clkNet = getSingleBitNet(design->getNet(NLName("clk")));
     }
     if (!clkNet) {

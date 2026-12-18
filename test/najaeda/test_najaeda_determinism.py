@@ -876,6 +876,18 @@ module top(input logic clk, en, input logic [1:0] index, data,
 endmodule
 """)
 
+    def test_systemverilog_packed_member_clock(self):
+        self.check_determinism("sv", """
+module top(input logic tick, data_in, reset_n, output logic data_out);
+  struct packed { logic data; logic sample; } signals;
+  assign signals = {data_in, tick};
+  always_ff @(posedge signals.sample or negedge reset_n) begin
+    if (!reset_n) data_out <= 1'b0;
+    else data_out <= signals.data;
+  end
+endmodule
+""")
+
     def test_systemverilog_initializers_async_blocking(self):
         self.check_determinism("sv", """
 module top(input logic clk, rst, a, b, output logic y, held,
