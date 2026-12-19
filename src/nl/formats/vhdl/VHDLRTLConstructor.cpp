@@ -129,6 +129,7 @@ struct Shape {
   std::vector<const void*> declarations;
   bool signedInteger = false;
   bool dynamicBounds = false;
+  int32_t integerLeft = 0;
   void removeOuterType() {
     types.erase(types.begin());
     if (!declarations.empty()) declarations.erase(declarations.begin());
@@ -1433,6 +1434,15 @@ class RTLConstructor {
         expression->kind = Expr::Kind::IntegerLiteral;
         expression->text = std::to_string(value);
         expression->span = declaration.span;
+        if (value < 0) {
+          auto magnitude = std::make_unique<Expr>();
+          magnitude->kind = Expr::Kind::IntegerLiteral;
+          magnitude->text = expression->text.substr(1);
+          magnitude->span = declaration.span;
+          expression->kind = Expr::Kind::Unary;
+          expression->text = "-";
+          expression->left = std::move(magnitude);
+        }
         return expression;
       };
       type.constraint = vhdl::DiscreteRange{bounds.left, bounds.right, bounds.ascending,
@@ -3924,6 +3934,7 @@ class RTLConstructor {
       while (bounds.left >= 0 && (uint64_t(1) << width) <= uint64_t(bounds.right)) ++width;
       Shape result{{"integer"}, {}, bounds.left < 0 ? 32 : width};
       result.signedInteger = bounds.left < 0;
+      result.integerLeft = static_cast<int32_t>(bounds.left);
       return result;
     }
     if (name == "boolean" || name == "bit" || ((stdLogic_ || alias) && name == "std_logic")) {
@@ -6492,10 +6503,15 @@ class RTLConstructor {
         }
         return result;
       }
-      // Scalar integer subtype bounds are not retained by Shape yet. Leave
-      // their initial value unspecified here and reject if storage is needed.
+      if (type.integerWidth) {
+        std::vector<int> bits;
+        const auto value = static_cast<uint32_t>(type.integerLeft);
+        for (size_t i = type.integerWidth; i > 0; --i)
+          bits.push_back((value >> (i - 1)) & 1);
+        return bits;
+      }
       const bool binary = type.enumeration || type.types.back() == "bit" || type.types.back() == "boolean";
-      return std::vector<int>(type.size(), type.integerWidth ? -2 : binary ? 0 : -1);
+      return std::vector<int>(type.size(), binary ? 0 : -1);
     };
     for (const auto& declaration : process.variables) for (const auto& name : declaration.names) {
       auto& object = objects_.at(key(name));
@@ -6512,14 +6528,14 @@ class RTLConstructor {
         const auto value = expression(*declaration.initializer, State{}, &object.value.shape);
         for (size_t i = 0; i < initial.size(); ++i) {
           const auto bit = constantValue(value.bits[i]);
-          initial[i] = bit ? int(*bit) : value.bits[i]->isConstantZ() ? -3 : -1;
+          initial[i] = bit ? int(*bit) : value.bits[i]->isConstantZ() ? -2 : -1;
         }
       }
       for (size_t i = 0; i < object.value.shape.size(); ++i) {
         auto* bit = storage->getBitAtPosition(i);
         bits.push_back(bit);
         variableInitials.emplace(bit, initial[i] >= 0 ? std::optional<bool>{initial[i] != 0} : std::nullopt);
-        if (initial[i] <= -2) unsupportedVariableInitials.insert(bit);
+        if (initial[i] == -2) unsupportedVariableInitials.insert(bit);
       }
       object.value.bits = bits;
       variableStorage.emplace(key(name), std::move(bits));
@@ -6611,7 +6627,7 @@ class RTLConstructor {
           continue;
         }
         if (unsupportedVariableInitials.contains(targets[i]))
-          fail("retained variables require supported initial values; integer defaults and Z initializers are unsupported");
+          fail("retained variables do not support Z initializers");
         written[i] = true;
         if (const auto initial = variableInitials.at(targets[i])) initialValues_[targets[i]] = constant(*initial);
         resetWritten[i] = resetState.variables.at(name)[i] != targets[i];

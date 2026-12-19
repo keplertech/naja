@@ -2387,6 +2387,25 @@ end;
         from test_najaeda_vhdl_intent import PACKAGE, SOURCE
         self.check_determinism("vhd_intent", PACKAGE + SOURCE)
 
+    def test_vhdl_retained_integer_default(self):
+        self.check_determinism("vhd", """
+library ieee;
+use ieee.std_logic_1164.all;
+entity top is port(clk : in bit; y : out bit); end;
+architecture rtl of top is
+begin
+  process(clk)
+    variable count : integer range 11 to 14;
+  begin
+    if rising_edge(clk) then
+      if count = 14 then count := 11;
+      else count := count + 1; end if;
+      if count = 12 then y <= '1'; else y <= '0'; end if;
+    end if;
+  end process;
+end;
+""")
+
     def test_vhdl(self):
         self.check_determinism("vhd", VHDL)
 

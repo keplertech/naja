@@ -8019,20 +8019,70 @@ end;
   for (auto* instance : design->getInstances()) EXPECT_TRUE(NLDB0::isAssign(instance->getModel()));
 }
 
-TEST_F(VHDLConstructorTest, RetainedVariableInitialValuesMustHaveAFaithfulRepresentation) {
-  for (const auto& [declaration, condition] : std::vector<std::pair<std::string, std::string>>{
-      {"variable value : integer range 2 to 7;", "value = 3"},
-      {"variable value : std_ulogic := 'Z';", "value = '1'"}}) {
+TEST_F(VHDLConstructorTest, RetainedIntegerVariablesStartAtSubtypeLeftBound) {
+  for (const int left : {9, -5}) {
+    SCOPED_TRACE(left);
+    const auto name = left > 0 ? "positive_counter" : "negative_counter";
     const auto source = std::string(R"(
 library ieee; use ieee.std_logic_1164.all;
-entity retained_invalid is port(clk : in bit; y : out bit); end;
-architecture rtl of retained_invalid is begin process(clk)
-)") + declaration + " begin if rising_edge(clk) then if " + condition + R"( then y <= '1'; else y <= '0'; end if;
-end if; end process; end;
+entity )") + name + " is port(clk : in bit; y : out bit); end;\n"
+        "architecture rtl of " + name + " is\n"
+        "  subtype count_t is integer range " + std::to_string(left) + " to " + std::to_string(left + 3) + R"(;
+begin
+  process(clk)
+    variable count : count_t;
+  begin
+    if rising_edge(clk) then
+      if count = )" + std::to_string(left + 3) + " then count := " + std::to_string(left) + R"(;
+      else count := count + 1; end if;
+      if count = )" + std::to_string(left + 1) + R"( then y <= '1'; else y <= '0'; end if;
+    end if;
+  end process;
+end;
 )";
-    EXPECT_THROW(VHDLConstructor(library_).construct(source), NLException);
-    EXPECT_TRUE(library_->getSNLDesigns().empty());
+    auto* design = VHDLConstructor(library_).construct(source);
+    ASSERT_NE(design, nullptr);
+    auto* output = design->getScalarTerm(NLName("y"))->getNet();
+    const auto flops = dffBits(design);
+    std::unordered_map<SNLBitNet*, bool> state;
+    for (auto* instance : design->getInstances()) {
+      if (!NLDB0::isDFF(instance->getModel())) continue;
+      const auto* initial = instance->getInstParameter(NLName("INIT"));
+      if (!initial) continue;
+      const auto text = initial->getValue();
+      const auto digits = text.substr(text.find('b') + 1);
+      size_t i = 0;
+      for (auto* bit : instance->getModel()->getTerm(NLName("Q"))->getBits())
+        state[instance->getInstTerm(bit)->getNet()] = digits.at(i++) == '1';
+    }
+    for (const auto& flop : flops) {
+      if (flop.output != output) ASSERT_TRUE(state.contains(flop.output));
+    }
+    for (const bool expected : {true, false, false, false, true}) {
+      auto values = state;
+      std::unordered_set<SNLBitNet*> visiting;
+      for (const auto& flop : flops) state[flop.output] = evaluateRTL(flop.data, values, visiting);
+      EXPECT_EQ(state.at(output), expected);
+    }
   }
+}
+
+TEST_F(VHDLConstructorTest, RetainedVariablesRejectHighImpedanceInitialValues) {
+  EXPECT_THROW(VHDLConstructor(library_).construct(R"(
+library ieee; use ieee.std_logic_1164.all;
+entity retained_invalid is port(clk : in bit; y : out bit); end;
+architecture rtl of retained_invalid is
+begin
+  process(clk)
+    variable value : std_ulogic := 'Z';
+  begin
+    if rising_edge(clk) then
+      if value = '1' then y <= '1'; else y <= '0'; end if;
+    end if;
+  end process;
+end;
+)"), NLException);
+  EXPECT_TRUE(library_->getSNLDesigns().empty());
 }
 
 TEST_F(VHDLConstructorTest, ScalarConditionsApplyVHDL2008ConditionConversion) {
