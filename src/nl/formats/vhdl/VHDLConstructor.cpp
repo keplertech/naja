@@ -251,27 +251,31 @@ SNLDesign* VHDLConstructor::constructInputs(
     progress_.begin("construct");
   }
   std::unordered_set<std::string> loggedCodes;
-  if (!parsed.warnings.empty()) {
-    if (options_.diagnosticsReportPath) {
-      NAJA_LOG_WARN("Only the first occurrence of each VHDL warning code is emitted on the console; "
-                    "all occurrences are written to '{}'", options_.diagnosticsReportPath->string());
-    } else {
-      NAJA_LOG_WARN("Only the first occurrence of each VHDL warning code is emitted on the console; "
-                    "diagnostics reporting is console-only");
+  const auto warn = [&](std::string_view code, std::string_view message, const SNLSourceLoc& location) {
+    if (loggedCodes.empty()) {
+      if (options_.diagnosticsReportPath) {
+        NAJA_LOG_WARN("Only the first occurrence of each VHDL warning code is emitted on the console; "
+                      "all occurrences are written to '{}'", options_.diagnosticsReportPath->string());
+      } else {
+        NAJA_LOG_WARN("Only the first occurrence of each VHDL warning code is emitted on the console; "
+                      "diagnostics reporting is console-only");
+      }
     }
-  }
-  // Report only the new input, not the retained sources reparsed below.
-  for (const auto& warning : parsed.warnings) {
-    const auto [origin, line] = locate(source, inputOrigins, warning.span.start.offset);
-    const auto message = origin + ":" + std::to_string(line) + ":" +
-      std::to_string(warning.span.start.column) + ": warning [" + warning.code + "]: " + warning.message;
-    if (report.is_open()) report << message << '\n';
-    if (loggedCodes.insert(warning.code).second) NAJA_LOG_WARN("{}", message);
-  }
-  if (report.is_open()) {
-    report.flush();
-    if (!report) unsupported("cannot write diagnostics report: " + options_.diagnosticsReportPath->string());
-  }
+    const auto diagnostic = location.file.getString() + ":" + std::to_string(location.line) + ":" +
+        std::to_string(location.column) + ": warning [" + std::string(code) + "]: " + std::string(message);
+    if (report.is_open()) report << diagnostic << '\n';
+    if (loggedCodes.emplace(code).second) NAJA_LOG_WARN("{}", diagnostic);
+  };
+  const auto flushReport = [&] {
+    if (report.is_open()) {
+      report.flush();
+      if (!report) unsupported("cannot write diagnostics report: " + options_.diagnosticsReportPath->string());
+    }
+  };
+  // Report parse warnings only for new inputs.
+  for (const auto& warning : parsed.warnings)
+    warn(warning.code, warning.message, sourceMap.reference(warning.span).range);
+  flushReport();
   // File boundaries are compilation-unit boundaries, even when a malformed
   // file could otherwise be completed by the next file's text.
   for (const auto& [inputPath, text] : inputs) {
@@ -351,7 +355,11 @@ SNLDesign* VHDLConstructor::constructInputs(
     SNLDesign* design = nullptr;
     try {
       const VHDLSourceMap compilationMap(compilation, origins);
-      design = constructVHDLRTL(library_, all.syntax, selected, compilation, libraries, compilationMap, intentSession, progress_ ? &progress_ : nullptr);
+      const auto warnRTL = [&](std::string_view code, std::string_view message, const vhdl::SourceSpan& span) {
+        warn(code, message, compilationMap.reference(span).range);
+      };
+      design = constructVHDLRTL(library_, all.syntax, selected, compilation, libraries, compilationMap,
+          warnRTL, intentSession, progress_ ? &progress_ : nullptr);
     } catch (const VHDLRTLException& exception) {
       const auto offset = exception.span.start.offset;
       size_t start = 0;
@@ -370,6 +378,7 @@ SNLDesign* VHDLConstructor::constructInputs(
     }
     if (!path.empty() || !library_->getName().getString().empty() ||
         !sources->source.empty() || !parsed.syntax.packages.empty()) retain();
+    flushReport();
     return design;
   }
   const auto analyzed = vhdl::Analyzer::analyze(parsed.syntax);

@@ -1103,11 +1103,17 @@ file declarations and other simulation operations remain unsupported.
 In synthesis mode, assertion and report statements are parsed but ignored,
 including their conditions, messages, and severity (even ``failure``).
 Configuration assertions therefore do not validate generic values for now.
-Each load emits one console warning per code (``ignored-assertion`` or
-``ignored-report``). All occurrences, including source locations, are written to
-``naja_vhdl_diagnostics.log``, overwritten per load. Internal re-parsing of
-retained dependencies does not repeat their warnings. Unsupported hardware
-constructs still fail loading. Choose a report path or select console-only output:
+RTL elaboration keeps undriven output bits and undriven bits read from internal
+signals connected to their nets without adding a driver. The
+``undriven-signal`` warning identifies the declaration and counts the affected
+bits. Explicit declaration initializers still supply a value when no driver is
+present.
+
+Each load emits one console warning per code. All occurrences, including source
+locations, are written to ``naja_vhdl_diagnostics.log``, overwritten per load.
+Internal re-parsing of retained dependencies does not repeat their parser
+warnings. Unsupported hardware constructs still fail loading. Choose a report
+path or select console-only output:
 
 .. code-block:: python
 

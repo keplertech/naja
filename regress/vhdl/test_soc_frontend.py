@@ -209,8 +209,18 @@ architecture rtl of probe is begin end;''')
             self.load('12_impure.vhdl')
 
     def test_unused_undriven_output_remains_an_explicit_gap(self):
-        with self.assertRaisesRegex(RuntimeError, 'signal bit has no driver: unused'):
-            self.load('15_unused_output.vhdl')
+        design = self.load('15_unused_output.vhdl')
+        instance = design.getInstance('u')
+        port = instance.getModel().getScalarTerm('unused')
+        self.assertIsNone(instance.getInstTerm(port).getNet())
+        unused = port.getNet()
+        self.assertIsNotNone(unused)
+        self.assertFalse(unused.isConstant())
+        self.assertFalse(any(term.getDirection() == naja.SNLTerm.Direction.Output
+                             for term in unused.getInstTerms()))
+        self.assertIn("15_unused_output.vhdl:3:36: warning [undriven-signal]: "
+                      "output port 'unused' has 1 undriven bit",
+                      (self.directory / 'diagnostics.log').read_text())
 
     def test_string_generic_redeclaration_is_rejected(self):
         with self.assertRaises(RuntimeError):

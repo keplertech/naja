@@ -650,7 +650,7 @@ TEST_F(VHDLConstructorTest, InvalidIndexedRTLPublishesNoDesign) {
       {"process(clk, rst, temp)", "process(clk, rst)"},
       {"temp <= (others => '1')", "temp <= (others => 'Q')"},
       {"signal taps : tap_table", "signal taps : missing_type"},
-      {"taps(n) <=", "taps(n+1) <="},
+      {"taps(n) <=", "taps(33) <="},
       {"temp(n-1) <= feedback", "clk <= feedback"},
       {"temp(n-1) <= feedback", "feedback <= temp(0)"},
       {"if taps(n)(i) = '1'", "if i"},
@@ -4681,7 +4681,6 @@ TEST_F(VHDLConstructorTest, RejectsInvalidConditionalGenerateElaboration) {
   for (const auto* body : {
       "g: if d = '1' generate y <= d; end generate;",
       "g: if 1 generate y <= d; end generate;",
-      "g: if false generate y <= d; end generate;",
       "g: if true generate y <= d; end generate; g: if false generate end generate;",
       "g: if true generate y <= d; end generate; h: if true generate y <= not d; end generate;"}) {
     SCOPED_TRACE(body);
@@ -4820,7 +4819,6 @@ end;
 
 TEST_F(VHDLConstructorTest, RejectsInvalidGenerateLocalDeclarationsWithoutPublishing) {
   for (const auto* body : {
-      "g: if true generate signal local : bit; begin y <= local; end generate;",
       "g: if true generate signal local : bit; begin local <= d; end generate; y <= local;",
       "g: if true generate constant n : integer := 1; begin end generate; h: if n = 1 generate y <= d; end generate;",
       "g: if true generate signal local : bit_vector(n-1 downto 0); constant n : integer := 2; begin y <= local(0); end generate;",
@@ -5445,6 +5443,87 @@ end;
   EXPECT_EQ(count(failedReport, "[ignored-assertion]"), 1);
   EXPECT_EQ(count(failedReport, "[ignored-report]"), 0);
   std::filesystem::remove_all(directory);
+}
+
+TEST_F(VHDLConstructorTest, UndrivenBitsKeepTheirNetsAndWarnAtTheirDeclarations) {
+  const auto directory = std::filesystem::temp_directory_path() / "naja-vhdl-undriven-test";
+  std::filesystem::create_directories(directory);
+  const auto entityPath = directory / "interface.vhd";
+  const auto architecturePath = directory / "implementation.vhd";
+  const auto reportPath = directory / "warnings.log";
+  std::ofstream(entityPath) << R"(entity sample is
+  generic (feature : boolean := false);
+  port (a : in bit;
+        Spare : out bit;
+        Partial : out bit_vector(4 to 6);
+        result : out bit;
+        fixed_value : out bit := '1';
+        local_result : out bit);
+end;
+)";
+  std::ofstream(architecturePath) << R"(architecture rtl of sample is
+  type payload is record
+    data : bit;
+    valid : bit;
+  end record;
+  signal Pending : payload;
+  signal unused : bit;
+begin
+  optional_output: if feature generate
+    Spare <= a;
+    Partial(5) <= a;
+  end generate;
+  Partial(4) <= a;
+  result <= Pending.data;
+  active: if true generate
+    signal Local : bit;
+  begin
+    local_result <= Local;
+  end generate;
+end;
+)";
+  VHDLConstructor::ConstructOptions options;
+  options.diagnosticsReportPath = reportPath;
+  testing::internal::CaptureStdout();
+  auto* top = VHDLConstructor(library_, options).constructFiles({entityPath, architecturePath});
+  const auto console = testing::internal::GetCapturedStdout();
+  std::ifstream input(reportPath);
+  const std::string report((std::istreambuf_iterator<char>(input)), {});
+  std::filesystem::remove_all(directory);
+  ASSERT_NE(top, nullptr);
+  const auto expectUndriven = [](SNLBitNet* bit) {
+    ASSERT_NE(bit, nullptr);
+    EXPECT_FALSE(bit->isConstant());
+    for (auto* term : bit->getInstTerms())
+      EXPECT_NE(term->getDirection(), SNLTerm::Direction::Output);
+  };
+  expectUndriven(top->getScalarTerm(NLName("Spare"))->getNet());
+  auto* partial = top->getBusTerm(NLName("Partial"));
+  auto* a = top->getScalarTerm(NLName("a"))->getNet();
+  EXPECT_EQ(assignSource(partial->getBit(4)->getNet()), a);
+  expectUndriven(partial->getBit(5)->getNet());
+  expectUndriven(partial->getBit(6)->getNet());
+  auto* pending = assignSource(top->getScalarTerm(NLName("result"))->getNet());
+  EXPECT_EQ(pending, top->getBusNet(NLName("Pending"))->getBitAtPosition(0));
+  expectUndriven(pending);
+  auto* local = assignSource(top->getScalarTerm(NLName("local_result"))->getNet());
+  EXPECT_EQ(local, top->getScalarNet(NLName("active.Local")));
+  expectUndriven(local);
+  EXPECT_TRUE(assignSource(top->getScalarTerm(NLName("fixed_value"))->getNet())->isConstant1());
+
+  const std::string warning = "[undriven-signal]";
+  EXPECT_NE(console.find(warning), std::string::npos);
+  EXPECT_EQ(console.find(warning), console.rfind(warning));
+  EXPECT_NE(report.find(entityPath.string() + ":4:9: warning " + warning +
+      ": output port 'Spare' has 1 undriven bit\n"), std::string::npos);
+  EXPECT_NE(report.find(entityPath.string() + ":5:9: warning " + warning +
+      ": output port 'Partial' has 2 undriven bits\n"), std::string::npos);
+  EXPECT_NE(report.find(architecturePath.string() + ":6:10: warning " + warning +
+      ": signal 'Pending' has 1 undriven bit\n"), std::string::npos);
+  EXPECT_NE(report.find(architecturePath.string() + ":16:12: warning " + warning +
+      ": signal 'active.Local' has 1 undriven bit\n"), std::string::npos);
+  EXPECT_EQ(report.find("'unused'"), std::string::npos);
+  EXPECT_EQ(report.find("'fixed_value'"), std::string::npos);
 }
 
 TEST_F(VHDLConstructorTest, SynthesisWarningConsoleOnlyAndInvalidDestinations) {

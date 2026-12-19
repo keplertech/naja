@@ -178,6 +178,7 @@ struct Object {
   bool output = false;
   bool variable = false;
   bool constant = false;
+  vhdl::Name declaration {};
 };
 struct Selection { std::string name; Shape shape; size_t offset = 0; };
 struct MemoryWrite {
@@ -227,6 +228,7 @@ class LibraryContext {
   const std::vector<VHDLLibrarySource>& sources;
   const vhdl::DesignFile& syntax;
   const VHDLSourceMap& sourceMap;
+  const VHDLRTLWarning& warn;
   std::string_view source;
   VHDLIntent::SessionPtr intentSession;
   NajaProgressReporter* progress = nullptr;
@@ -705,8 +707,8 @@ class RTLConstructor {
     for (const auto& [name, object] : generatedObjects_) initializeUndriven(object);
     checkInitialValues();
     for (const auto& [name, object] : objects_)
-      if (!memories_.contains(name)) checkDriven(name, object);
-    for (const auto& [name, object] : generatedObjects_) checkDriven(name, object);
+      if (!memories_.contains(name)) warnIfUndriven(object.declaration.spelling, object);
+    for (const auto& [name, object] : generatedObjects_) warnIfUndriven(name, object);
     NLDB0::registerMemoryReads(design_);
     if (retainingIntent()) VHDLIntent::attach(design_, libraryContext_.intentSession,
         IntentDict{{"status", "available"}, {"language", "vhdl"},
@@ -1009,11 +1011,19 @@ class RTLConstructor {
     return result;
   }
 
-  void checkDriven(const std::string& name, const Object& object) {
+  void warnIfUndriven(const std::string& name, const Object& object) const {
     if (object.variable || object.input || object.constant) return;
-    for (auto* bit : object.value.bits)
-      if (!memoryStorageBits_.contains(bit) && (object.output || reads_.contains(bit)) && !drivers_.contains(bit))
-        fail("signal bit has no driver: " + name);
+    const auto& bits = object.value.bits;
+    const auto undriven = std::count_if(bits.begin(), bits.end(), [&](auto* bit) {
+      return !memoryStorageBits_.contains(bit) && (object.output || reads_.contains(bit)) &&
+          !drivers_.contains(bit);
+    });
+    if (undriven) {
+      libraryContext_.warn("undriven-signal",
+          std::string(object.output ? "output port '" : "signal '") + name + "' has " +
+              std::to_string(undriven) + (undriven == 1 ? " undriven bit" : " undriven bits"),
+          object.declaration.span);
+    }
   }
 
   struct InitializerScope {
@@ -3994,7 +4004,7 @@ class RTLConstructor {
         attachObjectIntent(term, name, type);
       }
     }
-    objects_.emplace(id, Object{{type, std::move(bits)}, input, output, variable});
+    objects_.emplace(id, Object{{type, std::move(bits)}, input, output, variable, false, name});
   }
 
   Selection selection(const std::string& name) {
@@ -6891,9 +6901,10 @@ bool requiresVHDLRTL(const vhdl::DesignFile& syntax) {
 SNLDesign* constructVHDLRTL(NLLibrary* library, const vhdl::DesignFile& syntax,
                           std::string_view top, std::string_view source,
                           const std::vector<VHDLLibrarySource>& libraries,
-                          const VHDLSourceMap& sourceMap, const VHDLIntent::SessionPtr& intentSession,
+                          const VHDLSourceMap& sourceMap, const VHDLRTLWarning& warn,
+                          const VHDLIntent::SessionPtr& intentSession,
                           NajaProgressReporter* progress) {
-  const LibraryContext context{library, libraries, syntax, sourceMap, source, intentSession, progress};
+  const LibraryContext context{library, libraries, syntax, sourceMap, warn, source, intentSession, progress};
   std::set<std::pair<NLLibrary*, std::string>> packages, bodies;
   for (const auto& package : syntax.packages) {
     DiagnosticScope location(package.name.span);
