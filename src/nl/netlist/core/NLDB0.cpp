@@ -35,7 +35,7 @@
 #endif
 namespace {
   // Canonical snapshot identities. Advance NLDB0::LibraryIDVersion when
-  // changing an existing family ID. Keep the variable gate range last.
+  // changing an existing family ID.
   enum : naja::NL::NLID::LibraryID {
     // Root and connectivity.
     RootLibraryID = 0,
@@ -85,8 +85,9 @@ namespace {
     LessSignedLibraryID,
 
     // One ID per GateType; designID carries fan-in or fan-out.
-    // Add fixed families above this final enumerator.
-    ScalarGateLibraryIDBase
+    ScalarGateLibraryIDBase,
+    AsyncSetResetDFFLibraryID = ScalarGateLibraryIDBase +
+        naja::NL::NLDB0::GateType::Unknown
   };
 
   constexpr naja::NL::NLID::DesignID ScalarPrimitiveDesignID = 1;
@@ -113,6 +114,8 @@ namespace {
   constexpr const char* Mux2Prefix = "naja_mux2__w";
   constexpr const char* ALDFFName = "naja_aldff";
   constexpr const char* ALDFFPrefix = "naja_aldff__w";
+  constexpr const char* AsyncSetResetDFFName = "naja_dff_async_sr";
+  constexpr auto AsyncSetResetBinaryEdgeID = naja::NL::NLID::DesignID{1} << 31;
   constexpr const char* DFFName = "naja_dff";
   constexpr const char* DFFPrefix = "naja_dff__w";
   constexpr const char* DLatchName = "naja_dlatch";
@@ -3477,6 +3480,63 @@ bool NLDB0::isALDFF(const SNLDesign* design) {
   return isWidthPrimitive(design, ALDFFLibraryID, ALDFFName, ALDFFPrefix);
 }
 
+SNLDesign* NLDB0::getOrCreateAsyncSetResetDFF(size_t width, AsyncSetResetDFF mode) {
+  constexpr auto modeCount = 16u;
+  if (!width || width >= AsyncSetResetBinaryEdgeID / modeCount) {
+    throw NLException("NLDB0::getOrCreateAsyncSetResetDFF: invalid width");
+  }
+  const unsigned flags = (mode.fallingClock ? 1u : 0u) |
+      (mode.activeLowSet ? 2u : 0u) | (mode.activeLowReset ? 4u : 0u) |
+      (mode.setDominates ? 8u : 0u);
+  const auto id = NLID::DesignID(width * modeCount + flags) |
+      (mode.binaryEdges ? AsyncSetResetBinaryEdgeID : 0);
+  const unsigned verilogMode = flags | (mode.binaryEdges ? 16u : 0u);
+  auto* library = getOrCreatePrimitiveLibrary(AsyncSetResetDFFLibraryID, AsyncSetResetDFFName);
+  if (!library) return nullptr;
+  if (auto* model = library->getSNLDesign(id)) return model;
+  const auto name = getWidthInternalName("naja_dff_async_sr__w", width) +
+      "__m" + std::to_string(verilogMode);
+  auto* model = SNLDesign::create(library, id, SNLDesign::Type::Primitive, NLName(name));
+  SNLParameter::create(model, NLName("WIDTH"), SNLParameter::Type::Decimal, std::to_string(width));
+  SNLParameter::create(model, NLName("MODE"), SNLParameter::Type::Decimal, std::to_string(verilogMode));
+  addDFFInitParameter(model, width);
+  auto* clock = SNLScalarTerm::create(model, Term0ID, SNLTerm::Direction::Input, NLName("C"));
+  auto* data = SNLBusTerm::create(model, Term1ID, SNLTerm::Direction::Input, width - 1, 0, NLName("D"));
+  auto* set = SNLScalarTerm::create(model, Term2ID, SNLTerm::Direction::Input, NLName("S"));
+  auto* reset = SNLScalarTerm::create(model, Term3ID, SNLTerm::Direction::Input, NLName("R"));
+  auto* output = SNLBusTerm::create(model, Term4ID, SNLTerm::Direction::Output, width - 1, 0, NLName("Q"));
+  using Modeling = SNLDesignModeling;
+  using Level = Modeling::SNLActiveLevel;
+  using Role = Modeling::SNLTermRole;
+  Modeling::setTermRole(clock, Role::Clock, mode.fallingClock ? Level::Low : Level::High);
+  Modeling::setTermRole(set, Role::AsyncSet, mode.activeLowSet ? Level::Low : Level::High);
+  Modeling::setTermRole(reset, Role::AsyncReset, mode.activeLowReset ? Level::Low : Level::High);
+  auto dataBits = collectBitTerms(*data);
+  auto outputBits = collectBitTerms(*output);
+  for (auto* bit : dataBits) Modeling::setTermRole(bit, Role::DataInput);
+  for (auto* bit : outputBits) Modeling::setTermRole(bit, Role::DataOutput);
+  dataBits.insert(dataBits.end(), {set, reset});
+  Modeling::addInputsToClockArcs(dataBits, clock);
+  Modeling::addClockToOutputsArcs(clock, outputBits);
+  Modeling::addClockToOutputsArcs(set, outputBits);
+  Modeling::addClockToOutputsArcs(reset, outputBits);
+  auto sequence = makeDB0SequentialModel(model, clock, Modeling::SequentialModel::Kind::FlipFlop,
+      mode.fallingClock);
+  sequence.binaryEdges = mode.binaryEdges;
+  for (auto& state : sequence.states) {
+    using Priority = Modeling::SequentialState::ClearPresetValue;
+    state.clearPresetValue = mode.setDominates ? Priority::One : Priority::Zero;
+    state.sampleClearPresetOnAssertion = true;
+  }
+  Modeling::setSequentialModel(model, sequence);
+  return model;
+}
+
+bool NLDB0::isAsyncSetResetDFF(const SNLDesign* design) {
+  return isWidthPrimitive(design, AsyncSetResetDFFLibraryID, AsyncSetResetDFFName,
+      "naja_dff_async_sr__w");
+}
+
 SNLDesign* NLDB0::getDFF() {
   auto* dffLibrary = getPrimitiveLibrary(DFFLibraryID);
   if (dffLibrary) {
@@ -4371,6 +4431,10 @@ SNLDesign* NLDB0::getOrCreatePrimitive(
     const PrimitiveParameters& parameters) {
   // Width-based families use designID; compound signatures use parameters.
   switch (libraryID) {
+    case AsyncSetResetDFFLibraryID:
+      return getOrCreateAsyncSetResetDFF((designID & ~AsyncSetResetBinaryEdgeID) >> 4,
+          {bool(designID & 1), bool(designID & 2), bool(designID & 4), bool(designID & 8),
+           bool(designID & AsyncSetResetBinaryEdgeID)});
     case ALDFFLibraryID:
       return getOrCreateALDFF(designID);
     case FormalPropertyLibraryID:

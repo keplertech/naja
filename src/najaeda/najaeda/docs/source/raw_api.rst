@@ -755,6 +755,38 @@ clock edges during load, load-data changes between sampling events, deassertion
 without a clock edge, simultaneous assertions, both clock and load polarities,
 feedback/enable paths, vector bit ordering, and fresh-process NajaIF reloads.
 
+Sampled asynchronous set and reset
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Use :func:`najaeda.naja.getOrCreateAsyncSetResetDFF` to instantiate a canonical
+NLDB0 flop directly. Its ports are scalar clock ``C``, set ``S`` and reset ``R``,
+and vector data ``D`` and output ``Q``. Width, clock edge, control polarities,
+priority and edge semantics are structural. ``INIT`` can be set on each
+instance. The HDL loaders construct the primitive for supported SystemVerilog
+and VHDL forms.
+
+The optional state-dictionary field ``sample_clear_preset_on_assertion=True``
+requires a flip-flop with both ``clear`` and ``preset`` expressions.
+``getSequentialModel()`` exposes the field when enabled. The rising edge of
+each expression is an independent sampling event, alongside the rising edge
+of ``clocked_on``. On any of these events, an active clear selects zero, an
+active preset selects one and two active controls select ``clear_preset_value``.
+With both inactive, the state samples ``next_state``. With no event it retains
+its value. In particular, releasing the dominant control while the other
+control is already active leaves the state unchanged until another sampling
+event. Formal consumers must evaluate each edge independently. Static timing
+analysis reports these sampled set/reset flops as unsupported.
+
+``binary_edges=True`` requires a known zero-to-one transition on each sampling
+expression, including the clock. An unknown previous level followed by a known
+active level leaves the state unchanged. This mode is used for VHDL ``bit``
+edge guards. SystemVerilog uses Verilog edge semantics. The flag is also
+available on ``setSequentialModel`` and parameterized model dictionaries, and
+``getSequentialModel()`` exposes it when enabled.
+
+NajaIF reconstructs the canonical NLDB0 model, timing arcs and terminal roles
+on load. Custom modeling decorations follow the serialization limits below.
+
 Defining sequential primitives
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -1491,7 +1523,8 @@ The C++ SNL API remains the semantic source of truth.
 Module functions
     * Canonical word-level bitwise gates: ``getOrCreateWordBitwiseGate(type, nbOperands, width)``.
 
-    * Canonical sampled storage: ``getOrCreateALDFF(width)``.
+    * Canonical sampled storage: ``getOrCreateALDFF(width)`` and
+      :func:`najaeda.naja.getOrCreateAsyncSetResetDFF`.
     * Build and snapshots: :func:`najaeda.naja.getVersion`,
       :func:`najaeda.naja.getGitHash`,
       :func:`najaeda.naja.snapshotManifest`,
@@ -2754,6 +2787,7 @@ Module functions
 .. autosummary::
 
    getOrCreateALDFF
+   getOrCreateAsyncSetResetDFF
    getOrCreateWordBitwiseGate
    getVersion
    getGitHash
@@ -2790,6 +2824,8 @@ Module functions
 .. autofunction:: najaeda.naja.getOrCreateWordBitwiseGate
 
 .. autofunction:: najaeda.naja.getOrCreateALDFF
+
+.. autofunction:: najaeda.naja.getOrCreateAsyncSetResetDFF
 
 .. autofunction:: najaeda.naja.getVersion
 .. autofunction:: najaeda.naja.getGitHash

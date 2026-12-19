@@ -49,7 +49,11 @@ static PyObject* PySNLInstParameter_setValue(PySNLInstParameter* self, PyObject*
     setError("SNLInstParameter.setValue() expects a string as argument");
     return nullptr;
   }
-  selfObject->setValue(PyUnicode_AsUTF8(arg));
+  const char* value = PyUnicode_AsUTF8(arg);
+  if (!value) return nullptr;
+  TRY
+  selfObject->setValue(value);
+  NLCATCH
   Py_RETURN_NONE;
 }
 

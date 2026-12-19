@@ -68,6 +68,57 @@ class SNLDesignModelingTest(unittest.TestCase):
       reg.setSequentialModelFromParameters(["MODE"], [dict(entry,
         states=[dict(state, async_load_data=None)])])
 
+  def testSampledAsynchronousSetReset(self):
+    create = naja.getOrCreateAsyncSetResetDFF
+    for width in (1, 3):
+      reg = create(width, falling_clock=True, active_low_set=True, set_dominates=True)
+      self.assertEqual(reg, create(width, falling_clock=True, active_low_set=True, set_dominates=True))
+      self.assertNotEqual(reg, create(width, falling_clock=True, active_low_set=True))
+      clock = reg.getScalarTerm("C")
+      set_pin = reg.getScalarTerm("S")
+      reset = reg.getScalarTerm("R")
+      self.assertEqual(naja.SNLActiveLevel.Low, clock.getActiveLevel())
+      self.assertEqual(naja.SNLActiveLevel.Low, set_pin.getActiveLevel())
+      self.assertEqual(naja.SNLActiveLevel.High, reset.getActiveLevel())
+      self.assertEqual([set_pin], list(reg.getAsyncSetTerms()))
+      self.assertEqual([reset], list(reg.getAsyncResetTerms()))
+      model = reg.getSequentialModel()
+      self.assertEqual(("not", ("term", clock)), model["clocked_on"])
+      self.assertEqual(width, len(model["states"]))
+      for state in model["states"]:
+        self.assertTrue(state["sample_clear_preset_on_assertion"])
+        self.assertEqual(("term", reset), state["clear"])
+        self.assertEqual(("not", ("term", set_pin)), state["preset"])
+        self.assertEqual("one", state["clear_preset_value"])
+    with self.assertRaises(ValueError):
+      create(0)
+    binary = create(3, falling_clock=True, active_low_set=True, set_dominates=True, binary_edges=True)
+    self.assertNotEqual(reg, binary)
+    self.assertNotIn("binary_edges", reg.getSequentialModel())
+    self.assertTrue(binary.getSequentialModel()["binary_edges"])
+    instance = naja.SNLInstance.create(naja.SNLDesign.create(self.designs, "storage"), reg)
+    mode = reg.getParameter("MODE")
+    with self.assertRaisesRegex(RuntimeError, "Cannot override structural"):
+      naja.SNLInstParameter.create(instance, mode, "0")
+    override = naja.SNLInstParameter.create(instance, mode, mode.getValue())
+    with self.assertRaisesRegex(RuntimeError, "Cannot override structural"):
+      override.setValue("0")
+
+    reg = naja.SNLDesign.createPrimitive(self.primitives, "sampled_sr")
+    pins = {name: naja.SNLScalarTerm.create(reg,
+      naja.SNLTerm.Direction.Output if name == "Q" else naja.SNLTerm.Direction.Input,
+      name) for name in ("C", "D", "S", "R", "Q")}
+    state = dict(name="state", next_state="D", clear="R", preset="S",
+                 clear_preset_value="zero", sample_clear_preset_on_assertion=True)
+    reg.setSequentialModel(clocked_on="C", states=[state], outputs=[(pins["Q"], "state")])
+    self.assertTrue(reg.getSequentialModel()["states"][0]["sample_clear_preset_on_assertion"])
+    reg.setSequentialModel(clocked_on="C", states=[state], outputs=[(pins["Q"], "state")],
+                           binary_edges=True)
+    self.assertTrue(reg.getSequentialModel()["binary_edges"])
+    with self.assertRaisesRegex(RuntimeError, "requires a flip-flop with valid clear and preset"):
+      reg.setSequentialModel(clocked_on="C", states=[dict(state, preset=None)],
+                             outputs=[(pins["Q"], "state")])
+
   def testALDFFFormalConsumerContract(self):
     from itertools import product
 

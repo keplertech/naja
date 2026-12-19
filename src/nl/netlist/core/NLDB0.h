@@ -437,6 +437,19 @@ class NLDB0 {
     static SNLDesign* getOrCreateALDFF(size_t width);
     static bool isALDFF(const SNLDesign* design);
 
+    struct AsyncSetResetDFF {
+      bool fallingClock {false};
+      bool activeLowSet {false};
+      bool activeLowReset {false};
+      bool setDominates {false};
+      bool binaryEdges {false};
+    };
+    /// D flip-flop with shared asynchronous set and reset for all bits.
+    /// A clock edge or either assertion edge samples reset, set and D in
+    /// priority order. Deassertion alone does not update Q.
+    static SNLDesign* getOrCreateAsyncSetResetDFF(size_t width, AsyncSetResetDFF mode);
+    static bool isAsyncSetResetDFF(const SNLDesign* design);
+
     /// \brief Plain negative-edge-triggered D flip-flop.
     /// Pins: C (clock), D (data), Q (output).
     static SNLDesign* getDFFN();

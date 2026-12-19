@@ -1922,11 +1922,19 @@ void SNLDesignModeling::setSequentialModel(
     throw NLException("Cannot add invalid sequential model");
   }
   for (const auto& state : model.states) {
+    if (model.binaryEdges && !state.sampleClearPresetOnAssertion) {
+      throw NLException("Binary edges require sampled clear/preset on every state");
+    }
     if (bool(state.asyncLoad) != bool(state.asyncLoadData) ||
         (state.asyncLoad && (model.kind != SequentialModel::Kind::FlipFlop ||
           state.clear || state.preset || !state.asyncLoad->isValid() ||
           !state.asyncLoadData->isValid()))) {
       throw NLException("Invalid sampled asynchronous load: requires a flip-flop, paired async_load/async_load_data, and no clear/preset");
+    }
+    if (state.sampleClearPresetOnAssertion &&
+        (model.kind != SequentialModel::Kind::FlipFlop ||
+         !state.clear || !state.clear->isValid() || !state.preset || !state.preset->isValid())) {
+      throw NLException("Sampled clear/preset requires a flip-flop with valid clear and preset expressions");
     }
   }
   auto property = getOrCreateProperty(design, NO_PARAMETER);
@@ -2045,6 +2053,13 @@ void SNLDesignModeling::setSequentialModelFromParameters(
       validateExpression(state.nextState, field + ".next_state"); // LCOV_EXCL_LINE: Clang attributes the preceding diagnostic's unreachable fallthrough here; validation is tested.
       if (state.clear) validateExpression(*state.clear, field + ".clear");
       if (state.preset) validateExpression(*state.preset, field + ".preset");
+      if (model.binaryEdges && !state.sampleClearPresetOnAssertion) {
+        fail(field + ": binary edges require sampled clear/preset on every state");
+      }
+      if (state.sampleClearPresetOnAssertion &&
+          (model.kind != SequentialModel::Kind::FlipFlop || !state.clear || !state.preset)) {
+        fail(field + ": sampled clear/preset requires a flip-flop with clear and preset");
+      }
       if (bool(state.asyncLoad) != bool(state.asyncLoadData)) fail(field + ": async_load and async_load_data must be paired");
       if (state.asyncLoad) {
         if (model.kind != SequentialModel::Kind::FlipFlop || state.clear || state.preset)

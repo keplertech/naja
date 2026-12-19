@@ -182,6 +182,14 @@ bool parseSequentialModel(const SNLDesign* selfObject, const char* clockedOn,
     }
     if (fieldPath) *fieldPath = "states[" + std::to_string(i) + "].clear_preset_value";
     if (not parseClearPresetValue(stateObject, state)) return false;
+    if (auto* sampled = PyDict_GetItemString(stateObject, "sample_clear_preset_on_assertion")) {
+      if (!PyBool_Check(sampled)) {
+        if (fieldPath) *fieldPath = "states[" + std::to_string(i) + "].sample_clear_preset_on_assertion";
+        setError("sample_clear_preset_on_assertion must be a bool");
+        return false;
+      }
+      state.sampleClearPresetOnAssertion = sampled == Py_True;
+    }
     for (const auto* field : {"async_load", "async_load_data"}) {
       if (fieldPath) *fieldPath = "states[" + std::to_string(i) + "]." + field;
       const char* expression = getStringField(stateObject, field, false);
@@ -236,13 +244,18 @@ PyObject* PySNLDesign_setSequentialModel(
   PyObject* statesObject = nullptr;
   PyObject* outputsObject = nullptr;
   const char* kind = "flip_flop";
+  PyObject* binaryEdges = Py_False;
   static const char* const keywords[] = {
-      "clocked_on", "states", "outputs", "kind", nullptr};
+      "clocked_on", "states", "outputs", "kind", "binary_edges", nullptr};
   if (not PyArg_ParseTupleAndKeywords(
-          args, kwargs, "sOO|s:SNLDesign.setSequentialModel",
+          args, kwargs, "sOO|s$O:SNLDesign.setSequentialModel",
           const_cast<char**>(keywords),
-          &clockedOn, &statesObject, &outputsObject, &kind)) {
+          &clockedOn, &statesObject, &outputsObject, &kind, &binaryEdges)) {
     setError("malformed SNLDesign.setSequentialModel method");
+    return nullptr;
+  }
+  if (!PyBool_Check(binaryEdges)) {
+    setError("binary_edges must be a bool");
     return nullptr;
   }
   if (not PyList_Check(statesObject) || not PyList_Check(outputsObject)) {
@@ -255,6 +268,7 @@ PyObject* PySNLDesign_setSequentialModel(
   TRY
   SNLDesignModeling::SequentialModel model;
   if (!parseSequentialModel(selfObject, clockedOn, statesObject, outputsObject, kind, model)) return nullptr;
+  model.binaryEdges = binaryEdges == Py_True;
   SNLDesignModeling::setSequentialModel(selfObject, model);
   NLCATCH
   Py_RETURN_NONE;
@@ -339,6 +353,13 @@ PyObject* PySNLDesign_setSequentialModelFromParameters(
       }
     }
     SNLDesignModeling::SequentialModel model;
+    if (auto* binaryEdges = PyDict_GetItemString(entry, "binary_edges")) {
+      if (!PyBool_Check(binaryEdges)) {
+        setContextualError(context, "binary_edges must be a bool");
+        return nullptr;
+      }
+      model.binaryEdges = binaryEdges == Py_True;
+    }
     std::string field;
     try {
       if (!parseSequentialModel(selfObject, clock, states, outputs,
@@ -406,6 +427,13 @@ PyObject* modelToPython(const SNLDesignModeling::SequentialModel& model) {
         "clear", optionalExpressionToPython(state.clear),
         "preset", optionalExpressionToPython(state.preset),
         "clear_preset_value", values[static_cast<size_t>(state.clearPresetValue)]);
+    if (entry && state.sampleClearPresetOnAssertion &&
+        PyDict_SetItemString(entry, "sample_clear_preset_on_assertion", Py_True) < 0) {
+      Py_DECREF(entry);
+      Py_DECREF(states);
+      Py_DECREF(outputs);
+      return nullptr;
+    }
     if (entry && state.asyncLoad) {
       auto* load = optionalExpressionToPython(state.asyncLoad);
       auto* data = optionalExpressionToPython(state.asyncLoadData);
@@ -433,10 +461,15 @@ PyObject* modelToPython(const SNLDesignModeling::SequentialModel& model) {
     }
     Py_DECREF(entry);
   }
-  return Py_BuildValue("{s:s,s:N,s:N,s:N}", "kind",
+  auto* result = Py_BuildValue("{s:s,s:N,s:N,s:N}", "kind",
       model.kind == SNLDesignModeling::SequentialModel::Kind::FlipFlop ? "flip_flop" : "latch",
       "clocked_on", expressionToPython(model.clockedOn, model.clockedOn.root),
       "states", states, "outputs", outputs);
+  if (result && model.binaryEdges && PyDict_SetItemString(result, "binary_edges", Py_True) < 0) {
+    Py_DECREF(result);
+    return nullptr;
+  }
+  return result;
 }
 
 }  // namespace

@@ -205,6 +205,11 @@ struct ContextClause {
 // Restricted positive-edge process syntax; names remain unresolved here.
 enum class ClockEdgeForm { EventAndLevel, RisingEdgeCall, FallingEdgeCall };
 
+struct ProcessEdge {
+    Name signal;
+    std::string level;
+};
+
 struct ClockedProcess {
     Name sensitivity;
     Name eventSignal;
@@ -236,6 +241,7 @@ struct ClockedProcess {
     std::vector<EnumerationTypeDeclaration> enumerationTypes;
     std::vector<SubtypeDeclaration> subtypes;
     std::vector<FunctionDeclaration> functions;
+    std::vector<ProcessEdge> sampledEdges;
 };
 
 struct EntityDeclaration {

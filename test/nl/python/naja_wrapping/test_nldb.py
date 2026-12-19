@@ -159,6 +159,180 @@ endmodule
                                   capture_output=True, text=True)
           self.assertIn("PASS", result.stdout)
 
+  def test_sampled_async_set_reset_verilog(self):
+    with tempfile.TemporaryDirectory() as directory:
+      source = os.path.join(directory, "source.sv")
+      with open(source, "w") as stream:
+        stream.write("""
+module top(input logic c, r_n, s, input logic [2:0] d,
+           output logic q, output logic [0:2] p);
+  always_ff @(posedge s or negedge r_n or posedge c)
+    if (!r_n) q <= '0; else if (s) q <= '1; else q <= d[0];
+  always_ff @(negedge c or posedge s or negedge r_n)
+    if (r_n == 1'b0) p <= '1; else if (s) p <= '0; else p <= d ^ 3'b101;
+endmodule
+""")
+      db = naja.NLDB.create(naja.NLUniverse.get())
+      top = db.loadSystemVerilog([source], diagnostics_report_path=None)
+      expected = [naja.getOrCreateAsyncSetResetDFF(1, active_low_reset=True),
+                  naja.getOrCreateAsyncSetResetDFF(3, falling_clock=True, active_low_set=True,
+                                                 set_dominates=True)]
+      registers = [i.getModel() for i in top.getPrimitiveInstances()
+                   if i.getModel().getName().startswith("naja_dff_async_sr")]
+      self.assertEqual(len(expected), len(registers))
+      self.assertTrue(all(model in registers for model in expected))
+      top.dumpGateLevelVerilog(directory, "netlist.v")
+      if not shutil.which("iverilog") or not shutil.which("vvp"):
+        return
+      with open(os.path.join(directory, "bench.v"), "w") as stream:
+        stream.write("""
+module bench;
+  reg c, r_n, s;
+  reg [2:0] d;
+  wire q;
+  wire [0:2] p;
+  top dut(c, r_n, s, d, q, p);
+  initial begin
+    c=0; r_n=1; s=0; d=3'b011; #1;
+    r_n=0; #1;
+    if ({q,p} !== 4'b0111) $fatal(1, "async assertion");
+    s=1; #1;
+    if ({q,p} !== 4'b0111) $fatal(1, "dominant control");
+    r_n=1; #1;
+    if ({q,p} !== 4'b0111) $fatal(1, "deassertion must hold");
+    c=1; #1;
+    if ({q,p} !== 4'b1111) $fatal(1, "rising clock");
+    c=0; #1;
+    if ({q,p} !== 4'b1000) $fatal(1, "falling clock");
+    s=0; #1;
+    c=1; #1;
+    c=0; #1;
+    if ({q,p} !== 4'b1110) $fatal(1, "normal data path and vector order");
+    $finish;
+  end
+endmodule
+""")
+      subprocess.run(["iverilog", "-g2012", "-s", "bench", "-o", "sim", "bench.v",
+                      "netlist.v", "naja_primitives.v"], cwd=directory, check=True, timeout=30)
+      subprocess.run(["vvp", "sim"], cwd=directory, check=True, timeout=30)
+
+  def test_vhdl_sampled_async_set_reset(self):
+    with tempfile.TemporaryDirectory() as directory:
+      source = os.path.join(directory, "source.vhd")
+      with open(source, "w") as stream:
+        stream.write("""
+entity storage is
+  port(c, r_n, s, d : in bit; q : out bit);
+end;
+architecture rtl of storage is begin
+  process(c, r_n, s) begin
+    if (c'event and c = '0') or (r_n'event and r_n = '0') or (s'event and s = '1') then
+      if r_n = '0' then q <= '0';
+      elsif s = '1' then q <= '1';
+      else q <= d;
+      end if;
+    end if;
+  end process;
+end;
+""")
+      if shutil.which("nvc"):
+        bench = os.path.join(directory, "bench.vhd")
+        with open(bench, "w") as stream:
+          stream.write("""
+entity bench is end;
+architecture test of bench is
+  signal c, s, q : bit := '0';
+  signal r_n, d : bit := '1';
+begin
+  dut : entity work.storage port map(c, r_n, s, d, q);
+  process begin
+    wait for 1 ns;
+    assert q = '0' report "initial low clock must not sample D" severity failure;
+    r_n <= '0';
+    wait for 1 ns;
+    s <= '1';
+    wait for 1 ns;
+    assert q = '0' report "reset must take priority" severity failure;
+    r_n <= '1';
+    wait for 1 ns;
+    assert q = '0' report "reset release must hold" severity failure;
+    c <= '1';
+    wait for 1 ns;
+    assert q = '0' report "rising clock must hold" severity failure;
+    c <= '0';
+    wait for 1 ns;
+    assert q = '1' report "falling clock must sample set" severity failure;
+    wait;
+  end process;
+end;
+""")
+        subprocess.run(["nvc", "--std=2008", "-a", source, bench, "-e", "bench", "-r"],
+                       cwd=directory, check=True, timeout=30)
+      db = naja.NLDB.create(naja.NLUniverse.get())
+      with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        top = db.loadVHDL([source], diagnostics_report_path=None)
+      flops = list(top.getPrimitiveInstances())
+      self.assertEqual(len(flops), 1)
+      model = naja.getOrCreateAsyncSetResetDFF(
+          1, falling_clock=True, active_low_reset=True, binary_edges=True)
+      self.assertEqual(flops[0].getModel(), model)
+      self.assertTrue(model.getSequentialModel()["binary_edges"])
+      top.dumpGateLevelVerilog(directory, "netlist.v")
+      if not shutil.which("iverilog") or not shutil.which("vvp"):
+        return
+      with open(os.path.join(directory, "bench.v"), "w") as stream:
+        stream.write("""
+module bench;
+  reg c, s, r_n, d;
+  wire q;
+  storage dut(c, r_n, s, d, q);
+  initial begin
+    c=0; s=0; r_n=1; d=1; #1;
+    if (q !== 0) $fatal(1, "initial low clock must not sample D");
+    r_n=0; #1; s=1; #1;
+    if (q !== 0) $fatal(1, "reset must take priority");
+    r_n=1; #1;
+    if (q !== 0) $fatal(1, "reset release must hold");
+    c=1; #1;
+    if (q !== 0) $fatal(1, "rising clock must hold");
+    c=0; #1;
+    if (q !== 1) $fatal(1, "falling clock must sample set");
+    r_n=1'bx; #1; r_n=0; #1;
+    if (q !== 1) $fatal(1, "unknown-to-low reset must hold");
+    r_n=1; #1; r_n=0; #1;
+    if (q !== 0) $fatal(1, "known falling reset must sample");
+    $finish;
+  end
+endmodule
+""")
+      subprocess.run(["iverilog", "-g2012", "-s", "bench", "-o", "sim", "bench.v",
+                      "netlist.v", "naja_primitives.v"], cwd=directory, check=True, timeout=30)
+      subprocess.run(["vvp", "sim"], cwd=directory, check=True, timeout=30)
+
+  def test_vhdl_sampled_async_set_reset_rejects_nonbinary_control(self):
+    source = """
+library ieee;
+use ieee.std_logic_1164.all;
+entity top is
+  port(c, r_n, d : in bit; s : in std_logic; q : out bit);
+end;
+architecture rtl of top is begin
+  process(c, r_n, s) begin
+    if (c'event and c = '1') or (r_n'event and r_n = '0') or (s'event and s = '1') then
+      if r_n = '0' then q <= '0';
+      elsif s = '1' then q <= '1';
+      else q <= d;
+      end if;
+    end if;
+  end process;
+end;
+"""
+    with warnings.catch_warnings():
+      warnings.simplefilter("ignore", RuntimeWarning)
+      with self.assertRaisesRegex(RuntimeError, "distinct scalar bit signals"):
+        self._load_specializations("vhd", source)
+
   def test_selected_top_retains_source_name_with_parameter_overrides(self):
     source = """
 module tile #(parameter int WIDTH=3)(input [WIDTH-1:0] a,output [WIDTH-1:0] y);

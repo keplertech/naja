@@ -1432,7 +1432,34 @@ private:
         if (!expectWord("begin") || !expectWord("if")) return std::nullopt;
         const auto guardIndex = index_;
         const auto guardDiagnostics = result_.diagnostics.size();
-        if (!parseClockGuard(process)) {
+        auto firstEdge = parseClockPredicate();
+        if (firstEdge && firstEdge->eventSignal && acceptWord("or")) {
+            const auto addEdge = [&](ClockPredicate& edge) {
+                if (edge.form != ClockEdgeForm::EventAndLevel ||
+                    !edge.eventSignal || !edge.levelSignal ||
+                    nameKey(*edge.eventSignal) != nameKey(*edge.levelSignal) ||
+                    (edge.level != "'0'" && edge.level != "'1'")) {
+                    error("sampled set/reset requires matching 'event and level predicates", current().span);
+                    return false;
+                }
+                process.sampledEdges.push_back({std::move(*edge.eventSignal), std::move(edge.level)});
+                return true;
+            };
+            if (!addEdge(*firstEdge)) return std::nullopt;
+            do {
+                auto edge = parseClockPredicate();
+                if (!edge || !addEdge(*edge)) return std::nullopt;
+            } while (acceptWord("or"));
+            if (process.sampledEdges.size() != 3) {
+                error("sampled set/reset requires exactly three edge predicates", current().span);
+                return std::nullopt;
+            }
+            if (!expectWord("then")) return std::nullopt;
+        } else {
+            index_ = guardIndex;
+            result_.diagnostics.resize(guardDiagnostics);
+        }
+        if (process.sampledEdges.empty() && !parseClockGuard(process)) {
             index_ = guardIndex;
             result_.diagnostics.resize(guardDiagnostics);
             auto reset = parseExpression(0);

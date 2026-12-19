@@ -488,6 +488,10 @@ void buildStateRelationships(LeafArcsBuilder& graph, const LeafNodes& nodes, con
         [](const auto& state) { return bool(state.asyncLoad); })) {
     fail(occurrence, "sampled asynchronous-load timing analysis is unsupported");
   }
+  if (std::any_of(seq.states.begin(), seq.states.end(),
+        [](const auto& state) { return state.sampleClearPresetOnAssertion; })) {
+    fail(occurrence, "sampled asynchronous set/reset timing analysis is unsupported");
+  }
   if (seq.kind == Model::SequentialModel::Kind::Latch) {
     if (NLDB0::isDLatch(model) && instance->getInstTerms().size() == 3) {
       try {
