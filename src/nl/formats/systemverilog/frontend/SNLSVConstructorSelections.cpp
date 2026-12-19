@@ -6,6 +6,34 @@
 
 namespace naja::NL::svconstructor {
 
+namespace {
+
+int64_t packedSelectionIndexAdjustment(
+  const slang::ConstantRange& range, size_t sliceElements, bool indexedDown) {
+  const bool ascending = range.left < range.right;
+  const auto span = static_cast<int64_t>(sliceElements - 1);
+  return int64_t(range.right) + (indexedDown && !ascending ? span : 0) -
+    (!indexedDown && ascending ? span : 0);
+}
+
+std::optional<int64_t> getResolvedConstantSelectionIndex(
+  const std::vector<SNLBitNet*>& bits, bool isSigned) {
+  // An index this far from zero cannot overlap a range with 32-bit bounds,
+  // even after accounting for the width of an indexed part-select.
+  constexpr int64_t limit = int64_t{1} << 33;
+  const auto* signBit = bits.back();
+  int64_t index = isSigned && signBit && signBit->isConstant1() ? -1 : 0;
+  for (auto bit = bits.rbegin(); bit != bits.rend(); ++bit) {
+    if (!*bit || (!(*bit)->isConstant0() && !(*bit)->isConstant1())) {
+      return std::nullopt;
+    }
+    index = std::clamp(2 * index + (*bit)->isConstant1(), -limit, limit);
+  }
+  return index;
+}
+
+} // namespace
+
 bool SNLSVConstructorImpl::resolveFixedUnpackedArraySelectionBits(
   SNLDesign* design,
   const Expression& expr,
@@ -1621,9 +1649,7 @@ bool SNLSVConstructorImpl::createIndexedVectorSelect(
   const auto source = getSourceRange(expression);
   const bool ascending = range.left < range.right;
   const bool indexedDown = expression.getSelectionKind() == slang::ast::RangeSelectionKind::IndexedDown;
-  const int64_t adjustment = int64_t(range.right) +
-      (indexedDown && !ascending ? int64_t(sliceElements - 1) : 0) -
-      (!indexedDown && ascending ? int64_t(sliceElements - 1) : 0);
+  const auto adjustment = packedSelectionIndexAdjustment(range, sliceElements, indexedDown);
   bool isSigned = expression.left().type->isSigned();
   if (ascending || adjustment || elementWidth != 1) {
     size_t extra = 0;
@@ -1676,9 +1702,7 @@ bool SNLSVConstructorImpl::buildPackedSelectionOffset(
   if (!width || !*width ||
       (offset.empty() && !resolveExpressionBits(design, index, *width, offset))) return false;
   const bool ascending = range.left < range.right;
-  const int64_t adjustment = int64_t(range.right) +
-      (indexedDown && !ascending ? int64_t(sliceElements - 1) : 0) -
-      (!indexedDown && ascending ? int64_t(sliceElements - 1) : 0);
+  const auto adjustment = packedSelectionIndexAdjustment(range, sliceElements, indexedDown);
   isSigned = index.type->isSigned();
   if (ascending || adjustment || elementWidth != 1) {
     size_t extra = 0;
@@ -1862,11 +1886,27 @@ bool SNLSVConstructorImpl::tryApplyVectorUpdate(
   const auto width = getIntegralExpressionBitWidth(*index);
   if (!width || !*width) return true;
   std::vector<SNLBitNet*> offset;
-  if (!resolveExpressionBits(design, *index, *width, offset)) return true;
+  if (!resolveExpressionBits(design, *index, *width, offset) || offset.empty()) return true;
   std::vector<SNLBitNet*> replacement;
   if (!buildCombinationalAssignBits(design, action, updateWidth, replacement, nullptr, failureReason))
     return false;
   handled = true;
+  // An inlined argument or an earlier assignment can supply a constant
+  // selector even when the expression itself could not be folded.
+  if (const auto resolvedIndex = getResolvedConstantSelectionIndex(offset, index->type->isSigned())) {
+    const auto adjustment = packedSelectionIndexAdjustment(range, sliceElements, indexedDown);
+    const auto start = range.left < range.right
+      ? adjustment - *resolvedIndex : *resolvedIndex - adjustment;
+    // Clip in element units so the RHS slice stays aligned with the write.
+    const auto first = std::max<int64_t>(0, -start);
+    const auto end = std::min<int64_t>(sliceElements, int64_t(count) - start);
+    if (first < end) {
+      std::copy_n(replacement.begin() + first * elementWidth, (end - first) * elementWidth,
+                  dataBits.begin() + (start + first) * elementWidth);
+    }
+    return true;
+  }
+
   const auto source = getSourceRange(assignedLHS);
   bool isSigned = false;
   if (!buildPackedSelectionOffset(design, *index, range, elementWidth,
