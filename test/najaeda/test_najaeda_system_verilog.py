@@ -81,6 +81,76 @@ class NajaEDASystemVerilogTest(unittest.TestCase):
                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             self.assertEqual(0, result.returncode, result.stdout)
 
+    def test_enum_offset_in_unrolled_struct_array_write(self):
+        rtl = """
+        module source(input logic a, output logic y);
+          assign y = a;
+        endmodule
+        module dut(input logic a, input logic [2:0] b, output logic [3:0] y);
+          typedef enum logic [2:0] {START = 1} offset_t;
+          typedef struct packed {logic value; logic flag;} item_t;
+          item_t items[4];
+          source u(a, items[0].value);
+          always_comb begin
+            for (int unsigned i = 0; i < 3; i++)
+              items[INDEX].value = b[i];
+          end
+          assign y = {items[3].value, items[2].value, items[1].value, items[0].value};
+        endmodule
+        """
+        for index in ("1 + i", "START + i", "i + START"):
+            with self.subTest(index=index), tempfile.TemporaryDirectory() as directory:
+                netlist.reset()
+                path = Path(directory) / "dut.sv"
+                path.write_text(rtl.replace("INDEX", index))
+                netlist.load_system_verilog(str(path), diagnostics_report_path=None)
+                design = naja.NLUniverse.get().getTopDesign()
+                models = [inst.getModel().getName() for inst in design.getInstances()]
+                self.assertFalse(any(name.startswith(("naja_add", "naja_dlatch", "naja_mux2"))
+                                     for name in models), models)
+                items = design.getBusNet("items")
+                for bit_index in range(1, 8, 2):
+                    drivers = [term for term in items.getBit(bit_index).getComponents()
+                               if isinstance(term, naja.SNLInstTerm) and
+                               term.getDirection() == naja.SNLTerm.Direction.Output]
+                    self.assertEqual(1, len(drivers), bit_index)
+                    if bit_index == 7:
+                        self.assertEqual("u", drivers[0].getInstance().getName())
+
+    def test_dynamic_struct_array_write_with_external_driver(self):
+        rtl = """
+        module source(input logic a, output logic y);
+          assign y = a;
+        endmodule
+        module dut(input logic a, sel, output logic [1:0] y);
+          typedef struct packed {logic data; logic flag;} pair_t;
+          pair_t items[2];
+          always_comb items[sel].data = a;
+          DRIVER
+          assign y = {items[1].data, items[0].data};
+        endmodule
+        """
+        cases = (
+            ("source u(a, items[0].flag);", False),
+            ("source u(a, items[0].data);", True),
+            ("always_comb items[0].data = sel;", True),
+        )
+        for driver, conflicting in cases:
+            with self.subTest(driver=driver), tempfile.TemporaryDirectory() as directory:
+                netlist.reset()
+                path = Path(directory) / "dut.sv"
+                path.write_text(rtl.replace("DRIVER", driver))
+                if conflicting:
+                    with self.assertRaisesRegex(naja.SystemVerilogUnsupportedError,
+                                                "Multiple drivers on latch output"):
+                        netlist.load_system_verilog(str(path), diagnostics_report_path=None)
+                else:
+                    netlist.load_system_verilog(str(path), diagnostics_report_path=None)
+                    design = naja.NLUniverse.get().getTopDesign()
+                    latches = [inst for inst in design.getInstances()
+                               if inst.getModel().getName() == "naja_dlatch"]
+                    self.assertEqual(2, len(latches))
+
     def test_word_compare_widths(self):
         for expression, cell in (
             ("a > b", "naja_lt__w3"),
