@@ -4933,16 +4933,25 @@ bool SNLSVConstructorImpl::isExhaustiveConstantCase(
   const slang::ast::CaseStatement& caseStmt) const {
   const bool wildcard =
     caseStmt.condition == slang::ast::CaseStatementCondition::WildcardXOrZ;
-  if (caseStmt.defaultCase ||
-      (!wildcard && caseStmt.condition != slang::ast::CaseStatementCondition::Normal)) {
+  if (!wildcard && caseStmt.condition != slang::ast::CaseStatementCondition::Normal) {
     return false; // LCOV_EXCL_LINE
   }
 
+  const bool hasDefault = caseStmt.defaultCase != nullptr;
   auto selectorWidth = getIntegralExpressionBitWidth(caseStmt.expr);
+  if (hasDefault) {
+    // Prove coverage in the elaborated comparison type before discarding an
+    // explicit default. Conversions can change the label or selector bits.
+    const auto& type = caseStmt.expr.type->getCanonicalType();
+    if (!type.isIntegral()) return false;
+    selectorWidth = type.getBitWidth();
+  }
   if (!selectorWidth || *selectorWidth == 0 || *selectorWidth > 12) {
     return false; // LCOV_EXCL_LINE
   }
 
+  slang::ast::EvalContext context(slang::ast::ASTContext(
+    compilation_->getRoot(), slang::ast::LookupLocation::max));
   const auto valueCount = static_cast<size_t>(1ULL << *selectorWidth);
   std::vector<bool> covered(valueCount, false);
   for (const auto& item : caseStmt.items) {
@@ -4978,10 +4987,22 @@ bool SNLSVConstructorImpl::isExhaustiveConstantCase(
         continue;
       }
       uint64_t itemValue = 0;
-      if (!getConstantUnsigned(*itemExpr, itemValue) ||
-          itemValue >= static_cast<uint64_t>(valueCount)) {
+      if (hasDefault) {
+        const auto& type = itemExpr->type->getCanonicalType();
+        if (!type.isIntegral() || type.getBitWidth() != *selectorWidth ||
+            shouldSkipRuntimeConstantEval(*itemExpr)) {
+          return false;
+        }
+        auto value = itemExpr->eval(context);
+        if (!value || !value.isInteger() || value.integer().hasUnknown()) return false;
+        value.integer().setSigned(false);
+        const auto encoding = value.integer().as<uint64_t>();
+        if (!encoding) return false;
+        itemValue = *encoding;
+      } else if (!getConstantUnsigned(*itemExpr, itemValue)) {
         return false; // LCOV_EXCL_LINE
       }
+      if (itemValue >= valueCount) return false;
       covered[static_cast<size_t>(itemValue)] = true;
     }
   }

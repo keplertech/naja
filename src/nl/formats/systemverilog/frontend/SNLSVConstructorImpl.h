@@ -3286,6 +3286,9 @@ class SNLSVConstructorImpl {
       bool& handled,
       const std::unordered_set<const slang::ast::ValueSymbol*>* replaySymbols = nullptr);
 
+    bool useLastCombinationalCaseItemAsFallback(
+      const slang::ast::CaseStatement& caseStmt);
+
     bool applyCombinationalStatementForLhs(
       SNLDesign* design,
       const Statement& stmt,

@@ -36,6 +36,40 @@ class NajaEDASystemVerilogTest(unittest.TestCase):
                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             self.assertEqual(0, result.returncode, result.stdout)
 
+    def test_enum_case_with_empty_default(self):
+        for last_arm, default_body, qualifier, latches in (
+            ("D: next_state = A;", ";", "unique ", 0),
+            ("D: next_state = A;", "begin end", "", 0),
+            ("", ";", "unique ", 2),
+            ("D: ;", ";", "unique ", 2),
+        ):
+            with self.subTest(last_arm=last_arm, default_body=default_body,
+                              qualifier=qualifier), tempfile.TemporaryDirectory() as directory:
+                netlist.reset()
+                path = Path(directory) / "dut.sv"
+                path.write_text(f"""module dut(input logic clk, reset_n, advance,
+                                               output logic [1:0] y);
+                  typedef enum logic [1:0] {{A, B, C, D}} state_t;
+                  state_t state, next_state;
+                  always_comb
+                    {qualifier}case (state)
+                      A: next_state = advance ? B : A;
+                      B: next_state = C;
+                      C: next_state = D;
+                      {last_arm}
+                      default: {default_body}
+                    endcase
+                  always_ff @(posedge clk or negedge reset_n)
+                    if (!reset_n) state <= A;
+                    else state <= next_state;
+                  assign y = state;
+                endmodule""")
+                netlist.load_system_verilog(str(path), diagnostics_report_path=None)
+                models = [instance.getModel().getName()
+                          for instance in naja.NLUniverse.get().getTopDesign().getInstances()]
+                self.assertEqual(latches, models.count("naja_dlatch"), models)
+                self.assertEqual(1, models.count("naja_dffrn__w2"), models)
+
     def test_word_compare_widths(self):
         for expression, cell in (
             ("a > b", "naja_lt__w3"),
