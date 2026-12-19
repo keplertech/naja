@@ -276,6 +276,7 @@ void SNLSVConstructorImpl::construct(const SNLSVConstructor::Paths& paths) {
   handledInitialBlocks_.clear();
   readMemoryImages_.clear();
   readValueSymbols_.reset();
+  proceduralReferenceOwners_.reset();
   loweredNetInitializers_.clear();
   loweredVariableInitializers_.clear();
   inlinedCallNets_.clear();

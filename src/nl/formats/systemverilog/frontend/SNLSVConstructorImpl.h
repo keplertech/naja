@@ -2906,7 +2906,8 @@ class SNLSVConstructorImpl {
       const std::optional<slang::SourceRange>& sourceRange,
       std::string& failureReason,
       const std::unordered_set<SNLBitNet*>* retainedBits = nullptr,
-      const std::unordered_set<const slang::ast::ValueSymbol*>* ignoredSymbols = nullptr);
+      const std::unordered_set<const slang::ast::ValueSymbol*>* ignoredSymbols = nullptr,
+      const std::unordered_set<const slang::ast::ValueSymbol*>* temporarySymbols = nullptr);
 
     bool extractAlwaysLatchPattern(
       const Statement& stmt,
@@ -3331,6 +3332,16 @@ class SNLSVConstructorImpl {
     bool isPureProceduralValue(const Expression& expression);
 
     const std::unordered_set<const slang::ast::ValueSymbol*>& getReadValueSymbols();
+
+    bool isProceduralTemporary(
+      const Statement& stmt,
+      const slang::ast::ValueSymbol& symbol);
+
+    bool readsOnlyWrittenProceduralBits(
+      const Statement& stmt,
+      const Expression& target,
+      const slang::ast::ValueSymbol& symbol,
+      size_t width);
 
     bool lowerCombinationalProceduralBlock(
       SNLDesign* design,
@@ -3810,6 +3821,8 @@ class SNLSVConstructorImpl {
     std::unordered_set<const slang::ast::ProceduralBlockSymbol*> handledInitialBlocks_ {};
     std::unordered_map<const slang::ast::CallExpression*, ReadMemoryImage> readMemoryImages_ {};
     std::optional<std::unordered_set<const slang::ast::ValueSymbol*>> readValueSymbols_ {};
+    std::optional<std::unordered_map<const slang::ast::ValueSymbol*, const Statement*>>
+      proceduralReferenceOwners_ {};
     std::unordered_map<SNLBitNet*, DFFInitBit> dffInitDigitByOutputBit_ {};
     std::unordered_set<const slang::ast::NetSymbol*> loweredNetInitializers_ {};
     std::unordered_set<const slang::ast::VariableSymbol*> loweredVariableInitializers_ {};

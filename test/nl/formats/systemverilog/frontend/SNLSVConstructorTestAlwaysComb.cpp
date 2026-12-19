@@ -2837,6 +2837,101 @@ endmodule
   }
 }
 
+TEST_F(SNLSVConstructorTestAlwaysComb, branchTemporariesDoNotInferLatches) {
+  const auto directory = createTestDirectory("branch_temporaries");
+  const auto source = directory / "top.sv";
+  std::ofstream(source) << R"(module t(input logic sel, input logic [1:0] a, b,
+    output logic [1:0] y, z);
+  logic [1:0] temp;
+  always_comb begin
+    if (sel) y = a;
+    else begin
+      temp = a ^ b;
+      y = ~temp;
+    end
+  end
+  always_comb begin
+    case (sel)
+      1'b0: begin : arm
+        logic [1:0] temp;
+        temp[0] = a[0];
+        temp[1] = b[1];
+        z = ~temp;
+      end
+      default: z = b;
+    endcase
+  end
+endmodule
+)";
+  SNLSVConstructor::ConstructOptions options;
+  options.diagnosticsReportPath = directory / "report.log";
+  SNLSVConstructor(library_).construct(source, options);
+  auto* top = library_->getSNLDesign(NLName("t"));
+  ASSERT_NE(nullptr, top);
+  for (auto* instance : top->getInstances()) EXPECT_FALSE(NLDB0::isDLatch(instance->getModel()));
+  const auto report = readLatchReport(*options.diagnosticsReportPath);
+  EXPECT_EQ(std::string::npos, report.find("inferred_latch_in_combinational_block"));
+  EXPECT_EQ(std::string::npos, report.find("Undriven net"));
+  for (bool sel : {false, true}) {
+    for (unsigned a = 0; a < 4; ++a) for (unsigned b = 0; b < 4; ++b) {
+      std::unordered_map<SNLBitNet*, bool> values{{top->getScalarNet(NLName("sel")), sel}};
+      for (unsigned bit = 0; bit < 2; ++bit) {
+        values[top->getBusNet(NLName("a"))->getBit(bit)] = bool(a & (1u << bit));
+        values[top->getBusNet(NLName("b"))->getBit(bit)] = bool(b & (1u << bit));
+      }
+      const auto y = sel ? a : ~(a ^ b);
+      const auto z = sel ? b : ~((a & 1u) | (b & 2u));
+      for (unsigned bit = 0; bit < 2; ++bit) {
+        EXPECT_EQ(bool(y & (1u << bit)), evaluateLatchLogic(top->getBusNet(NLName("y"))->getBit(bit), values));
+        EXPECT_EQ(bool(z & (1u << bit)), evaluateLatchLogic(top->getBusNet(NLName("z"))->getBit(bit), values));
+      }
+    }
+  }
+}
+
+TEST_F(SNLSVConstructorTestAlwaysComb, branchTemporaryRetainsValueWhenObservedElsewhere) {
+  const auto directory = createTestDirectory("observed_branch_temporary");
+  const auto source = directory / "top.sv";
+  std::ofstream(source) << R"(module t(input logic sel, a, output logic y, observed);
+  logic temp, scratch;
+  always_comb begin
+    if (sel) begin
+      temp = a;
+      case (a)
+        1'b0: scratch = a;
+        default: scratch = temp;
+      endcase
+      scratch = ~scratch;
+      y = scratch;
+    end else y = a;
+  end
+  assign observed = temp;
+endmodule
+)";
+  SNLSVConstructor::ConstructOptions options;
+  options.diagnosticsReportPath = directory / "report.log";
+  SNLSVConstructor(library_).construct(source, options);
+  auto* top = library_->getSNLDesign(NLName("t"));
+  ASSERT_NE(nullptr, top);
+  size_t latches = 0;
+  for (auto* instance : top->getInstances()) {
+    if (!NLDB0::isDLatch(instance->getModel())) continue;
+    ++latches;
+    EXPECT_EQ(top->getScalarNet(NLName("temp")),
+              instance->getInstTerm(NLDB0::getDLatchOutput())->getNet());
+  }
+  EXPECT_EQ(1u, latches);
+  const auto report = readLatchReport(*options.diagnosticsReportPath);
+  EXPECT_NE(std::string::npos, report.find("variable temp:"));
+  EXPECT_EQ(std::string::npos, report.find("variable scratch:"));
+  EXPECT_EQ(std::string::npos, report.find("Undriven net"));
+  for (bool sel : {false, true}) for (bool a : {false, true}) {
+    const std::unordered_map<SNLBitNet*, bool> values{
+      {top->getScalarNet(NLName("sel")), sel}, {top->getScalarNet(NLName("a")), a}};
+    EXPECT_EQ(sel ? !a : a, evaluateLatchLogic(top->getScalarNet(NLName("y")), values));
+  }
+}
+
 TEST_F(SNLSVConstructorTestAlwaysComb, inferIncompleteCaseLatchAndReplayReads) {
   const auto directory = createTestDirectory("incomplete_case_latch");
   const auto source = directory / "top.sv";
@@ -3331,9 +3426,10 @@ TEST_F(SNLSVConstructorTestAlwaysComb, inferredLatchesAllowPureCallsWithPackedSt
   const auto directory = createTestDirectory("inferred_latch_struct_calls");
   const auto source = directory / "top.sv";
   std::ofstream(source) << R"(module t(input logic en, input logic [2:0] a,
-      output logic [1:0] y);
+      output logic [1:0] y, output logic [2:0] held);
   typedef struct packed {logic [1:0] data; logic flag;} item_t;
   item_t v;
+  assign held = v;
   function automatic item_t make_item(input logic [2:0] x);
     item_t result;
     result.data = ~x[2:1];
@@ -3368,6 +3464,8 @@ endmodule
         values[top->getBusNet(NLName("a"))->getBit(bit)] = bool(a & (1u << bit));
         values[top->getBusNet(NLName("v"))->getBit(bit)] = bool(retained & (1u << bit));
       }
+      for (unsigned bit = 0; bit < 3; ++bit) EXPECT_EQ(bool(retained & (1u << bit)),
+        evaluateLatchLogic(top->getBusNet(NLName("held"))->getBit(bit), values));
       for (unsigned bit = 0; bit < 2; ++bit) EXPECT_EQ(en && !bool(a & (1u << (bit + 1))),
         evaluateLatchLogic(top->getBusNet(NLName("y"))->getBit(bit), values));
     }
