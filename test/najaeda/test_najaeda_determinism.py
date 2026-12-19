@@ -1664,6 +1664,20 @@ module top(input logic [3:0] index, input logic [3:0] data,
 endmodule
 """)
 
+    def test_systemverilog_inlined_constant_index_writes(self):
+        self.check_determinism("sv", """
+module top(input logic [3:0] data, output logic [3:0] result);
+  localparam logic [3:0][1:0] POSITIONS = {2'd2, 2'd0, 2'd3, 2'd1};
+  function automatic logic [3:0] scatter(
+      logic [3:0] value, logic [3:0][1:0] positions);
+    logic [3:0] updated;
+    for (int j = 0; j < 4; j++) updated[positions[j]] = value[j];
+    return updated;
+  endfunction
+  assign result = scatter(data, POSITIONS);
+endmodule
+""")
+
     def test_systemverilog_unpacked_indexed_writes(self):
         self.check_determinism("sv", """
 module top(input logic clk, rst_n, enable,

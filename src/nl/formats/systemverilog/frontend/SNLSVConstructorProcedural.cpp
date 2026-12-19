@@ -1801,6 +1801,7 @@ bool SNLSVConstructorImpl::expressionReferencesRuntimeValueSymbol(const Expressi
     const auto& symbol =
       stripped->as<slang::ast::ValueExpressionBase>().symbol;
     if (symbol.kind == SymbolKind::Parameter ||
+        symbol.kind == SymbolKind::EnumValue ||
         getActiveForLoopConstant(*stripped).has_value() ||
         replaySymbolHasConstantBits(symbol)) {
       return false;
