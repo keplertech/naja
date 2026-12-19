@@ -28,6 +28,51 @@ class NajaEDASystemVerilogTest(unittest.TestCase):
     def tearDown(self):
         netlist.reset()
 
+    def test_inlined_constant_index_writes(self):
+        rtl = """module top(input logic [3:0] data, input logic discard,
+                             output logic [-3:0] scattered, output logic [3:0] clipped);
+          typedef logic signed [39:0] index_t;
+          function automatic logic [-3:0] route(
+              logic [3:0] value, logic [4:0][39:0] positions, logic unused);
+            logic [-3:0] result;
+            for (int j = 0; j < 4; j++)
+              result[index_t'(positions[j])] = value[j];
+            result[index_t'(positions[4])] = unused;
+            return result;
+          endfunction
+          function automatic logic [3:0] write_slice(
+              logic [3:0] value, logic [1:0][39:0] positions);
+            logic [3:0] result = value;
+            result[index_t'(positions[0]) -: 2] = {value[3], value[2]};
+            return result;
+          endfunction
+          assign scattered = route(
+              data, {40'h1000000000, -40'sd1, 40'sd0, -40'sd3, -40'sd2}, discard);
+          assign clipped = write_slice(data, {40'd5, 40'd0});
+        endmodule
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "source.sv"
+            path.write_text(rtl)
+            report = Path(directory) / "diagnostics.log"
+            config = netlist.SystemVerilogConfig(
+                keep_assigns=False, diagnostics_report_path=report)
+            netlist.load_system_verilog(str(path), config)
+            self.assertNotIn("Undriven net", report.read_text())
+
+        design = naja.NLUniverse.get().getTopDesign()
+        self.assertEqual([], list(design.getInstances()))
+        data = design.getBusTerm("data")
+        for port, output_bits, input_bits in (
+            ("scattered", (-2, -3, 0, -1), (0, 1, 2, 3)),
+            ("clipped", (0, 1, 2, 3), (3, 1, 2, 3)),
+        ):
+            output = design.getBusTerm(port)
+            for output_bit, input_bit in zip(output_bits, input_bits):
+                with self.subTest(port=port, bit=output_bit):
+                    self.assertEqual(data.getBusTermBit(input_bit).getNet(),
+                                     output.getBusTermBit(output_bit).getNet())
+
     def run_verilator(self, directory):
         for command in (["verilator", "--binary", "--timing", "-Wno-fatal",
                          "--top-module", "bench", "source.v", "naja_primitives.v", "bench.sv"],
