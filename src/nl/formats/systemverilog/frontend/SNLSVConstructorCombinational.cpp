@@ -2557,6 +2557,13 @@ bool SNLSVConstructorImpl::lowerCombinationalProceduralBlock(
         ignoredSymbols);
       std::vector<SNLBitNet*> dataBits =
         makeCombinationalInitialBits(design, lhsBits);
+      // A bit this block never writes is read from its net, whether or not
+      // the block that drives it has been lowered yet.
+      for (size_t bit = 0; bit < lhsBits.size(); ++bit) {
+        if (!assignedBitMask[bit]) {
+          dataBits[bit] = lhsBits[bit];
+        }
+      }
       ProceduralReplayEnv replayEnv;
       if (trackedSymbol) {
         replayEnv[trackedSymbol] = dataBits;

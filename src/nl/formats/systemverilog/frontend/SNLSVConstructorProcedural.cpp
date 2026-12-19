@@ -202,6 +202,21 @@ bool SNLSVConstructorImpl::evaluateConfigurationConstant(
   if (getConstantInt64(expr, value)) {
     return true;
   }
+  // Outside a simulation no command-line argument is given.
+  const auto* stripped = stripConversions(expr);
+  const bool negated = stripped && stripped->kind == slang::ast::ExpressionKind::UnaryOp &&
+    stripped->as<slang::ast::UnaryExpression>().op == slang::ast::UnaryOperator::LogicalNot;
+  if (negated) {
+    stripped = stripConversions(stripped->as<slang::ast::UnaryExpression>().operand());
+  }
+  if (stripped && stripped->kind == slang::ast::ExpressionKind::Call &&
+      stripped->as<slang::ast::CallExpression>().isSystemCall()) {
+    const auto name = stripped->as<slang::ast::CallExpression>().getSubroutineName();
+    if (name == "$value$plusargs" || name == "$test$plusargs") {
+      value = negated ? 1 : 0;
+      return true;
+    }
+  }
   if (activeForLoopConstants_.empty()) {
     return false;
   }
@@ -302,6 +317,16 @@ bool SNLSVConstructorImpl::analyzeConfigurationInitialStatement(
     int64_t conditionValue = 0;
     if (!evaluateConfigurationConstant(
           *conditional.conditions[0].expr, conditionValue)) {
+      // Branches that only print leave no trace in the design.
+      if (isNonStructuralConfigurationAssertionAction(conditional.ifTrue) &&
+          (!conditional.ifFalse ||
+           isNonStructuralConfigurationAssertionAction(*conditional.ifFalse))) {
+        reportUnsupportedWarning(
+          "discarded_configuration_check_condition",
+          "discarding non-structural conditional in configuration-check initial block",
+          getSourceRange(*current));
+        return true;
+      }
       failureReason = "configuration condition is not statically decidable";
       return false;
     }
@@ -412,7 +437,7 @@ bool SNLSVConstructorImpl::analyzeConfigurationInitialStatement(
     }
     const auto name = std::string(call.getSubroutineName());
     if (name == "$display" || name == "$write" || name == "$info" ||
-        name == "$warning") {
+        name == "$warning" || name == "$value$plusargs" || name == "$test$plusargs") {
       reportUnsupportedWarning(
         "discarded_configuration_check_system_task_" + name.substr(1),
         "discarding non-structural system task '" + name +

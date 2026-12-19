@@ -6,6 +6,95 @@
 
 namespace naja::NL::svconstructor {
 
+std::vector<SNLBitNet*> SNLSVConstructorImpl::getFormalReferenceBits(
+  SNLDesign* design,
+  const InstanceBodySymbol& body,
+  const slang::ast::ValueSymbol& value,
+  bool byPath) {
+  // The module that declares the signal, and the instances from it up to
+  // this module. The signal is looked for in the module that declares it
+  // only: a module above can hold another signal of the same name.
+  const InstanceBodySymbol* declaring = nullptr;
+  std::vector<const InstanceSymbol*> path;
+  bool below = false;
+  for (const auto* scope = value.getParentScope(); scope;) {
+    const auto& symbol = scope->asSymbol();
+    if (symbol.kind != SymbolKind::InstanceBody) {
+      scope = symbol.getParentScope();
+      continue;
+    }
+    const auto& owner = symbol.as<InstanceBodySymbol>();
+    if (!declaring) declaring = &owner;
+    below = &owner == &body;
+    if (below || !owner.parentInstance) break;
+    path.push_back(owner.parentInstance);
+    scope = owner.parentInstance->getParentScope();
+  }
+  const auto bitsIn = [&](SNLDesign* owner) {
+    auto* net = getLoweredValueSymbolNet(owner, value);
+    if (!net) net = owner->getNet(NLName(getLoweredSymbolName(value)));
+    if (!net && declaring) {
+      // The model can be built from another instance of the same module,
+      // whose nets in generate blocks carry the path of that instance.
+      const auto name = value.getHierarchicalPath();
+      const auto prefix = declaring->getHierarchicalPath();
+      for (const auto& [built, model] : bodyToDesign_) {
+        if (net || model != owner || built == declaring || !name.starts_with(prefix)) continue;
+        net = owner->getNet(NLName(
+            sanitizeName(built->getHierarchicalPath() + name.substr(prefix.size()))));
+      }
+    }
+    return net ? collectBits(net) : std::vector<SNLBitNet*>();
+  };
+  if (!below) return byPath ? std::vector<SNLBitNet*>() : bitsIn(design);
+  std::vector<SNLInstance*> instances;
+  auto* model = design;
+  for (auto it = path.rbegin(); it != path.rend(); ++it) {
+    auto* instance = model->getInstance(NLName(getLoweredSymbolName(**it)));
+    if (!instance) return {};
+    instances.push_back(instance);
+    model = instance->getModel();
+  }
+  auto bits = bitsIn(model);
+  for (auto it = instances.rbegin(); it != instances.rend() && !bits.empty(); ++it) {
+    auto* instance = *it;
+    auto* lower = instance->getModel();
+    auto* upper = instance->getDesign();
+    // One output port of the model for the signal, shared by its instances.
+    auto& ports = formalReferencePorts_[{lower, bits}];
+    if (ports.empty()) {
+      auto name = sanitizeName(std::string(value.name)) + "_formal_ref";
+      while (lower->getTerm(NLName(name)) || lower->getNet(NLName(name))) name += "_";
+      if (bits.size() == 1) {
+        auto* term = SNLScalarTerm::create(lower, SNLTerm::Direction::Output, NLName(name));
+        term->setNet(bits.front());
+        ports = {term};
+      } else {
+        const auto msb = static_cast<NLID::Bit>(bits.size() - 1);
+        auto* term = SNLBusTerm::create(lower, SNLTerm::Direction::Output, msb, 0, NLName(name));
+        for (NLID::Bit bit = 0; bit <= msb; ++bit) {
+          term->getBit(bit)->setNet(bits[static_cast<size_t>(bit)]);
+          ports.push_back(term->getBit(bit));
+        }
+      }
+    }
+    // Its net beside this instance.
+    std::vector<SNLBitNet*> above;
+    for (auto* port : ports) {
+      auto* instTerm = instance->getInstTerm(port);
+      if (!instTerm->getNet()) {
+        auto netName = instance->getName().getString() + "_" + port->getName().getString() +
+            (ports.size() == 1 ? "" : "_" + std::to_string(port->getBit()));
+        while (upper->getNet(NLName(netName))) netName += "_";
+        instTerm->setNet(SNLScalarNet::create(upper, NLName(netName)));
+      }
+      above.push_back(instTerm->getNet());
+    }
+    bits = std::move(above);
+  }
+  return bits;
+}
+
 void SNLSVConstructorImpl::createFormalProperties(SNLDesign* design, const InstanceBodySymbol& body) {
   using P = NLDB0::FormalProperty;
   auto* sourceManager = compilation_->getSourceManager();
@@ -49,23 +138,26 @@ void SNLSVConstructorImpl::createFormalProperties(SNLDesign* design, const Insta
             getSourceRange(*assertion));
         return;
       }
-      bool failed = false;
       const auto fail = [&](const std::string& reason) {
-        if (immediate) {
-          // Designs with immediate assertions loaded before these were
-          // captured: what cannot be bound is left out and the load goes on.
-          reportUnsupportedWarning("incomplete_immediate_assertion",
-              "immediate assertion is not fully captured: " + reason,
-              getSourceRange(*assertion));
-          return;
-        }
-        failed = true;
+        // What cannot be bound is left out and the load goes on: one
+        // assertion does not stop a design. The reader of the property
+        // reports the assertion it cannot translate.
+        reportUnsupportedWarning(
+            immediate ? "incomplete_immediate_assertion" : "incomplete_concurrent_assertion",
+            std::string(immediate ? "immediate" : "concurrent") +
+              " assertion is not fully captured: " + reason,
+            getSourceRange(*assertion));
+      };
+      // A concurrent assertion that cannot be kept at all has no property
+      // to report it: it is refused.
+      const auto refuse = [&](const std::string& reason) {
+        if (immediate) return fail(reason);
         reportUnsupportedError("Cannot capture concurrent assertion: " + reason,
             getSourceRange(*assertion));
       };
       if ((!immediate && !block.isFromAssertion) || !assertion->syntax) {
-        fail(immediate ? "it has no source text"
-                       : "only module-level concurrent assertions have source-context capture");
+        refuse(immediate ? "it has no source text"
+                         : "only module-level concurrent assertions have source-context capture");
         return;
       }
       P property;
@@ -74,7 +166,7 @@ void SNLSVConstructorImpl::createFormalProperties(SNLDesign* design, const Insta
         case slang::ast::AssertionKind::Assert: property.kind = P::Kind::Assert; break;
         case slang::ast::AssertionKind::Assume: property.kind = P::Kind::Assume; break;
         case slang::ast::AssertionKind::CoverProperty: property.kind = P::Kind::Cover; break;
-        default: fail("only assert, assume and cover property are captured"); return;
+        default: refuse("only assert, assume and cover property are captured"); return;
       }
       using Syntax = std::conditional_t<immediate,
           slang::syntax::ImmediateAssertionStatementSyntax,
@@ -131,16 +223,20 @@ void SNLSVConstructorImpl::createFormalProperties(SNLDesign* design, const Insta
           declaration(value); return;
         }
         if (value.kind == SymbolKind::LocalAssertionVar) return;
+        // An argument or a variable of a called function is not a signal.
+        for (const auto* scope = value.getParentScope(); scope;
+             scope = scope->asSymbol().getParentScope()) {
+          if (scope->asSymbol().kind == SymbolKind::Subroutine) return;
+          if (scope->asSymbol().kind == SymbolKind::InstanceBody) break;
+        }
         if (!references.insert(&value).second) return;
-        if (expr.kind == slang::ast::ExpressionKind::HierarchicalValue ||
-            (value.kind != SymbolKind::Net && value.kind != SymbolKind::Variable) ||
+        if ((value.kind != SymbolKind::Net && value.kind != SymbolKind::Variable) ||
             !value.getType().isIntegral()) {
           fail("reference cannot be bound to a local packed net: " + std::string(value.name)); return;
         }
-        auto* net = getLoweredValueSymbolNet(design, value);
-        if (!net) net = design->getNet(NLName(getLoweredSymbolName(value)));
-        if (!net) { fail("missing net for " + std::string(value.name)); return; }
-        auto bits = collectBits(net);
+        auto bits = getFormalReferenceBits(design, body, value,
+            expr.kind == slang::ast::ExpressionKind::HierarchicalValue);
+        if (bits.empty()) { fail("missing net for " + std::string(value.name)); return; }
         if (bits.size() != value.getType().getBitWidth()) {
           fail("net width differs from source symbol " + std::string(value.name)); return;
         }
@@ -151,6 +247,50 @@ void SNLSVConstructorImpl::createFormalProperties(SNLDesign* design, const Insta
         property.bindings.push_back({name, specializationType(value.getType()), data.size(),
             bits.size(), value.getType().isSigned(), value.getType().isFourState()});
         data.insert(data.end(), bits.begin(), bits.end());
+      };
+      std::unordered_map<std::string, const Expression*> operands;
+      visitor.operand = [&](const Expression& expr) {
+        // The bits of the element or member are made here, from the flat
+        // net of the unpacked value, and bound under the text of the operand.
+        const auto width = expr.type->isIntegral() ? expr.type->getBitWidth() : 0;
+        if (!width || !expr.syntax) return false;
+        // Only an operand made of signals and constants of this module: a
+        // variable of a block or of the assertion has no net of its own.
+        bool plain = true;
+        expr.visit(slang::ast::makeVisitor(
+          [&](auto&, const slang::ast::NamedValueExpression& named) {
+            const auto& value = named.symbol;
+            if (value.kind == SymbolKind::Parameter || value.kind == SymbolKind::EnumValue) return;
+            const auto* scope = value.getParentScope();
+            while (scope && (scope->asSymbol().kind == SymbolKind::GenerateBlock ||
+                             scope->asSymbol().kind == SymbolKind::GenerateBlockArray))
+              scope = scope->asSymbol().getParentScope();
+            if ((value.kind != SymbolKind::Net && value.kind != SymbolKind::Variable) ||
+                !scope || &scope->asSymbol() != &body) plain = false;
+          },
+          [&](auto&, const slang::ast::HierarchicalValueExpression&) { plain = false; },
+          [&](auto&, const slang::ast::CallExpression&) { plain = false; }));
+        if (!plain) return false;
+        // Parentheses keep the name apart from the path of a signal.
+        auto text = print(*expr.syntax, true);
+        text.erase(0, text.find_first_not_of(" \t\r\n"));
+        text.erase(text.find_last_not_of(" \t\r\n") + 1);
+        auto name = "(" + text + ")";
+        if (auto [known, added] = operands.emplace(name, &expr); !added) {
+          if (known->second == &expr) return true;
+          name += " #" + std::to_string(operands.size());
+          operands.emplace(name, &expr);
+        }
+        std::vector<SNLBitNet*> bits;
+        if (!resolveExpressionBits(design, expr, width, bits) || bits.size() != width) {
+          fail("operand of an unpacked value cannot be bound: " + name);
+          return true;
+        }
+        property.bindings.push_back({name, specializationType(*expr.type), data.size(),
+            bits.size(), expr.type->isSigned(), expr.type->isFourState()});
+        data.insert(data.end(), bits.begin(), bits.end());
+        if (liveASTLink_) liveASTLink_->bindOperand(expr, name);
+        return true;
       };
       if constexpr (immediate) {
         // No default clocking or disable condition applies: the block gives
@@ -184,7 +324,6 @@ void SNLSVConstructorImpl::createFormalProperties(SNLDesign* design, const Insta
       }
       visitor.visit(*assertion);
       }
-      if (failed) return;
       if (data.empty()) data.push_back(static_cast<SNLBitNet*>(getConstNet(design, false)));
       auto* model = NLDB0::getOrCreateFormalProperty(data.size());
       NLName name;
