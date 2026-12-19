@@ -1735,6 +1735,9 @@ bool SNLSVConstructorImpl::createMux2Instance(
   // Connect input bits directly, including constants, concatenations, and
   // reordered slices. They do not need an intermediate packed bus.
   auto* inst = SNLRTLPrimitives::createMux(design, select, inA, inB, outNet);
+  if (!explicitOutNet && !activeInlinedCallSubroutines_.empty()) {
+    inlinedCallMuxes_[design].push_back(inst->getID());
+  }
   annotateSourceInfo(inst, sourceRange);
   outBits = collectBits(outNet);
   if (!explicitOutNet) {

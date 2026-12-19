@@ -1089,6 +1089,7 @@ class SNLSVConstructorImpl {
     void forgetInlinedCallNet(SNLNet* net);
 
     void warnUndrivenInlinedCallNets(SNLDesign* design);
+    void removeUnusedInlinedCallMuxes(SNLDesign* design);
 
     std::string makeActiveFunctionLocalSuffix(); // LCOV_EXCL_LINE
 
@@ -3832,6 +3833,7 @@ class SNLSVConstructorImpl {
     std::vector<std::string> activeFunctionLocalSuffixes_ {};
     size_t activeFunctionCallSerial_ {0};
     std::unordered_map<SNLDesign*, std::unordered_map<SNLNet*, const Symbol*>> inlinedCallNets_ {};
+    std::unordered_map<SNLDesign*, std::vector<NLID::DesignObjectID>> inlinedCallMuxes_ {};
     std::unordered_map<
       const slang::ast::ValueSymbol*,
       std::unordered_map<SNLDesign*, SNLNet*>>

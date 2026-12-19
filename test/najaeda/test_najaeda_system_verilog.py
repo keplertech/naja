@@ -28,6 +28,55 @@ class NajaEDASystemVerilogTest(unittest.TestCase):
     def tearDown(self):
         netlist.reset()
 
+    def test_inlined_branch_local_replay(self):
+        for branch in (
+            "if (select) result = data; else begin WORK end",
+            "case (select) 1'b1: result = data; default: begin WORK end endcase",
+        ):
+            for declaration, work in (
+                ("", "for (int i = 0; i < 3; i++) result[i] = data[2-i];"),
+                ("", "int temp = int'(data); result = {temp[0], temp[1], temp[2]};"),
+                ("int temp;", "temp = int'(data); result = {temp[0], temp[1], temp[2]};"),
+            ):
+                with (self.subTest(branch=branch, declaration=declaration, work=work),
+                      tempfile.TemporaryDirectory() as directory):
+                    path = Path(directory) / "source.sv"
+                    path.write_text(f"""
+module top(input logic sel, input logic [2:0] a, output logic [2:0] y);
+  function automatic logic [2:0] choose(logic select, logic [2:0] data);
+    logic [2:0] result;
+    {declaration}
+    {branch.replace("WORK", work)}
+    return result;
+  endfunction
+  assign y = choose(sel, a);
+endmodule
+""")
+                    report = Path(directory) / "diagnostics.log"
+                    config = netlist.SystemVerilogConfig(
+                        keep_assigns=False, diagnostics_report_path=report)
+                    netlist.reset()
+                    netlist.load_system_verilog(str(path), config)
+                    self.assertFalse("undriven_inlined_local" in report.read_text(),
+                                     "branch-local storage has an undriven reader")
+                    design = naja.NLUniverse.get().getTopDesign()
+                    muxes = [inst for inst in design.getInstances()
+                             if inst.getModel().getName().startswith("naja_mux2")]
+                    self.assertEqual(["naja_mux2__w1"] * 2,
+                                     [mux.getModel().getName() for mux in muxes])
+                    def mux_net(mux, name):
+                        bit = mux.getModel().getBusTerm(name).getBusTermBit(0)
+                        return mux.getInstTerm(bit).getNet()
+
+                    data = design.getBusTerm("a")
+                    output = design.getBusTerm("y")
+                    for bit in (0, 2):
+                        mux, = [mux for mux in muxes
+                                if mux_net(mux, "Y") == output.getBusTermBit(bit).getNet()]
+                        self.assertEqual(data.getBusTermBit(2 - bit).getNet(), mux_net(mux, "A"))
+                        self.assertEqual(data.getBusTermBit(bit).getNet(), mux_net(mux, "B"))
+                    self.assertEqual(data.getBusTermBit(1).getNet(), output.getBusTermBit(1).getNet())
+
     def test_inlined_constant_index_writes(self):
         rtl = """module top(input logic [3:0] data, input logic discard,
                              output logic [-3:0] scattered, output logic [3:0] clipped);
