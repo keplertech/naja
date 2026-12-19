@@ -386,6 +386,7 @@ void SNLSVConstructorImpl::construct(const SNLSVConstructor::Paths& paths) {
       loweredDesigns.insert(design);
     }
     for (auto* design : loweredDesigns) {
+      removeUnusedInlinedCallMuxes(design);
       SNLUtils::mergeRepeatedMuxSelections(design);
       warnUndrivenInlinedCallNets(design);
     }
@@ -1170,6 +1171,35 @@ void SNLSVConstructorImpl::forgetInlinedCallNet(SNLNet* net) {
   if (found == inlinedCallNets_.end()) return;
   for (auto* bit : collectBits(net)) found->second.erase(bit);
   found->second.erase(net);
+}
+
+void SNLSVConstructorImpl::removeUnusedInlinedCallMuxes(SNLDesign* design) {
+  const auto candidates = inlinedCallMuxes_.find(design);
+  if (candidates == inlinedCallMuxes_.end()) return;
+
+  // Replay can select a local's final branch value even when subsequent
+  // statements never read it. Check the completed connectivity so that a
+  // local used in a branch can still have an unused merge at its exit.
+  bool removed;
+  do {
+    removed = false;
+    for (auto id = candidates->second.rbegin(); id != candidates->second.rend(); ++id) {
+      auto* mux = design->getInstance(*id);
+      if (!mux || !NLDB0::isMux2(mux->getModel())) continue;
+      const auto outputs = NLDB0::getMux2Output(mux->getModel())->getBits();
+      const bool unused = std::all_of(outputs.begin(), outputs.end(), [&](auto* bit) {
+        const auto* pin = mux->getInstTerm(bit);
+        const auto* net = pin->getNet();
+        return !net || net->getComponents().size() == 1;
+      });
+      if (unused) {
+        if (liveASTLink_) liveASTLink_->unbind(mux);
+        mux->destroy();
+        removed = true;
+      }
+    }
+  } while (removed);
+  inlinedCallMuxes_.erase(candidates);
 }
 
 void SNLSVConstructorImpl::warnUndrivenInlinedCallNets(SNLDesign* design) {
