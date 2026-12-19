@@ -27,6 +27,27 @@ const SNLSVLiveASTLink::Objects& emptyLiveASTLinkObjects() {
   return objects;
 }
 
+const SNLBitNet* findMultiplyDrivenLatchOutput(const SNLDesign& design) {
+  using Direction = SNLTerm::Direction;
+  for (const auto* instance : design.getInstances()) {
+    if (!NLDB0::isDLatch(instance->getModel())) continue;
+    for (const auto* output : instance->getInstTerms()) {
+      const auto* bit = output->getNet();
+      if (!bit || output->getDirection() != Direction::Output) continue;
+      const auto instTerms = bit->getInstTerms();
+      const auto bitTerms = bit->getBitTerms();
+      if (std::any_of(instTerms.begin(), instTerms.end(), [&](const auto* term) {
+            return term != output && term->getDirection() != Direction::Input;
+          }) || std::any_of(bitTerms.begin(), bitTerms.end(), [](const auto* term) {
+            return term->getDirection() != Direction::Output;
+          })) {
+        return bit;
+      }
+    }
+  }
+  return nullptr;
+}
+
 NLDB* getObjectDB(const NLObject* object) {
   if (!object) {
     return nullptr;
@@ -1014,6 +1035,12 @@ SNLDesign* SNLSVConstructorImpl::buildDesign(const InstanceBodySymbol& body, boo
       "finalize_inferred_memories");
 #endif
     finalizeInferredMemories(design);
+  }
+  // Check after all processes have been lowered, including writers that
+  // appear after a process with a dynamically selected assignment.
+  if (const auto* bit = findMultiplyDrivenLatchOutput(*design)) {
+    reportUnsupportedError("Multiple drivers on latch output " + bit->getString() +
+      " in module '" + defName + "'", getSourceRange(definition));
   }
 #ifdef NAJA_ENABLE_SV_CONSTRUCTOR_PERF_REPORT
   maybeWriteSVPerfReportSnapshot();
