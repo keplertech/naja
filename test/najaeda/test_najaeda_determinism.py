@@ -787,6 +787,7 @@ module top(input logic a, valid, input logic [1:0] select,
            output logic y, output logic [5:3] bits);
   typedef enum logic {LOW, HIGH} kind_t;
   kind_t decoded;
+  logic temporary;
   always_comb begin
     if (valid) begin
       case (select)
@@ -798,6 +799,10 @@ module top(input logic a, valid, input logic [1:0] select,
     bits[3] = a;
     if (valid) bits[5:4] = {a, ~a};
     y = decoded;
+    if (!valid) begin
+      temporary = ~a;
+      y = temporary ^ decoded;
+    end
   end
 endmodule
 """)

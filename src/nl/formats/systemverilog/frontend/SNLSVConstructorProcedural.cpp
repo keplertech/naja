@@ -3389,7 +3389,8 @@ bool SNLSVConstructorImpl::lowerIndependentLatchWrites(
   const std::optional<slang::SourceRange>& sourceRange,
   std::string& failureReason,
   const std::unordered_set<SNLBitNet*>* retainedBits,
-  const std::unordered_set<const slang::ast::ValueSymbol*>* ignoredSymbols) {
+  const std::unordered_set<const slang::ast::ValueSymbol*>* ignoredSymbols,
+  const std::unordered_set<const slang::ast::ValueSymbol*>* temporarySymbols) {
   struct BitWrite {
     SNLBitNet* output;
     SNLBitNet* data;
@@ -3428,6 +3429,15 @@ bool SNLSVConstructorImpl::lowerIndependentLatchWrites(
   const auto replayGuard = slang::ScopeGuard([&]() { activeProceduralReplayEnv_ = savedEnv; });
   auto* const0 = static_cast<SNLBitNet*>(getConstNet(design, false));
   auto* const1 = static_cast<SNLBitNet*>(getConstNet(design, true));
+  if (temporarySymbols) {
+    // Branch joins can still reference their incoming replay value in unused
+    // mux arms. Give proven temporaries a default so those arms cannot feed Q back.
+    for (const auto* symbol : *temporarySymbols) {
+      if (auto found = replayEnv.find(symbol); found != replayEnv.end()) {
+        std::fill(found->second.begin(), found->second.end(), const0);
+      }
+    }
+  }
   auto mux = [&](SNLBitNet* select, SNLBitNet* low, SNLBitNet* high) -> SNLBitNet* {
     if (select == const0 || low == high) {
       return low;
