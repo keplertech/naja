@@ -4186,6 +4186,93 @@ endmodule
       "code=\"uninferred_memory_generic_sequential_lowering\""));
 }
 
+// Generic sequential lowering of a rejected memory candidate is faithful, so
+// its warning is a size hint and follows the large_uninferred_memory bit
+// threshold: each fallback reason warns only for the large array.
+TEST_F(
+  SNLSVConstructorTestMemoryInference,
+  uninferredMemoryGenericLoweringWarningFollowsBitThreshold) {
+  ScopedEnvVar threshold("NAJA_SV_UNINFERRED_MEMORY_WARNING_BITS", "64");
+  struct Case {
+    const char* name;
+    const char* body;
+    const char* reason;
+  };
+  const Case cases[] = {
+    {"multi_writer",
+     R"(  for (genvar i = 0; i < 4; i++) begin : g_s
+    always_ff @(posedge clk) if (we && a[1:0] == i) small_q[i] <= d;
+  end
+  for (genvar i = 0; i < 16; i++) begin : g_l
+    always_ff @(posedge clk) if (we && a == i) large_q[i] <= d;
+  end
+)",
+     "sequential blocks"},
+    {"whole_array_assignment",
+     R"(  always_ff @(posedge clk or negedge rst_n)
+    if (!rst_n) small_q <= '{default: '0};
+    else if (we) small_q[a[1:0]] <= d;
+    else if (clr) small_q <= '{default: '0};
+  always_ff @(posedge clk or negedge rst_n)
+    if (!rst_n) large_q <= '{default: '0};
+    else if (we) large_q[a] <= d;
+    else if (clr) large_q <= '{default: '0};
+)",
+     "whole-array sequential assignment"},
+    {"initializer_and_reset",
+     R"(  initial begin small_q[0] = 8'h1; small_q[1] = 8'h2; end
+  initial begin large_q[0] = 8'h1; large_q[1] = 8'h2; end
+  always_ff @(posedge clk or negedge rst_n)
+    if (!rst_n) small_q <= '{default: '0};
+    else if (we) small_q[a[1:0]] <= d;
+  always_ff @(posedge clk or negedge rst_n)
+    if (!rst_n) large_q <= '{default: '0};
+    else if (we) large_q[a] <= d;
+)",
+     "has initialization and whole-array reset"},
+  };
+  for (const auto& testCase : cases) {
+    SCOPED_TRACE(testCase.name);
+    const std::string name = std::string("uninferred_threshold_") + testCase.name;
+    const auto directory = std::filesystem::path(SNL_SV_DUMPER_TEST_PATH) / name;
+    std::filesystem::remove_all(directory);
+    std::filesystem::create_directories(directory);
+    const auto svPath = directory / (name + ".sv");
+    std::ofstream(svPath)
+      << "module " << name << "(input logic clk, rst_n, we, clr, input logic [3:0] a,\n"
+      << "  input logic [7:0] d, output logic [7:0] q_s, q_l);\n"
+      << "  logic [7:0] small_q [0:3];   // 32 bits, below the threshold\n"
+      << "  logic [7:0] large_q [0:15];  // 128 bits, above the threshold\n"
+      << testCase.body
+      << "  assign q_s = small_q[a[1:0]];\n"
+      << "  assign q_l = large_q[a];\n"
+      << "endmodule\n";
+    SNLSVConstructor constructor(library_);
+    SNLSVConstructor::ConstructOptions options;
+    options.diagnosticsReportPath = directory / "diagnostics.log";
+    testing::internal::CaptureStdout();
+    testing::internal::CaptureStderr();
+    try {
+      constructor.construct(svPath, options);
+    } catch (...) {
+      (void)testing::internal::GetCapturedStdout();
+      (void)testing::internal::GetCapturedStderr();
+      throw;
+    }
+    (void)testing::internal::GetCapturedStdout();
+    (void)testing::internal::GetCapturedStderr();
+    const auto report = readTextFile(*options.diagnosticsReportPath);
+    EXPECT_EQ(0u, countSubstring(report, "Memory 'small_q'")) << report;
+    EXPECT_EQ(1u, countSubstring(report, "Memory 'large_q'")) << report;
+    EXPECT_NE(std::string::npos, report.find(testCase.reason)) << report;
+    EXPECT_EQ(
+      1u,
+      countSubstring(report, "code=\"uninferred_memory_generic_sequential_lowering\""))
+      << report;
+    EXPECT_EQ(0u, countSubstring(report, "code=\"large_uninferred_memory\"")) << report;
+  }
+}
+
 TEST_F(
   SNLSVConstructorTestMemoryInference,
   parseDirectSequentialMemoryAsyncLowResetInitSupported) {
@@ -12341,6 +12428,7 @@ TEST_F(SNLSVConstructorTestMemoryInference, memoryWriterCensusConstantSelectAndS
 }
 
 TEST_F(SNLSVConstructorTestMemoryInference, memoryWriterCensusRejectsOverlappingOwnership) {
+  ScopedEnvVar threshold("NAJA_SV_UNINFERRED_MEMORY_WARNING_BITS", "1");
   const auto directory = std::filesystem::path(SNL_SV_DUMPER_TEST_PATH) / "writer_ownership";
   std::filesystem::create_directories(directory);
   for (bool shadow : {false, true}) {
