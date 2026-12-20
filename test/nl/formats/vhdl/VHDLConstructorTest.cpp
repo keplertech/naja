@@ -34,6 +34,7 @@
 
 #include <zlib.h>
 
+#include <bitset>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -5149,17 +5150,74 @@ end;
   }
 }
 
+TEST_F(VHDLConstructorTest, IndexedAndSlicedSensitivityCoversOnlySelectedBits) {
+  const std::string source = R"(
+entity pick_bits is port(
+  a : in bit_vector(2 to 5); b : in bit_vector(5 downto 2);
+  runtime_index : in integer range 2 to 5; en : in bit; y : out bit);
+end;
+architecture rtl of pick_bits is
+  constant base : integer := 3;
+begin
+  process(SENSITIVITY) begin
+    y <= a(3 to 4)(3) xor a(4) xor b(4) xor b(3) xor en;
+  end process;
+end;
+)";
+  const auto withSensitivity = [&](const std::string& sensitivity) {
+    auto text = source;
+    text.replace(text.find("SENSITIVITY"), 11, sensitivity);
+    return text;
+  };
+  for (const auto& [sensitivity, diagnostic] : std::vector<std::pair<std::string, std::string>>{
+      {"a(base to base + 1), b(base + 1), b(base), en", ""},
+      {"a(base), a(base + 1), b(base + 1 downto base), en", ""},
+      {"a(base to base + 1), b(base + 1), en", "process sensitivity omits a signal bit"},
+      {"a(base to base + 1), b(6), en", "static index 6 is outside the declared range"},
+      {"a(runtime_index), b, en", "static scalar expression refers to a runtime object"}}) {
+    SCOPED_TRACE(sensitivity);
+    auto* library = NLLibrary::create(library_->getDB(), NLLibrary::Type::Standard);
+    if (!diagnostic.empty()) {
+      try {
+        VHDLConstructor(library).construct(withSensitivity(sensitivity));
+        ADD_FAILURE() << "expected " << diagnostic;
+      } catch (const NLException& error) {
+        EXPECT_NE(std::string(error.what()).find(diagnostic), std::string::npos) << error.what();
+      }
+      EXPECT_EQ(library->getSNLDesign(NLName("pick_bits")), nullptr);
+      continue;
+    }
+    auto* design = VHDLConstructor(library).construct(withSensitivity(sensitivity));
+    ASSERT_NE(design, nullptr);
+    for (unsigned pattern = 0; pattern < 32; ++pattern) {
+      std::unordered_map<SNLBitNet*, bool> values;
+      std::unordered_set<SNLBitNet*> visiting;
+      auto* a = design->getBusTerm(NLName("a"));
+      auto* b = design->getBusTerm(NLName("b"));
+      values[a->getBit(2)->getNet()] = values[b->getBit(2)->getNet()] = false;
+      values[a->getBit(5)->getNet()] = values[b->getBit(5)->getNet()] = true;
+      values[a->getBit(3)->getNet()] = pattern & 1;
+      values[a->getBit(4)->getNet()] = pattern & 2;
+      values[b->getBit(3)->getNet()] = pattern & 4;
+      values[b->getBit(4)->getNet()] = pattern & 8;
+      values[design->getScalarTerm(NLName("en"))->getNet()] = pattern & 16;
+      EXPECT_EQ(evaluateRTL(design->getScalarTerm(NLName("y"))->getNet(), values, visiting),
+          std::bitset<5>(pattern).count() % 2);
+    }
+  }
+}
+
 TEST_F(VHDLConstructorTest, RecordSensitivityAlsoChecksAssignmentsOutsideClockGuard) {
   const std::string source = R"(
 entity mixed is port(clk, d : in bit; q, y : out bit); end;
 architecture rtl of mixed is
-  type packet_t is record a, b : bit; end record;
+  type packet_t is record data : bit_vector(1 downto 0); end record;
   signal packet : packet_t;
 begin
-  packet.a <= d; packet.b <= not d;
-  process(clk, packet.a) begin
+  packet.data(0) <= d; packet.data(1) <= not d;
+  process(clk, packet.data(0)) begin
     if rising_edge(clk) then q <= d; end if;
-    y <= packet.a;
+    y <= packet.data(0);
   end process;
 end;
 )";
@@ -5172,7 +5230,7 @@ end;
     EXPECT_EQ(evaluateRTL(design->getScalarTerm(NLName("y"))->getNet(), values, visiting), d);
   }
   auto invalid = source;
-  invalid.replace(invalid.find("y <= packet.a"), 13, "y <= packet.b");
+  invalid.replace(invalid.find("y <= packet.data(0)"), 19, "y <= packet.data(1)");
   auto* library = NLLibrary::create(library_->getDB(), NLLibrary::Type::Standard);
   EXPECT_THROW(VHDLConstructor(library).construct(invalid), NLException);
   EXPECT_EQ(library->getSNLDesign(NLName("mixed")), nullptr);

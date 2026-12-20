@@ -1284,10 +1284,10 @@ addresses in this profile are rejected. Output ports may be read using
 VHDL-2008 signal semantics, including pre-edge register values.
 
 Combinational processes accept ``process(all)`` or an explicit sensitivity list
-covering every signal bit read. Explicit entries may name whole records or nested
-record fields, such as ``process(packet.inner.data, packet.inner.flag)``. A parent
-record covers its descendants; listing one field does not cover its siblings.
-Indexed or sliced sensitivity entries remain unsupported. The same coverage check
+covering every signal bit read. Explicit entries may name whole signals, nested
+record fields, or static array elements and slices, such as
+``process(packet.inner.data(3 downto 1), flags(2))``. Each entry covers exactly
+the bits it selects. The same coverage check
 applies to assignments outside a clock guard. Their bodies support ordered signal assignments,
 immediate variables, static loops, and nested ``if``/``elsif``/``else`` and ``case`` branches.
 Default assignments followed by partial conditional overrides preserve the last
