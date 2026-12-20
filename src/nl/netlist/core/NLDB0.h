@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <functional>
 #include <map>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -140,6 +141,9 @@ class NLDB0 {
       bool enableActiveLow {false};
       /// Use the shared write CLK terminal instead of an independent RCLK bit.
       bool sharedWriteClock {false};
+      /// Use WCLK from this port. Write-first forwards only its enabled bits.
+      /// Cross-port collisions with a write to the same word have unspecified results.
+      std::optional<size_t> writeClockPort {};
       bool operator==(const MemoryReadConfig&) const = default;
     };
 
@@ -151,7 +155,7 @@ class NLDB0 {
       /// Zero creates a read-only memory, without clock/reset/write terminals.
       size_t          writePorts {0};
       MemoryResetMode resetMode  {MemoryResetMode::None};
-      /// Independent write clocks and per-bit masks; reads remain asynchronous.
+      /// Independent write clocks and per-bit masks.
       bool independentWriteClocks {false};
 
       /// Empty denotes legacy asynchronous reads; otherwise one entry per port.

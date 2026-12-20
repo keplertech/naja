@@ -469,6 +469,23 @@ end if; end process; end;
     EXPECT_LT(process.assignments[2].span.end.offset, process.assignments[3].span.start.offset);
 }
 
+TEST(VHDLParserTest, PreservesArchitectureSharedVariables) {
+    const auto parsed = vhdl::Parser::parse(R"(
+entity p is end;
+architecture rtl of p is
+    type words is array (0 to 1) of bit;
+    shared variable First, Second : words := (others => '0');
+begin end;
+)");
+    ASSERT_FALSE(parsed.hasErrors());
+    const auto& variables = parsed.syntax.architectures.front().sharedVariables;
+    ASSERT_EQ(variables.size(), 1);
+    ASSERT_EQ(variables.front().names.size(), 2);
+    EXPECT_EQ(variables.front().names.front().canonical, "first");
+    EXPECT_EQ(variables.front().type.name.canonical, "words");
+    EXPECT_TRUE(variables.front().initializer);
+}
+
 TEST(VHDLParserTest, RejectsUnsupportedProcessDeclarations) {
     for (const auto* declaration : {"shared variable v : bit;", "file v : text;"}) {
         const std::string source = std::string("entity p is end; architecture rtl of p is begin "

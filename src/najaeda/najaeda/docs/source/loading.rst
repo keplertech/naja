@@ -1285,6 +1285,17 @@ later assignments take priority for overlapping bits. Different simultaneous
 addresses in this profile are rejected. Output ports may be read using
 VHDL-2008 signal semantics, including pre-edge register values.
 
+An architecture-level shared variable can infer a true dual-port RAM from
+the legacy synthesis idiom for unprotected shared arrays. Each of the two
+rising-edge processes writes one whole word, optionally under an enable
+condition, and unconditionally reads one word into a signal. A read after
+the variable assignment sees the new word on a same-port address match.
+A read before the assignment sees the old word. The two ports keep their own
+clocks, and static array initialization is preserved. Addresses must be
+provably within the array bounds. The ``multi_clock_memory_collision`` warning
+identifies that results are unspecified when coincident edges access the same
+address and either port writes.
+
 Combinational processes accept ``process(all)`` or an explicit sensitivity list
 covering every signal bit read. Explicit entries may name whole signals, nested
 record fields, or static array elements and slices, such as
