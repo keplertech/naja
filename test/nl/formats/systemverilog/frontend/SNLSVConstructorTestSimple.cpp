@@ -4966,6 +4966,66 @@ endmodule
   EXPECT_FALSE(netDependsOn(yBit0, dataLowerBit1));
 }
 
+TEST_F(SNLSVConstructorTestSimple, continuousPackedArrayIndexedPartSelectWrites) {
+  const auto path = writeSVTestFile("packed_slice_writes", R"(
+module packed_slice_writes(
+  input logic [11:0] a,
+  output wire [5:2][2:0] down,
+  output wire [-2:1][0:2] up,
+  output wire [7:0] member_bits
+);
+  struct packed {
+    logic [3:1][1:0] data;
+    logic [1:0] tag;
+  } record;
+  localparam int HI = 5;
+  assign down[HI -: 2] = a[11:6];
+  assign down[2 +: 2] = a[5:0];
+  for (genvar lane = 0; lane < 2; ++lane) begin : g
+    assign up[2 * lane - 2 +: 2] = a[6 * (1 - lane) +: 6];
+  end
+  assign {record.data[2 +: 2], record.data[1], record.tag} = a[7:0];
+  assign member_bits = record;
+endmodule
+)");
+  SNLSVConstructor(library_).construct(path);
+
+  auto* top = library_->getSNLDesign(NLName("packed_slice_writes"));
+  ASSERT_NE(nullptr, top);
+  auto* input = top->getBusNet(NLName("a"));
+  ASSERT_NE(nullptr, input);
+  EXPECT_EQ(40u, top->getInstances().size());
+  for (auto* instance : top->getInstances()) {
+    EXPECT_TRUE(NLDB0::isAssign(instance->getModel()));
+  }
+  for (const auto* name : {"down", "up"}) {
+    auto* output = top->getBusNet(NLName(name));
+    ASSERT_NE(nullptr, output);
+    ASSERT_EQ(12u, output->getWidth());
+    for (int bit = 0; bit < 12; ++bit) {
+      EXPECT_EQ(input->getBit(bit), getSingleAssignInputDriving(output->getBit(bit)))
+        << name << '[' << bit << ']';
+    }
+  }
+  auto* record = top->getBusNet(NLName("record"));
+  ASSERT_NE(nullptr, record);
+  ASSERT_EQ(8u, record->getWidth());
+  for (int bit = 0; bit < 8; ++bit) {
+    EXPECT_EQ(input->getBit(bit), getSingleAssignInputDriving(record->getBit(bit)));
+  }
+}
+
+TEST_F(SNLSVConstructorTestSimple, continuousPackedArrayOutOfBoundsPartSelectDiagnosed) {
+  const auto path = writeSVTestFile("packed_slice_out_of_bounds", R"(
+module packed_slice_out_of_bounds(input logic [5:0] a, output wire [2:0][2:0] y);
+  assign y[2 +: 2] = a;
+endmodule
+)");
+  SNLSVConstructor constructor(library_);
+  expectUnsupportedConstruct(constructor, path,
+    {"Unsupported LHS in continuous assign", "unable to resolve static destination bits"});
+}
+
 TEST_F(SNLSVConstructorTestSimple, parseContinuousAssignBitSliceStreamingSupported) {
   SNLSVConstructor constructor(library_);
   std::filesystem::path outPath(SNL_SV_DUMPER_TEST_PATH);

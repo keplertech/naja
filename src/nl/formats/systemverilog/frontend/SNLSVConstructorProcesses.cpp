@@ -4,6 +4,8 @@
 
 #include "SNLSVConstructorImpl.h"
 
+#include <numeric>
+
 namespace naja::NL::svconstructor {
 
 void SNLSVConstructorImpl::createFormalProperties(SNLDesign* design, const InstanceBodySymbol& body) {
@@ -1880,6 +1882,48 @@ void SNLSVConstructorImpl::createSequentialLogic(SNLDesign* design, const Instan
 
 void SNLSVConstructorImpl::createContinuousAssigns(SNLDesign* design, const InstanceBodySymbol& body) {
   const auto moduleName = design->getName().getString();
+  const auto resolveStaticTargets = [&](const auto& resolve, const Expression& lhs,
+                                        std::vector<SNLBitNet*>& bits) -> bool {
+    const auto* target = stripConversions(lhs);
+    if (target->kind == slang::ast::ExpressionKind::Concatenation) {
+      const auto operands = target->as<slang::ast::ConcatenationExpression>().operands();
+      return std::all_of(operands.rbegin(), operands.rend(), [&](const auto* operand) {
+        return resolve(resolve, *operand, bits);
+      });
+    }
+
+    // Apply each selection to offsets in the physical destination net.
+    const auto* base = getSelectionBaseExpression(*target);
+    auto* net = base ? resolveExpressionNet(design, *base) : nullptr;
+    if (!net) {
+      return false;
+    }
+    const auto baseBits = collectBits(net);
+    if (base == target) {
+      bits.insert(bits.end(), baseBits.begin(), baseBits.end());
+      return !baseBits.empty();
+    }
+    std::vector<CombinationalSelectionStep> steps;
+    if (!collectCombinationalSelectionStepsFromTrackedLhs(*target, *base, steps)) {
+      return false;
+    }
+    std::vector<size_t> offsets(baseBits.size());
+    std::iota(offsets.begin(), offsets.end(), size_t{0});
+    for (const auto& step : steps) {
+      std::vector<size_t> selected;
+      if (!applyStaticCombinationalSelectionStepOffsets(step, offsets, selected, true)) {
+        return false;
+      }
+      offsets = std::move(selected);
+    }
+    for (const auto offset : offsets) {
+      if (offset >= baseBits.size()) {
+        return false;
+      }
+      bits.push_back(baseBits[offset]);
+    }
+    return !offsets.empty();
+  };
   std::function<void(const slang::ast::Scope&)> visitScope;
   visitScope = [&](const slang::ast::Scope& scope) {
     for (const auto& sym : scope.members()) {
@@ -1972,9 +2016,8 @@ void SNLSVConstructorImpl::createContinuousAssigns(SNLDesign* design, const Inst
         auto lhsWidth = getRepresentableExpressionBitWidth(*lhsExpression);
         if (lhsWidth && *lhsWidth) {
           const auto lhsWidthBits = static_cast<size_t>(*lhsWidth);
-          if (resolveExpressionBits(design, *lhsExpression, lhsWidthBits, lhsBits) &&
-              lhsBits.size() == lhsWidthBits &&
-              !lhsBits.empty()) {
+          if (resolveStaticTargets(resolveStaticTargets, *lhsExpr, lhsBits) &&
+              lhsBits.size() == lhsWidthBits) {
             lhsResolvedAsBitSlice = true;
             lhsResolvedAsPackedMemberSlice =
               lhsExpr->kind == slang::ast::ExpressionKind::MemberAccess;
@@ -2002,15 +2045,13 @@ void SNLSVConstructorImpl::createContinuousAssigns(SNLDesign* design, const Inst
         }
       }
       if (!lhsResolvedAsBitSlice) {
-        // LCOV_EXCL_START
-        // Legal continuous-assign LHS forms are handled above as named nets, selections, or
-        // concatenations. Remaining unresolved cases correspond to unsupported/non-
-        // representable lvalues that are diagnosed earlier during type/lhs resolution.
         std::ostringstream reason;
-        reason << "Unsupported LHS in continuous assign in module '" << moduleName << "'";
+        reason << "Unsupported LHS in continuous assign in module '" << moduleName
+               << "': unable to resolve static destination bits for "
+               << describeExpression(*lhsExpression);
         reportUnsupportedError(reason.str(), assignSourceRange);
         continue;
-      } // LCOV_EXCL_STOP
+      }
     }
 
     const auto* rhs = stripConversions(*rhsExpression);
