@@ -1017,6 +1017,30 @@ architecture rtl of top is signal gated : std_logic; begin
 end;
 """)
 
+    def test_vhdl_subprogram_declarations(self):
+        self.check_determinism("vhd", """
+package helpers is
+  function transform(value : bit_vector(2 downto 0)) return bit_vector;
+end;
+package body helpers is
+  type table_t is array (4 to 5) of bit_vector(2 downto 0);
+  function transform(value : bit_vector(2 downto 0)) return bit_vector is
+    constant masks : table_t := ("101", "010");
+    type result_t is record
+      bits : bit_vector(2 downto 0);
+    end record;
+    variable result : result_t;
+    alias bits is result.bits;
+  begin
+    bits := value xor masks(4);
+    return bits and masks(5);
+  end;
+end;
+use work.helpers.all;
+entity top is port(a : in bit_vector(2 downto 0); y : out bit_vector(2 downto 0)); end;
+architecture rtl of top is begin y <= transform(a); end;
+""")
+
     def test_systemverilog(self):
         self.check_determinism("sv", SYSTEMVERILOG)
 
