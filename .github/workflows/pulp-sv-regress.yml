@@ -17,7 +17,6 @@ on:
       - 'regress/sv/tests/test_cvfpu_simulation.py'
       - 'regress/sv/ita_simulation.py'
       - 'regress/sv/tests/test_ita_simulation.py'
-      - 'test/nl/formats/systemverilog/benchmarks/najaeda_primitives.v'
       - '.github/actions/setup-linux-release/**'
       - '.github/scripts/configure-linux-release.sh'
       - '.github/workflows/pulp-sv-regress.yml'

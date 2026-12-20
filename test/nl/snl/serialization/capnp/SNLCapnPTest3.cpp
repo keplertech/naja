@@ -12,6 +12,7 @@
 #include "NLLibrary.h"
 
 #include "SNLDesign.h"
+#include "SNLDesignModeling.h"
 #include "SNLScalarTerm.h"
 #include "SNLBusTerm.h"
 #include "SNLBusTermBit.h"
@@ -290,6 +291,42 @@ TEST_F(SNLCapnPDB0PrimitivesTest, testMemoryRoundTrip) {
   EXPECT_EQ(NLDB0::getOrCreateMemory(signature), reloadedMem->getModel());
   // The signature was rebuilt from the round-tripped instance parameters.
   EXPECT_EQ(signature, NLDB0::getMemorySignature(reloadedMem));
+}
+
+TEST_F(SNLCapnPDB0PrimitivesTest, testIndependentClockWriteFirstMemoryRoundTrip) {
+  auto* top = db_->getTopDesign();
+  NLDB0::MemorySignature signature{
+    .width = 2, .depth = 4, .abits = 2, .readPorts = 2, .writePorts = 2,
+    .independentWriteClocks = true,
+    .readConfigs = {{.clocked = true, .mode = NLDB0::MemoryReadMode::WriteFirst, .writeClockPort = 1},
+                    {.clocked = true, .writeClockPort = 0}}};
+  auto* model = NLDB0::getOrCreateMemory(signature);
+  auto* memory = SNLInstance::create(top, model, NLName("ram"));
+  auto* clocks = model->getBusTerm(NLName("WCLK"));
+  memory->setTermNet(clocks->getBit(0), top->getScalarNet(NLName("clk")));
+  memory->setTermNet(clocks->getBit(1), top->getScalarNet(NLName("rstn")));
+  SNLInstParameter::create(memory, model->getParameter(NLName("RD_INIT")), "4'b0110");
+
+  const auto outPath = std::filesystem::path(SNL_CAPNP_TEST_PATH) / "independent_clock_write_first";
+  SNLCapnP::dump(db_, outPath);
+  NLUniverse::get()->destroy();
+  db_ = SNLCapnP::load(outPath);
+  ASSERT_NE(db_, nullptr);
+  top = db_->getTopDesign();
+  memory = top->getInstance(NLName("ram"));
+  ASSERT_NE(memory, nullptr);
+  model = memory->getModel();
+  EXPECT_EQ(NLDB0::getMemorySignature(memory), signature);
+  EXPECT_EQ(NLDB0::getOrCreateMemory(signature), model);
+  clocks = model->getBusTerm(NLName("WCLK"));
+  EXPECT_EQ(memory->getInstTerm(clocks->getBit(0))->getNet(), top->getScalarNet(NLName("clk")));
+  EXPECT_EQ(memory->getInstTerm(clocks->getBit(1))->getNet(), top->getScalarNet(NLName("rstn")));
+  EXPECT_EQ(memory->getInstParameter(NLName("RD_INIT"))->getValue(), "4'b0110");
+  const auto interface = SNLDesignModeling::getMemoryInterface(model);
+  ASSERT_EQ(interface.readPorts.size(), 2u);
+  EXPECT_EQ(interface.readPorts[0].clock, clocks->getBit(1));
+  EXPECT_EQ(interface.readPorts[1].clock, clocks->getBit(0));
+  EXPECT_EQ(interface.readPorts[0].mode, SNLDesignModeling::MemoryReadPort::Mode::WriteFirst);
 }
 
 TEST_F(SNLCapnPDB0PrimitivesTest, testMultiplyRoundTrip) {

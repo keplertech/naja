@@ -355,6 +355,7 @@ struct ArchitectureBody {
     std::vector<FunctionDeclaration> functions;
     std::vector<SubtypeDeclaration> subtypes;
     std::vector<AliasDeclaration> aliases;
+    std::vector<VariableDeclaration> sharedVariables;
     std::vector<BlockStatement> blocks;
 };
 

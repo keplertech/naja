@@ -1085,6 +1085,8 @@ AnalysisResult Analyzer::analyze(const DesignFile& syntax) {
             for (const auto& name : port.names)
                 declarations.emplace(std::string(key(name)), type);
         }
+        for (const auto& variable : architecture.sharedVariables)
+            result.diagnostics.push_back({"shared variable requires RTL elaboration", variable.span});
         for (const auto& signal : architecture.signals) {
             if (signal.initializer)
                 result.diagnostics.push_back({"signal initialization requires RTL elaboration", signal.span});
