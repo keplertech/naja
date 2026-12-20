@@ -493,6 +493,8 @@ extend the actual expression; outputs truncate or extend the formal value into
 the actual storage. Signed values use sign extension, unsigned values use zero
 extension. Output formal bits beyond a narrower actual remain open. Width
 mismatches report ``port_connection_width_mismatch`` alongside Slang diagnostics.
+An explicit cast sets the actual width, so ``.p(W'(x))`` into a ``W``-bit port
+is not a mismatch, whatever the width of ``x``.
 Inout connections still require matching widths.
 
 Continuous and sequential expressions can call combinational functions, including
@@ -1295,10 +1297,10 @@ identifies that results are unspecified when coincident edges access the same
 address and either port writes.
 
 Combinational processes accept ``process(all)`` or an explicit sensitivity list
-covering every signal bit read. Explicit entries may name whole records or nested
-record fields, such as ``process(packet.inner.data, packet.inner.flag)``. A parent
-record covers its descendants; listing one field does not cover its siblings.
-Indexed or sliced sensitivity entries remain unsupported. The same coverage check
+covering every signal bit read. Explicit entries may name whole signals, nested
+record fields, or static array elements and slices, such as
+``process(packet.inner.data(3 downto 1), flags(2))``. Each entry covers exactly
+the bits it selects. The same coverage check
 applies to assignments outside a clock guard. Their bodies support ordered signal assignments,
 immediate variables, static loops, and nested ``if``/``elsif``/``else`` and ``case`` branches.
 Default assignments followed by partial conditional overrides preserve the last

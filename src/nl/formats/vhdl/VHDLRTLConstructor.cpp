@@ -294,6 +294,7 @@ using GenericValues = std::map<std::string, GenericValue>;
 
 class RTLConstructor {
   struct LocalBindings;
+  struct StaticScope;
  public:
   RTLConstructor(SNLDesign* design, const vhdl::EntityDeclaration& entity,
                  const vhdl::ArchitectureBody& architecture,
@@ -998,20 +999,21 @@ class RTLConstructor {
       if (!object.variable && !object.constant)
         for (auto* bit : object.value.bits) result.signals.emplace(bit, name);
     if (process.allSensitivity) return result;
-    const auto add = [&](const vhdl::Name& name, const std::vector<vhdl::Name>& fields) {
+    const auto add = [&](const vhdl::Name& name, const std::vector<std::unique_ptr<Expr>>& selectors) {
       DiagnosticScope location(name.span);
       auto selected = selection(key(name));
       const auto& object = objects_.at(selected.name);
       if (object.variable || object.constant) fail("process sensitivity requires signals");
-      for (const auto& member : fields) field(selected, key(member));
-      if (fields.empty()) result.names.insert(key(name));
+      for (const auto& selector : selectors) {
+        DiagnosticScope selectorLocation(selector->span);
+        index(selected, *selector);
+      }
+      if (selectors.empty()) result.names.insert(key(name));
       for (size_t i = 0; i < selected.shape.size(); ++i)
         result.bits.insert(object.value.bits[selected.offset + i]);
     };
     if (process.sensitivityList.empty()) add(process.sensitivity, {});
-    else for (size_t i = 0; i < process.sensitivityList.size(); ++i)
-      add(process.sensitivityList[i], process.sensitivityFields.empty() ?
-          std::vector<vhdl::Name>{} : process.sensitivityFields[i]);
+    else for (const auto& entry : process.sensitivityList) add(entry.name, entry.selectors);
     return result;
   }
 
@@ -1208,7 +1210,8 @@ class RTLConstructor {
       fail("shared RAM port requires one whole-word write and one unconditional read in the same process");
     const auto clock = objects_.find(key(process.eventSignal));
     if (process.level != "'1'" || process.sensitivityList.size() != 1 ||
-        key(process.sensitivityList.front()) != key(process.eventSignal) ||
+        key(process.sensitivityList.front().name) != key(process.eventSignal) ||
+        !process.sensitivityList.front().selectors.empty() ||
         clock == objects_.end() || !clock->second.input || !clock->second.value.shape.ranges.empty() ||
         clock->second.value.bits.size() != 1)
       fail("shared RAM port requires a rising-edge process sensitive to a scalar input clock");
@@ -1582,6 +1585,26 @@ class RTLConstructor {
     return result;
   }
 
+  vhdl::DiscreteRange fixedRange(const Range& bounds, const vhdl::SourceSpan& span) {
+    const auto literal = [&](int64_t value) {
+      auto expression = std::make_shared<Expr>();
+      expression->kind = Expr::Kind::IntegerLiteral;
+      expression->text = std::to_string(value);
+      expression->span = span;
+      if (value < 0) {
+        auto magnitude = std::make_unique<Expr>();
+        magnitude->kind = Expr::Kind::IntegerLiteral;
+        magnitude->text = expression->text.substr(1);
+        magnitude->span = span;
+        expression->kind = Expr::Kind::Unary;
+        expression->text = "-";
+        expression->left = std::move(magnitude);
+      }
+      return expression;
+    };
+    return {bounds.left, bounds.right, bounds.ascending, span, literal(bounds.left), literal(bounds.right)};
+  }
+
   void addSubtype(const vhdl::SubtypeDeclaration& declaration) {
     DiagnosticScope location(declaration.span);
     const auto name = key(declaration.name);
@@ -1606,24 +1629,7 @@ class RTLConstructor {
       if (integerType && (std::min(bounds.left, bounds.right) <
           (base == "natural" ? 0 : base == "positive" ? 1 : INT32_MIN) ||
           std::max(bounds.left, bounds.right) > INT32_MAX)) fail("subtype bounds violate the base type");
-      const auto literal = [&](int64_t value) {
-        auto expression = std::make_shared<Expr>();
-        expression->kind = Expr::Kind::IntegerLiteral;
-        expression->text = std::to_string(value);
-        expression->span = declaration.span;
-        if (value < 0) {
-          auto magnitude = std::make_unique<Expr>();
-          magnitude->kind = Expr::Kind::IntegerLiteral;
-          magnitude->text = expression->text.substr(1);
-          magnitude->span = declaration.span;
-          expression->kind = Expr::Kind::Unary;
-          expression->text = "-";
-          expression->left = std::move(magnitude);
-        }
-        return expression;
-      };
-      type.constraint = vhdl::DiscreteRange{bounds.left, bounds.right, bounds.ascending,
-          type.constraint->span, literal(bounds.left), literal(bounds.right)};
+      type.constraint = fixedRange(bounds, type.constraint->span);
     }
     if (!integerType && !vectorType && !arrayDeclarations_.contains(base)) shape(type);
     if (retainingIntent()) {
@@ -1764,6 +1770,33 @@ class RTLConstructor {
     }
   }
 
+  using DeclarationActions = std::map<size_t, std::function<void()>>;
+
+  void orderSubprogramTypes(DeclarationActions& ordered, const auto& scope,
+                            const std::function<void(const vhdl::Name&)>& declare) {
+    for (const auto& array : scope.arrayTypes)
+      ordered.emplace(array.span.start.offset, [this, &array, declare] {
+        declare(array.name);
+        addArray(array);
+      });
+    for (const auto& record : scope.recordTypes)
+      ordered.emplace(record.span.start.offset, [this, &record, declare] {
+        declare(record.name);
+        addRecord(record);
+      });
+    for (const auto& enumeration : scope.enumerationTypes)
+      ordered.emplace(enumeration.span.start.offset, [this, &enumeration, declare] {
+        declare(enumeration.name);
+        for (const auto& literal : enumeration.literals) declare(literal);
+        addEnumeration(enumeration);
+      });
+    for (const auto& subtype : scope.subtypes)
+      ordered.emplace(subtype.span.start.offset, [this, &subtype, declare] {
+        declare(subtype.name);
+        addSubtype(subtype);
+      });
+  }
+
   void declarations(const std::vector<vhdl::ArrayTypeDeclaration>& arrays,
                     const std::vector<vhdl::ConstantDeclaration>& constants,
                     const std::vector<vhdl::RecordTypeDeclaration>& records,
@@ -1840,19 +1873,25 @@ class RTLConstructor {
   }
 
   Range constantBounds(const vhdl::ArrayTypeDeclaration& array,
-                       const vhdl::TypeMark& type, const Expr& value) {
+                       const vhdl::TypeMark& type, const Expr& value, StaticScope* scope = nullptr) {
     if (!array.indexSubtype) {
       if (type.constraint) fail("reconstraining an array type is not supported");
+      if (scope) {
+        if (array.indexType) fail("enumeration-indexed static integer tables are unsupported");
+        return staticRange(array.indexRange, scope);
+      }
       return arrayBounds(array);
     }
     Range bounds;
     const auto subtype = key(*array.indexSubtype);
-    if (const auto found = enumerations_.find(subtype); found != enumerations_.end()) {
+    if (const auto found = enumerations_.find(subtype); !scope && found != enumerations_.end()) {
       if (!type.constraint) fail("unconstrained enumeration-indexed arrays require explicit bounds");
       return enumRange(*type.constraint, found->second);
     }
+    if (scope && subtype != "integer" && subtype != "natural" && subtype != "positive")
+      fail("unsupported static integer table index subtype: " + subtype);
     const int64_t lower = subtype == "natural" ? 0 : subtype == "positive" ? 1 : INT32_MIN;
-    if (type.constraint) bounds = range(*type.constraint);
+    if (type.constraint) bounds = scope ? staticRange(*type.constraint, scope) : range(*type.constraint);
     else {
       if (value.kind != Expr::Kind::Aggregate || value.elements.empty() ||
           std::any_of(value.elements.begin(), value.elements.end(),
@@ -1865,7 +1904,8 @@ class RTLConstructor {
     return bounds;
   }
 
-  std::vector<const Expr*> arrayAggregateElements(const Expr& aggregate, const Range& bounds) {
+  std::vector<const Expr*> arrayAggregateElements(const Expr& aggregate, const Range& bounds,
+                                                  StaticScope* scope = nullptr) {
     std::vector<const Expr*> actuals(bounds.size(), nullptr);
     if (aggregate.kind == Expr::Kind::Others) {
       std::fill(actuals.begin(), actuals.end(), aggregate.left.get());
@@ -1895,15 +1935,18 @@ class RTLConstructor {
         continue;
       }
       if (position) fail("named and positional associations cannot be mixed in array aggregates");
+      const auto indexValue = [&](const Expr& index) {
+        return scope ? staticInteger(index, scope) : arrayIndex(index, bounds);
+      };
       const auto apply = [&](const Expr& index) {
         if (index.kind == Expr::Kind::Range || arrayAttribute(index)) {
-          Range selected = arrayAttribute(index) ? attributeRange(index) :
-              Range{arrayIndex(*index.left, bounds), arrayIndex(*index.right, bounds), index.text == "to"};
+          Range selected = arrayAttribute(index) ? attributeRange(index, scope) :
+              Range{indexValue(*index.left), indexValue(*index.right), index.text == "to"};
           bounds.position(selected.left);
           bounds.position(selected.right);
           for (size_t i = 0; i < selected.size(); ++i)
             place(bounds.position(selected.ascending ? selected.left + i : selected.left - i), item->right.get());
-        } else place(bounds.position(arrayIndex(index, bounds)), item->right.get());
+        } else place(bounds.position(indexValue(index)), item->right.get());
       };
       if (choice.kind == Expr::Kind::Aggregate)
         for (const auto& index : choice.elements) apply(*index);
@@ -2554,9 +2597,20 @@ class RTLConstructor {
   struct StaticScope {
     const FunctionEnvironment* environment = nullptr;
     const vhdl::PackageDeclaration* package = nullptr;
+    const vhdl::PackageDeclaration* packageBody = nullptr;
+    size_t bodyStart = 0;
     std::map<std::string, StaticScalar> values;
     std::map<std::string, const vhdl::TypeMark*> variables;
     std::map<std::string, IntegerTable> arrays;
+    std::map<std::string, const vhdl::ArrayTypeDeclaration*> arrayTypes;
+    SubtypeMap subtypes;
+    std::map<std::string, std::string> variableAliases;
+
+    std::string objectName(const std::string& name) const {
+      if (const auto alias = variableAliases.find(name); alias != variableAliases.end() && !values.contains(name))
+        return alias->second;
+      return name;
+    }
   };
 
   const IntegerTable* staticArray(const std::string& name, const StaticScope* scope) const {
@@ -2575,6 +2629,9 @@ class RTLConstructor {
   }
 
   const vhdl::ArrayTypeDeclaration* staticArrayType(const std::string& name, const StaticScope& scope) const {
+    if (const auto found = scope.arrayTypes.find(name); found != scope.arrayTypes.end()) return found->second;
+    if (scope.packageBody) for (const auto& type : scope.packageBody->arrayTypes)
+      if (key(type.name) == name && type.span.start.offset < scope.bodyStart) return &type;
     if (scope.environment) {
       const auto found = scope.environment->arrayTypes.find(name);
       if (found != scope.environment->arrayTypes.end()) return found->second;
@@ -2584,10 +2641,14 @@ class RTLConstructor {
     return nullptr;
   }
 
+  vhdl::TypeMark resolveStaticSubtype(const vhdl::TypeMark& type, const StaticScope* scope) {
+    if (scope && scope->subtypes.contains(key(type.name))) return resolveSubtype(type, &scope->subtypes);
+    return resolveSubtype(type, scope && scope->environment ? &scope->environment->subtypes : nullptr);
+  }
+
   Range staticRange(const vhdl::DiscreteRange& range, StaticScope* scope) {
     if (range.subtype) {
-      const auto type = resolveSubtype(vhdl::TypeMark{*range.subtype, std::nullopt},
-          scope && scope->environment ? &scope->environment->subtypes : nullptr);
+      const auto type = resolveStaticSubtype(vhdl::TypeMark{*range.subtype, std::nullopt}, scope);
       const auto name = key(type.name);
       if (!type.constraint || (name != "integer" && name != "natural" && name != "positive"))
         fail("range requires a constrained integer subtype");
@@ -2837,7 +2898,7 @@ class RTLConstructor {
   }
 
   void checkStaticType(const StaticScalar& value, const vhdl::TypeMark& original, StaticScope* scope) {
-    const auto type = resolveSubtype(original, scope && scope->environment ? &scope->environment->subtypes : nullptr);
+    const auto type = resolveStaticSubtype(original, scope);
     const auto name = key(type.name);
     if (name == "boolean") {
       if (!value.boolean || type.constraint) fail("static boolean type mismatch");
@@ -2916,6 +2977,9 @@ class RTLConstructor {
       } else if (statement.kind == Statement::Kind::For) {
         const auto bounds = staticRange(statement.range, &scope);
         const auto name = key(statement.iterator);
+        if (std::any_of(scope.variableAliases.begin(), scope.variableAliases.end(),
+            [&](const auto& alias) { return alias.second == name; }))
+          fail("loop parameter shadows an object already denoted by an alias: " + name);
         const auto previous = scope.values.find(name);
         const std::optional<StaticScalar> saved = previous == scope.values.end() ? std::nullopt :
             std::optional<StaticScalar>(previous->second);
@@ -2935,7 +2999,7 @@ class RTLConstructor {
         restore();
       } else if (statement.kind == Statement::Kind::Assignment) {
         const auto& assignment = statement.assignment;
-        const auto name = key(assignment.target);
+        const auto name = scope.objectName(key(assignment.target));
         if (assignment.kind != vhdl::AssignmentKind::Variable || !assignment.indices.empty() ||
             !scope.variables.contains(name)) fail("function assignment requires a local scalar variable");
         const auto value = scalar(*assignment.value, &scope);
@@ -3008,37 +3072,108 @@ class RTLConstructor {
       checkStaticType(*values[i], formals[i]->type, &local);
       local.values.emplace(names[i], *values[i]);
     }
-    std::map<size_t, std::pair<const vhdl::ObjectDeclaration*, const Expr*>> objects;
-    for (const auto& variable : body.variables)
-      objects.emplace(variable.span.start.offset, std::make_pair(&variable, variable.initializer.get()));
-    for (const auto& constant : body.constants)
-      objects.emplace(constant.object.span.start.offset, std::make_pair(&constant.object, constant.value.get()));
-    for (const auto& [offset, entry] : objects) {
-      const auto& object = *entry.first;
+    const auto returnType = resolveStaticSubtype(declaration.returnType, &local);
+    if (binding.first) {
+      local.packageBody = packageBody(*binding.first);
+      local.bodyStart = body.span.start.offset;
+    }
+    if (!body.recordTypes.empty() || !body.enumerationTypes.empty() || !body.files.empty())
+      fail("record, enumeration and file declarations require RTL subprogram evaluation");
+    std::set<std::string> declared(names.begin(), names.end());
+    const auto declare = [&](const vhdl::Name& name) {
+      if (!declared.insert(key(name)).second) fail("duplicate function local declaration: " + key(name));
+    };
+    DeclarationActions ordered;
+    for (const auto& array : body.arrayTypes)
+      ordered.emplace(array.span.start.offset, [&] {
+        declare(array.name);
+        local.arrayTypes.emplace(key(array.name), &array);
+      });
+    for (const auto& subtype : body.subtypes)
+      ordered.emplace(subtype.span.start.offset, [&] {
+        auto type = resolveStaticSubtype(subtype.type, &local);
+        if (type.constraint) type.constraint = fixedRange(staticRange(*type.constraint, &local), type.constraint->span);
+        declare(subtype.name);
+        local.subtypes.emplace(key(subtype.name), SubtypeBinding{std::move(type), subtype.span.start.offset});
+      });
+    for (const auto& alias : body.aliases)
+      ordered.emplace(alias.span.start.offset, [&] {
+        DiagnosticScope location(alias.span);
+        if (alias.target->kind != Expr::Kind::Name)
+          fail("selected object aliases require RTL subprogram evaluation");
+        const auto target = local.objectName(key(*alias.target));
+        if (const auto* array = staticArray(target, &local)) {
+          const auto value = alias.type ? staticArrayActual(*alias.target, *alias.type, local, &local) : *array;
+          declare(alias.name);
+          local.arrays.emplace(key(alias.name), value);
+          return;
+        }
+        if (!local.values.contains(target) &&
+            !(local.environment && local.environment->values.contains(target)))
+          fail("static alias requires a visible scalar or integer array object");
+        const auto value = scalar(*alias.target, &local);
+        if (alias.type) checkStaticType(value, *alias.type, &local);
+        declare(alias.name);
+        if (local.variables.contains(target)) {
+          const auto* type = local.variables.at(target);
+          if (alias.type && !sameStaticType(*type, *alias.type))
+            fail("static variable alias must preserve its subtype");
+          local.variableAliases.emplace(key(alias.name), target);
+        } else local.values.emplace(key(alias.name), value);
+      });
+    const auto addScalar = [&](const vhdl::ObjectDeclaration& object, const Expr* initializer, bool variable) {
       StaticScalar value;
-      const auto type = key(resolveSubtype(object.type, local.environment ? &local.environment->subtypes : nullptr).name);
-      if (object.type.constraint && object.type.constraint->attribute)
+      const auto type = resolveStaticSubtype(object.type, &local);
+      const auto name = key(type.name);
+      if (type.constraint && type.constraint->attribute)
         fail("array range attributes require vector function evaluation");
-      if (entry.second) value = scalar(*entry.second, &local);
+      if (initializer) value = scalar(*initializer, &local);
       else {
-        value.boolean = type == "boolean";
-        value.value = object.type.constraint ? staticInteger(*object.type.constraint->leftExpression, &local) :
-            type == "integer" ? INT32_MIN : type == "positive" ? 1 : 0;
+        value.boolean = name == "boolean";
+        value.value = type.constraint ? staticInteger(*type.constraint->leftExpression, &local) :
+            name == "integer" ? INT32_MIN : name == "positive" ? 1 : 0;
       }
       checkStaticType(value, object.type, &local);
-      const bool variable = std::any_of(body.variables.begin(), body.variables.end(),
-          [&](const auto& candidate) { return &candidate == &object; });
       for (const auto& name : object.names) {
-        if (local.arrays.contains(key(name)) || !local.values.emplace(key(name), value).second) fail("duplicate function local declaration");
+        declare(name);
+        local.values.emplace(key(name), value);
         if (variable) local.variables.emplace(key(name), &object.type);
       }
-    }
+    };
+    for (const auto& variable : body.variables)
+      ordered.emplace(variable.span.start.offset, [&] { addScalar(variable, variable.initializer.get(), true); });
+    for (const auto& constant : body.constants)
+      ordered.emplace(constant.object.span.start.offset, [&] {
+        const auto type = resolveStaticSubtype(constant.object.type, &local);
+        const auto* array = staticArrayType(key(type.name), local);
+        if (!array) {
+          addScalar(constant.object, constant.value.get(), false);
+          return;
+        }
+        const auto bounds = constantBounds(*array, type, *constant.value, &local);
+        if (!bounds.size() || bounds.size() > maximumHardwareBits) fail("invalid static integer table size");
+        IntegerTable table{bounds, {}, array};
+        for (const auto* item : arrayAggregateElements(*constant.value, bounds, &local)) {
+          const auto value = scalar(*item, &local);
+          checkStaticType(value, array->elementType, &local);
+          if (value.boolean) fail("static integer table cannot contain boolean values");
+          table.values.push_back(value.value);
+        }
+        for (const auto& name : constant.object.names) {
+          declare(name);
+          local.arrays.emplace(key(name), table);
+        }
+      });
+    for (const auto& [offset, add] : ordered) add();
     std::set<std::string> variables;
     for (const auto& [name, type] : local.variables) variables.insert(name);
+    for (const auto& [name, target] : local.variableAliases) variables.insert(name);
     validateStaticStatements(body.statements, std::move(variables));
     const auto result = staticStatements(body.statements, local);
     if (!result.returned) fail("function completed without returning a value: " + key(prefix));
-    checkStaticType(*result.returned, declaration.returnType, &local);
+    // The return subtype is bound in the profile, before local declarations.
+    local.subtypes.clear();
+    checkStaticType(*result.returned, returnType, &local);
     return *result.returned;
   }
 
@@ -3391,13 +3526,15 @@ class RTLConstructor {
     frame.zero_ = zero_;
     frame.one_ = one_;
     frame.callerReadContext_ = this;
+    DeclarationActions privateTypes;
     if (binding.first) {
       frame.work_ = libraryContext_.owner(binding.first->name.span.start.offset);
       frame.context(binding.first->context);
       for (const auto& function : binding.first->functions)
         if (!frame.functions_.emplace(key(function.name), FunctionBinding{binding.first, &function}).second)
           fail("ambiguous package function: " + key(function.name)); // LCOV_EXCL_LINE: context() rejects duplicate package functions before calls can reach this frame.
-      if (const auto* package = packageBody(*binding.first)) {
+      const auto* package = packageBody(*binding.first);
+      if (package) {
         frame.context(package->context);
         std::set<std::string> defined;
         for (const auto& function : package->functions) {
@@ -3408,6 +3545,12 @@ class RTLConstructor {
       }
       frame.declarations(binding.first->arrayTypes, binding.first->constants, binding.first->recordTypes,
           {}, binding.first->enumerationTypes, {}, binding.first->subtypes);
+      if (package &&
+          std::any_of(package->functions.begin(), package->functions.end(),
+              [&](const auto& function) { return &function == &body; })) {
+        frame.orderSubprogramTypes(privateTypes, *package, [](const vhdl::Name&) {});
+        privateTypes.erase(privateTypes.lower_bound(body.span.start.offset), privateTypes.end());
+      }
     } else {
       const auto& environment = localFunctionEnvironments_.at(&declaration);
       frame.enumLiterals_ = environment.enumLiterals;
@@ -3435,6 +3578,10 @@ class RTLConstructor {
       frame.unsigned_ = environment.unsignedLogic;
       frame.signed_ = environment.signedLogic;
     }
+    // A private helper's profile is declared in the body. Public profiles
+    // and their defaults are resolved before body-private types are visible.
+    if (declaration.body)
+      for (const auto& [offset, add] : privateTypes) add();
     std::vector<std::pair<std::string, const vhdl::GenericDeclaration*>> formals;
     for (const auto& parameter : declaration.parameters) for (const auto& name : parameter.names) {
       if (std::any_of(formals.begin(), formals.end(), [&](const auto& formal) { return formal.first == key(name); }))
@@ -3542,6 +3689,15 @@ class RTLConstructor {
       frame.sensitivity_ = implicitSensitivity;
       frame.combinational_ = true;
     }
+    const auto returnType = frame.resolveSubtype(declaration.returnType);
+    frame.runtimeReturnType_ = returnType;
+    const auto resultName = key(returnType.name);
+    const bool vectorResult = resultName == "bit_vector" || resultName == "std_logic_vector" ||
+        resultName == "std_ulogic_vector" || resultName == "unsigned" || resultName == "signed";
+    if (!declaration.procedure && (!vectorResult || returnType.constraint))
+      frame.runtimeReturnShape_ = frame.functionShape(declaration.returnType);
+    if (!declaration.body)
+      for (const auto& [offset, add] : privateTypes) add();
     State state;
     state.assumptions = callerState.assumptions;
     for (size_t i = 0; i < formals.size(); ++i) {
@@ -3587,29 +3743,50 @@ class RTLConstructor {
         } else frame.objects_.insert_or_assign(name, Object{std::move(value), true});
       }
     }
-    const auto returnType = frame.resolveSubtype(declaration.returnType);
-    frame.runtimeReturnType_ = returnType;
-    const auto resultName = key(returnType.name);
-    const bool vectorResult = resultName == "bit_vector" || resultName == "std_logic_vector" ||
-        resultName == "std_ulogic_vector" || resultName == "unsigned" || resultName == "signed";
-    if (!declaration.procedure && (!vectorResult || returnType.constraint))
-      frame.runtimeReturnShape_ = frame.functionShape(declaration.returnType);
-    std::map<size_t, std::pair<const vhdl::ObjectDeclaration*, const Expr*>> locals;
-    for (const auto& variable : body.variables)
-      locals.emplace(variable.span.start.offset, std::make_pair(&variable, variable.initializer.get()));
-    for (const auto& constant : body.constants)
-      locals.emplace(constant.object.span.start.offset, std::make_pair(&constant.object, constant.value.get()));
     LocalBindings localBindings(frame);
     const auto declareLocal = [&](const vhdl::Name& name) {
-      if (std::any_of(formals.begin(), formals.end(), [&](const auto& formal) { return formal.first == key(name); }))
+      const auto id = key(name);
+      if (std::any_of(formals.begin(), formals.end(), [&](const auto& formal) { return formal.first == id; }))
         fail("shadowed runtime function locals are unsupported");
-      localBindings.declare(key(name));
+      if (std::any_of(frame.aliases_.begin(), frame.aliases_.end(), [&](const auto& alias) { return alias.second.name == id; }))
+        fail("local declaration shadows an object already denoted by an alias: " + id);
+      localBindings.declare(id);
     };
-    std::map<size_t, const vhdl::FileDeclaration*> files;
-    for (const auto& file : body.files) files.emplace(file.span.start.offset, &file);
-    const auto openFiles = [&](size_t before) {
-      while (!files.empty() && files.begin()->first < before) {
-        const auto& file = *files.begin()->second;
+    DeclarationActions locals;
+    frame.orderSubprogramTypes(locals, body, declareLocal);
+    for (const auto& alias : body.aliases)
+      locals.emplace(alias.span.start.offset, [&frame, &alias, &declareLocal] {
+        DiagnosticScope location(alias.span);
+        const auto name = key(alias.name);
+        if (alias.target->kind == Expr::Kind::Name) {
+          const auto target = key(*alias.target);
+          if (frame.integers_.contains(target) || frame.booleans_.contains(target)) {
+            const auto value = frame.scalar(*alias.target);
+            if (alias.type) frame.checkStaticType(value, *alias.type, nullptr);
+            declareLocal(alias.name);
+            if (value.boolean) frame.booleans_.emplace(name, value.value);
+            else frame.integers_.emplace(name, value.value);
+            return;
+          }
+        }
+        auto selected = frame.selection(*alias.target);
+        auto object = frame.objects_.at(selected.name);
+        if (alias.type) {
+          const auto type = frame.shape(*alias.type);
+          if (!compatible(type, selected.shape) ||
+              (type.integerWidth && (type.integerWidth != selected.shape.integerWidth ||
+                                     type.signedInteger != selected.shape.signedInteger)))
+            fail("alias subtype does not match its object");
+          selected.shape = type;
+        }
+        if (selected.name == name) fail("alias shadows the object it denotes: " + name);
+        declareLocal(alias.name);
+        object.value = {selected.shape, {}};
+        frame.objects_.emplace(name, std::move(object));
+        frame.aliases_.emplace(name, std::move(selected));
+      });
+    for (const auto& file : body.files)
+      locals.emplace(file.span.start.offset, [&] {
         DiagnosticScope location(file.span);
         if (!initializerContext_ || !frame.textio_ || key(file.type) != "text" || key(file.mode) != "read_mode" || !file.path)
           fail("only read-only text files in static initializers are supported");
@@ -3627,46 +3804,43 @@ class RTLConstructor {
           stream->seekg(0);
           frame.files_.emplace(key(name), std::move(stream));
         }
-        files.erase(files.begin());
-      }
-    };
-    for (const auto& [offset, entry] : locals) {
-      openFiles(offset);
-      const auto& object = *entry.first;
-      const bool variable = std::any_of(body.variables.begin(), body.variables.end(),
-          [&](const auto& candidate) { return &candidate == &object; });
-      if (!variable) {
+      });
+    for (const auto& constant : body.constants)
+      locals.emplace(constant.object.span.start.offset, [&] {
+        const auto& object = constant.object;
         DiagnosticScope location(object.span);
         for (const auto& name : object.names) declareLocal(name);
         const auto type = frame.resolveSubtype(object.type);
         const auto name = key(type.name);
         const bool unboundedVector = !type.constraint && (name == "bit_vector" || name == "std_logic_vector" ||
             name == "std_ulogic_vector" || name == "unsigned" || name == "signed");
-        const bool runtimeScalar = frame.scalarFunctionType(object.type) && !frame.isStatic(*entry.second);
+        const bool runtimeScalar = frame.scalarFunctionType(object.type) && !frame.isStatic(*constant.value);
         if (declaration.procedure && !initializerContext_ && (unboundedVector || runtimeScalar)) {
           const auto target = unboundedVector ? std::nullopt : std::optional<Shape>{frame.functionShape(object.type)};
-          auto value = frame.expression(*entry.second, state, target ? &*target : nullptr);
+          auto value = frame.expression(*constant.value, state, target ? &*target : nullptr);
           if (unboundedVector) value.shape = frame.functionShape(object.type, &value.shape);
           for (const auto& id : object.names)
             frame.objects_.emplace(key(id), Object{value, false, false, false, true});
-        } else frame.addConstant(*std::find_if(body.constants.begin(), body.constants.end(),
-            [&](const auto& constant) { return &constant.object == &object; }));
-        continue;
-      }
-      if (key(object.type.name) == "line") {
-        if (!initializerContext_ || !frame.textio_ || entry.second) fail("line variables require a static TextIO initializer");
-        for (const auto& name : object.names) { declareLocal(name); frame.lines_.emplace(key(name), std::nullopt); }
-        continue;
-      }
-      const auto type = frame.functionShape(object.type);
-      const auto initial = entry.second ? frame.expression(*entry.second, state, &type).bits : Bits(type.size(), nullptr);
-      for (const auto& name : object.names) {
-        declareLocal(name);
-        frame.objects_.emplace(key(name), Object{{type, {}}, false, false, true});
-        state.variables[key(name)] = initial;
-      }
-    }
-    openFiles(std::numeric_limits<size_t>::max());
+        } else frame.addConstant(constant);
+      });
+    for (const auto& object : body.variables)
+      locals.emplace(object.span.start.offset, [&] {
+        if (key(object.type.name) == "line") {
+          if (!initializerContext_ || !frame.textio_ || object.initializer)
+            fail("line variables require a static TextIO initializer");
+          for (const auto& name : object.names) { declareLocal(name); frame.lines_.emplace(key(name), std::nullopt); }
+          return;
+        }
+        const auto type = frame.functionShape(object.type);
+        const auto initial = object.initializer ? frame.expression(*object.initializer, state, &type).bits :
+            Bits(type.size(), nullptr);
+        for (const auto& name : object.names) {
+          declareLocal(name);
+          frame.objects_.emplace(key(name), Object{{type, {}}, false, false, true});
+          state.variables[key(name)] = initial;
+        }
+      });
+    for (const auto& [offset, add] : locals) add();
     frame.validateLoopControl(body.statements);
     const auto result = initializerContext_ ? frame.initializerStatements(body.statements, state).returned :
         frame.runtimeStatements(body.statements, state);
@@ -3694,7 +3868,8 @@ class RTLConstructor {
       return {};
     }
     if (!result) fail("function completed without returning a value: " + key(prefix));
-    const auto type = frame.functionShape(declaration.returnType, &result->shape, true);
+    const auto type = frame.runtimeReturnShape_ ? *frame.runtimeReturnShape_ :
+        frame.functionShape(returnType, &result->shape, true);
     if (!compatible(type, result->shape)) fail("function return type or length mismatch");
     return {type, result->bits};
   }
@@ -3725,7 +3900,7 @@ class RTLConstructor {
     }
     if (arrayAttribute(expression)) return attributeScalar(expression, scope).boolean;
     if (expression.kind == Expr::Kind::Name) {
-      const auto name = key(expression);
+      const auto name = scope ? scope->objectName(key(expression)) : key(expression);
       if (scope) {
         if (const auto found = scope->values.find(name); found != scope->values.end()) return found->second.boolean;
         if (scope->arrays.contains(name)) fail("static scalar expression requires an array element");
@@ -3812,7 +3987,7 @@ class RTLConstructor {
     }
     if (arrayAttribute(expression)) return attributeScalar(expression, scope);
     if (expression.kind == Expr::Kind::Name) {
-      const auto name = key(expression);
+      const auto name = scope ? scope->objectName(key(expression)) : key(expression);
       if (enumLiterals_.contains(name) && enumLiterals_.at(name).size() > 1)
         fail("ambiguous enumeration literal: " + name);
       if (scope) {
@@ -4226,7 +4401,7 @@ class RTLConstructor {
   }
 
   void index(Selection& selected, const Expr& expression) {
-    if (expression.kind == Expr::Kind::Selected) {
+    if (expression.kind == Expr::Kind::Selected && !expression.left) {
       field(selected, key(expression));
       return;
     }
@@ -4648,7 +4823,27 @@ class RTLConstructor {
     materializeVariableChoices(state);
   }
 
+  SNLBitNet* readVariableBit(const State& state, const std::string& name, size_t position) {
+    auto* bit = state.variables.at(name)[position];
+    if (!bit) bit = resolveVariableChoice(variableChoice(state, name, position), state);
+    if (!bit) fail("variable read before definite assignment: " + name);
+    if (sensitivity_ && !combinational_) fail("variable read outside the clock guard is not supported");
+    return bit;
+  }
+
   Value readObject(const std::string& name, const State& state) {
+    if (const auto alias = aliases_.find(name); alias != aliases_.end()) {
+      const auto& selected = alias->second;
+      if (objects_.at(selected.name).variable) {
+        Value value{selected.shape, {}};
+        for (size_t i = 0; i < selected.shape.size(); ++i)
+          value.bits.push_back(readVariableBit(state, selected.name, selected.offset + i));
+        return value;
+      }
+      const auto source = readObject(selected.name, state);
+      return {selected.shape, Bits(source.bits.begin() + selected.offset,
+          source.bits.begin() + selected.offset + selected.shape.size())};
+    }
     materializeSignal(name);
     const auto& object = objects_.at(name);
     if (memories_.contains(name)) {
@@ -4679,13 +4874,11 @@ class RTLConstructor {
     if (!object.variable && !object.value.shape.fields.empty()) expandFields(expandFields, name, value.shape, 0);
     if (object.variable) {
       value.bits = state.variables.at(name);
-      for (size_t i = 0; i < value.bits.size(); ++i) if (!value.bits[i])
-        value.bits[i] = resolveVariableChoice(variableChoice(state, name, i), state);
+      for (size_t i = 0; i < value.bits.size(); ++i) value.bits[i] = readVariableBit(state, name, i);
     }
     for (auto* bit : value.bits) {
       if (!bit) fail("variable read before definite assignment: " + name);
     }
-    if (sensitivity_ && object.variable && !combinational_) fail("variable read outside the clock guard is not supported");
     return value;
   }
   Value readDynamicSlice(Value source, const Expr& slice, const State& state) {
@@ -4841,6 +5034,18 @@ class RTLConstructor {
     return value;
   }
 
+  bool isSignalSelection(const Expr& expr) const {
+    const auto* root = &expr;
+    while (root->kind == Expr::Kind::Selected || root->kind == Expr::Kind::Indexed)
+      root = root->left.get();
+    if (root->kind != Expr::Kind::Name) return false;
+    auto name = key(*root);
+    if (const auto alias = aliases_.find(name); alias != aliases_.end())
+      name = alias->second.name;
+    const auto object = objects_.find(name);
+    return object != objects_.end() && !object->second.variable && !object->second.constant;
+  }
+
   Value readSelected(const Expr& expr, const State& state) {
     if (expr.kind == Expr::Kind::Selected) {
       if (memories_.contains(memoryObjectName(expr))) return readObject(memoryObjectName(expr), state);
@@ -4857,13 +5062,6 @@ class RTLConstructor {
       }
     }
     if (expr.kind == Expr::Kind::Name) {
-      if (const auto alias = aliases_.find(key(expr)); alias != aliases_.end()) {
-        auto value = readObject(alias->second.name, state);
-        const auto first = alias->second.offset;
-        value.bits = Bits(value.bits.begin() + first, value.bits.begin() + first + alias->second.shape.size());
-        value.shape = alias->second.shape;
-        return value;
-      }
       if (!objects_.contains(key(expr))) {
         if (sharedMemories_.contains(key(expr)))
           fail("shared RAM read requires a supported clocked port: " + key(expr));
@@ -5400,6 +5598,9 @@ class RTLConstructor {
             value.shape.types.front() != (numeric ? "unsigned" : "std_logic_vector") || value.bits.size() > 31)
           fail(numeric ? "unsupported to_integer argument" : "unsupported conv_integer argument");
         value.shape = {{"integer"}, {}, value.bits.size()};
+      } else if (sensitivity_ && isSignalSelection(*expr.left)) {
+        // Check the final signal selection after applying all selectors.
+        value = readSelected(expr, state);
       } else if (expr.left->kind != Expr::Kind::Name &&
           (expr.right->kind == Expr::Kind::Range || isStaticIndex(*expr.right))) {
         const auto prefix = expression(*expr.left, state, nullptr, 0);

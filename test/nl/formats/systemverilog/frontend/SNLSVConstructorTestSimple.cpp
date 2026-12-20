@@ -11538,6 +11538,80 @@ TEST_F(SNLSVConstructorTestSimple, parseInstanceConnectionScalarInputWidthResize
   EXPECT_TRUE(std::filesystem::exists(dumpedVerilog));
 }
 
+// An explicit cast sizes the connected value: a cast to the formal width is
+// no mismatch, whatever the operand width. Casts to another width and uncast
+// mismatches still report the width actually connected.
+TEST_F(SNLSVConstructorTestSimple, parseInstanceConnectionExplicitCastWidthMismatchWarning) {
+  SNLSVConstructor constructor(library_);
+  std::filesystem::path outPath(SNL_SV_DUMPER_TEST_PATH);
+  outPath /= "instance_connection_explicit_cast_width_warning";
+  std::filesystem::remove_all(outPath);
+  std::filesystem::create_directory(outPath);
+
+  const auto svPath = outPath / "instance_connection_explicit_cast_width_warning.sv";
+  std::ofstream svFile(svPath);
+  ASSERT_TRUE(svFile.good());
+  svFile << "typedef logic [7:0] byte_t;\n"
+         << "module child #(parameter int W = 8)(input logic [W-1:0] a, output logic [W-1:0] y);\n"
+         << "  assign y = a;\n"
+         << "endmodule\n"
+         << "module top(input logic [3:0] n, input logic signed [3:0] sn, input logic [9:0] w,\n"
+         << "           output logic [7:0] y0, y1, y2, y3, y4, y5, y6, output logic [3:0] y7);\n"
+         << "  child #(8) cast_extend   (.a(8'(n)),          .y(y0));\n"
+         << "  child #(8) cast_signed   (.a(8'(sn)),         .y(y1));\n"
+         << "  child #(8) cast_literal  (.a(8'(1'b1)),       .y(y2));\n"
+         << "  child #(8) cast_type     (.a(byte_t'(w)),     .y(y3));\n"
+         << "  child #(8) cast_concat   (.a(8'({n, 2'b01})), .y(y4));\n"
+         << "  child #(4) cast_truncate (.a(4'(1)),          .y(y7));\n"
+         << "  child #(8) cast_narrower (.a(6'(n)),          .y(y5));\n"
+         << "  child #(8) plain_extend  (.a(n),              .y(y6));\n"
+         << "endmodule\n";
+  svFile.close();
+
+  SNLSVConstructor::ConstructOptions options;
+  options.diagnosticsReportPath = outPath / "diagnostics.log";
+  testing::internal::CaptureStdout();
+  testing::internal::CaptureStderr();
+  try {
+    constructor.construct(svPath, options);
+  } catch (...) {
+    (void)testing::internal::GetCapturedStdout();
+    (void)testing::internal::GetCapturedStderr();
+    throw;
+  }
+  (void)testing::internal::GetCapturedStdout();
+  (void)testing::internal::GetCapturedStderr();
+
+  const auto report = readTextFile(*options.diagnosticsReportPath);
+  EXPECT_EQ(2u, countSubstring(report, "code=\"port_connection_width_mismatch\"")) << report;
+  EXPECT_EQ(1u, countSubstring(report,
+    "Port 'a' on instance 'cast_narrower': formal width=8, actual width=6")) << report;
+  EXPECT_EQ(1u, countSubstring(report,
+    "Port 'a' on instance 'plain_extend': formal width=8, actual width=4")) << report;
+  for (const char* instance : {"cast_extend", "cast_signed", "cast_literal", "cast_type",
+                               "cast_concat", "cast_truncate"}) {
+    EXPECT_EQ(0u, countSubstring(report, std::string("instance '") + instance + "'"))
+      << instance << "\n" << report;
+  }
+
+  auto top = library_->getSNLDesign(NLName("top"));
+  ASSERT_NE(top, nullptr);
+  // The cast still sizes the value: sn is sign-extended into all 8 child bits.
+  auto* signedInst = top->getInstance(NLName("cast_signed"));
+  ASSERT_NE(signedInst, nullptr);
+  auto* a = signedInst->getModel()->getBusTerm(NLName("a"));
+  ASSERT_NE(a, nullptr);
+  auto* sn = top->getBusTerm(NLName("sn"));
+  ASSERT_NE(sn, nullptr);
+  auto* signBit = sn->getBit(3)->getNet();
+  ASSERT_NE(signBit, nullptr);
+  for (int bit = 3; bit < 8; ++bit) {
+    auto* instTerm = signedInst->getInstTerm(a->getBit(bit));
+    ASSERT_NE(instTerm, nullptr);
+    EXPECT_EQ(signBit, instTerm->getNet()) << "bit " << bit << " is not the sign bit of sn";
+  }
+}
+
 TEST_F(SNLSVConstructorTestSimple, parseInstanceConnectionScalarOutputWidthExtensionSupported) {
   SNLSVConstructor constructor(library_);
   std::filesystem::path outPath(SNL_SV_DUMPER_TEST_PATH);

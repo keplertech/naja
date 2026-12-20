@@ -34,6 +34,7 @@
 
 #include <zlib.h>
 
+#include <bitset>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -5149,17 +5150,74 @@ end;
   }
 }
 
+TEST_F(VHDLConstructorTest, IndexedAndSlicedSensitivityCoversOnlySelectedBits) {
+  const std::string source = R"(
+entity pick_bits is port(
+  a : in bit_vector(2 to 5); b : in bit_vector(5 downto 2);
+  runtime_index : in integer range 2 to 5; en : in bit; y : out bit);
+end;
+architecture rtl of pick_bits is
+  constant base : integer := 3;
+begin
+  process(SENSITIVITY) begin
+    y <= a(3 to 4)(3) xor a(4) xor b(4) xor b(3) xor en;
+  end process;
+end;
+)";
+  const auto withSensitivity = [&](const std::string& sensitivity) {
+    auto text = source;
+    text.replace(text.find("SENSITIVITY"), 11, sensitivity);
+    return text;
+  };
+  for (const auto& [sensitivity, diagnostic] : std::vector<std::pair<std::string, std::string>>{
+      {"a(base to base + 1), b(base + 1), b(base), en", ""},
+      {"a(base), a(base + 1), b(base + 1 downto base), en", ""},
+      {"a(base to base + 1), b(base + 1), en", "process sensitivity omits a signal bit"},
+      {"a(base to base + 1), b(6), en", "static index 6 is outside the declared range"},
+      {"a(runtime_index), b, en", "static scalar expression refers to a runtime object"}}) {
+    SCOPED_TRACE(sensitivity);
+    auto* library = NLLibrary::create(library_->getDB(), NLLibrary::Type::Standard);
+    if (!diagnostic.empty()) {
+      try {
+        VHDLConstructor(library).construct(withSensitivity(sensitivity));
+        ADD_FAILURE() << "expected " << diagnostic;
+      } catch (const NLException& error) {
+        EXPECT_NE(std::string(error.what()).find(diagnostic), std::string::npos) << error.what();
+      }
+      EXPECT_EQ(library->getSNLDesign(NLName("pick_bits")), nullptr);
+      continue;
+    }
+    auto* design = VHDLConstructor(library).construct(withSensitivity(sensitivity));
+    ASSERT_NE(design, nullptr);
+    for (unsigned pattern = 0; pattern < 32; ++pattern) {
+      std::unordered_map<SNLBitNet*, bool> values;
+      std::unordered_set<SNLBitNet*> visiting;
+      auto* a = design->getBusTerm(NLName("a"));
+      auto* b = design->getBusTerm(NLName("b"));
+      values[a->getBit(2)->getNet()] = values[b->getBit(2)->getNet()] = false;
+      values[a->getBit(5)->getNet()] = values[b->getBit(5)->getNet()] = true;
+      values[a->getBit(3)->getNet()] = pattern & 1;
+      values[a->getBit(4)->getNet()] = pattern & 2;
+      values[b->getBit(3)->getNet()] = pattern & 4;
+      values[b->getBit(4)->getNet()] = pattern & 8;
+      values[design->getScalarTerm(NLName("en"))->getNet()] = pattern & 16;
+      EXPECT_EQ(evaluateRTL(design->getScalarTerm(NLName("y"))->getNet(), values, visiting),
+          std::bitset<5>(pattern).count() % 2);
+    }
+  }
+}
+
 TEST_F(VHDLConstructorTest, RecordSensitivityAlsoChecksAssignmentsOutsideClockGuard) {
   const std::string source = R"(
 entity mixed is port(clk, d : in bit; q, y : out bit); end;
 architecture rtl of mixed is
-  type packet_t is record a, b : bit; end record;
+  type packet_t is record data : bit_vector(1 downto 0); end record;
   signal packet : packet_t;
 begin
-  packet.a <= d; packet.b <= not d;
-  process(clk, packet.a) begin
+  packet.data(0) <= d; packet.data(1) <= not d;
+  process(clk, packet.data(0)) begin
     if rising_edge(clk) then q <= d; end if;
-    y <= packet.a;
+    y <= packet.data(0);
   end process;
 end;
 )";
@@ -5172,7 +5230,7 @@ end;
     EXPECT_EQ(evaluateRTL(design->getScalarTerm(NLName("y"))->getNet(), values, visiting), d);
   }
   auto invalid = source;
-  invalid.replace(invalid.find("y <= packet.a"), 13, "y <= packet.b");
+  invalid.replace(invalid.find("y <= packet.data(0)"), 19, "y <= packet.data(1)");
   auto* library = NLLibrary::create(library_->getDB(), NLLibrary::Type::Standard);
   EXPECT_THROW(VHDLConstructor(library).construct(invalid), NLException);
   EXPECT_EQ(library->getSNLDesign(NLName("mixed")), nullptr);
@@ -6429,6 +6487,158 @@ begin y <= invert(a); end;
     std::unordered_map<SNLBitNet*, bool> values{{design->getScalarTerm(NLName("a"))->getNet(), input}};
     std::unordered_set<SNLBitNet*> visiting;
     EXPECT_EQ(evaluateRTL(design->getScalarTerm(NLName("y"))->getNet(), values, visiting), !input);
+  }
+}
+
+TEST_F(VHDLConstructorTest, SubprogramAliasesPreserveObjectSelections) {
+  auto* design = VHDLConstructor(library_).construct(R"(
+package helpers is
+  type pair_t is record
+    left_bit, right_bit : bit;
+  end record;
+  function combine(value : pair_t) return bit;
+end;
+package body helpers is
+  function combine(value : pair_t) return bit is
+    alias pair_view : pair_t is value;
+    variable scratch : bit_vector(2 to 4);
+    alias tail : bit_vector(9 downto 8) is scratch(3 to 4);
+  begin
+    tail(9) := pair_view.left_bit;
+    tail(8) := pair_view.right_bit;
+    return tail(9) and not tail(8);
+  end;
+end;
+use work.helpers.all;
+entity aliases is port(a, b : in bit; y, z : out bit); end;
+architecture rtl of aliases is
+  procedure copy_bit(source : in bit; variable destination : out bit) is
+    alias target is destination;
+  begin
+    target := source;
+  end;
+begin
+  y <= combine((right_bit => b, left_bit => a));
+  process(a)
+    variable value : bit;
+  begin
+    copy_bit(a, value);
+    z <= value;
+  end process;
+end;
+)");
+  for (const bool a : {false, true}) for (const bool b : {false, true}) {
+    std::unordered_map<SNLBitNet*, bool> values{
+        {design->getScalarTerm(NLName("a"))->getNet(), a},
+        {design->getScalarTerm(NLName("b"))->getNet(), b}};
+    std::unordered_set<SNLBitNet*> visiting;
+    EXPECT_EQ(evaluateRTL(design->getScalarTerm(NLName("y"))->getNet(), values, visiting), a && !b);
+    EXPECT_EQ(evaluateRTL(design->getScalarTerm(NLName("z"))->getNet(), values, visiting), a);
+  }
+}
+
+TEST_F(VHDLConstructorTest, SubprogramAndPackageBodyTypesKeepDeclarationScope) {
+  auto* design = VHDLConstructor(library_).construct(R"(
+package helpers is
+  function local_value(index : natural) return bit_vector;
+  function private_value(index : natural) return bit_vector;
+end;
+package body helpers is
+  subtype word_t is bit_vector(1 downto 0);
+  type table_t is array (4 to 5) of word_t;
+  function local_value(index : natural) return bit_vector is
+    constant first : natural := 7;
+    type table_t is array (first downto first - 1) of word_t;
+    constant data : table_t := ("10", "00");
+  begin
+    return data(index);
+  end;
+  function private_value(index : natural) return bit_vector is
+    constant data : table_t := ("11", "01");
+  begin
+    return data(index);
+  end;
+end;
+use work.helpers.all;
+entity local_tables is port(y, z : out bit_vector(1 downto 0)); end;
+architecture rtl of local_tables is
+  subtype table_t is bit;
+begin
+  y <= local_value(7);
+  z <= private_value(5);
+end;
+)");
+  const auto* local = design->getBusTerm(NLName("y"));
+  const auto* privateBody = design->getBusTerm(NLName("z"));
+  EXPECT_TRUE(assignSource(local->getBit(1)->getNet())->isConstant1());
+  EXPECT_TRUE(assignSource(local->getBit(0)->getNet())->isConstant0());
+  EXPECT_TRUE(assignSource(privateBody->getBit(1)->getNet())->isConstant0());
+  EXPECT_TRUE(assignSource(privateBody->getBit(0)->getNet())->isConstant1());
+}
+
+TEST_F(VHDLConstructorTest, StaticSubprogramDeclarationsPreserveValuesAndAliases) {
+  auto* design = VHDLConstructor(library_).construct(R"(
+package helpers is
+  function choose(index : natural) return positive;
+end;
+package body helpers is
+  type table_t is array (2 to 3) of positive;
+  function choose(index : natural) return positive is
+    subtype result_t is positive range 2 to 6;
+    constant table : table_t := (3 => 4, 2 => 2);
+    alias entries is table;
+    variable result : result_t := entries(index);
+    alias view_of_result is result;
+  begin
+    view_of_result := result + 1;
+    return result;
+  end;
+end;
+use work.helpers.all;
+entity sized is port(y : out bit_vector(choose(3) downto 1)); end;
+architecture rtl of sized is begin y <= (others => '1'); end;
+)");
+  const auto* output = design->getBusTerm(NLName("y"));
+  ASSERT_EQ(output->getWidth(), 5);
+  EXPECT_TRUE(assignSource(output->getBit(5)->getNet())->isConstant1());
+}
+
+TEST_F(VHDLConstructorTest, SubprogramDeclarationsRejectInvisibleNames) {
+  for (const auto& source : {
+      R"(
+entity invalid is port(y : out bit); end;
+architecture rtl of invalid is
+  function read_value return bit is
+    alias view_of_value is value;
+    variable value : bit := '1';
+  begin return view_of_value; end;
+begin y <= read_value; end;
+)",
+      R"(
+package helpers is function read_value return bit; end;
+package body helpers is
+  function read_value return bit is
+    constant data : private_t := ('0', '1');
+  begin return data(0); end;
+  type private_t is array (0 to 1) of bit;
+end;
+use work.helpers.all;
+entity invalid is port(y : out bit); end;
+architecture rtl of invalid is begin y <= read_value; end;
+)",
+      R"(
+package helpers is function read_value return bit; end;
+package body helpers is
+  type private_t is array (0 to 1) of bit;
+  function read_value return bit is begin return '1'; end;
+end;
+use work.helpers.all;
+entity invalid is port(y : out bit); end;
+architecture rtl of invalid is signal leaked : private_t;
+begin y <= read_value; end;
+)"}) {
+    EXPECT_THROW(VHDLConstructor(library_).construct(source), NLException);
+    EXPECT_TRUE(library_->getSNLDesigns().empty());
   }
 }
 

@@ -582,6 +582,23 @@ private:
         return file;
     }
 
+    bool parseTypeDeclaration(auto& scope) {
+        if (look(2).text == "(") {
+            auto type = parseEnumerationTypeDeclaration();
+            if (!type) return false;
+            scope.enumerationTypes.push_back(std::move(*type));
+        } else if (look(2).canonical == "record") {
+            auto type = parseRecordTypeDeclaration();
+            if (!type) return false;
+            scope.recordTypes.push_back(std::move(*type));
+        } else {
+            auto type = parseArrayTypeDeclaration();
+            if (!type) return false;
+            scope.arrayTypes.push_back(std::move(*type));
+        }
+        return true;
+    }
+
     std::optional<FunctionDeclaration> parseFunction() {
         const auto start = current().span;
         FunctionDeclaration function;
@@ -612,8 +629,18 @@ private:
         }
         if (acceptWord("is")) {
             function.body = true;
-            while (word("variable") || word("constant") || word("file")) {
-                if (word("file")) {
+            while (!atEnd() && !word("begin")) {
+                if (acceptWord("type")) {
+                    if (!parseTypeDeclaration(function)) return std::nullopt;
+                } else if (word("subtype")) {
+                    auto subtype = parseSubtypeDeclaration();
+                    if (!subtype) return std::nullopt;
+                    function.subtypes.push_back(std::move(*subtype));
+                } else if (word("alias")) {
+                    auto alias = parseAlias();
+                    if (!alias) return std::nullopt;
+                    function.aliases.push_back(std::move(*alias));
+                } else if (word("file")) {
                     auto file = parseFileDeclaration();
                     if (!file) return std::nullopt;
                     function.files.push_back(std::move(*file));
@@ -621,11 +648,13 @@ private:
                     auto variable = parseObjectDeclaration(true);
                     if (!variable) return std::nullopt;
                     function.variables.push_back(std::move(*variable));
-                } else {
-                    advance();
+                } else if (acceptWord("constant")) {
                     auto constant = parseConstantDeclaration();
                     if (!constant) return std::nullopt;
                     function.constants.push_back(std::move(*constant));
+                } else {
+                    error("unsupported subprogram declaration", current().span);
+                    return std::nullopt;
                 }
             }
             if (!expectWord("begin") || !parseStatements(function.statements, true) ||
@@ -656,22 +685,8 @@ private:
                 auto subtype = parseSubtypeDeclaration();
                 if (!subtype) return std::nullopt;
                 package.subtypes.push_back(std::move(*subtype));
-            } else if (!package.body && acceptWord("type")) {
-                if (look(2).text == "(") {
-                    auto type = parseEnumerationTypeDeclaration();
-                    if (!type) return std::nullopt;
-                    package.enumerationTypes.push_back(std::move(*type));
-                    continue;
-                }
-                if (look(2).canonical == "record") {
-                    auto record = parseRecordTypeDeclaration();
-                    if (!record) return std::nullopt;
-                    package.recordTypes.push_back(std::move(*record));
-                    continue;
-                }
-                auto type = parseArrayTypeDeclaration();
-                if (!type) return std::nullopt;
-                package.arrayTypes.push_back(std::move(*type));
+            } else if (acceptWord("type")) {
+                if (!parseTypeDeclaration(package)) return std::nullopt;
             } else if (!package.body && acceptWord("constant")) {
                 auto constant = parseConstantDeclaration();
                 if (!constant) return std::nullopt;
@@ -1323,6 +1338,17 @@ private:
         return expectSymbol(";");
     }
 
+    bool parseSensitivityList(ClockedProcess& process) {
+        do {
+            auto name = parseName();
+            if (!name) return false;
+            SensitivityEntry entry{std::move(*name), {}};
+            if (!parseNameSelectors(entry.selectors)) return false;
+            process.sensitivityList.push_back(std::move(entry));
+        } while (acceptSymbol(","));
+        return true;
+    }
+
     std::optional<ClockedProcess> parseClockedProcess(const std::optional<Name>& label) {
         // Keep edge-process diagnostics for malformed clock/reset idioms.
         for (auto i = index_ + 1; i < lexed_.tokens.size(); ++i) {
@@ -1343,18 +1369,7 @@ private:
         process.label = label;
         if (acceptSymbol("(")) {
             if (acceptWord("all")) process.allSensitivity = true;
-            else do {
-                auto name = parseName();
-                if (!name) return std::nullopt;
-                process.sensitivityList.push_back(std::move(*name));
-                std::vector<Name> fields;
-                while (acceptSymbol(".")) {
-                    auto field = parseName();
-                    if (!field) return std::nullopt;
-                    fields.push_back(std::move(*field));
-                }
-                process.sensitivityFields.push_back(std::move(fields));
-            } while (acceptSymbol(","));
+            else if (!parseSensitivityList(process)) return std::nullopt;
             if (!expectSymbol(")")) return std::nullopt;
         }
         acceptWord("is");
@@ -1418,20 +1433,8 @@ private:
         result_.diagnostics.resize(savedDiagnostics);
         const auto start = advance().span;
         ClockedProcess process;
-        if (!expectSymbol("(")) return std::nullopt;
-        do {
-            auto name = parseName();
-            if (!name) return std::nullopt;
-            process.sensitivityList.push_back(std::move(*name));
-            std::vector<Name> fields;
-            while (acceptSymbol(".")) {
-                auto field = parseName();
-                if (!field) return std::nullopt;
-                fields.push_back(std::move(*field));
-            }
-            process.sensitivityFields.push_back(std::move(fields));
-        } while (acceptSymbol(","));
-        if (!expectSymbol(")")) return std::nullopt;
+        if (!expectSymbol("(") || !parseSensitivityList(process) || !expectSymbol(")"))
+            return std::nullopt;
         acceptWord("is");
         if (!parseProcessDeclarations(process)) return std::nullopt;
         if (!expectWord("begin") || !expectWord("if")) return std::nullopt;
@@ -1486,7 +1489,7 @@ private:
             if (!expectWord("then") || !parseStatements(process.resetStatements) ||
                 !expectWord("elsif") || !parseClockGuard(process)) return std::nullopt;
         }
-        process.sensitivity = process.sensitivityList.front();
+        process.sensitivity = process.sensitivityList.front().name;
         if (word("end")) {
             error("expected a statement inside the clock guard", current().span);
             return std::nullopt;
@@ -1859,6 +1862,27 @@ private:
         return value;
     }
 
+    bool parseNameSelectors(std::vector<std::unique_ptr<Expression>>& selectors) {
+        while (symbol(".") || symbol("(")) {
+            if (acceptSymbol(".")) {
+                auto field = parseName();
+                if (!field) return false;
+                auto selected = std::make_unique<Expression>();
+                selected->kind = Expression::Kind::Selected;
+                selected->text = field->spelling;
+                selected->canonical = field->canonical;
+                selected->span = field->span;
+                selectors.push_back(std::move(selected));
+                continue;
+            }
+            advance();
+            auto index = parseIndex();
+            if (!index || !expectSymbol(")")) return false;
+            selectors.push_back(std::move(index));
+        }
+        return true;
+    }
+
     std::optional<Assignment> parseAssignment(bool sequential = false, bool selectedAllowed = false,
                                                bool allowOmittedElse = false) {
         const auto start = current().span;
@@ -1868,26 +1892,9 @@ private:
             if (!selector || !expectWord("select")) return std::nullopt;
         }
         auto target = parseName();
-        if (!target)
-            return std::nullopt;
+        if (!target) return std::nullopt;
         std::vector<std::unique_ptr<Expression>> indices;
-        while (symbol(".") || symbol("(")) {
-            if (acceptSymbol(".")) {
-                auto field = parseName();
-                if (!field) return std::nullopt;
-                auto selected = std::make_unique<Expression>();
-                selected->kind = Expression::Kind::Selected;
-                selected->text = field->spelling;
-                selected->canonical = field->canonical;
-                selected->span = field->span;
-                indices.push_back(std::move(selected));
-                continue;
-            }
-            advance();
-            auto index = parseIndex();
-            if (!index || !expectSymbol(")")) return std::nullopt;
-            indices.push_back(std::move(index));
-        }
+        if (!parseNameSelectors(indices)) return std::nullopt;
         const auto kind = sequential && acceptSymbol(":=")
             ? AssignmentKind::Variable : AssignmentKind::Signal;
         if (kind == AssignmentKind::Signal && !expectSymbol("<="))

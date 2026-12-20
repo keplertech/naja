@@ -185,6 +185,11 @@ struct FunctionDeclaration {
     bool pure = true;
     bool procedure = false;
     std::vector<FileDeclaration> files;
+    std::vector<AliasDeclaration> aliases;
+    std::vector<ArrayTypeDeclaration> arrayTypes;
+    std::vector<RecordTypeDeclaration> recordTypes;
+    std::vector<EnumerationTypeDeclaration> enumerationTypes;
+    std::vector<SubtypeDeclaration> subtypes;
 };
 
 struct LibraryClause {
@@ -210,6 +215,11 @@ struct ProcessEdge {
     std::string level;
 };
 
+struct SensitivityEntry {
+    Name name;
+    std::vector<std::unique_ptr<Expression>> selectors;
+};
+
 struct ClockedProcess {
     Name sensitivity;
     Name eventSignal;
@@ -226,8 +236,7 @@ struct ClockedProcess {
     SourceSpan span;
     // Structured bodies retain nested control flow until static elaboration.
     std::vector<SequentialStatement> statements;
-    std::vector<Name> sensitivityList;
-    std::vector<std::vector<Name>> sensitivityFields;
+    std::vector<SensitivityEntry> sensitivityList;
     bool combinational = false;
     bool allSensitivity = false;
     bool concurrentCall = false;

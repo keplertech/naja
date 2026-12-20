@@ -3586,7 +3586,9 @@ void SNLSVConstructorImpl::inferMemories(
     if (found == writerCensus.end() || found->second.size() < 2) {
       return false;
     }
-    if (warnedUninferredMemorySymbols_.insert(symbol).second) {
+    if (warnedUninferredMemorySymbols_.insert(symbol).second &&
+        (options_.blackboxMultiWriterMemories ||
+         !isBelowUninferredMemoryWarningThreshold(*symbol))) {
       std::ostringstream reason;
       reason << "Memory '" << std::string(symbol->name)
              << "' was not inferred as naja_mem: written from "
@@ -3725,14 +3727,16 @@ void SNLSVConstructorImpl::inferMemories(
           // memory candidate. Mark it before generic lowering so the
           // size-threshold warning does not duplicate it later.
           warnedUninferredMemorySymbols_.insert(stateSymbol);
-          std::ostringstream reason;
-          reason << "Memory '" << std::string(stateSymbol->name)
-                 << "' was not inferred as naja_mem: " << failureReason
-                 << "; using generic sequential lowering";
-          reportWarning(
-            "uninferred_memory_generic_sequential_lowering",
-            reason.str(),
-            getSourceRange(*stateSymbol));
+          if (!isBelowUninferredMemoryWarningThreshold(*stateSymbol)) {
+            std::ostringstream reason;
+            reason << "Memory '" << std::string(stateSymbol->name)
+                   << "' was not inferred as naja_mem: " << failureReason
+                   << "; using generic sequential lowering";
+            reportWarning(
+              "uninferred_memory_generic_sequential_lowering",
+              reason.str(),
+              getSourceRange(*stateSymbol));
+          }
         }
         continue;
       }
@@ -3759,6 +3763,9 @@ void SNLSVConstructorImpl::inferMemories(
       return false;
     }
     warnedUninferredMemorySymbols_.insert(symbol);
+    if (isBelowUninferredMemoryWarningThreshold(*symbol)) {
+      return true;
+    }
     reportWarning("uninferred_memory_generic_sequential_lowering",
       "Memory '" + std::string(symbol->name) +
         "' has initialization and whole-array reset; using registers to preserve independent values",

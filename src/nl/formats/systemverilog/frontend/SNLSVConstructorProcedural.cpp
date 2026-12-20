@@ -1165,6 +1165,20 @@ bool SNLSVConstructorImpl::tryGetMemoryBitCount(
   return true;
 }
 
+bool SNLSVConstructorImpl::isBelowUninferredMemoryWarningThreshold(
+  const slang::ast::ValueSymbol& symbol) const {
+  const auto threshold = getUninferredMemoryWarningBitThreshold();
+  if (threshold == 0) {
+    return true;
+  }
+  NLDB0::MemorySignature signature;
+  if (!getSupportedMemorySignature(symbol.getType(), signature)) {
+    return false;
+  }
+  size_t bitCount = 0;
+  return tryGetMemoryBitCount(signature, bitCount) && bitCount < threshold;
+}
+
 bool SNLSVConstructorImpl::isLoweredInferredMemorySymbol(const slang::ast::ValueSymbol& symbol) const {
   for (const auto& memory : inferredMemories_) {
     if (!memory.lowered) {
