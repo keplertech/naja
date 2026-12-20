@@ -582,6 +582,23 @@ private:
         return file;
     }
 
+    bool parseTypeDeclaration(auto& scope) {
+        if (look(2).text == "(") {
+            auto type = parseEnumerationTypeDeclaration();
+            if (!type) return false;
+            scope.enumerationTypes.push_back(std::move(*type));
+        } else if (look(2).canonical == "record") {
+            auto type = parseRecordTypeDeclaration();
+            if (!type) return false;
+            scope.recordTypes.push_back(std::move(*type));
+        } else {
+            auto type = parseArrayTypeDeclaration();
+            if (!type) return false;
+            scope.arrayTypes.push_back(std::move(*type));
+        }
+        return true;
+    }
+
     std::optional<FunctionDeclaration> parseFunction() {
         const auto start = current().span;
         FunctionDeclaration function;
@@ -612,8 +629,18 @@ private:
         }
         if (acceptWord("is")) {
             function.body = true;
-            while (word("variable") || word("constant") || word("file")) {
-                if (word("file")) {
+            while (!atEnd() && !word("begin")) {
+                if (acceptWord("type")) {
+                    if (!parseTypeDeclaration(function)) return std::nullopt;
+                } else if (word("subtype")) {
+                    auto subtype = parseSubtypeDeclaration();
+                    if (!subtype) return std::nullopt;
+                    function.subtypes.push_back(std::move(*subtype));
+                } else if (word("alias")) {
+                    auto alias = parseAlias();
+                    if (!alias) return std::nullopt;
+                    function.aliases.push_back(std::move(*alias));
+                } else if (word("file")) {
                     auto file = parseFileDeclaration();
                     if (!file) return std::nullopt;
                     function.files.push_back(std::move(*file));
@@ -621,11 +648,13 @@ private:
                     auto variable = parseObjectDeclaration(true);
                     if (!variable) return std::nullopt;
                     function.variables.push_back(std::move(*variable));
-                } else {
-                    advance();
+                } else if (acceptWord("constant")) {
                     auto constant = parseConstantDeclaration();
                     if (!constant) return std::nullopt;
                     function.constants.push_back(std::move(*constant));
+                } else {
+                    error("unsupported subprogram declaration", current().span);
+                    return std::nullopt;
                 }
             }
             if (!expectWord("begin") || !parseStatements(function.statements, true) ||
@@ -656,22 +685,8 @@ private:
                 auto subtype = parseSubtypeDeclaration();
                 if (!subtype) return std::nullopt;
                 package.subtypes.push_back(std::move(*subtype));
-            } else if (!package.body && acceptWord("type")) {
-                if (look(2).text == "(") {
-                    auto type = parseEnumerationTypeDeclaration();
-                    if (!type) return std::nullopt;
-                    package.enumerationTypes.push_back(std::move(*type));
-                    continue;
-                }
-                if (look(2).canonical == "record") {
-                    auto record = parseRecordTypeDeclaration();
-                    if (!record) return std::nullopt;
-                    package.recordTypes.push_back(std::move(*record));
-                    continue;
-                }
-                auto type = parseArrayTypeDeclaration();
-                if (!type) return std::nullopt;
-                package.arrayTypes.push_back(std::move(*type));
+            } else if (acceptWord("type")) {
+                if (!parseTypeDeclaration(package)) return std::nullopt;
             } else if (!package.body && acceptWord("constant")) {
                 auto constant = parseConstantDeclaration();
                 if (!constant) return std::nullopt;

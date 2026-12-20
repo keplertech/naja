@@ -185,6 +185,11 @@ struct FunctionDeclaration {
     bool pure = true;
     bool procedure = false;
     std::vector<FileDeclaration> files;
+    std::vector<AliasDeclaration> aliases;
+    std::vector<ArrayTypeDeclaration> arrayTypes;
+    std::vector<RecordTypeDeclaration> recordTypes;
+    std::vector<EnumerationTypeDeclaration> enumerationTypes;
+    std::vector<SubtypeDeclaration> subtypes;
 };
 
 struct LibraryClause {
