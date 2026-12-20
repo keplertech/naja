@@ -919,6 +919,34 @@ bool SNLSVConstructorImpl::tryApplyOutputFunctionCallForLhs(
   return true;
 }
 
+bool SNLSVConstructorImpl::useLastCombinationalCaseItemAsFallback(
+  const slang::ast::CaseStatement& caseStmt) {
+  if (caseStmt.items.empty()) return false;
+  if (const auto* defaultCase = caseStmt.defaultCase) {
+    if (caseStmt.condition != slang::ast::CaseStatementCondition::Normal) return false;
+    while (defaultCase->kind == slang::ast::StatementKind::Block) {
+      const auto& block = defaultCase->as<slang::ast::BlockStatement>();
+      if (block.blockKind != slang::ast::StatementBlockKind::Sequential) return false;
+      defaultCase = &block.body;
+    }
+    if (defaultCase->kind != slang::ast::StatementKind::Empty &&
+        !(defaultCase->kind == slang::ast::StatementKind::List &&
+          defaultCase->as<slang::ast::StatementList>().list.empty())) {
+      return false;
+    }
+    if (!isPureProceduralValue(caseStmt.expr)) return false;
+    if (!shouldSkipRuntimeConstantEval(caseStmt.expr)) {
+      slang::ast::EvalContext context(slang::ast::ASTContext(
+        compilation_->getRoot(), slang::ast::LookupLocation::max));
+      const auto selector = caseStmt.expr.eval(context);
+      if (selector && selector.isInteger() && selector.integer().hasUnknown()) return false;
+    }
+  }
+  // An empty default has no effect when the items cover every binary encoding
+  // used by the structural case comparison.
+  return isExhaustiveConstantCase(caseStmt);
+}
+
 bool SNLSVConstructorImpl::applyCombinationalStatementForLhs(
   SNLDesign* design,
   const Statement& stmt,
@@ -1281,7 +1309,8 @@ bool SNLSVConstructorImpl::applyCombinationalStatementForLhs(
       nonWholeWrites = &summary.nonWholeWrites;
     }
     auto itemBegin = caseStmt.items.rbegin();
-    if (caseStmt.defaultCase) {
+    const bool useLastItem = useLastCombinationalCaseItemAsFallback(caseStmt);
+    if (caseStmt.defaultCase && !useLastItem) {
       std::vector<SNLBitNet*> defaultBits = dataBits;
       ProceduralReplayEnv defaultReplayEnv = incomingReplayEnv;
       if (mergeReplayEnv) {
@@ -1309,8 +1338,11 @@ bool SNLSVConstructorImpl::applyCombinationalStatementForLhs(
         mergedReplayEnv = std::move(defaultReplayEnv);
       }
       mergedBits = std::move(defaultBits);
-    } else if (isExhaustiveConstantCase(caseStmt) &&
-               !caseStmt.items.empty()) {
+    } else if (useLastItem) {
+      if (caseStmt.defaultCase && caseStmt.expr.type->isFourState()) {
+        reportCaseComparison2StateWarning(slang::ast::BinaryOperator::CaseEquality,
+                                          getSourceRange(caseStmt));
+      }
       const auto lastItem = caseStmt.items.rbegin();
       std::vector<SNLBitNet*> lastItemBits = dataBits;
       ProceduralReplayEnv lastItemReplayEnv = incomingReplayEnv;
@@ -1971,7 +2003,7 @@ std::vector<bool> SNLSVConstructorImpl::makeProceduralAssignedBitMask(
     }
     if (requireDefiniteAssignment) {
       const Statement* fallback = caseStmt.defaultCase;
-      if (!fallback && isExhaustiveConstantCase(caseStmt) && !caseStmt.items.empty()) {
+      if (useLastCombinationalCaseItemAsFallback(caseStmt)) {
         fallback = caseStmt.items.back().stmt;
       }
       if (!fallback) return assignedMask;

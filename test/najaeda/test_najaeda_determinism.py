@@ -807,6 +807,19 @@ module top(input logic a, valid, input logic [1:0] select,
 endmodule
 """)
 
+    def test_systemverilog_exhaustive_case_empty_default(self):
+        self.check_determinism("sv", """
+module top(input bit [1:0] select, input logic [2:0] data, output logic [2:0] y);
+  always_comb
+    case (select)
+      2'b00, 2'b10: y = data;
+      2'b01: y = ~data;
+      2'b11: y = {data[1:0], data[2]};
+      default: ;
+    endcase
+endmodule
+""")
+
     def test_systemverilog_inferred_latches_with_pure_calls(self):
         self.check_determinism("sv", """
 module top(input logic en, input logic [2:0] a, output logic [2:0] y);
