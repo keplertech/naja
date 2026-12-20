@@ -1227,22 +1227,33 @@ class RTLConstructor {
             if (key(actual) == name) supported = false;
       };
       instances(scope.instantiations);
-      const auto scanNested = [&](const auto& self, const auto& nested) -> void {
-        for (const auto& a : nested.assignments) assignment(a, nullptr, true);
-        instances(nested.instantiations);
-        for (const auto& process : nested.processes) {
+      const auto scanNestedBody = [&](const std::vector<vhdl::Assignment>& assignments,
+                                      const std::vector<vhdl::EntityInstantiation>& instantiations,
+                                      const std::vector<vhdl::ClockedProcess>& processes) {
+        for (const auto& a : assignments) assignment(a, nullptr, true);
+        instances(instantiations);
+        for (const auto& process : processes) {
           scan(process.statements, &process, true);
           scan(process.resetStatements, &process, true);
           for (const auto& a : process.assignments) assignment(a, &process, true);
           for (const auto& a : process.resetAssignments) assignment(a, &process, true);
         }
-        for (const auto& generate : nested.generates) self(self, generate);
-        for (const auto& block : nested.blocks) self(self, block);
-        if constexpr (requires { nested.alternatives; })
-          for (const auto& branch : nested.alternatives) self(self, branch);
       };
-      for (const auto& generate : scope.generates) scanNested(scanNested, generate);
-      for (const auto& block : scope.blocks) scanNested(scanNested, block);
+      std::function<void(const vhdl::GenerateStatement&)> scanGenerate;
+      std::function<void(const vhdl::BlockStatement&)> scanBlock;
+      scanGenerate = [&](const vhdl::GenerateStatement& generate) {
+        scanNestedBody(generate.assignments, generate.instantiations, generate.processes);
+        for (const auto& child : generate.generates) scanGenerate(child);
+        for (const auto& block : generate.blocks) scanBlock(block);
+        for (const auto& branch : generate.alternatives) scanGenerate(branch);
+      };
+      scanBlock = [&](const vhdl::BlockStatement& block) {
+        scanNestedBody(block.assignments, block.instantiations, block.processes);
+        for (const auto& generate : block.generates) scanGenerate(generate);
+        for (const auto& child : block.blocks) scanBlock(child);
+      };
+      for (const auto& generate : scope.generates) scanGenerate(generate);
+      for (const auto& block : scope.blocks) scanBlock(block);
       if (!supported || writes != 1) continue;
       Memory memory;
       memory.process = owner;
