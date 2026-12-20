@@ -1070,6 +1070,75 @@ end;
             design->getScalarTerm(NLName("q"))->getNet());
 }
 
+TEST_F(VHDLConstructorTest, InternalSignalClockWiring) {
+  for (const auto* driver : {"clk", "clocks(3)", "not clk"}) {
+    SCOPED_TRACE(driver);
+    auto* design = VHDLConstructor(library_).construct(std::string(R"(
+entity reg is port (clocks : in bit_vector(2 to 4); clk, d : in bit; q : out bit); end;
+architecture rtl of reg is
+  signal clock_net : bit;
+begin
+  clock_net <= )") + driver + R"(;
+  process(clock_net) begin
+    if rising_edge(clock_net) then q <= d; end if;
+  end process;
+end;
+)");
+    ASSERT_NE(design, nullptr);
+    const std::string_view expression(driver);
+    auto* source = expression == "clocks(3)" ? design->getBusTerm(NLName("clocks"))->getBit(3)->getNet() :
+        design->getScalarTerm(NLName("clk"))->getNet();
+    const auto flops = dffBits(design);
+    ASSERT_EQ(flops.size(), 1);
+    const bool inverted = expression == "not clk";
+    for (bool value : {false, true}) {
+      std::unordered_map<SNLBitNet*, bool> values{{source, value}};
+      std::unordered_set<SNLBitNet*> visiting;
+      EXPECT_EQ(evaluateRTL(flops.front().clock, values, visiting), value != inverted);
+    }
+    design->destroy();
+  }
+}
+
+TEST_F(VHDLConstructorTest, SelectedClockWiring) {
+  for (const auto* guard : {"rising_edge(clocks(3))", "clocks(3)'event and clocks(1 + 2) = '1'",
+                            "falling_edge(clocks(3))"}) {
+    SCOPED_TRACE(guard);
+    for (const auto* sensitivity : {"clocks(3)", "clocks"}) {
+      SCOPED_TRACE(sensitivity);
+      auto* design = VHDLConstructor(library_).construct(std::string(R"(
+entity reg is port (clocks : in bit_vector(2 to 4); d : in bit; q : out bit); end;
+architecture rtl of reg is begin
+  process()") + sensitivity + ") begin if " + guard + " then q <= d; end if; end process; end;");
+      ASSERT_NE(design, nullptr);
+      ASSERT_EQ(design->getInstances().size(), 1);
+      auto* flop = *design->getInstances().begin();
+      EXPECT_EQ(flop->getModel(), std::string_view(guard).starts_with("falling_edge") ?
+          NLDB0::getDFFN() : NLDB0::getDFF());
+      EXPECT_EQ(flop->getInstTerm(flop->getModel()->getScalarTerm(NLName("C")))->getNet(),
+                design->getBusTerm(NLName("clocks"))->getBit(3)->getNet());
+      design->destroy();
+    }
+  }
+}
+
+TEST_F(VHDLConstructorTest, RejectsInvalidSelectedClocks) {
+  for (const auto* body : {
+      "process(clocks(2)) begin if rising_edge(clocks(3)) then q <= d; end if; end process;",
+      "process(clocks) begin if clocks(3)'event and clocks(2) = '1' then q <= d; end if; end process;",
+      "process(clocks) begin if rising_edge(clocks) then q <= d; end if; end process;",
+      "process(clocks) begin if rising_edge(clocks(5)) then q <= d; end if; end process;",
+      "process(clocks) begin if rising_edge(clocks(n)) then q <= d; end if; end process;"}) {
+    SCOPED_TRACE(body);
+    auto source = std::string(R"(
+entity reg is port (clocks : in bit_vector(2 to 4); n : in natural range 2 to 4;
+  d : in bit; q : out bit); end;
+architecture rtl of reg is begin
+)") + body + "end;";
+    EXPECT_THROW(VHDLConstructor(library_).construct(source), NLException);
+  }
+}
+
 TEST_F(VHDLConstructorTest, ParenthesizedClockGuardPipelineWiring) {
   for (const auto* type : {"bit", "std_logic"}) {
     for (const auto* guard : {"(CLK'EVENT AND clk = '1')",
@@ -8630,7 +8699,7 @@ TEST_F(VHDLConstructorTest, RTLValidationDiagnosticsRollBackDesigns) {
     {"entity bad is port(y : out bit); end; architecture rtl of bad is type words is array(0 to 1) of bit_vector(1 downto 0); signal y : words; begin end;",
       "duplicate local declaration"},
     {"entity bad is port(clk : out bit; d : in bit; q : out bit); end; architecture rtl of bad is begin process(clk) begin if falling_edge(clk) then q <= d; end if; end process; end;",
-      "clock must name a scalar input"},
+      "clock must name an input port or an internal signal"},
     {"entity bad is port(clk, rst, d : in bit; q : out bit); end; architecture rtl of bad is begin process(clk, rst) begin if rst = '1' then q <= '0'; elsif falling_edge(clk) then q <= d; end if; end process; end;",
       "falling-edge registers with asynchronous reset"},
     {"entity bad is port(y : out bit); end; architecture rtl of bad is function f(s : string) return bit is begin return '1'; end; begin y <= f(\"a\"); end;",

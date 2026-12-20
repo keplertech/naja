@@ -1339,6 +1339,10 @@ Clock guards accept ``rising_edge(clk)`` or ``clk'event and clk = '1'``,
 including parentheses around the guard or its operands, in both simple and
 structured processes. An additional Boolean condition joined with ``and`` acts
 as an enable and preserves the register value while false.
+The clock can be an input port, an internal scalar signal, or a statically
+selected scalar element such as ``clocks(3)``. The sensitivity list can name the
+selected element or the enclosing vector. An explicit ``'event`` and level
+comparison must refer to the same scalar element.
 
 Asynchronous reset accepts a scalar equality to ``'0'`` or ``'1'`` before
 the edge guard: ``if rst = '0' then ... elsif rising_edge(clk) then ...``.

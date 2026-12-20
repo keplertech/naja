@@ -1251,6 +1251,8 @@ private:
     struct ClockPredicate {
         std::optional<Name> eventSignal;
         std::optional<Name> levelSignal;
+        std::vector<std::unique_ptr<Expression>> eventSelectors;
+        std::vector<std::unique_ptr<Expression>> levelSelectors;
         std::string level;
         ClockEdgeForm form = ClockEdgeForm::EventAndLevel;
     };
@@ -1266,16 +1268,19 @@ private:
             if (!falling) advance();
             if (!expectSymbol("(")) return std::nullopt;
             predicate.eventSignal = parseName();
-            if (!predicate.eventSignal || !expectSymbol(")")) return std::nullopt;
+            if (!predicate.eventSignal || !parseNameSelectors(predicate.eventSelectors) ||
+                !expectSymbol(")")) return std::nullopt;
             predicate.levelSignal = predicate.eventSignal;
             predicate.level = falling ? "'0'" : "'1'";
             predicate.form = falling ? ClockEdgeForm::FallingEdgeCall : ClockEdgeForm::RisingEdgeCall;
         } else {
             auto signal = parseName();
-            if (!signal) return std::nullopt;
+            std::vector<std::unique_ptr<Expression>> selectors;
+            if (!signal || !parseNameSelectors(selectors)) return std::nullopt;
             if (acceptSymbol("'")) {
                 if (!expectWord("event")) return std::nullopt;
                 predicate.eventSignal = std::move(signal);
+                predicate.eventSelectors = std::move(selectors);
             } else {
                 if (!expectSymbol("=")) return std::nullopt;
                 const auto token = current();
@@ -1285,6 +1290,7 @@ private:
                 }
                 advance();
                 predicate.levelSignal = std::move(signal);
+                predicate.levelSelectors = std::move(selectors);
                 predicate.level = token.text;
             }
         }
@@ -1298,9 +1304,13 @@ private:
                 error("expected one clock event and one clock level", current().span);
                 return std::nullopt;
             }
-            if (right->eventSignal) predicate.eventSignal = std::move(right->eventSignal);
+            if (right->eventSignal) {
+                predicate.eventSignal = std::move(right->eventSignal);
+                predicate.eventSelectors = std::move(right->eventSelectors);
+            }
             if (right->levelSignal) {
                 predicate.levelSignal = std::move(right->levelSignal);
+                predicate.levelSelectors = std::move(right->levelSelectors);
                 predicate.level = std::move(right->level);
             }
         }
@@ -1316,6 +1326,8 @@ private:
         }
         process.eventSignal = std::move(*predicate->eventSignal);
         process.levelSignal = std::move(*predicate->levelSignal);
+        process.eventSelectors = std::move(predicate->eventSelectors);
+        process.levelSelectors = std::move(predicate->levelSelectors);
         process.level = std::move(predicate->level);
         process.edgeForm = predicate->form;
         if (acceptWord("and")) {
@@ -1445,6 +1457,7 @@ private:
             const auto addEdge = [&](ClockPredicate& edge) {
                 if (edge.form != ClockEdgeForm::EventAndLevel ||
                     !edge.eventSignal || !edge.levelSignal ||
+                    !edge.eventSelectors.empty() || !edge.levelSelectors.empty() ||
                     nameKey(*edge.eventSignal) != nameKey(*edge.levelSignal) ||
                     (edge.level != "'0'" && edge.level != "'1'")) {
                     error("sampled set/reset requires matching 'event and level predicates", current().span);
@@ -1714,7 +1727,8 @@ private:
         if (!expectWord("begin") || !expectWord("if"))
             return std::nullopt;
         ClockedProcess process;
-        if (!parseClockGuard(process) || process.clockEnable) return std::nullopt;
+        if (!parseClockGuard(process) || process.clockEnable ||
+            !process.eventSelectors.empty() || !process.levelSelectors.empty()) return std::nullopt;
         std::optional<Name> controlSignal;
         std::string controlLevel;
         if (acceptWord("if")) {

@@ -1001,13 +1001,9 @@ class RTLConstructor {
     if (process.allSensitivity) return result;
     const auto add = [&](const vhdl::Name& name, const std::vector<std::unique_ptr<Expr>>& selectors) {
       DiagnosticScope location(name.span);
-      auto selected = selection(key(name));
+      auto selected = selection(name, selectors);
       const auto& object = objects_.at(selected.name);
       if (object.variable || object.constant) fail("process sensitivity requires signals");
-      for (const auto& selector : selectors) {
-        DiagnosticScope selectorLocation(selector->span);
-        index(selected, *selector);
-      }
       if (selectors.empty()) result.names.insert(key(name));
       for (size_t i = 0; i < selected.shape.size(); ++i)
         result.bits.insert(object.value.bits[selected.offset + i]);
@@ -1015,6 +1011,25 @@ class RTLConstructor {
     if (process.sensitivityList.empty()) add(process.sensitivity, {});
     else for (const auto& entry : process.sensitivityList) add(entry.name, entry.selectors);
     return result;
+  }
+
+  SNLBitNet* processClock(const vhdl::ClockedProcess& process, const Sensitivity& sensitivity) {
+    const auto clock = selection(process.eventSignal, process.eventSelectors);
+    const auto& object = objects_.at(clock.name);
+    if (object.output && !object.input) fail("clock must name an input port or an internal signal");
+    if (object.variable || object.constant || !clock.shape.ranges.empty() || clock.shape.size() != 1 ||
+        (clock.shape.types != std::vector<std::string>{"bit"} &&
+         clock.shape.types != std::vector<std::string>{"std_logic"}) ||
+        (process.level != "'1'" && process.level != "'0'"))
+      fail("clock must name a scalar logic signal with a binary edge level");
+    if (process.edgeForm == vhdl::ClockEdgeForm::EventAndLevel) {
+      const auto level = selection(process.levelSignal, process.levelSelectors);
+      if (level.name != clock.name || level.offset != clock.offset || !compatible(level.shape, clock.shape))
+        fail("clock event and level must match");
+    }
+    auto* net = object.value.bits.at(clock.offset);
+    if (!sensitivity.bits.contains(net)) fail("clock is absent from process sensitivity");
+    return net;
   }
 
   void warnIfUndriven(const std::string& name, const Object& object) const {
@@ -1208,13 +1223,9 @@ class RTLConstructor {
     if (write->kind != Statement::Kind::Assignment || update.kind != vhdl::AssignmentKind::Variable ||
         key(update.target) != name || update.indices.size() != 1 || !update.value || update.selector)
       fail("shared RAM port requires one whole-word write and one unconditional read in the same process");
-    const auto clock = objects_.find(key(process.eventSignal));
-    if (process.level != "'1'" || process.sensitivityList.size() != 1 ||
-        key(process.sensitivityList.front().name) != key(process.eventSignal) ||
-        !process.sensitivityList.front().selectors.empty() ||
-        clock == objects_.end() || !clock->second.input || !clock->second.value.shape.ranges.empty() ||
-        clock->second.value.bits.size() != 1)
-      fail("shared RAM port requires a rising-edge process sensitive to a scalar input clock");
+    if (process.level != "'1'" || process.sensitivityList.size() != 1)
+      fail("shared RAM port requires a rising-edge process with one sensitivity entry");
+    auto* clock = processClock(process, processSensitivity(process));
     const State state;
     const auto address = [&](const Expr& index) {
       const auto low = std::min(memory.bounds.left, memory.bounds.right);
@@ -1252,7 +1263,7 @@ class RTLConstructor {
     memory.ports.push_back({
         address(*update.indices.front()), expression(*update.value, state, &memory.word).bits,
         enable ? conditionValue(expression(*enable, state)).bits.front() : constant(true),
-        {address(*result.value->right), std::move(data)}, clock->second.value.bits.front(),
+        {address(*result.value->right), std::move(data)}, clock,
         writeFirst ? NLDB0::MemoryReadMode::WriteFirst : NLDB0::MemoryReadMode::ReadFirst, std::move(readInitial)});
     return true;
   }
@@ -4439,6 +4450,14 @@ class RTLConstructor {
     for (const auto& expression : assignment.indices) index(selected, *expression);
     return selected;
   }
+  Selection selection(const vhdl::Name& name, const std::vector<std::unique_ptr<Expr>>& selectors) {
+    auto selected = selection(key(name));
+    for (const auto& selector : selectors) {
+      DiagnosticScope location(selector->span);
+      index(selected, *selector);
+    }
+    return selected;
+  }
 
   SNLBitNet* constant(bool one) {
     auto*& net = one ? one_ : zero_;
@@ -6954,16 +6973,10 @@ class RTLConstructor {
     if (process.combinational) { lowerCombinationalProcess(process); return; }
     if (!process.sampledEdges.empty()) { lowerSampledSetReset(process); return; }
     const auto clockName = key(process.eventSignal);
-    auto clock = selection(clockName);
-    if (!objects_.at(clockName).input || clock.shape.size() != 1 ||
-        !clock.shape.ranges.empty() || (process.level != "'1'" && process.level != "'0'"))
-      fail("clock must name a scalar input with a binary edge level");
     const bool falling = process.level == "'0'";
     if (falling && process.asynchronousReset)
       fail("falling-edge registers with asynchronous reset require an unsupported primitive capability");
     const auto sensitivity = processSensitivity(process);
-    if (!sensitivity.names.contains(clockName)) fail("clock is absent from process sensitivity");
-    if (key(process.levelSignal) != clockName) fail("clock event and level must match");
     if (process.asynchronousReset) {
       const auto name = key(*process.resetSignal);
       auto reset = selection(name);
@@ -6978,6 +6991,7 @@ class RTLConstructor {
     }
     LocalBindings bindings(*this);
     addProcessDeclarations(process, bindings);
+    auto* clock = processClock(process, sensitivity);
     std::map<std::string, Bits> variableStorage;
     std::map<SNLBitNet*, std::optional<bool>> variableInitials;
     std::set<SNLBitNet*> unsupportedVariableInitials;
@@ -7156,7 +7170,7 @@ class RTLConstructor {
       if (falling) fail("falling-edge memory writes require an unsupported primitive capability");
       auto& memory = memories_.at(name);
       memory.write = write;
-      memory.clock = objects_.at(clockName).value.bits.front();
+      memory.clock = clock;
     }
     for (const auto& [name, bits] : state.scheduled) {
       const auto& targets = objects_.at(name).value.bits;
@@ -7179,7 +7193,7 @@ class RTLConstructor {
             asynchronousKind == 1 ? NLDB0::getOrCreateDFFS(width) :
             process.resetLevel == "'0'" ? NLDB0::getOrCreateDFFRN(width) : NLDB0::getOrCreateDFFR(width);
         auto* flop = origin(SNLInstance::create(design_, model));
-        flop->setTermNet(model->getScalarTerm(NLName("C")), objects_.at(clockName).value.bits.front());
+        flop->setTermNet(model->getScalarTerm(NLName("C")), clock);
         if (asynchronousKind >= 0) {
           const auto* pin = asynchronousKind == 1 ? "S" : process.resetLevel == "'0'" ? "RN" : "R";
           auto* reset = asynchronousKind == 0 && process.resetLevel == "'0'" ?
@@ -7393,6 +7407,9 @@ bool requiresVHDLRTL(const vhdl::DesignFile& syntax) {
       if (!process.constants.empty() || std::any_of(process.variables.begin(), process.variables.end(),
           [](const auto& variable) { return bool(variable.initializer); })) return true;
       if (process.combinational || !process.sensitivityList.empty()) return true;
+      for (const auto& signal : architecture.signals)
+        for (const auto& name : signal.names)
+          if (key(name) == key(process.eventSignal)) return true;
       for (const auto& assignment : process.assignments)
         if (extendedAssignment(assignment)) return true;
       for (const auto& assignment : process.resetAssignments)

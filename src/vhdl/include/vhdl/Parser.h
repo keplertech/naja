@@ -251,6 +251,8 @@ struct ClockedProcess {
     std::vector<SubtypeDeclaration> subtypes;
     std::vector<FunctionDeclaration> functions;
     std::vector<ProcessEdge> sampledEdges;
+    std::vector<std::unique_ptr<Expression>> eventSelectors;
+    std::vector<std::unique_ptr<Expression>> levelSelectors;
 };
 
 struct EntityDeclaration {
