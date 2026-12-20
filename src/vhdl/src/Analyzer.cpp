@@ -963,6 +963,8 @@ AnalysisResult Analyzer::analyze(const DesignFile& syntax) {
             result.diagnostics.push_back({"architecture constants require RTL elaboration", architecture.span});
         if (!architecture.generates.empty())
             result.diagnostics.push_back({"generate statements require RTL elaboration", architecture.span});
+        for (const auto& block : architecture.blocks)
+            result.diagnostics.push_back({"block statements require RTL elaboration", block.label.span});
         for (const auto& instance : architecture.instantiations)
             if (std::any_of(instance.actualOpen.begin(), instance.actualOpen.end(),
                 [](bool open) { return open; }) || std::any_of(instance.actualLiterals.begin(), instance.actualLiterals.end(),

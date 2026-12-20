@@ -944,6 +944,14 @@ architecture-local arrays; other arrays retain register/mux lowering. Shadowing 
 local components, alternative labels, and explicit branch-body
 ``end`` statements remain unsupported and are diagnosed.
 
+Unguarded VHDL blocks accept optional ``is``, local signals, constants, types
+and supported subprograms. A block can contain assignments, processes, instances,
+generates and nested blocks. Local signals and instances retain the block label
+as a name prefix, and local signal and constant bindings end at ``end block``.
+Block guards and block generic and port clauses are rejected with diagnostics.
+Local component and alias declarations are unsupported. A block declaration
+cannot hide the target of an outer alias or an outer record with inferred memory.
+
 Record types declared in packages or architectures support nested records,
 arrays of records, field selection, whole-record and field assignments, and
 positional or named record aggregates. Named aggregates must supply every field

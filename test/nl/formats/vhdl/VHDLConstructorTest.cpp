@@ -4652,6 +4652,80 @@ end;
   }
 }
 
+TEST_F(VHDLConstructorTest, BlocksKeepLocalSignalsAndRestoreOuterBindings) {
+  auto* design = VHDLConstructor(library_).construct(R"(
+entity leaf is port(value : in bit; result : out bit); end;
+architecture rtl of leaf is begin result <= value; end;
+entity fixture is port(clk, data : in bit; outer_copy, region_copy, inner_copy, captured : out bit); end;
+architecture rtl of fixture is
+  signal sample : bit;
+begin
+  sample <= data;
+  region: block is
+    signal sample : bit;
+    constant invert : boolean := true;
+  begin
+    sample <= not data when invert else data;
+    region_copy <= sample;
+    capture: process(clk)
+    begin
+      if rising_edge(clk) then captured <= sample; end if;
+    end process;
+    lane: if invert generate
+      inner: block
+        signal sample : bit;
+      begin
+        sample <= data;
+        u: entity work.leaf port map(sample, inner_copy);
+      end block;
+    end generate;
+  end block REGION;
+  copy: process(all) begin outer_copy <= sample; end process;
+end;
+)");
+  ASSERT_NE(design, nullptr);
+  EXPECT_EQ(design->getName(), NLName("fixture"));
+  EXPECT_NE(design->getScalarNet(NLName("sample")), nullptr);
+  EXPECT_NE(design->getScalarNet(NLName("region.sample")), nullptr);
+  auto* inner = design->getScalarNet(NLName("region.lane.inner.sample"));
+  ASSERT_NE(inner, nullptr);
+  auto* instance = design->getInstance(NLName("region.lane.inner.u"));
+  ASSERT_NE(instance, nullptr);
+  EXPECT_EQ(instance->getInstTerm(instance->getModel()->getScalarTerm(NLName("value")))->getNet(), inner);
+  SNLBitNet* capturedData = nullptr;
+  for (auto* cell : design->getInstances()) {
+    auto* model = cell->getModel();
+    if (!NLDB0::isDFF(model)) continue;
+    EXPECT_EQ(cell->getInstTerm(model->getScalarTerm(NLName("Q")))->getNet(),
+              design->getScalarTerm(NLName("captured"))->getNet());
+    capturedData = cell->getInstTerm(model->getScalarTerm(NLName("D")))->getNet();
+  }
+  ASSERT_NE(capturedData, nullptr);
+  for (const bool input : {false, true}) {
+    std::unordered_map<SNLBitNet*, bool> values{{design->getScalarTerm(NLName("data"))->getNet(), input}};
+    std::unordered_set<SNLBitNet*> visiting;
+    EXPECT_EQ(evaluateRTL(design->getScalarTerm(NLName("outer_copy"))->getNet(), values, visiting), input);
+    EXPECT_EQ(evaluateRTL(design->getScalarTerm(NLName("region_copy"))->getNet(), values, visiting), !input);
+    EXPECT_EQ(evaluateRTL(capturedData, values, visiting), !input);
+    EXPECT_EQ(evaluateRTL(inner, values, visiting), input);
+  }
+}
+
+TEST_F(VHDLConstructorTest, BlockDeclarationsAreInvisibleOutsideTheirScope) {
+  EXPECT_THROW(VHDLConstructor(library_).construct(R"(
+entity fixture is port(data : in bit; result : out bit); end;
+architecture rtl of fixture is begin
+  region: block
+    signal local_value : bit;
+  begin
+    local_value <= data;
+  end block;
+  copy: process(all) begin result <= local_value; end process;
+end;
+)"), NLException);
+  EXPECT_EQ(library_->getSNLDesign(NLName("fixture")), nullptr);
+}
+
 TEST_F(VHDLConstructorTest, ConditionalGenerateHierarchyInfersTopAndSelectsOneBranch) {
   auto* design = VHDLConstructor(library_).construct(R"(
 entity left_leaf is port(a : in bit; y : out bit); end;

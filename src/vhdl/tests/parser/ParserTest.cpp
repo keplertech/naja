@@ -728,6 +728,21 @@ TEST(VHDLParserTest, RejectsMalformedConditionalGenerates) {
     }
 }
 
+TEST(VHDLParserTest, RejectsUnsupportedAndMalformedBlocks) {
+    for (const auto& [body, message] : {
+        std::pair{"region: block (true) begin end block;", "guarded block statements"},
+        std::pair{"region: block is generic (width : positive); begin end block;", "block generic and port clauses"},
+        std::pair{"region: block port (value : in bit); begin end block;", "block generic and port clauses"},
+        std::pair{"region: block end block;", "expected keyword 'begin'"},
+        std::pair{"region: block begin end block other;", "block end name mismatch"}}) {
+        SCOPED_TRACE(body);
+        const auto parsed = vhdl::Parser::parse(std::string("entity top is end; architecture rtl of top is begin ") +
+            body + " end;");
+        ASSERT_TRUE(parsed.hasErrors());
+        EXPECT_NE(parsed.diagnostics.front().message.find(message), std::string::npos);
+    }
+}
+
 TEST(VHDLParserTest, PreservesGenerateLocalDeclarations) {
     const auto parsed = vhdl::Parser::parse(R"(
 entity top is end;
