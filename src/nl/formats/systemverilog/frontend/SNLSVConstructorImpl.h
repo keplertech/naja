@@ -2664,6 +2664,13 @@ class SNLSVConstructorImpl {
 
     bool isLoweredInferredMemorySymbol(const slang::ast::ValueSymbol& symbol) const;
 
+    // True when a memory candidate that falls back to generic sequential
+    // lowering is too small to report: the fallback is faithful, so only its
+    // size cost is worth a warning, under the same bit threshold as
+    // large_uninferred_memory. Unknown shapes are never considered small.
+    bool isBelowUninferredMemoryWarningThreshold(
+      const slang::ast::ValueSymbol& symbol) const;
+
     void warnLargeUninferredMemorySymbol(
       const slang::ast::ValueSymbol& symbol,
       const NLDB0::MemorySignature& signature,
