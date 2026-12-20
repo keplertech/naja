@@ -410,6 +410,24 @@ TEST_F(SNLCapnPPrimitiveIdentityTest, WideGroupedTimingReconstructedOnLoad) {
       instance->getInstTerm(NLDB0::getVectorSelectData(model)->getBit(0))).size());
 }
 
+TEST_F(SNLCapnPPrimitiveIdentityTest, TriStateBufferPolarityAndTimingRoundTrip) {
+  auto* top = createTop();
+  add(top, NLDB0::getOrCreateTriStateBuffer(true), "high");
+  add(top, NLDB0::getOrCreateTriStateBuffer(false, true), "low");
+  roundTrip(top, "tristate_buffer_identity");
+  top = NLUniverse::get()->getDB(1)->getTopDesign();
+  for (const bool activeHigh : {true, false}) {
+    const auto* instance = top->getInstance(NLName(activeHigh ? "high" : "low"));
+    ASSERT_NE(nullptr, instance);
+    const auto* model = instance->getModel();
+    ASSERT_TRUE(NLDB0::isTriStateBuffer(model));
+    EXPECT_EQ(activeHigh, NLDB0::isTriStateBufferActiveHigh(model));
+    EXPECT_EQ(!activeHigh, NLDB0::isTriStateBufferKnownOne(model));
+    EXPECT_EQ(2, Modeling::getCombinatorialInputs(
+        instance->getInstTerm(NLDB0::getTriStateBufferOutput(model))).size());
+  }
+}
+
 TEST_F(SNLCapnPPrimitiveIdentityTest, CompoundModelsInstantiatedInReverseOrder) {
   auto* top = createTop();
   auto* first = NLDB0::getOrCreateShift({3, 2, false, false});

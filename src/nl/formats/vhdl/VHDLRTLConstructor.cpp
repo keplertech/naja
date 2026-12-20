@@ -180,6 +180,7 @@ struct Object {
   bool variable = false;
   bool constant = false;
   vhdl::Name declaration {};
+  bool bidirectional = false;
 };
 struct Selection { std::string name; Shape shape; size_t offset = 0; };
 struct MemoryWrite {
@@ -645,9 +646,10 @@ class RTLConstructor {
     std::vector<Shape> portShapes;
     for (const auto& port : entity_.ports) {
       DiagnosticScope location(port.span);
-      if (port.mode != vhdl::PortMode::In && port.mode != vhdl::PortMode::Out &&
-          port.mode != vhdl::PortMode::Buffer)
-        fail("RTL port '" + port.names.front().spelling + "' must be in, out or buffer; inout/linkage ports are unsupported");
+      if (port.mode == vhdl::PortMode::Linkage)
+        fail("RTL port '" + port.names.front().spelling + "': linkage ports are unsupported");
+      if (port.mode == vhdl::PortMode::InOut && port.defaultValue)
+        fail("RTL port '" + port.names.front().spelling + "': inout port defaults are unsupported");
       portShapes.push_back(shape(port.type));
     }
     // Ports become visible after the interface clause; generic objects are
@@ -661,8 +663,9 @@ class RTLConstructor {
       for (const auto& name : port.names) {
         interfaceBindings_->declare(key(name));
         objectIntent(name, port.type, portShapes[i], "port");
-        addObject(name, portShapes[i], port.mode == vhdl::PortMode::In,
-                  output, false, true);
+        const auto direction = port.mode == vhdl::PortMode::In ? SNLTerm::Direction::Input :
+            port.mode == vhdl::PortMode::InOut ? SNLTerm::Direction::InOut : SNLTerm::Direction::Output;
+        addObject(name, portShapes[i], false, false, direction);
         if (initial) {
           const auto& bits = objects_.at(key(name)).value.bits;
           for (size_t bit = 0; bit < bits.size(); ++bit) {
@@ -1015,7 +1018,7 @@ class RTLConstructor {
   }
 
   void warnIfUndriven(const std::string& name, const Object& object) const {
-    if (object.variable || object.input || object.constant) return;
+    if (object.variable || object.input || object.constant || object.bidirectional) return;
     const auto& bits = object.value.bits;
     const auto undriven = std::count_if(bits.begin(), bits.end(), [&](auto* bit) {
       return !memoryStorageBits_.contains(bit) && (object.output || reads_.contains(bit)) &&
@@ -1052,7 +1055,7 @@ class RTLConstructor {
     const bool deferred = arrays_.contains(type.types.front()) && type.fields.empty();
     for (const auto& name : signal.names) {
       objectIntent(name, signal.type, type, "signal");
-      addObject(name, type, false, false, false, false, deferred);
+      addObject(name, type, false, deferred);
       if (deferred) pendingSignals_.emplace(key(name), PendingSignal{name, signal.span, initial ? initial->bits : Bits{}});
     }
     if (initial && !deferred) {
@@ -2259,8 +2262,6 @@ class RTLConstructor {
           std::fill(covered.begin(), covered.end(), false);
           continue; // Apply the declaration default in its own scope below.
         }
-        if (port->getDirection() != SNLTerm::Direction::Output)
-          fail("open requires an input with a default or an output port");
         // As in the SV loader, an explicit empty connection leaves inst terms unconnected.
         continue;
       }
@@ -2294,10 +2295,12 @@ class RTLConstructor {
       size_t bit = selected.offset;
       for (auto* term : formalBits) {
         auto* net = object.value.bits[bit++];
-        if (port->getDirection() == SNLTerm::Direction::Output) {
+        if (port->getDirection() != SNLTerm::Direction::Input) {
           if (object.input || object.constant || !drivers_.insert(net).second)
-            fail("invalid component output driver");
-        } else reads_.insert(net);
+            fail(port->getDirection() == SNLTerm::Direction::Output ?
+                "invalid component output driver" : "invalid component inout connection");
+        }
+        if (port->getDirection() != SNLTerm::Direction::Output) reads_.insert(net);
         child->getInstTerm(term)->setNet(net);
       }
     }
@@ -4134,17 +4137,17 @@ class RTLConstructor {
     fail("unsupported or invisible RTL type: " + name);
   }
 
-  void addObject(const vhdl::Name& name, const Shape& type, bool input = false,
-                 bool output = false, bool variable = false, bool port = false, bool deferred = false) {
+  void addObject(const vhdl::Name& name, const Shape& type, bool variable = false,
+                 bool deferred = false, std::optional<SNLTerm::Direction> direction = std::nullopt) {
     const auto id = key(name);
-    if (port && type.ranges.size() > 1)
+    if (direction && type.ranges.size() > 1)
       fail("RTL ports require scalar values or one-dimensional logic vectors");
     if (reals_.contains(id) || strings_.contains(id) || functions_.contains(id) || booleans_.contains(id) || objects_.contains(id) || integers_.contains(id) || (enumerations_.contains(id) || records_.contains(id)) || arrayDeclarations_.contains(id) || integerTables_.contains(id))
       fail("duplicate or shadowing object: " + id);
     Bits bits;
     const auto size = type.size();
     // A null internal array has a type and bounds, but no physical nets.
-    if (port && !size) fail("null RTL ports are unsupported");
+    if (direction && !size) fail("null RTL ports are unsupported");
     if (deferred) {} // Inference materializes only arrays that require registers.
     else if (variable) bits.resize(size, nullptr);
     else if (!type.ranges.empty() || type.integerWidth || type.enumeration || !type.fields.empty()) {
@@ -4168,9 +4171,9 @@ class RTLConstructor {
         declaration(net, name.span);
         attachObjectIntent(net, name, type);
         for (size_t i = 0; i < r.size(); ++i) bits.push_back(net->getBitAtPosition(i));
-        if (port) {
-          auto* term = declaration(SNLBusTerm::create(design_, input ? SNLTerm::Direction::Input :
-              SNLTerm::Direction::Output, r.left, r.right, NLName(name.spelling)), name.span);
+        if (direction) {
+          auto* term = declaration(SNLBusTerm::create(design_, *direction,
+              r.left, r.right, NLName(name.spelling)), name.span);
           term->setNet(net);
           attachObjectIntent(term, name, type);
         }
@@ -4183,14 +4186,15 @@ class RTLConstructor {
         attachObjectIntent(bit, name, type);
         bits.push_back(bit);
       }
-      if (port) {
-        auto* term = declaration(SNLScalarTerm::create(design_, input ? SNLTerm::Direction::Input :
-            SNLTerm::Direction::Output, NLName(name.spelling)), name.span);
+      if (direction) {
+        auto* term = declaration(SNLScalarTerm::create(design_, *direction, NLName(name.spelling)), name.span);
         term->setNet(bits.front());
         attachObjectIntent(term, name, type);
       }
     }
-    objects_.emplace(id, Object{{type, std::move(bits)}, input, output, variable, false, name});
+    objects_.emplace(id, Object{{type, std::move(bits)}, direction == SNLTerm::Direction::Input,
+        direction && *direction != SNLTerm::Direction::Input, variable, false, name,
+        direction == SNLTerm::Direction::InOut});
   }
 
   Selection selection(const std::string& name) {
@@ -4339,14 +4343,17 @@ class RTLConstructor {
     pending.clear();
   }
 
-  Bits mux(SNLBitNet* condition, const Bits& yes, const Bits& no) {
+  Bits mux(SNLBitNet* condition, const Bits& yes, const Bits& no, bool triStateDriver = false) {
     if (auto value = constantValue(condition)) return *value ? yes : no;
-    const auto cacheKey = std::make_tuple(condition, yes, no);
+    const auto cacheKey = std::make_tuple(condition, yes, no, triStateDriver);
     if (const auto found = muxes_.find(cacheKey); found != muxes_.end()) {
       for (auto* bit : found->second) if (bit) reuse(bit);
       return found->second;
     }
     Bits result(yes.size());
+    const auto triState = [&](size_t i) {
+      return triStateDriver && yes[i] && no[i] && yes[i]->isConstantZ() != no[i]->isConstantZ();
+    };
     for (size_t first = 0; first < yes.size();) {
       if (yes[first] == no[first] || !yes[first] || !no[first]) {
         // Preserve unavailable variables and avoid muxes for unchanged bits.
@@ -4354,8 +4361,16 @@ class RTLConstructor {
         ++first;
         continue;
       }
+      if (triState(first)) {
+        const bool activeHigh = no[first]->isConstantZ();
+        auto* output = origin(SNLScalarNet::create(design_));
+        origin(SNLRTLPrimitives::createTriStateBuffer(design_, activeHigh ? yes[first] : no[first],
+            condition, activeHigh, output, true));
+        result[first++] = output;
+        continue;
+      }
       size_t end = first + 1;
-      while (end < yes.size() && yes[end] && no[end] && yes[end] != no[end]) ++end;
+      while (end < yes.size() && yes[end] && no[end] && yes[end] != no[end] && !triState(end)) ++end;
       const auto width = end - first;
       SNLNet* output = width == 1 ? static_cast<SNLNet*>(origin(SNLScalarNet::create(design_)))
           : origin(SNLBusNet::create(design_, width - 1, 0));
@@ -5105,7 +5120,7 @@ class RTLConstructor {
   // usedWidth limits construction, not the VHDL result subtype. Unused high
   // positions are placeholders and must never escape the consuming operation.
   Value expression(const Expr& expr, const State& state, const Shape* expected = nullptr,
-      size_t usedWidth = maximumHardwareBits) {
+      size_t usedWidth = maximumHardwareBits, bool triStateDriver = false) {
     DiagnosticScope location(expr.span);
     Value value;
     Shape inferred;
@@ -5443,12 +5458,13 @@ class RTLConstructor {
       for (auto* bit : value.bits) readBit(bit);
     } else if (expr.kind == Expr::Kind::Conditional) {
       const auto condition = conditionValue(expression(*expr.condition, state, nullptr, usedWidth ? maximumHardwareBits : 0));
-      auto yes = expression(*expr.left, state, expected, usedWidth);
-      auto no = expression(*expr.right, state, &yes.shape, usedWidth);
+      auto yes = expression(*expr.left, state, expected, usedWidth, triStateDriver);
+      auto no = expression(*expr.right, state, &yes.shape, usedWidth, triStateDriver);
       if (!compatible(yes.shape, no.shape)) fail("conditional type mismatch");
       value.shape = yes.shape;
       const auto width = std::min(usedWidth, yes.bits.size());
-      value.bits = resize(mux(condition.bits.front(), resize(yes.bits, width), resize(no.bits, width)), yes.bits.size());
+      value.bits = resize(mux(condition.bits.front(), resize(yes.bits, width), resize(no.bits, width),
+          triStateDriver), yes.bits.size());
     } else if (expr.kind == Expr::Kind::Aggregate) {
       if (!expected || expected->ranges.empty()) fail("array aggregate requires a constrained target");
       if (expected->dynamicBounds && std::any_of(expr.elements.begin(), expr.elements.end(),
@@ -5955,9 +5971,9 @@ class RTLConstructor {
       value = expression(*assignment.alternatives.back(), state, &target.shape);
       for (size_t i = assignment.alternatives.size() - 1; i-- > 0;) {
         const auto branch = expression(*assignment.alternatives[i], state, &target.shape);
-        value.bits = mux(matches[i], branch.bits, value.bits);
+        value.bits = mux(matches[i], branch.bits, value.bits, object.bidirectional);
       }
-    } else value = expression(*assignment.value, state, &target.shape);
+    } else value = expression(*assignment.value, state, &target.shape, maximumHardwareBits, object.bidirectional);
     for (size_t i = 0; i < value.bits.size(); ++i) drive(object.value.bits[target.offset + i], value.bits[i]);
   }
 
@@ -6520,7 +6536,7 @@ class RTLConstructor {
           if (!process.combinational && (key(name) == key(process.eventSignal) ||
               (process.resetSignal && key(name) == key(*process.resetSignal)))) fail("local variable shadows a clock/reset signal");
           bindings.declare(key(name));
-          addObject(name, type, false, false, true);
+          addObject(name, type, true);
         }
       });
     for (const auto& [offset, add] : ordered) add();
@@ -7108,7 +7124,7 @@ class RTLConstructor {
   std::map<std::pair<std::string, Bits>, SNLBitNet*> gates_;
   std::map<std::tuple<Bits, Bits, ArithmeticKind>, Bits> arithmetic_;
   std::map<std::pair<Bits, Bits>, SNLBitNet*> equalities_;
-  std::map<std::tuple<SNLBitNet*, Bits, Bits>, Bits> muxes_;
+  std::map<std::tuple<SNLBitNet*, Bits, Bits, bool>, Bits> muxes_;
   std::map<std::pair<SNLDesign*, Bits>, Bits> tables_;
   std::set<SNLBitNet*> drivers_, reads_;
   std::map<SNLBitNet*, SNLBitNet*> initialValues_;
@@ -7163,6 +7179,7 @@ bool requiresVHDLRTL(const vhdl::DesignFile& syntax) {
           key(generic.type.name) == "std_ulogic_vector" || key(generic.type.name) == "unsigned" ||
           key(generic.type.name) == "signed") return true;
     for (const auto& port : entity.ports) if (port.mode == vhdl::PortMode::Buffer ||
+        port.mode == vhdl::PortMode::InOut ||
         key(port.type.name) == "boolean" || (port.type.constraint &&
         (port.type.constraint->attribute ||
          extendedExpression(extendedExpression, port.type.constraint->leftExpression.get()) ||

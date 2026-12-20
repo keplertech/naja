@@ -2966,7 +2966,7 @@ TEST_F(VHDLConstructorTest, PortDefaultErrorsNameThePortAndItsLocation) {
   try {
     VHDLConstructor(library_).construct("entity sample is\nport(\n  link : inout bit := '1'\n); end;\n"
         "architecture rtl of sample is begin end;");
-    FAIL() << "expected unsupported inout port";
+    FAIL() << "expected unsupported inout port default";
   } catch (const NLException& error) {
     const std::string message = error.what();
     EXPECT_NE(message.find("link"), std::string::npos) << message;
@@ -6284,8 +6284,6 @@ TEST_F(VHDLConstructorTest, SimplePathValidationDiagnostics) {
   check(hierarchy("a : in bit; y : out bit", "", "u: entity work.leaf port map(a,y); y <= a;"),
       "cannot mix behavior", "top");
   check(hierarchy("a : in bit; y : out bit", "", ""), "no entity instances", "top");
-  check(hierarchy("a : in bit; y : out bit; spare : inout bit", "", "u: entity work.leaf port map(a,y);"),
-      "hierarchy ports", "top");
   check(hierarchy("a : in bit; y : out bit", "signal spare : real;", "u: entity work.leaf port map(a,y);"),
       "hierarchy signals", "top");
   check(hierarchy("a : in bit; y : out bit", "", "u: entity work.top port map(a,y);"),
@@ -6294,7 +6292,7 @@ TEST_F(VHDLConstructorTest, SimplePathValidationDiagnostics) {
       "architecture rtl of child is begin y <= a; end; "
       "entity top is port(a : in bit; y : out bit); end; "
       "architecture rtl of top is begin u: entity work.child port map(a,y); end;",
-      "child ports", "top");
+      "invalid component inout connection", "top");
   check(hierarchy("a : in bit; y : out bit", "", "u: entity work.leaf port map(a,a);"),
       "cannot drive a top input", "top");
   check(leaf, "selected top does not match", "other");
@@ -6307,7 +6305,6 @@ TEST_F(VHDLConstructorTest, SimplePathValidationDiagnostics) {
   check(scalar("", "", "a when s = '0' else '0'"), "condition must compare");
   check(scalar("; spare : in integer", "", "a"), "only scalar bit and constrained bit_vector ports");
   check(scalar("; spare : in bit_vector(2147483648 downto 2147483648)", "", "a"), "bounds exceed");
-  check(scalar("; spare : inout bit", "", "a"), "only in and out ports");
   check(scalar("", "signal spare : real;", "a"), "only scalar bit internal signals");
   check(scalar("", "signal spare : bit;", "a"), "internal signals currently require");
   check(scalar("", "", "a when s = '1' else a when s = '1' else '0'"), "expression shape");
@@ -6666,18 +6663,46 @@ end;
   EXPECT_TRUE(assignSource(design->getScalarTerm(NLName("y"))->getNet())->isConstant1());
 }
 
-TEST_F(VHDLConstructorTest, RTLPortModesAreRejectedBeforePublishing) {
-  for (const auto* mode : {"inout", "linkage"}) {
-    SCOPED_TRACE(mode);
-    try {
-      VHDLConstructor(library_).construct(std::string("entity modes is port(a : ") + mode +
-          " bit_vector(1 downto 0)); end; architecture rtl of modes is constant marker : integer := 0; begin end;");
-      FAIL() << "unsupported port mode accepted";
-    } catch (const NLException& error) {
-      EXPECT_NE(std::string(error.what()).find("RTL port 'a' must be in, out or buffer"), std::string::npos);
-    }
-    EXPECT_TRUE(library_->getSNLDesigns().empty());
+TEST_F(VHDLConstructorTest, RTLLinkagePortsAreRejectedBeforePublishing) {
+  try {
+    VHDLConstructor(library_).construct("entity modes is port(a : linkage bit_vector(1 downto 0)); "
+        "end; architecture rtl of modes is constant marker : integer := 0; begin end;");
+    FAIL() << "unsupported port mode accepted";
+  } catch (const NLException& error) {
+    EXPECT_NE(std::string(error.what()).find("RTL port 'a': linkage ports are unsupported"), std::string::npos);
   }
+  EXPECT_TRUE(library_->getSNLDesigns().empty());
+}
+
+TEST_F(VHDLConstructorTest, BidirectionalPadPreservesDriverAndReadback) {
+  auto* design = VHDLConstructor(library_).construct(R"(
+library ieee; use ieee.std_logic_1164.all;
+entity pad_cell is port(d, en : in std_logic; q : out std_logic; pad : inout std_logic); end;
+architecture rtl of pad_cell is begin
+  pad <= 'Z' when en = '1' else d;
+  q <= pad;
+end;
+)");
+  auto* pad = design->getScalarTerm(NLName("pad"));
+  ASSERT_NE(nullptr, pad);
+  EXPECT_EQ(SNLTerm::Direction::InOut, pad->getDirection());
+  EXPECT_EQ(pad->getNet(), assignSource(design->getScalarTerm(NLName("q"))->getNet()));
+  const auto* driveNet = assignSource(pad->getNet());
+  ASSERT_NE(nullptr, driveNet);
+  size_t drivers = 0;
+  for (auto* term : driveNet->getInstTerms()) {
+    const auto* instance = term->getInstance();
+    const auto* model = instance->getModel();
+    if (!NLDB0::isTriStateBuffer(model)) continue;
+    ++drivers;
+    EXPECT_EQ(NLDB0::getTriStateBufferOutput(model), term->getBitTerm());
+    EXPECT_EQ(design->getScalarTerm(NLName("d"))->getNet(),
+        instance->getInstTerm(NLDB0::getTriStateBufferInput(model))->getNet());
+    EXPECT_FALSE(NLDB0::isTriStateBufferActiveHigh(model));
+    EXPECT_TRUE(NLDB0::isTriStateBufferKnownOne(model));
+    EXPECT_FALSE(SNLDesignModeling::getTruthTable(model).isInitialized());
+  }
+  EXPECT_EQ(1, drivers);
 }
 
 TEST_F(VHDLConstructorTest, RTLPackageAndExpressionDiagnosticsRollBackDesigns) {

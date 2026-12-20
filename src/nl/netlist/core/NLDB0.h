@@ -392,6 +392,17 @@ class NLDB0 {
     static bool isAssign(const SNLDesign* design);
     static SNLScalarTerm* getAssignInput();
     static SNLScalarTerm* getAssignOutput();
+
+    // A scalar driver. With knownOne enabled, convert E to a Boolean by
+    // testing for exactly 1 before selecting the data or high impedance.
+    // Otherwise an unknown E merges the two values.
+    static SNLDesign* getOrCreateTriStateBuffer(bool activeHigh, bool knownOne = false);
+    static bool isTriStateBuffer(const SNLDesign* design);
+    static bool isTriStateBufferActiveHigh(const SNLDesign* design);
+    static bool isTriStateBufferKnownOne(const SNLDesign* design);
+    static SNLScalarTerm* getTriStateBufferInput(const SNLDesign* design);
+    static SNLScalarTerm* getTriStateBufferEnable(const SNLDesign* design);
+    static SNLScalarTerm* getTriStateBufferOutput(const SNLDesign* design);
     static SNLDesign* getFA();
     static bool isFA(const SNLDesign* design);
     static SNLScalarTerm* getFAInputA();

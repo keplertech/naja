@@ -974,8 +974,16 @@ combinationally driven bits ignore it. This applies independently to fields
 and slices of partially driven ports. Defaults on input ports apply to omitted
 or explicitly ``open`` associations, including package component declarations,
 and are evaluated in the interface's declaration scope. Top-level input ports
-remain external inputs. ``inout`` and ``linkage`` ports are unsupported;
-diagnostics identify the port at its declaration.
+remain external inputs.
+
+Scalar and constrained vector ``inout`` ports become bidirectional SNL terminals.
+Port maps connect them to the same signal for driving and readback. A concurrent
+conditional assignment that selects between data and ``'Z'`` uses an NLDB0
+tri-state driver.
+The inactive driver releases the shared net so readback can see an external
+driver. This uses the strength-free RTL value domain described above.
+``inout`` defaults, multiple drivers on the same bit within one architecture,
+and ``linkage`` ports remain unsupported.
 
 Array objects and constrained user-defined array types support ``'left``,
 ``'right``, ``'low``, ``'high``, ``'length``, and ``'ascending``. Bounds and

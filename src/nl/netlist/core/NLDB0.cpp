@@ -87,7 +87,8 @@ namespace {
     // One ID per GateType; designID carries fan-in or fan-out.
     ScalarGateLibraryIDBase,
     AsyncSetResetDFFLibraryID = ScalarGateLibraryIDBase +
-        naja::NL::NLDB0::GateType::Unknown
+        naja::NL::NLDB0::GateType::Unknown,
+    TriStateBufferLibraryID
   };
 
   constexpr naja::NL::NLID::DesignID ScalarPrimitiveDesignID = 1;
@@ -2687,6 +2688,9 @@ SNLTruthTable NLDB0::getWordTruthTable(
 }
 
 SNLTruthTable NLDB0::getPrimitiveTruthTable(const SNLDesign* design) {
+  if (isTriStateBuffer(design)) {
+    return SNLTruthTable();
+  }
   if (isWordBitwiseGate(design)) {
     if (getWordBitwiseGateSignature(design).width != 1)
       throw NLException("Bitwise gate requires an output-bit truth table");
@@ -3288,6 +3292,46 @@ SNLScalarTerm* NLDB0::getAssignOutput() {
     return assign->getScalarTerm(Term1ID);
   }
   return nullptr;
+}
+
+SNLDesign* NLDB0::getOrCreateTriStateBuffer(bool activeHigh, bool knownOne) {
+  auto* library = getOrCreatePrimitiveLibrary(TriStateBufferLibraryID, "naja_tristate");
+  const NLID::DesignID id = (activeHigh ? 1 : 2) + (knownOne ? 2 : 0);
+  if (auto* existing = library->getSNLDesign(id)) {
+    return existing;
+  }
+  const std::string name = activeHigh ? "naja_tristate_high" : "naja_tristate_low";
+  auto* design = SNLDesign::create(library, id, SNLDesign::Type::Primitive,
+      NLName(knownOne ? name + "__known_one" : name));
+  auto* input = SNLScalarTerm::create(design, Term0ID, SNLTerm::Direction::Input, NLName("A"));
+  auto* enable = SNLScalarTerm::create(design, Term1ID, SNLTerm::Direction::Input, NLName("E"));
+  auto* output = SNLScalarTerm::create(design, Term2ID, SNLTerm::Direction::Output, NLName("Y"));
+  SNLDesignModeling::addCombinatorialArcs({input, enable}, {output});
+  return design;
+}
+
+bool NLDB0::isTriStateBuffer(const SNLDesign* design) {
+  return design && design->getLibrary() == getPrimitiveLibrary(TriStateBufferLibraryID);
+}
+
+bool NLDB0::isTriStateBufferActiveHigh(const SNLDesign* design) {
+  return isTriStateBuffer(design) && design->getID() % 2 == 1;
+}
+
+bool NLDB0::isTriStateBufferKnownOne(const SNLDesign* design) {
+  return isTriStateBuffer(design) && design->getID() > 2;
+}
+
+SNLScalarTerm* NLDB0::getTriStateBufferInput(const SNLDesign* design) {
+  return design->getScalarTerm(Term0ID);
+}
+
+SNLScalarTerm* NLDB0::getTriStateBufferEnable(const SNLDesign* design) {
+  return design->getScalarTerm(Term1ID);
+}
+
+SNLScalarTerm* NLDB0::getTriStateBufferOutput(const SNLDesign* design) {
+  return design->getScalarTerm(Term2ID);
 }
 
 SNLDesign* NLDB0::getFA() {
@@ -4443,6 +4487,9 @@ SNLDesign* NLDB0::getOrCreatePrimitive(
       return (designID == FADesignID) ? getFA() : nullptr;
     case AssignLibraryID:
       return getAssign();
+    case TriStateBufferLibraryID:
+      return designID >= 1 && designID <= 4 ?
+          getOrCreateTriStateBuffer(designID % 2 == 1, designID > 2) : nullptr;
     case Mux2LibraryID:
       return getOrCreateMux2(designID);
     case VectorUpdateLibraryID:

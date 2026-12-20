@@ -93,6 +93,9 @@ class SNLRTLPrimitives {
       SNLDesign* design, GateKind kind,
       const std::vector<Bits>& operands, const Bits& output);
 
+    static SNLInstance* createTriStateBuffer(SNLDesign* design, SNLBitNet* input,
+        SNLBitNet* enable, bool activeHigh, SNLBitNet* output, bool knownOne = false);
+
     /// Connect matching hardware bit positions through canonical DB0 Assigns.
     /// Input and output must belong to design and have the same nonzero width.
     static std::vector<SNLInstance*> createAssign(

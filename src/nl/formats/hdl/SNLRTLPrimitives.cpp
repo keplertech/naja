@@ -418,6 +418,17 @@ SNLInstance* SNLRTLPrimitives::createWordBitwiseGate(
   return instance;
 }
 
+SNLInstance* SNLRTLPrimitives::createTriStateBuffer(
+    SNLDesign* design, SNLBitNet* input, SNLBitNet* enable, bool activeHigh, SNLBitNet* output,
+    bool knownOne) {
+  auto* model = NLDB0::getOrCreateTriStateBuffer(activeHigh, knownOne);
+  auto* instance = SNLInstance::create(design, model);
+  instance->setTermNet(NLDB0::getTriStateBufferInput(model), input);
+  instance->setTermNet(NLDB0::getTriStateBufferEnable(model), enable);
+  instance->setTermNet(NLDB0::getTriStateBufferOutput(model), output);
+  return instance;
+}
+
 std::vector<SNLInstance*> SNLRTLPrimitives::createAssign(
   SNLDesign* design, SNLNet* input, SNLNet* output) {
   const auto width = output ? static_cast<size_t>(output->getWidth()) : 0;
