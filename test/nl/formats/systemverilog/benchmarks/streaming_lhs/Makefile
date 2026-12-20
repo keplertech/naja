@@ -5,7 +5,7 @@ TOP := streaming_lhs_top
 # Verilator disagrees with Slang on partial LHS slices and target swaps.
 # Simulate the Naja dump against the independently checked golden values.
 # Generate with ../generate_najaeda_verilog.py first.
-SV := streaming_lhs_naja.v ../najaeda_primitives.v
+SV := streaming_lhs_naja.v naja_primitives.v
 TB := tb_streaming_lhs.cpp
 
 include ../Makefile.verilator
