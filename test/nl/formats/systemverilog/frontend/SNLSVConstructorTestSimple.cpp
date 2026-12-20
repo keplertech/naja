@@ -34455,6 +34455,42 @@ endmodule
   }
 }
 
+// A clocking block named as a clocking event, and the global clocking that
+// $global_clock and the _gclk functions read: their clock signals are bound
+// and their declarations kept.
+TEST_F(SNLSVConstructorTestSimple, FormalPropertyClockingBlockAndGlobalClockBindings) {
+  SNLSVConstructor::ConstructOptions options;
+  options.preserveAssertions = true;
+  const auto source = writeSVTestFile("formal_clocking_blocks", R"(
+module top(input logic clk, other, a);
+  global clocking gc @(posedge clk); endclocking
+  clocking ob @(posedge other); endclocking
+  named: assert property (@(ob) a != 1'b0);
+  sampled: assert property (@(posedge other) $past_gclk(a) == a);
+endmodule
+)");
+  SNLSVConstructor constructor(library_);
+  constructor.construct(source, options);
+  auto* top = library_->getSNLDesign(NLName("top"));
+  ASSERT_NE(nullptr, top);
+  const auto expect = [&](const char* label, const std::vector<std::string>& names,
+                          const char* declaration) {
+    auto* instance = top->getInstance(NLName(label));
+    ASSERT_NE(nullptr, instance);
+    const auto property = NLDB0::getFormalProperty(instance);
+    EXPECT_NE(std::string::npos, property.contextText.find(declaration)) << label;
+    ASSERT_EQ(names.size(), property.bindings.size()) << label;
+    for (size_t i = 0; i < names.size(); ++i) {
+      EXPECT_EQ(names[i], property.bindings[i].name) << label;
+      EXPECT_EQ(top->getNet(NLName(names[i])),
+          instance->getInstTerm(
+              NLDB0::getFormalPropertyData(instance->getModel())->getBit(i))->getNet());
+    }
+  };
+  expect("named", {"other", "a"}, "clocking ob @(posedge other)");
+  expect("sampled", {"other", "clk", "a"}, "global clocking gc @(posedge clk)");
+}
+
 TEST_F(SNLSVConstructorTestSimple, FormalPropertyNamedArgumentsAndLocalVariables) {
   SNLSVConstructor::ConstructOptions options;
   options.preserveAssertions = true;

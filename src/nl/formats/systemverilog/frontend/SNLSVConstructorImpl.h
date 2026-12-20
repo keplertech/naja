@@ -3684,6 +3684,16 @@ class SNLSVConstructorImpl {
       std::unordered_set<const slang::ast::SubroutineSymbol*> called;
       // Set while the statements of a called function are visited.
       bool inFunction = false;
+      // The global clocking seen from the assertion, if any.
+      const slang::ast::ClockingBlockSymbol* globalClocking = nullptr;
+      // Visits the event of a clocking block that the assertion names, and
+      // keeps its declaration.
+      void clocking(const slang::ast::ClockingBlockSymbol& block) {
+        if (!clockings.insert(&block).second) return;
+        declaration(block);
+        block.getEvent().visit(*this);
+      }
+      std::unordered_set<const slang::ast::ClockingBlockSymbol*> clockings;
       template<typename T> void visit(const T& node) {
         if constexpr (std::is_same_v<T, Expression> || std::is_same_v<T, Statement> ||
             std::is_same_v<T, TimingControl> || std::is_same_v<T, slang::ast::AssertionExpr>) {
@@ -3719,7 +3729,21 @@ class SNLSVConstructorImpl {
             for (const auto* variable : node.loopVars)
               if (const auto* initializer = variable->getInitializer()) initializer->visit(*this);
           }
+          if constexpr (std::is_same_v<T, slang::ast::ArbitrarySymbolExpression>) {
+            // A clocking block used as a clocking event stands for its event.
+            if (node.symbol->kind == SymbolKind::ClockingBlock) {
+              clocking(node.symbol->template as<slang::ast::ClockingBlockSymbol>());
+              return;
+            }
+          }
           if constexpr (std::is_same_v<T, slang::ast::CallExpression>) {
+            // $global_clock and the sampled value functions of the global
+            // clock read the event of the global clocking.
+            if (node.isSystemCall() && globalClocking &&
+                (node.getSubroutineName() == "$global_clock" ||
+                 node.getSubroutineName().ends_with("_gclk"))) {
+              clocking(*globalClocking);
+            }
             // A called function is kept as text, and the signals its
             // statements read are bound like those of the assertion.
             if (!node.isSystemCall() && node.subroutine.index() == 0) {

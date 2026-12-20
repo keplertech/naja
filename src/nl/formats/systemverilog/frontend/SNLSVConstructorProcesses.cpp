@@ -310,6 +310,11 @@ void SNLSVConstructorImpl::createFormalProperties(SNLDesign* design, const Insta
       FormalSourceVisitor visitor;
       visitor.declaration = declaration;
       visitor.unsupported = fail;
+      for (const auto* scope = block.getParentScope(); scope && !visitor.globalClocking;
+           scope = scope->asSymbol().getHierarchicalParent()) {
+        for (const auto& member : scope->membersOfType<slang::ast::ClockingBlockSymbol>())
+          if (member.isGlobal) { visitor.globalClocking = &member; break; }
+      }
       visitor.reference = [&](const Expression& expr) {
         const auto& value = expr.as<slang::ast::ValueExpressionBase>().symbol;
         if (value.kind == SymbolKind::Parameter || value.kind == SymbolKind::EnumValue) {
@@ -420,9 +425,10 @@ void SNLSVConstructorImpl::createFormalProperties(SNLDesign* design, const Insta
       } else {
       // Preserve inherited contexts as text and connect their signal references.
       if (const auto* clocking = compilation_->getDefaultClocking(*block.getParentScope())) {
-        declaration(*clocking);
         if (clocking->kind == SymbolKind::ClockingBlock)
-          visitor.visit(clocking->as<slang::ast::ClockingBlockSymbol>().getEvent());
+          visitor.clocking(clocking->as<slang::ast::ClockingBlockSymbol>());
+        else
+          declaration(*clocking);
       }
       if (const auto* disable = compilation_->getDefaultDisable(*block.getParentScope())) {
         if (disable->syntax)
