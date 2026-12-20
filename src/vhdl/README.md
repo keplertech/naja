@@ -962,15 +962,13 @@ supported. Character literals, enumeration subtype constraints, attributes, and
 enum-valued static functions remain unsupported; implicit enum initialization is not emitted.
 The complete NEORV32 top has still not loaded.
 
-## Record-field sensitivity lists
+## Selected names in sensitivity lists
 
-Explicit sensitivity entries now retain nested record-field paths. Lowering
-resolves each path to its actual signal bits, so a whole record includes all
-fields while a selected field does not authorize reads from siblings. Read
-coverage is checked after field/index selection, including all possible bits of
-a dynamically indexed field. Clocked processes retain their scalar clock/reset
-checks; assignments outside the guard use the same bit coverage validation.
-Indexed and sliced sensitivity entries remain unsupported.
+Explicit sensitivity entries support nested record fields, static indices,
+and static slices. Lowering resolves each selection to its actual signal bits.
+Read coverage is checked after selection, including all possible bits of a
+dynamically indexed read. Clocked processes retain their scalar clock and reset
+checks. Assignments outside the guard use the same bit coverage validation.
 
 All 198 VHDL tests pass. Self-contained tests cover nested fields, parent records,
 whole records, `process(all)`, dynamic field indexing, omitted sibling fields,

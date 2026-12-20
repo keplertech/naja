@@ -210,6 +210,11 @@ struct ProcessEdge {
     std::string level;
 };
 
+struct SensitivityEntry {
+    Name name;
+    std::vector<std::unique_ptr<Expression>> selectors;
+};
+
 struct ClockedProcess {
     Name sensitivity;
     Name eventSignal;
@@ -226,8 +231,7 @@ struct ClockedProcess {
     SourceSpan span;
     // Structured bodies retain nested control flow until static elaboration.
     std::vector<SequentialStatement> statements;
-    std::vector<Name> sensitivityList;
-    std::vector<std::vector<Name>> sensitivityFields;
+    std::vector<SensitivityEntry> sensitivityList;
     bool combinational = false;
     bool allSensitivity = false;
     bool concurrentCall = false;

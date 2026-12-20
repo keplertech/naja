@@ -820,21 +820,30 @@ end;
     EXPECT_EQ(parsed.syntax.architectures.front().generates.front().enumerationTypes.size(), 1u);
 }
 
-TEST(VHDLParserTest, PreservesNestedRecordSensitivityPaths) {
+TEST(VHDLParserTest, PreservesSensitivitySelectorsInOrder) {
     const auto parsed = vhdl::Parser::parse(R"(
 entity top is end; architecture rtl of top is begin
-process(packet.inner.data, packet.flag) begin y <= packet.inner.data; end process;
-process(clk, packet.inner.data) begin if rising_edge(clk) then q <= d; end if; y <= packet.inner.data; end process;
+process(packet(3).inner.data(2 downto 1), packet(1).flag) begin y <= d; end process;
+process(clk, packet.inner.data(2)) begin if rising_edge(clk) then q <= d; end if; y <= d; end process;
 end;
 )");
     ASSERT_FALSE(parsed.hasErrors());
     const auto& processes = parsed.syntax.architectures.front().processes;
     ASSERT_EQ(processes.size(), 2u);
-    EXPECT_EQ(processes[0].sensitivityList[0].canonical, "packet");
-    ASSERT_EQ(processes[0].sensitivityFields[0].size(), 2u);
-    EXPECT_EQ(processes[0].sensitivityFields[0][1].canonical, "data");
-    EXPECT_TRUE(processes[1].sensitivityFields[0].empty());
-    EXPECT_EQ(processes[1].sensitivityFields[1].size(), 2u);
+    ASSERT_EQ(processes[0].sensitivityList.size(), 2u);
+    const auto& entry = processes[0].sensitivityList[0];
+    EXPECT_EQ(entry.name.canonical, "packet");
+    ASSERT_EQ(entry.selectors.size(), 4u);
+    EXPECT_EQ(entry.selectors[0]->kind, vhdl::Expression::Kind::IntegerLiteral);
+    EXPECT_EQ(entry.selectors[0]->text, "3");
+    EXPECT_EQ(entry.selectors[1]->canonical, "inner");
+    EXPECT_EQ(entry.selectors[2]->canonical, "data");
+    EXPECT_EQ(entry.selectors[3]->kind, vhdl::Expression::Kind::Range);
+    EXPECT_EQ(entry.selectors[3]->text, "downto");
+    ASSERT_EQ(processes[1].sensitivityList.size(), 2u);
+    EXPECT_TRUE(processes[1].sensitivityList[0].selectors.empty());
+    ASSERT_EQ(processes[1].sensitivityList[1].selectors.size(), 3u);
+    EXPECT_EQ(processes[1].sensitivityList[1].selectors.back()->text, "2");
 }
 
 TEST(VHDLParserTest, DiagnosticExclusionRequiresSynthesisMode) {

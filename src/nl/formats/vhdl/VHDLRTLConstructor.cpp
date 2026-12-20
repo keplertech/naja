@@ -995,20 +995,21 @@ class RTLConstructor {
       if (!object.variable && !object.constant)
         for (auto* bit : object.value.bits) result.signals.emplace(bit, name);
     if (process.allSensitivity) return result;
-    const auto add = [&](const vhdl::Name& name, const std::vector<vhdl::Name>& fields) {
+    const auto add = [&](const vhdl::Name& name, const std::vector<std::unique_ptr<Expr>>& selectors) {
       DiagnosticScope location(name.span);
       auto selected = selection(key(name));
       const auto& object = objects_.at(selected.name);
       if (object.variable || object.constant) fail("process sensitivity requires signals");
-      for (const auto& member : fields) field(selected, key(member));
-      if (fields.empty()) result.names.insert(key(name));
+      for (const auto& selector : selectors) {
+        DiagnosticScope selectorLocation(selector->span);
+        index(selected, *selector);
+      }
+      if (selectors.empty()) result.names.insert(key(name));
       for (size_t i = 0; i < selected.shape.size(); ++i)
         result.bits.insert(object.value.bits[selected.offset + i]);
     };
     if (process.sensitivityList.empty()) add(process.sensitivity, {});
-    else for (size_t i = 0; i < process.sensitivityList.size(); ++i)
-      add(process.sensitivityList[i], process.sensitivityFields.empty() ?
-          std::vector<vhdl::Name>{} : process.sensitivityFields[i]);
+    else for (const auto& entry : process.sensitivityList) add(entry.name, entry.selectors);
     return result;
   }
 
@@ -4053,7 +4054,7 @@ class RTLConstructor {
   }
 
   void index(Selection& selected, const Expr& expression) {
-    if (expression.kind == Expr::Kind::Selected) {
+    if (expression.kind == Expr::Kind::Selected && !expression.left) {
       field(selected, key(expression));
       return;
     }
@@ -4668,6 +4669,18 @@ class RTLConstructor {
     return value;
   }
 
+  bool isSignalSelection(const Expr& expr) const {
+    const auto* root = &expr;
+    while (root->kind == Expr::Kind::Selected || root->kind == Expr::Kind::Indexed)
+      root = root->left.get();
+    if (root->kind != Expr::Kind::Name) return false;
+    auto name = key(*root);
+    if (const auto alias = aliases_.find(name); alias != aliases_.end())
+      name = alias->second.name;
+    const auto object = objects_.find(name);
+    return object != objects_.end() && !object->second.variable && !object->second.constant;
+  }
+
   Value readSelected(const Expr& expr, const State& state) {
     if (expr.kind == Expr::Kind::Selected) {
       if (memories_.contains(memoryObjectName(expr))) return readObject(memoryObjectName(expr), state);
@@ -5223,6 +5236,9 @@ class RTLConstructor {
             value.shape.types.front() != (numeric ? "unsigned" : "std_logic_vector") || value.bits.size() > 31)
           fail(numeric ? "unsupported to_integer argument" : "unsupported conv_integer argument");
         value.shape = {{"integer"}, {}, value.bits.size()};
+      } else if (sensitivity_ && isSignalSelection(*expr.left)) {
+        // Check the final signal selection after applying all selectors.
+        value = readSelected(expr, state);
       } else if (expr.left->kind != Expr::Kind::Name &&
           (expr.right->kind == Expr::Kind::Range || isStaticIndex(*expr.right))) {
         const auto prefix = expression(*expr.left, state, nullptr, 0);
