@@ -1424,7 +1424,7 @@ bool SNLSVConstructorImpl::applyStaticCombinationalSelectionStepOffsets(
         step.member->member.kind != SymbolKind::Field) {
       return false; // LCOV_EXCL_LINE
     }
-    auto memberWidth = getIntegralExpressionBitWidth(*step.expression);
+    auto memberWidth = getRepresentableExpressionBitWidth(*step.expression);
     if (!memberWidth || !*memberWidth) {
       return false; // LCOV_EXCL_LINE
     }

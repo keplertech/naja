@@ -1639,6 +1639,13 @@ module top(input logic [2:0] a, b, output logic [11:0] y);
 endmodule
 """)
 
+    def test_systemverilog_continuous_indexed_packed_writes(self):
+        self.check_determinism("sv", """
+module top(input logic [15:0] a, output wire [2:5][3:0] y);
+  assign {y[3 -: 2], y[4 +: 2]} = a;
+endmodule
+""")
+
     def test_systemverilog_combinational_unpacked_rows(self):
         self.check_determinism("sv", """
 module top(input logic [2:0] data, input logic row, input logic [1:0] col,
