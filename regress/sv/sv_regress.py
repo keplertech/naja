@@ -37,9 +37,6 @@ REPO_ROOT = REGRESS_SV_ROOT.parents[1]
 DEFAULT_MANIFEST = REGRESS_SV_ROOT / "cases.yml"
 DEFAULT_WORK_DIR = REPO_ROOT / "build" / "sv-regress"
 DEFAULT_NAJAEDA_PATH = REPO_ROOT / "build" / "test" / "najaeda"
-# Legacy benchmark fixture; runtime stages use the dumper-produced models.
-PRIMITIVES_PATH = REPO_ROOT / "test" / "nl" / "formats" / "systemverilog" / \
-    "benchmarks" / "najaeda_primitives.v"
 DEFAULT_STAGES = ["lint", "github_sim"]
 CONFIGURED_COMMAND_SIM_STAGES = {
     "cva6_extended_sim",

@@ -125,7 +125,8 @@ jobs:
       run: |
         set -euo pipefail
         cd "${GITHUB_WORKSPACE}"/test/nl/formats/systemverilog/benchmarks
-        primitives_sv=../najaeda_primitives.v
+        # Simulate each dump with the primitive models the Verilog dumper
+        # emitted next to it; dumps that use no Naja primitive have none.
         for bench in \
           latch_loops \
           compound_shifts \
@@ -154,6 +155,10 @@ jobs:
           seq_rhs_direct_match \
           packed_struct_enum_ports; do
           generated_sv="${bench}_naja.v"
+          primitives_sv=""
+          if [ -f "$bench/naja_primitives.v" ]; then
+            primitives_sv="naja_primitives.v"
+          fi
           make -C "$bench" clean
           make -C "$bench" sim SV="$generated_sv $primitives_sv"
         done
