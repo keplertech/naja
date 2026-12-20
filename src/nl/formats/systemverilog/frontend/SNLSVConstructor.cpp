@@ -1834,11 +1834,23 @@ void SNLSVConstructorImpl::connectInstance(SNLInstance* inst, const InstanceSymb
         bits.resize(formalWidth, nullptr);
       }
       connectInstanceTermBits(inst, term, bits);
-      std::ostringstream reason;
-      reason << "Port '" << portName << "' on instance '" << inst->getName().getString()
-             << "': formal width=" << formalWidth << ", actual width=" << *actualWidth;
-      if (*actualWidth != formalWidth)
+      // actualWidth looks through every conversion. An explicit cast such as
+      // W'(x) already sizes the connected value, so the cast's own width is the
+      // actual width the user wrote: a cast to the formal width is no mismatch.
+      size_t writtenWidth = *actualWidth;
+      if (actualExpr->kind == slang::ast::ExpressionKind::Conversion &&
+          !actualExpr->as<slang::ast::ConversionExpression>().isImplicit()) {
+        const auto& castType = actualExpr->type->getCanonicalType();
+        if (castType.isIntegral() && castType.getBitWidth() > 0) {
+          writtenWidth = static_cast<size_t>(castType.getBitWidth());
+        }
+      }
+      if (writtenWidth != formalWidth) {
+        std::ostringstream reason;
+        reason << "Port '" << portName << "' on instance '" << inst->getName().getString()
+               << "': formal width=" << formalWidth << ", actual width=" << writtenWidth;
         reportWarning("port_connection_width_mismatch", reason.str(), exprSourceRange);
+      }
       continue;
     }
 

@@ -493,6 +493,8 @@ extend the actual expression; outputs truncate or extend the formal value into
 the actual storage. Signed values use sign extension, unsigned values use zero
 extension. Output formal bits beyond a narrower actual remain open. Width
 mismatches report ``port_connection_width_mismatch`` alongside Slang diagnostics.
+An explicit cast sets the actual width, so ``.p(W'(x))`` into a ``W``-bit port
+is not a mismatch, whatever the width of ``x``.
 Inout connections still require matching widths.
 
 Continuous and sequential expressions can call combinational functions, including
