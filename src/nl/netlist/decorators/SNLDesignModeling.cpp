@@ -391,9 +391,12 @@ naja::NL::SNLDesignModeling::MemoryInterface buildDB0MemoryInterface(
       readPort.enableActiveLow = config.enableActiveLow;
       readPort.mode = naja::NL::SNLDesignModeling::MemoryReadPort::Mode(config.mode);
       readPort.resetMode = convertMemoryResetMode(config.resetMode);
-      if (config.clocked) readPort.clock = config.sharedWriteClock ?
-        static_cast<naja::NL::SNLBitTerm*>(naja::NL::NLDB0::getMemoryClock(design)) :
-        design->getBusTerm(naja::NL::NLName("RCLK"))->getBit(port);
+      if (config.writeClockPort)
+        readPort.clock = design->getBusTerm(naja::NL::NLName("WCLK"))->getBit(*config.writeClockPort);
+      else if (config.clocked)
+        readPort.clock = config.sharedWriteClock ?
+          static_cast<naja::NL::SNLBitTerm*>(naja::NL::NLDB0::getMemoryClock(design)) :
+          design->getBusTerm(naja::NL::NLName("RCLK"))->getBit(port);
       if (config.enabled) readPort.enables.push_back(design->getBusTerm(naja::NL::NLName("REN"))->getBit(port));
       if (config.resetMode != naja::NL::NLDB0::MemoryResetMode::None)
         readPort.reset = design->getBusTerm(naja::NL::NLName("RRST"))->getBit(port);

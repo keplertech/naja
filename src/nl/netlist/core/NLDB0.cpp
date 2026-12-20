@@ -435,8 +435,10 @@ namespace {
     std::string result;
     for (const auto& port : signature.readConfigs) {
       if (!result.empty()) result += "_";
+      const auto writeClock = port.writeClockPort ? *port.writeClockPort + 1 : 0;
       result += std::to_string(unsigned(port.clocked) | (unsigned(port.enabled) << 1) |
-        (unsigned(port.resetMode) << 2) | (unsigned(port.mode) << 5) | (unsigned(port.enableActiveLow) << 7) | (unsigned(port.sharedWriteClock) << 8));
+        (unsigned(port.resetMode) << 2) | (unsigned(port.mode) << 5) | (unsigned(port.enableActiveLow) << 7) |
+        (unsigned(port.sharedWriteClock) << 8) | (writeClock << 9));
     }
     return result;
   }
@@ -447,14 +449,15 @@ namespace {
     std::istringstream stream(value);
     std::string token;
     while (std::getline(stream, token, '_')) {
-      unsigned config = 0;
+      size_t config = 0;
       const auto end = std::from_chars(token.data(), token.data()+token.size(), config);
-      if (end.ec != std::errc() || end.ptr != token.data()+token.size() || config > 479 || ((config >> 2) & 7) > 4 ||
+      if (end.ec != std::errc() || end.ptr != token.data()+token.size() || ((config >> 2) & 7) > 4 ||
           ((config >> 5) & 3) > 2)
         throw naja::NL::NLException("Invalid memory read configuration");
       signature.readConfigs.push_back({bool(config & 1), bool(config & 2),
         naja::NL::NLDB0::MemoryResetMode((config >> 2) & 7),
-        naja::NL::NLDB0::MemoryReadMode((config >> 5) & 3), bool(config & 128), bool(config & 256)});
+        naja::NL::NLDB0::MemoryReadMode((config >> 5) & 3), bool(config & 128), bool(config & 256),
+        config >> 9 ? std::optional<size_t>{(config >> 9) - 1} : std::nullopt});
     }
     if (signature.readConfigs.size() != signature.readPorts || memoryReadConfigValue(signature) != value)
       throw naja::NL::NLException("Invalid or noncanonical memory read configuration");
@@ -614,8 +617,9 @@ namespace {
       }
       if (!signature.readConfigs.empty() && signature.readConfigs[readPort].clocked) {
         const auto& config = signature.readConfigs[readPort];
-        SNLBitTerm* clock = config.sharedWriteClock ? static_cast<SNLBitTerm*>(clk) :
-          memory->getBusTerm(NLName("RCLK"))->getBit(readPort);
+        SNLBitTerm* clock = clk;
+        if (config.writeClockPort) clock = memory->getBusTerm(NLName("WCLK"))->getBit(*config.writeClockPort);
+        else if (!config.sharedWriteClock) clock = memory->getBusTerm(NLName("RCLK"))->getBit(readPort);
         SNLDesignModeling::setTermRole(clock, SNLDesignModeling::SNLTermRole::Clock);
         if (config.enabled) {
           auto* enable = memory->getBusTerm(NLName("REN"))->getBit(readPort);
@@ -2820,8 +2824,11 @@ SNLDesign* NLDB0::getOrCreateMemory(const MemorySignature& signature) {
       throw NLException("NLDB0::getOrCreateMemory: invalid read configuration count");
     for (const auto& port : signature.readConfigs) {
       if ((port.sharedWriteClock && (!port.clocked || signature.independentWriteClocks || !signature.writePorts)) ||
+          (port.writeClockPort && (!port.clocked || !signature.independentWriteClocks ||
+            *port.writeClockPort >= signature.writePorts || *port.writeClockPort >= (SIZE_MAX >> 9))) ||
           (port.mode != MemoryReadMode::ReadFirst &&
-           (signature.independentWriteClocks || signature.resetMode != MemoryResetMode::None || !port.sharedWriteClock)) ||
+           (signature.resetMode != MemoryResetMode::None ||
+            (!port.sharedWriteClock && !(port.writeClockPort && port.mode == MemoryReadMode::WriteFirst)))) ||
           unsigned(port.resetMode) > 4 || unsigned(port.mode) > 2 ||
           (!port.enabled && port.enableActiveLow) ||
           (!port.clocked && (port.enabled || port.resetMode != MemoryResetMode::None ||

@@ -1554,7 +1554,7 @@ char getUnusedMemoryInputValue(const naja::NL::SNLInstTerm* term) {
     const auto index = busBit->getBit();
     if (name == "RCLK" || name == "REN" || name == "RRST") {
       const auto& config = signature.readConfigs.at(index);
-      if (name == "RCLK" && (!config.clocked || config.sharedWriteClock)) return '0';
+      if (name == "RCLK" && (!config.clocked || config.sharedWriteClock || config.writeClockPort)) return '0';
       if (name == "REN" && (!config.clocked || !config.enabled))
         return config.enableActiveLow ? '0' : '1';
       if (name == "RRST" && (!config.clocked || config.resetMode == NLDB0::MemoryResetMode::None))
@@ -1986,8 +1986,10 @@ bool SNLVRLDumper::dumpInstance(
     name << "naja_mem__w" << signature.width << "_d" << signature.depth
          << "_a" << signature.abits << "_r" << signature.readPorts << "_w" << signature.writePorts
          << "_rst" << unsigned(signature.resetMode) << "_mc" << signature.independentWriteClocks;
-    for (const auto& port : signature.readConfigs)
+    for (const auto& port : signature.readConfigs) {
       name << "_rd" << port.clocked << port.enabled << unsigned(port.resetMode) << unsigned(port.mode) << port.enableActiveLow << port.sharedWriteClock;
+      if (port.writeClockPort) name << "_wc" << *port.writeClockPort;
+    }
     memoryModels_.emplace(name.str(), signature);
     o << name.str() << " ";
     dumpInstParameters(instance, o);
@@ -3173,8 +3175,10 @@ void SNLVRLDumper::dumpSpecializedMemoryModels(std::ostream& o) {
       o << "  generate if (" << slice("READ_INIT", p, s.width) << " !== {" << s.width
         << "{1'bx}}) begin : g_read_init_" << p << "\n"
         << "    initial " << data << " = " << slice("READ_INIT", p, s.width) << ";\n"
-        << "  end endgenerate\n"
-        << "  always @(posedge " << (config.sharedWriteClock ? "CLK" : "RCLK[" + std::to_string(p) + "]");
+        << "  end endgenerate\n";
+      const auto clock = config.writeClockPort ? "WCLK[" + std::to_string(*config.writeClockPort) + "]" :
+        config.sharedWriteClock ? "CLK" : "RCLK[" + std::to_string(p) + "]";
+      o << "  always @(posedge " << clock;
       if (config.resetMode == Reset::AsyncLow) o << " or negedge RRST[" << p << "]";
       if (config.resetMode == Reset::AsyncHigh) o << " or posedge RRST[" << p << "]";
       o << ") begin\n";
@@ -3185,7 +3189,15 @@ void SNLVRLDumper::dumpSpecializedMemoryModels(std::ostream& o) {
       if (config.enabled) o << "if (" << (config.enableActiveLow ? "!" : "") << "REN[" << p << "]) ";
       o << "begin\n";
       if (config.mode == Mode::ReadFirst) o << "      " << data << " <= " << read << ";\n";
-      else {
+      else if (config.writeClockPort) {
+        const auto w = *config.writeClockPort;
+        o << "      " << data << " <= " << read << ";\n";
+        for (size_t bit = 0; bit < s.width; ++bit) {
+          o << "      if (" << we(w) << " && " << inRange(wa(w)) << " && " << wa(w) << " == " << addr
+            << " && WMASK[" << w*s.width+bit << "]) RDATA[" << p*s.width+bit
+            << "] <= WDATA[" << w*s.width+bit << "];\n";
+        }
+      } else {
         std::string collision;
         for (size_t w = 0; w < s.writePorts; ++w) {
           const auto match = "(" + we(w) + " && " + wa(w) + " == " + addr + ")";

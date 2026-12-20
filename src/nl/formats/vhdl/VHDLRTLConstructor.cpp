@@ -34,6 +34,7 @@
 #include <boost/multiprecision/cpp_int.hpp>
 
 #include <algorithm>
+#include <bit>
 #include <charconv>
 #include <cctype>
 #include <cmath>
@@ -683,7 +684,7 @@ class RTLConstructor {
     architectureBindings.names = interfaceBindings_->names;
     declarations(architecture_.arrayTypes, architecture_.constants, architecture_.recordTypes,
                  architecture_.signals, architecture_.enumerationTypes, architecture_.functions, architecture_.subtypes,
-                 &architectureBindings, architecture_.aliases);
+                 &architectureBindings, architecture_.aliases, architecture_.sharedVariables);
     inferMemories();
     checkLabels(architecture_);
     State empty;
@@ -691,8 +692,10 @@ class RTLConstructor {
       concurrent(assignment, empty);
     for (const auto& generate : architecture_.generates) lowerGenerate(generate, empty);
     for (const auto& instance : architecture_.instantiations) lowerInstance(instance);
-    for (const auto& process : architecture_.processes) lowerProcess(process);
+    for (const auto& process : architecture_.processes)
+      if (!lowerSharedMemoryPort(process)) lowerProcess(process);
     finalizeMemories();
+    finalizeSharedMemories();
     // A signal with no elaborated driver retains its declaration value for
     // the entire simulation, including when a generate removes its only writer.
     const auto initializeUndriven = [&](const Object& object) {
@@ -1116,6 +1119,178 @@ class RTLConstructor {
     std::string initial;
   };
 
+  struct SharedMemoryPort {
+    Bits writeAddress, writeData;
+    SNLBitNet* writeEnable;
+    MemoryRead read;
+    SNLBitNet* clock;
+    NLDB0::MemoryReadMode mode;
+    std::string readInitial;
+  };
+  struct SharedMemory {
+    vhdl::Name declaration;
+    Range bounds;
+    Shape word;
+    std::string initial;
+    std::vector<SharedMemoryPort> ports;
+  };
+
+  static std::string memoryInitial(const Range& bounds, size_t width, const Bits& data) {
+    if (data.empty()) return {};
+    // The primitive's least significant word is address zero.
+    std::string initial = std::to_string(data.size()) + "'b";
+    const auto low = std::min(bounds.left, bounds.right);
+    for (size_t address = bounds.size(); address; --address) {
+      const auto position = bounds.position(low + int64_t(address - 1)) * width;
+      for (size_t bit = 0; bit < width; ++bit) {
+        const auto* net = data[position + bit];
+        if (!net || !net->isConstant()) fail("memory initializer must be static");
+        initial += initialDigit(net);
+      }
+    }
+    return compactMemoryInitial(initial);
+  }
+
+  static char initialDigit(const SNLBitNet* bit) {
+    return bit->isConstant0() ? '0' : bit->isConstant1() ? '1' : bit->isConstantX() ? 'x' : 'z';
+  }
+
+  void addSharedMemory(const vhdl::VariableDeclaration& variable) {
+    const auto type = shape(variable.type);
+    if (type.ranges.empty() || !arrays_.contains(type.types.front()) || type.ranges.size() > 2 ||
+        !type.fields.empty() || type.ranges.front().indexEnumeration || !type.size() ||
+        (type.types.back() != "bit" && type.types.back() != "std_logic" && type.types.back() != "std_ulogic") ||
+        std::min(type.ranges.front().left, type.ranges.front().right) < 0 ||
+        std::max(type.ranges.front().left, type.ranges.front().right) > INT32_MAX)
+      fail("architecture shared variables require a nonempty logic array for RAM inference");
+    const auto bounds = type.ranges.front();
+    auto word = type;
+    word.ranges.erase(word.ranges.begin());
+    word.removeOuterType();
+    Bits initial;
+    if (variable.initializer) initial = initializer(*variable.initializer, type).bits;
+    else if (type.types.back() == "bit") initial = Bits(type.size(), constant(false));
+    for (const auto& name : variable.names) {
+      objectIntent(name, variable.type, type, "variable");
+      sharedMemories_.emplace(key(name), SharedMemory{name, bounds, word, memoryInitial(bounds, word.size(), initial), {}});
+    }
+  }
+
+  bool lowerSharedMemoryPort(const vhdl::ClockedProcess& process) {
+    if (sharedMemories_.empty() || process.combinational || process.asynchronousReset ||
+        !process.sampledEdges.empty() || !process.assignments.empty() || !process.variables.empty() ||
+        !process.constants.empty() || !process.arrayTypes.empty() || !process.recordTypes.empty() ||
+        !process.enumerationTypes.empty() || !process.subtypes.empty() || !process.functions.empty() ||
+        process.statements.size() != 2) return false;
+    const auto& first = process.statements.front();
+    const bool writeFirst = first.kind == Statement::Kind::If ||
+        (first.kind == Statement::Kind::Assignment && first.assignment.kind == vhdl::AssignmentKind::Variable);
+    const auto& read = process.statements[writeFirst ? 1 : 0];
+    const auto* write = &process.statements[writeFirst ? 0 : 1];
+    if (read.kind != Statement::Kind::Assignment) return false;
+    const auto& result = read.assignment;
+    if (result.kind != vhdl::AssignmentKind::Signal || result.selector || !result.value ||
+        result.value->kind != Expr::Kind::Indexed || result.value->left->kind != Expr::Kind::Name)
+      return false;
+    const auto name = key(*result.value->left);
+    const auto found = sharedMemories_.find(name);
+    if (found == sharedMemories_.end()) return false;
+    DiagnosticScope location(process.span);
+    auto& memory = found->second;
+    const Expr* enable = nullptr;
+    if (write->kind == Statement::Kind::If && write->statements.size() == 1 && write->alternative.empty()) {
+      enable = write->condition.get();
+      write = &write->statements.front();
+    }
+    const auto& update = write->assignment;
+    if (write->kind != Statement::Kind::Assignment || update.kind != vhdl::AssignmentKind::Variable ||
+        key(update.target) != name || update.indices.size() != 1 || !update.value || update.selector)
+      fail("shared RAM port requires one whole-word write and one unconditional read in the same process");
+    const auto clock = objects_.find(key(process.eventSignal));
+    if (process.level != "'1'" || process.sensitivityList.size() != 1 ||
+        key(process.sensitivityList.front()) != key(process.eventSignal) ||
+        clock == objects_.end() || !clock->second.input || !clock->second.value.shape.ranges.empty() ||
+        clock->second.value.bits.size() != 1)
+      fail("shared RAM port requires a rising-edge process sensitive to a scalar input clock");
+    const State state;
+    const auto address = [&](const Expr& index) {
+      const auto low = std::min(memory.bounds.left, memory.bounds.right);
+      const auto high = std::max(memory.bounds.left, memory.bounds.right);
+      const auto width = std::max<size_t>(1, std::bit_width(memory.bounds.size() - 1));
+      if (isStaticIndex(index)) {
+        const auto value = arrayIndex(index, memory.bounds);
+        memory.bounds.position(value);
+        return number(value - low, {{"integer"}, {}, width}).bits;
+      }
+      auto value = expression(index, state);
+      if (!value.shape.integerWidth || value.shape.signedInteger || low != 0 ||
+          value.bits.size() > 31 || (uint64_t{1} << value.bits.size()) - 1 > uint64_t(high))
+        fail("shared RAM address must be provably within the declared array bounds");
+      return resize(std::move(value.bits), width);
+    };
+    auto target = selection(key(result.target));
+    auto& object = objects_.at(target.name);
+    if (object.input || object.constant || object.variable || memories_.contains(target.name))
+      fail("shared RAM read requires a writable signal destination");
+    for (const auto& indexExpression : result.indices) index(target, *indexExpression);
+    if (target.shape.size() != memory.word.size() || !compatible(target.shape, memory.word))
+      fail("shared RAM read destination has an incompatible word type");
+    Bits data;
+    std::string readInitial;
+    for (size_t bit = 0; bit < target.shape.size(); ++bit) {
+      auto* net = object.value.bits.at(target.offset + bit);
+      if (!drivers_.insert(net).second) fail("multiple drivers for clocked signal");
+      data.push_back(net);
+      if (auto initial = initialValues_.find(net); initial != initialValues_.end()) {
+        readInitial += initialDigit(initial->second);
+        initializedFlops_.insert(net);
+      } else readInitial += target.shape.types.back() == "bit" ? '0' : 'x';
+    }
+    memory.ports.push_back({
+        address(*update.indices.front()), expression(*update.value, state, &memory.word).bits,
+        enable ? conditionValue(expression(*enable, state)).bits.front() : constant(true),
+        {address(*result.value->right), std::move(data)}, clock->second.value.bits.front(),
+        writeFirst ? NLDB0::MemoryReadMode::WriteFirst : NLDB0::MemoryReadMode::ReadFirst, std::move(readInitial)});
+    return true;
+  }
+
+  void finalizeSharedMemories() {
+    for (const auto& [name, memory] : sharedMemories_) {
+      DiagnosticScope location(memory.declaration.span);
+      if (memory.ports.size() != 2)
+        fail("architecture shared variable requires two clocked RAM ports: " + name);
+      NLDB0::MemorySignature signature;
+      signature.depth = memory.bounds.size();
+      signature.width = memory.word.size();
+      signature.abits = memory.ports.front().writeAddress.size();
+      signature.readPorts = signature.writePorts = memory.ports.size();
+      signature.independentWriteClocks = true;
+      for (size_t port = 0; port < memory.ports.size(); ++port)
+        signature.readConfigs.push_back({.clocked = true, .mode = memory.ports[port].mode, .writeClockPort = port});
+      auto* instance = createMemoryInstance(name, signature, memory.initial);
+      auto* model = instance->getModel();
+      const Bits writeMask(signature.width, constant(true));
+      std::string readInitial;
+      for (size_t port = 0; port < memory.ports.size(); ++port) {
+        const auto& access = memory.ports[port];
+        connectMemory(instance, model->getBusTerm(NLName("WCLK")), {access.clock}, port);
+        connectMemory(instance, NLDB0::getMemoryWriteEnable(model), {access.writeEnable}, port);
+        connectMemory(instance, NLDB0::getMemoryWriteAddress(model), access.writeAddress, port * signature.abits);
+        connectMemory(instance, NLDB0::getMemoryReadAddress(model), access.read.address, port * signature.abits);
+        connectMemory(instance, NLDB0::getMemoryWriteData(model), access.writeData, port * signature.width);
+        connectMemory(instance, model->getBusTerm(NLName("WMASK")), writeMask, port * signature.width);
+        connectMemory(instance, NLDB0::getMemoryReadData(model), access.read.data, port * signature.width);
+        readInitial = access.readInitial + readInitial;
+      }
+      SNLInstParameter::create(instance, model->getParameter(NLName("RD_INIT")),
+          NLDB0::formatBitVectorValue(readInitial.size(), readInitial));
+      libraryContext_.warn("multi_clock_memory_collision",
+          "Shared RAM '" + memory.declaration.spelling +
+          "' has unspecified results when different ports access the same address on coincident edges and either port writes.",
+          memory.declaration.span);
+    }
+  }
+
   static std::pair<std::string, size_t> memoryTarget(const vhdl::Assignment& assignment) {
     auto name = key(assignment.target);
     size_t index = 0;
@@ -1251,23 +1426,7 @@ class RTLConstructor {
       if (const auto pending = pendingSignals_.find(name); pending != pendingSignals_.end()) initial = pending->second.initial;
       else if (recordMemoryObjects_.contains(name) && !object.value.bits.empty() && initialValues_.contains(object.value.bits.front()))
         for (auto* bit : object.value.bits) initial.push_back(initialValues_.at(bit));
-      if (!initial.empty()) {
-        const auto& data = initial;
-        // INIT's least significant word is address zero. VHDL arrays instead
-        // store values in declaration order, which may be descending/nonzero.
-        memory.initial = std::to_string(data.size()) + "'b";
-        const auto& bounds = type.ranges.front();
-        const auto low = std::min(bounds.left, bounds.right);
-        for (size_t address = memory.signature.depth; address; --address) {
-          const auto position = bounds.position(low + int64_t(address - 1)) * memory.signature.width;
-          for (size_t bit = 0; bit < memory.signature.width; ++bit) {
-            const auto* net = data[position + bit];
-            if (!net || !net->isConstant()) fail("memory initializer must be static");
-            memory.initial += net->isConstant0() ? '0' : net->isConstant1() ? '1' : net->isConstantX() ? 'x' : 'z';
-          }
-        }
-      }
-      if (!memory.initial.empty()) memory.initial = compactMemoryInitial(memory.initial);
+      memory.initial = memoryInitial(type.ranges.front(), memory.signature.width, initial);
       memories_.emplace(name, std::move(memory));
       if (recordMemoryObjects_.contains(name)) for (auto* bit : object.value.bits) {
         memoryStorageBits_.insert(bit);
@@ -1339,46 +1498,53 @@ class RTLConstructor {
     return {element, mux(valid, data, Bits(element.size(), constant(false)))};
   }
 
+  SNLInstance* createMemoryInstance(const std::string& name, const NLDB0::MemorySignature& signature,
+                                    const std::string& initial) {
+    auto* model = NLDB0::getOrCreateMemory(signature);
+    auto instanceName = objectPrefix_ + name + "_mem";
+    for (size_t suffix = 1; design_->getInstance(NLName(instanceName)); ++suffix)
+      instanceName = objectPrefix_ + name + "_mem_" + std::to_string(suffix);
+    auto* instance = origin(SNLInstance::create(design_, model, NLName(instanceName)));
+    // Keep resolved dimensions explicit for snapshot and API consumers.
+    for (const auto& [parameter, value] : std::vector<std::pair<std::string, size_t>>{
+        {"WIDTH", signature.width}, {"DEPTH", signature.depth}, {"ABITS", signature.abits},
+        {"RD_PORTS", signature.readPorts}, {"WR_PORTS", signature.writePorts}})
+      SNLInstParameter::create(instance, model->getParameter(NLName(parameter)), std::to_string(value));
+    if (!initial.empty()) {
+      SNLInstParameter::create(instance, model->getParameter(NLName("INIT_ENABLE")), "1");
+      SNLInstParameter::create(instance, model->getParameter(NLName("INIT")), initial);
+    }
+    return instance;
+  }
+
+  static void connectMemory(SNLInstance* instance, SNLBusTerm* term, const Bits& bits, size_t offset = 0) {
+    for (size_t i = 0; i < bits.size(); ++i)
+      instance->setTermNet(term->getBit(offset + bits.size() - 1 - i), bits[i]);
+  }
+
   void finalizeMemories(const std::set<std::string>* names = nullptr) {
     for (auto& [name, memory] : memories_) {
       if (names && !names->contains(name)) continue;
       DiagnosticScope location(memory.process->span);
       if (!memory.clock) fail("inferred memory has no clocked writer: " + name);
       memory.signature.readPorts = std::max<size_t>(1, memory.reads.size());
-      auto* model = NLDB0::getOrCreateMemory(memory.signature);
-      auto instanceName = objectPrefix_ + name + "_mem";
-      for (size_t suffix = 1; design_->getInstance(NLName(instanceName)); ++suffix)
-        instanceName = objectPrefix_ + name + "_mem_" + std::to_string(suffix);
-      auto* instance = origin(SNLInstance::create(design_, model, NLName(instanceName)));
-      // Keep resolved dimensions explicit for snapshot and API consumers.
-      for (const auto& [parameter, value] : std::vector<std::pair<std::string, size_t>>{
-          {"WIDTH", memory.signature.width}, {"DEPTH", memory.signature.depth},
-          {"ABITS", memory.signature.abits}, {"RD_PORTS", memory.signature.readPorts},
-          {"WR_PORTS", memory.signature.writePorts}})
-        SNLInstParameter::create(instance, model->getParameter(NLName(parameter)), std::to_string(value));
-      if (!memory.initial.empty()) {
-        SNLInstParameter::create(instance, model->getParameter(NLName("INIT_ENABLE")), "1");
-        SNLInstParameter::create(instance, model->getParameter(NLName("INIT")), memory.initial);
-      }
+      auto* instance = createMemoryInstance(name, memory.signature, memory.initial);
+      auto* model = instance->getModel();
       instance->setTermNet(NLDB0::getMemoryClock(model), memory.clock);
       instance->setTermNet(NLDB0::getMemoryReset(model), constant(false));
-      const auto connect = [&](SNLBusTerm* term, const Bits& bits, size_t offset = 0) {
-        for (size_t i = 0; i < bits.size(); ++i)
-          instance->setTermNet(term->getBit(offset + bits.size() - 1 - i), bits[i]);
-      };
-      connect(NLDB0::getMemoryWriteAddress(model), memory.write.address);
-      connect(NLDB0::getMemoryWriteData(model), memory.write.data);
-      connect(NLDB0::getMemoryWriteEnable(model), {memory.write.enable});
+      connectMemory(instance, NLDB0::getMemoryWriteAddress(model), memory.write.address);
+      connectMemory(instance, NLDB0::getMemoryWriteData(model), memory.write.data);
+      connectMemory(instance, NLDB0::getMemoryWriteEnable(model), {memory.write.enable});
       if (memory.signature.independentWriteClocks) {
         SNLInstParameter::create(instance, model->getParameter(NLName("MULTI_CLOCK")), "1");
-        connect(model->getBusTerm(NLName("WCLK")), {memory.clock});
-        connect(model->getBusTerm(NLName("WMASK")), memory.write.mask);
+        connectMemory(instance, model->getBusTerm(NLName("WCLK")), {memory.clock});
+        connectMemory(instance, model->getBusTerm(NLName("WMASK")), memory.write.mask);
       }
       if (memory.reads.empty()) {
-        connect(NLDB0::getMemoryReadAddress(model), Bits(memory.signature.abits, constant(false)));
+        connectMemory(instance, NLDB0::getMemoryReadAddress(model), Bits(memory.signature.abits, constant(false)));
       } else for (size_t port = 0; port < memory.reads.size(); ++port) {
-        connect(NLDB0::getMemoryReadAddress(model), memory.reads[port].address, port * memory.signature.abits);
-        connect(NLDB0::getMemoryReadData(model), memory.reads[port].data, port * memory.signature.width);
+        connectMemory(instance, NLDB0::getMemoryReadAddress(model), memory.reads[port].address, port * memory.signature.abits);
+        connectMemory(instance, NLDB0::getMemoryReadData(model), memory.reads[port].data, port * memory.signature.width);
       }
       // The declaration's temporary word nets are replaced entirely by RAM.
       std::set<SNLNet*> nets;
@@ -1605,8 +1771,15 @@ class RTLConstructor {
                     const std::vector<vhdl::EnumerationTypeDeclaration>& enumerations = {},
                     const std::vector<vhdl::FunctionDeclaration>& functions = {},
                     const std::vector<vhdl::SubtypeDeclaration>& subtypes = {}, LocalBindings* bindings = nullptr,
-                    const std::vector<vhdl::AliasDeclaration>& aliases = {}) {
+                    const std::vector<vhdl::AliasDeclaration>& aliases = {},
+                    const std::vector<vhdl::VariableDeclaration>& sharedVariables = {}) {
     std::map<size_t, std::function<void()>> ordered;
+    for (const auto& variable : sharedVariables)
+      ordered.emplace(variable.span.start.offset, [&variable, this, bindings] {
+        DiagnosticScope location(variable.span);
+        if (bindings) for (const auto& name : variable.names) bindings->declare(key(name));
+        addSharedMemory(variable);
+      });
     for (const auto& alias : aliases)
       ordered.emplace(alias.span.start.offset, [&alias, this, bindings] {
         DiagnosticScope location(alias.span);
@@ -4691,7 +4864,11 @@ class RTLConstructor {
         value.shape = alias->second.shape;
         return value;
       }
-      if (!objects_.contains(key(expr))) fail("no declaration for object: " + key(expr));
+      if (!objects_.contains(key(expr))) {
+        if (sharedMemories_.contains(key(expr)))
+          fail("shared RAM read requires a supported clocked port: " + key(expr));
+        fail("no declaration for object: " + key(expr));
+      }
       return readObject(key(expr), state);
     }
     if (expr.kind == Expr::Kind::Selected) {
@@ -5765,6 +5942,8 @@ class RTLConstructor {
     if (libraryContext_.progress) libraryContext_.progress->checkpoint(entity_.name.spelling);
     DiagnosticScope location(assignment.span);
     const auto [memoryName, firstIndex] = memoryTarget(assignment);
+    if (sharedMemories_.contains(memoryName) && !objects_.contains(memoryName))
+      fail("shared RAM write requires a supported clocked port: " + memoryName);
     if (memories_.contains(memoryName)) {
       const auto& name = memoryName;
       auto& write = state.memoryWrites.at(name);
@@ -6895,6 +7074,7 @@ class RTLConstructor {
   std::string objectPrefix_;
   std::vector<std::pair<std::string, Object>> generatedObjects_;
   std::map<std::string, Memory> memories_;
+  std::map<std::string, SharedMemory> sharedMemories_;
   std::set<std::string> recordMemoryObjects_;
   std::set<SNLBitNet*> memoryStorageBits_;
   std::map<std::string, PendingSignal> pendingSignals_;
@@ -6987,7 +7167,7 @@ bool requiresVHDLRTL(const vhdl::DesignFile& syntax) {
       if (readsOutput(readsOutput, assignment.value.get())) return true;
     for (const auto& process : architecture.processes) for (const auto& assignment : process.assignments)
       if (readsOutput(readsOutput, assignment.value.get())) return true;
-    if (!architecture.functions.empty() || !architecture.subtypes.empty()) return true;
+    if (!architecture.functions.empty() || !architecture.subtypes.empty() || !architecture.sharedVariables.empty()) return true;
     if (!architecture.arrayTypes.empty() || !architecture.recordTypes.empty() || !architecture.enumerationTypes.empty()) return true;
     if (rtlContext(architecture.context)) return true;
     if (!architecture.generates.empty() || !architecture.components.empty() || !architecture.constants.empty()) return true;

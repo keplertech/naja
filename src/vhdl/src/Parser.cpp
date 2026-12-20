@@ -950,7 +950,7 @@ private:
         ArchitectureBody architecture{
             std::move(*name), std::move(*entity), {}, {}, {}, {}, {}, start};
         while (word("signal") || word("type") || word("component") || word("constant") || word("subtype") || word("attribute") ||
-               word("function") || word("pure") || word("impure") || word("procedure") || word("alias")) {
+               word("function") || word("pure") || word("impure") || word("procedure") || word("alias") || word("shared")) {
             if (word("alias")) {
                 auto alias = parseAlias();
                 if (!alias) return std::nullopt;
@@ -978,6 +978,11 @@ private:
                 if (!declaration)
                     return std::nullopt;
                 architecture.signals.push_back(std::move(*declaration));
+            } else if (acceptWord("shared")) {
+                if (!expectWord("variable")) return std::nullopt;
+                auto declaration = parseObjectDeclaration(true);
+                if (!declaration) return std::nullopt;
+                architecture.sharedVariables.push_back(std::move(*declaration));
             } else if (acceptWord("constant")) {
                 auto declaration = parseConstantDeclaration();
                 if (!declaration) return std::nullopt;
@@ -1011,7 +1016,7 @@ private:
         // which language feature must be implemented before the design can be
         // lowered faithfully.
         for (const auto declaration : {
-                 "subtype", "variable", "shared", "file",
+                 "subtype", "variable", "file",
                  "alias", "attribute", "procedure",
                  "package", "use", "group", "disconnect", "configuration"}) {
             if (word(declaration)) {

@@ -2277,6 +2277,37 @@ begin
 end;
 """)
 
+    def test_vhdl_shared_variable_ram(self):
+        self.check_determinism("vhd", """
+library ieee;
+use ieee.std_logic_1164.all;
+use ieee.numeric_std.all;
+entity top is port (
+  c0, c1 : in std_logic;
+  e : in std_logic_vector(1 downto 0);
+  a, b : in unsigned(1 downto 0);
+  d, f : in std_logic_vector(2 downto 0);
+  q, r : out std_logic_vector(2 downto 0));
+end;
+architecture rtl of top is
+  type words is array (3 downto 0) of std_logic_vector(2 downto 0);
+  shared variable storage : words := (0 => "101", others => "010");
+begin
+  process(c0) begin
+    if rising_edge(c0) then
+      if e(0) = '1' then storage(to_integer(a)) := d; end if;
+      q <= storage(to_integer(a));
+    end if;
+  end process;
+  process(c1) begin
+    if rising_edge(c1) then
+      r <= storage(to_integer(b));
+      if e(1) = '1' then storage(to_integer(b)) := f; end if;
+    end if;
+  end process;
+end;
+""")
+
     def test_vhdl_indexed_vector_update(self):
         self.check_determinism("vhd", """
 library ieee; use ieee.std_logic_1164.all; use ieee.numeric_std.all;
