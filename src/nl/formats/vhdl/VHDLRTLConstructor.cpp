@@ -117,6 +117,13 @@ struct Range {
   }
 };
 
+std::optional<Range> predefinedIntegerBounds(const std::string& name) {
+  if (name == "integer") return Range{INT32_MIN, INT32_MAX, true};
+  if (name == "natural") return Range{0, INT32_MAX, true};
+  if (name == "positive") return Range{1, INT32_MAX, true};
+  return std::nullopt;
+}
+
 struct Shape {
   // One nominal type at each dimension, followed by the scalar element type.
   std::vector<std::string> types;
@@ -2882,6 +2889,30 @@ class RTLConstructor {
     return selected.shape.ranges.front();
   }
 
+  std::optional<Range> predefinedIntegerAttributeBounds(const Expr& prefix, const StaticScope* scope) const {
+    if (prefix.kind != Expr::Kind::Name) return std::nullopt;
+    const auto name = key(prefix);
+    const auto bounds = predefinedIntegerBounds(name);
+    if (!bounds) return std::nullopt;
+    if (scope) {
+      if (scope->values.contains(name) || scope->variableAliases.contains(name) ||
+          staticArray(name, scope) || staticArrayType(name, *scope) || scope->subtypes.contains(name) ||
+          (scope->environment && (scope->environment->values.contains(name) ||
+              scope->environment->constants.contains(name) || scope->environment->subtypes.contains(name))))
+        return std::nullopt;
+      if (scope->package) {
+        for (const auto& constant : scope->package->constants)
+          for (const auto& declared : constant.object.names)
+            if (key(declared) == name) return std::nullopt;
+      }
+    } else if (objects_.contains(name) || integerTables_.contains(name) || integers_.contains(name) ||
+        booleans_.contains(name) || strings_.contains(name) || reals_.contains(name) || aliases_.contains(name)) {
+      return std::nullopt;
+    }
+    if (staticFunction(name, scope).second) return std::nullopt;
+    return bounds;
+  }
+
   StaticScalar attributeScalar(const Expr& expression, StaticScope* scope = nullptr) {
     const auto* attribute = arrayAttribute(expression);
     const auto name = key(*attribute);
@@ -2898,7 +2929,13 @@ class RTLConstructor {
     }
     if (name != "left" && name != "right" && name != "low" && name != "high" &&
         name != "length" && name != "ascending") fail("unsupported scalar array attribute: " + name);
-    const auto bounds = attributeRange(expression, scope);
+    const auto scalarBounds = predefinedIntegerAttributeBounds(*attribute->left, scope);
+    if (scalarBounds) {
+      DiagnosticScope location(expression.span);
+      if (expression.kind == Expr::Kind::Indexed) fail("scalar type attribute does not take a dimension");
+      if (name == "length") fail("scalar types do not have a length attribute");
+    }
+    const auto bounds = scalarBounds ? *scalarBounds : attributeRange(expression, scope);
     if (name == "length") return {int64_t(bounds.size()), false};
     if (name == "ascending") return {bounds.ascending, true};
     if (bounds.indexEnumeration) fail("enumeration-valued array attributes are not supported");
@@ -4413,9 +4450,8 @@ class RTLConstructor {
       } else if (type.constraint) fail("reconstraining an array type is not supported");
       return result;
     }
-    if (name == "integer" || name == "natural" || name == "positive") {
-      const auto bounds = type.constraint ? range(*type.constraint) :
-          Range{name == "integer" ? INT32_MIN : name == "positive" ? 1 : 0, INT32_MAX, true};
+    if (const auto baseBounds = predefinedIntegerBounds(name)) {
+      const auto bounds = type.constraint ? range(*type.constraint) : *baseBounds;
       if (!bounds.ascending || bounds.left < INT32_MIN || bounds.right < bounds.left || bounds.right > INT32_MAX)
         fail("unsupported hardware integer range");
       size_t width = 1;
