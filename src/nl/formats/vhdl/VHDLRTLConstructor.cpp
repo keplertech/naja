@@ -99,6 +99,37 @@ std::string key(const Expr& expression) {
   return expression.canonical.empty() ? expression.text : expression.canonical;
 }
 
+const vhdl::EnumerationTypeDeclaration& standardCharacter() {
+  static const auto declaration = [] {
+    vhdl::EnumerationTypeDeclaration type{};
+    type.name.spelling = "character";
+    // std.standard declares CHARACTER in ISO 8859-1 order. Store graphic
+    // literals in UTF-8 so their spelling can also be used in retained intent.
+    constexpr const char* controls[] = {
+        "nul", "soh", "stx", "etx", "eot", "enq", "ack", "bel", "bs", "ht", "lf", "vt", "ff", "cr", "so", "si",
+        "dle", "dc1", "dc2", "dc3", "dc4", "nak", "syn", "etb", "can", "em", "sub", "esc", "fsp", "gsp", "rsp", "usp"};
+    type.literals.reserve(256);
+    for (unsigned ordinal = 0; ordinal < 256; ++ordinal) {
+      std::string spelling;
+      if (ordinal < 32) spelling = controls[ordinal];
+      else if (ordinal == 127) spelling = "del";
+      else if (ordinal >= 128 && ordinal < 160) spelling = "c" + std::to_string(ordinal);
+      else {
+        spelling = "'";
+        if (ordinal < 128) spelling += static_cast<char>(ordinal);
+        else {
+          spelling += static_cast<char>(0xc0 | (ordinal >> 6));
+          spelling += static_cast<char>(0x80 | (ordinal & 0x3f));
+        }
+        spelling += "'";
+      }
+      type.literals.push_back({std::move(spelling), {}, {}});
+    }
+    return type;
+  }();
+  return declaration;
+}
+
 struct Range {
   int64_t left;
   int64_t right;
@@ -604,6 +635,12 @@ class RTLConstructor {
   }
 
   std::string compositeLiteral(const Shape& type, const std::string& bits, size_t& offset) {
+    const auto enumLiteral = [](const vhdl::EnumerationTypeDeclaration* enumeration, int64_t ordinal) {
+      // The lexer consumes single-byte graphic characters in VHDL literals.
+      if (enumeration == &standardCharacter() && ordinal >= 160)
+        return std::string{"'"} + static_cast<char>(ordinal) + "'";
+      return key(enumeration->literals.at(ordinal));
+    };
     if (!type.ranges.empty()) {
       if (type.declarations.empty() || !type.declarations.front()) {
         const auto width = type.size();
@@ -619,7 +656,7 @@ class RTLConstructor {
       for (size_t i = 0; i < bounds.size(); ++i) {
         if (i) literal += ", ";
         if (bounds.size() == 1) {
-          literal += bounds.indexEnumeration ? key(bounds.indexEnumeration->literals.at(bounds.left)) :
+          literal += bounds.indexEnumeration ? enumLiteral(bounds.indexEnumeration, bounds.left) :
               std::to_string(bounds.left);
           literal += " => ";
         }
@@ -639,7 +676,7 @@ class RTLConstructor {
       const auto width = type.size();
       int64_t value = type.signedInteger && bits.at(offset) == '1' ? -1 : 0;
       for (size_t i = 0; i < width; ++i) value = value * 2 + (bits.at(offset++) == '1');
-      if (type.enumeration) return key(type.enumeration->literals.at(value));
+      if (type.enumeration) return enumLiteral(type.enumeration, value);
       return std::to_string(value);
     }
     const auto bit = bits.at(offset++);
@@ -924,6 +961,14 @@ class RTLConstructor {
   }
 
   Intent shapeIntent(const Shape& type) const {
+    const auto enumerationIntent = [&](const vhdl::EnumerationTypeDeclaration* enumeration) -> Intent {
+      if (enumeration == &standardCharacter())
+        return IntentDict{{"name", "character"}, {"canonical_name", "character"}, {"kind", "type"},
+            {"identity_status", "builtin"}, {"library", "std"}, {"owner", "standard"}, {"owner_kind", "package"}};
+      const auto definition = intentNominalTypes_.find(enumeration);
+      return definition == intentNominalTypes_.end() ?
+          Intent(intentDeclaration(enumeration->name, "type")) : definition->second;
+    };
     IntentDict result{{"status", "available"}, {"width", int64_t(type.size())},
         {"name", type.types.empty() ? std::string{} : type.types.front()}};
     IntentList ranges;
@@ -931,11 +976,7 @@ class RTLConstructor {
       IntentDict bounds{{"left", range.left}, {"right", range.right},
           {"direction", range.ascending ? "to" : "downto"}, {"length", int64_t(range.size())},
           {"index_kind", range.indexEnumeration ? "enumeration" : "integer"}};
-      if (range.indexEnumeration) {
-        const auto definition = intentNominalTypes_.find(range.indexEnumeration);
-        bounds["index_type"] = definition == intentNominalTypes_.end() ?
-            Intent(intentDeclaration(range.indexEnumeration->name, "type")) : definition->second;
-      }
+      if (range.indexEnumeration) bounds["index_type"] = enumerationIntent(range.indexEnumeration);
       ranges.emplace_back(std::move(bounds));
     }
     result["ranges"] = std::move(ranges);
@@ -947,9 +988,7 @@ class RTLConstructor {
       result["element_type"] = shapeIntent(element);
     } else if (type.enumeration) {
       result["kind"] = "enumeration";
-      const auto definition = intentNominalTypes_.find(type.enumeration);
-      result["declaration"] = definition == intentNominalTypes_.end() ?
-          Intent(intentDeclaration(type.enumeration->name, "type")) : definition->second;
+      result["declaration"] = enumerationIntent(type.enumeration);
       result["encoding"] = "unsigned_binary_ordinal";
       IntentList literals;
       for (size_t i = 0; i < type.enumeration->literals.size(); ++i) {
@@ -988,7 +1027,7 @@ class RTLConstructor {
       result["declaration_id"] = std::get<IntentDict>(found->second.value).at("id");
     else {
       static const std::set<std::string> builtins{"bit", "bit_vector", "boolean", "integer", "natural", "positive",
-          "string", "std_logic", "std_ulogic", "std_logic_vector", "std_ulogic_vector", "signed", "unsigned"};
+          "character", "string", "std_logic", "std_ulogic", "std_logic_vector", "std_ulogic_vector", "signed", "unsigned"};
       if (builtins.contains(key(type.name))) {
         result["identity_status"] = "builtin";
         result["builtin_type"] = key(type.name);
@@ -1778,18 +1817,18 @@ class RTLConstructor {
         name == "natural" || name == "positive" || name == "boolean") fail("duplicate or shadowing array type: " + name);
     if (declaration.indexSubtype) {
       const auto subtype = key(*declaration.indexSubtype);
-      if (subtype != "integer" && subtype != "natural" && subtype != "positive" && !enumerations_.contains(subtype))
+      if (subtype != "integer" && subtype != "natural" && subtype != "positive" && !enumerationType(subtype))
         fail("unsupported unconstrained array index subtype: " + subtype);
     }
+    const auto bounds = arrayBounds(declaration);
     arrayDeclarations_.emplace(name, &declaration);
+    arrayTypeRanges_.emplace(name, bounds);
     if (retainingIntent()) intentNominalTypes_[&declaration] = intentDeclaration(declaration.name, "type");
-    if (!declaration.indexSubtype) arrayTypeRanges_.emplace(name, arrayBounds(declaration));
     const auto elementName = key(declaration.elementType.name);
     // Integer tables are evaluated as static values, without synthesizing an
     // integer memory or losing signed values through a bit-vector conversion.
     if (elementName == "integer" || elementName == "natural" || elementName == "positive") {
-      if ((declaration.indexType && enumerations_.contains(key(*declaration.indexType))) || (declaration.indexSubtype && enumerations_.contains(key(*declaration.indexSubtype))) ||
-          (declaration.indexRange.leftExpression && enumIndexType(*declaration.indexRange.leftExpression)))
+      if (bounds.indexEnumeration && bounds.indexEnumeration != &standardCharacter())
         fail("enumeration-indexed integer constant tables are not yet supported");
       if (retainingIntent()) {
         auto record = intentDeclaration(declaration.name, "type");
@@ -1807,7 +1846,7 @@ class RTLConstructor {
     auto element = shape(declaration.elementType);
     element.types.insert(element.types.begin(), name);
     element.declarations.insert(element.declarations.begin(), &declaration);
-    element.ranges.insert(element.ranges.begin(), arrayBounds(declaration));
+    element.ranges.insert(element.ranges.begin(), bounds);
     if (!declaration.indexSubtype) element.size();
     arrays_.emplace(name, std::move(element));
     arrayTypeOffsets_.emplace(name, declaration.span.start.offset);
@@ -2015,13 +2054,15 @@ class RTLConstructor {
         if (array.indexType) fail("enumeration-indexed static integer tables are unsupported");
         return staticRange(array.indexRange, scope);
       }
-      return arrayBounds(array);
+      return arrayTypeRanges_.at(key(array.name));
     }
     Range bounds;
     const auto subtype = key(*array.indexSubtype);
-    if (const auto found = enumerations_.find(subtype); !scope && found != enumerations_.end()) {
-      if (!type.constraint) fail("unconstrained enumeration-indexed arrays require explicit bounds");
-      return enumRange(*type.constraint, found->second);
+    if (!scope) {
+      if (const auto* enumeration = arrayTypeRanges_.at(key(array.name)).indexEnumeration) {
+        if (!type.constraint) fail("unconstrained enumeration-indexed arrays require explicit bounds");
+        return enumRange(*type.constraint, enumeration);
+      }
     }
     if (scope && subtype != "integer" && subtype != "natural" && subtype != "positive")
       fail("unsupported static integer table index subtype: " + subtype);
@@ -4054,9 +4095,15 @@ class RTLConstructor {
         if (!staticBooleanType(*expression.right, scope)) fail("boolean conversion requires a boolean operand");
         return true;
       }
-      if (expression.kind == Expr::Kind::Indexed && staticArray(key(*expression.left), scope)) {
-        if (staticBooleanType(*expression.right, scope)) fail("array index must have integer type");
-        return false;
+      if (expression.kind == Expr::Kind::Indexed) {
+        if (const auto* table = staticArray(key(*expression.left), scope)) {
+          if (table->bounds.indexEnumeration) {
+            if (scope) fail("enumeration-indexed arrays in static functions are unsupported");
+            if (enumIndexType(*expression.right, table->bounds.indexEnumeration) != table->bounds.indexEnumeration)
+              fail("array index enumeration type mismatch");
+          } else if (staticBooleanType(*expression.right, scope)) fail("array index must have integer type");
+          return false;
+        }
       }
       if (const auto function = staticFunction(key(*expression.left), scope); function.second)
         return scalarType(key(resolveSubtype(function.second->returnType).name));
@@ -4140,6 +4187,8 @@ class RTLConstructor {
         if (const auto found = booleans_.find(name); found != booleans_.end()) return {found->second, true};
         if (const auto found = objects_.find(name); found != objects_.end() && found->second.constant &&
             found->second.value.shape.enumeration) {
+          if (found->second.value.shape.enumeration == &standardCharacter())
+            fail("character value requires a character context");
           int64_t value = 0;
           for (size_t i = 0; i < found->second.value.bits.size(); ++i) {
             const auto bit = constantValue(found->second.value.bits[i]);
@@ -4183,8 +4232,12 @@ class RTLConstructor {
         return scalar(*expression.right, scope);
       }
       if (expression.kind == Expr::Kind::Indexed) {
-        if (const auto* table = staticArray(key(*expression.left), scope))
-          return {table->values.at(table->bounds.position(staticInteger(*expression.right, scope))), false};
+        if (const auto* table = staticArray(key(*expression.left), scope)) {
+          if (scope && table->bounds.indexEnumeration)
+            fail("enumeration-indexed arrays in static functions are unsupported");
+          const auto index = scope ? staticInteger(*expression.right, scope) : arrayIndex(*expression.right, table->bounds);
+          return {table->values.at(table->bounds.position(index)), false};
+        }
       }
       return callStatic(expression, scope);
     } else if (expression.kind == Expr::Kind::IntegerLiteral) {
@@ -4285,8 +4338,41 @@ class RTLConstructor {
     return staticInteger(expression, nullptr);
   }
 
+  bool shadowsStandardName(const std::string& name) const {
+    return objects_.contains(name) || integers_.contains(name) || booleans_.contains(name) ||
+        reals_.contains(name) || strings_.contains(name) || functions_.contains(name) ||
+        records_.contains(name) || arrayDeclarations_.contains(name) || subtypes_.contains(name) ||
+        enumerations_.contains(name);
+  }
+
+  const vhdl::EnumerationTypeDeclaration* enumerationType(const std::string& name) const {
+    if (const auto found = enumerations_.find(name); found != enumerations_.end()) return found->second;
+    return name == "character" && !shadowsStandardName(name) ? &standardCharacter() : nullptr;
+  }
+
+  std::optional<int64_t> characterOrdinal(const Expr& expr) const {
+    const auto& literals = standardCharacter().literals;
+    if (expr.kind == Expr::Kind::CharacterLiteral) {
+      const auto ordinal = static_cast<unsigned char>(expr.text.at(1));
+      if (literals[ordinal].spelling.front() == '\'') return ordinal;
+    } else if (expr.kind == Expr::Kind::Name) {
+      static const auto controls = [] {
+        std::map<std::string, int64_t> ordinals;
+        const auto& literals = standardCharacter().literals;
+        for (size_t i = 0; i < literals.size(); ++i)
+          if (literals[i].spelling.front() != '\'') ordinals.emplace(literals[i].spelling, i);
+        return ordinals;
+      }();
+      const auto name = key(expr);
+      if (const auto found = controls.find(name); found != controls.end() && !shadowsStandardName(name))
+        return found->second;
+    }
+    return std::nullopt;
+  }
+
   const vhdl::EnumerationTypeDeclaration* enumIndexType(const Expr& expr,
       const vhdl::EnumerationTypeDeclaration* expected = nullptr) const {
+    if (expected == &standardCharacter() && characterOrdinal(expr)) return expected;
     if (expr.kind != Expr::Kind::Name) return nullptr;
     if (const auto found = enumLiterals_.find(key(expr)); found != enumLiterals_.end()) {
       if (expected) for (const auto& value : found->second) if (value.shape.enumeration == expected) return expected;
@@ -4332,19 +4418,16 @@ class RTLConstructor {
 
   Range arrayBounds(const vhdl::ArrayTypeDeclaration& declaration) {
     if (declaration.indexType) {
-      const auto found = enumerations_.find(key(*declaration.indexType));
-      if (found == enumerations_.end()) {
-        const auto type = resolveSubtype(vhdl::TypeMark{*declaration.indexType, std::nullopt});
-        const auto name = key(type.name);
-        if (!type.constraint || (name != "integer" && name != "natural" && name != "positive"))
-          fail("array index type must name a visible enumeration or constrained integer subtype");
-        return range(*type.constraint);
-      }
-      return {0, int64_t(found->second->literals.size()) - 1, true, found->second};
+      const auto type = resolveSubtype(vhdl::TypeMark{*declaration.indexType, std::nullopt});
+      const auto name = key(type.name);
+      if (const auto* enumeration = enumerationType(name); enumeration && !type.constraint)
+        return {0, int64_t(enumeration->literals.size()) - 1, true, enumeration};
+      if (!type.constraint || (name != "integer" && name != "natural" && name != "positive"))
+        fail("array index type must name a visible enumeration or constrained integer subtype");
+      return range(*type.constraint);
     }
     if (declaration.indexSubtype) {
-      const auto found = enumerations_.find(key(*declaration.indexSubtype));
-      return {0, -1, true, found == enumerations_.end() ? nullptr : found->second};
+      return {0, -1, true, enumerationType(key(*declaration.indexSubtype))};
     }
     if (declaration.indexRange.leftExpression) {
       if (const auto type = enumIndexType(*declaration.indexRange.leftExpression))
@@ -4386,11 +4469,12 @@ class RTLConstructor {
     auto name = key(type.name);
     if ((stdLogic_ || alias) && name == "std_ulogic") name = "std_logic";
     if ((stdLogic_ || alias) && name == "std_ulogic_vector") name = "std_logic_vector";
-    if (const auto found = enumerations_.find(name); found != enumerations_.end()) {
+    if (const auto* enumeration = enumerationType(name)) {
       if (type.constraint) fail("enumeration subtype constraints are not supported");
-      if (libraryContext_.precedes(type.name.span.start.offset, found->second->span.start.offset))
+      if (enumeration != &standardCharacter() &&
+          libraryContext_.precedes(type.name.span.start.offset, enumeration->span.start.offset))
         fail("enumeration used before its declaration");
-      return {{name}, {}, 0, {}, found->second};
+      return {{name}, {}, 0, {}, enumeration};
     }
     if (const auto found = records_.find(name); found != records_.end()) {
       if (type.constraint) fail("record type cannot have an array constraint");
@@ -4784,7 +4868,8 @@ class RTLConstructor {
   }
 
   bool isStaticIndex(const Expr& expr) const {
-    return isStatic(expr) || (expr.kind == Expr::Kind::Name && enumIndexType(expr) && objects_.at(key(expr)).constant);
+    return isStatic(expr) || characterOrdinal(expr) ||
+        (expr.kind == Expr::Kind::Name && enumIndexType(expr) && objects_.at(key(expr)).constant);
   }
 
   bool isStatic(const Expr& expr) const {
@@ -4816,8 +4901,10 @@ class RTLConstructor {
         (key(*expr.left) == "minimum" || key(*expr.left) == "maximum") &&
         !functions_.contains(key(*expr.left)) && expr.elements.size() == 2)
       return std::all_of(expr.elements.begin(), expr.elements.end(), [&](const auto& argument) { return isStatic(*argument); });
-    if (expr.kind == Expr::Kind::Indexed && expr.left->kind == Expr::Kind::Name &&
-        integerTables_.contains(key(*expr.left))) return isStatic(*expr.right);
+    if (expr.kind == Expr::Kind::Indexed && expr.left->kind == Expr::Kind::Name) {
+      if (const auto table = integerTables_.find(key(*expr.left)); table != integerTables_.end())
+        return table->second.bounds.indexEnumeration ? isStaticIndex(*expr.right) : isStatic(*expr.right);
+    }
     return (expr.kind == Expr::Kind::Unary || expr.kind == Expr::Kind::Binary) &&
         (expr.text == "+" || expr.text == "-" || expr.text == "*" || expr.text == "/" ||
          expr.text == "mod" || expr.text == "rem" || expr.text == "**" || expr.text == "abs" ||
@@ -5434,6 +5521,9 @@ class RTLConstructor {
   Value expression(const Expr& expr, const State& state, const Shape* expected = nullptr,
       size_t usedWidth = maximumHardwareBits, bool triStateDriver = false) {
     DiagnosticScope location(expr.span);
+    if (expected && expected->ranges.empty() && expected->enumeration == &standardCharacter()) {
+      if (const auto ordinal = characterOrdinal(expr)) return number(*ordinal, *expected);
+    }
     Value value;
     Shape inferred;
     if ((expr.kind == Expr::Kind::Indexed || expr.kind == Expr::Kind::Call) && expr.left->kind == Expr::Kind::Name &&

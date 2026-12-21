@@ -6057,6 +6057,68 @@ end;
   EXPECT_EQ(flopCount, 1u);
 }
 
+TEST_F(VHDLConstructorTest, CharacterIndexedIntegerTableInPackage) {
+  auto* top = VHDLConstructor(library_).construct(R"(
+package tables is
+  type codes_t is array (ChArAcTeR) of integer;
+  constant codes : codes_t := (nul => 1, 'Q' => 2, 'q' => 3, c159 => 4, others => 5);
+  type unused_t is array (character) of integer;
+end package;
+
+use work.tables.all;
+entity character_table is port(y : out bit_vector(5 downto 0)); end;
+architecture rtl of character_table is
+  constant lower_q : character := 'q';
+begin
+  y(0) <= '1' when codes(nul) = 1 else '0';
+  y(1) <= '1' when codes('Q') = 2 else '0';
+  y(2) <= '1' when codes(lower_q) = 3 else '0';
+  y(3) <= '1' when codes(c159) = 4 else '0';
+  y(4) <= '1' when codes('!') = 5 else '0';
+  y(5) <= '1' when codes'length = 256 else '0';
+end;
+)");
+  std::unordered_map<SNLBitNet*, bool> values;
+  std::unordered_set<SNLBitNet*> visiting;
+  for (int i = 0; i < 6; ++i)
+    EXPECT_TRUE(evaluateRTL(top->getBusTerm(NLName("y"))->getBit(i)->getNet(), values, visiting));
+}
+
+TEST_F(VHDLConstructorTest, CharacterIndexedArrayWithExplicitDescendingBounds) {
+  auto* top = VHDLConstructor(library_).construct(R"(
+entity character_bounds is port(y : out bit_vector(1 downto 0)); end;
+architecture rtl of character_bounds is
+  type flags_t is array (character range <>) of bit;
+  constant flags : flags_t('C' downto 'A') := ('1', '0', '0');
+  type table_t is array (character range <>) of integer;
+  constant codes : table_t('C' downto 'A') := (1, 2, 3);
+begin
+  y(0) <= flags('C') when codes('C') = 1 and codes('A') = 3 else '0';
+  y(1) <= flags('A');
+end;
+)");
+  std::unordered_map<SNLBitNet*, bool> values;
+  std::unordered_set<SNLBitNet*> visiting;
+  EXPECT_TRUE(evaluateRTL(top->getBusTerm(NLName("y"))->getBit(0)->getNet(), values, visiting));
+  EXPECT_FALSE(evaluateRTL(top->getBusTerm(NLName("y"))->getBit(1)->getNet(), values, visiting));
+}
+
+TEST_F(VHDLConstructorTest, RejectsInvalidCharacterTableIndices) {
+  for (const auto* selection : {"1", "other", "'D'"}) {
+    SCOPED_TRACE(selection);
+    EXPECT_THROW(VHDLConstructor(library_).construct(std::string(R"(
+entity invalid_character_index is port(y : out bit); end;
+architecture rtl of invalid_character_index is
+  type other_t is (other, second);
+  type table_t is array (character range <>) of integer;
+  constant codes : table_t('A' to 'C') := (1, 2, 3);
+begin
+  y <= '1' when codes(
+)") + selection + ") = 2 else '0'; end;"), NLException);
+    EXPECT_TRUE(library_->getSNLDesigns().empty());
+  }
+}
+
 TEST_F(VHDLConstructorTest, EnumerationIndexedRecordsPreserveLiteralOrder) {
   auto* top = VHDLConstructor(library_).construct(R"(
 entity enum_records is port(d : in bit_vector(1 downto 0); y : out bit_vector(1 downto 0)); end;
