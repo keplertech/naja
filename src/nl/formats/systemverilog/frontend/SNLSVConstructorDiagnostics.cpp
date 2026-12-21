@@ -1067,21 +1067,6 @@ void SNLSVConstructorImpl::reportCaseComparison2StateWarning(
   reportWarning("case_comparison_two_state", reason.str(), maybeRange);
 }
 
-bool SNLSVConstructorImpl::shouldSuppressCaseComparison2StateWarning(
-  const slang::ast::CaseStatement& caseStmt) const {
-  if (!caseStmt.expr.type->getCanonicalType().isEnum()) {
-    return false;
-  }
-  for (const auto& item : caseStmt.items) {
-    for (const auto* itemExpr : item.expressions) {
-      if (!itemExpr || !isKnown2StateConstantExpr(*itemExpr)) {
-        return false;
-      }
-    }
-  }
-  return true;
-}
-
 void SNLSVConstructorImpl::throwIfUnsupportedElements() const {
   if (unsupportedElements_.empty()) {
     return;

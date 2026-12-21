@@ -214,8 +214,6 @@ bool isCaseComparisonBinaryOp(slang::ast::BinaryOperator op);
 
 bool isRelationalBinaryOp(slang::ast::BinaryOperator op);
 
-bool isKnown2StateConstantExpr(const Expression& expr);
-
 std::optional<SNLTerm::Direction> toSNLDirection(ArgumentDirection direction);
 
 const char* getPortKindLabel(SymbolKind kind);
@@ -930,9 +928,6 @@ class SNLSVConstructorImpl {
     void reportCaseComparison2StateWarning(
       slang::ast::BinaryOperator op,
       const std::optional<slang::SourceRange>& maybeRange = std::nullopt);
-
-    bool shouldSuppressCaseComparison2StateWarning(
-      const slang::ast::CaseStatement& caseStmt) const;
 
     void throwIfUnsupportedElements() const;
 
@@ -2085,8 +2080,7 @@ class SNLSVConstructorImpl {
       const Expression& leftExpr,
       const Expression& rightExpr,
       const std::optional<slang::SourceRange>& sourceRange = std::nullopt,
-      bool wildcardRhs = false,
-      bool invert = false);
+      slang::ast::BinaryOperator op = slang::ast::BinaryOperator::Equality);
 
     bool createRelationalAssign(
       SNLDesign* design,

@@ -23245,20 +23245,20 @@ endmodule
   ASSERT_NE(top, nullptr);
 }
 
-TEST_F(SNLSVConstructorTestSimple, parseAlwaysCombEnumCaseLiteralItemWarns) {
+TEST_F(SNLSVConstructorTestSimple, parseAlwaysCombEnumCaseLiteralItemNo2StateWarning) {
   SNLSVConstructor constructor(library_);
   std::filesystem::path outPath(SNL_SV_DUMPER_TEST_PATH);
-  outPath = outPath / "always_comb_enum_case_literal_item_warns";
+  outPath = outPath / "always_comb_enum_case_literal_item";
   if (std::filesystem::exists(outPath)) {
     std::filesystem::remove_all(outPath);
   }
   std::filesystem::create_directory(outPath);
 
-  const auto svPath = outPath / "always_comb_enum_case_literal_item_warns.sv";
+  const auto svPath = outPath / "always_comb_enum_case_literal_item.sv";
   std::ofstream svFile(svPath);
   ASSERT_TRUE(svFile.good());
   svFile
-    << R"(module always_comb_enum_case_literal_item_warns(
+    << R"(module always_comb_enum_case_literal_item(
   input  logic trig_i,
   output logic y_o
 );
@@ -23287,11 +23287,11 @@ endmodule
   testing::internal::CaptureStdout();
   constructor.construct(svPath);
   const std::string stdoutOutput = testing::internal::GetCapturedStdout();
-  EXPECT_NE(
+  EXPECT_EQ(
     std::string::npos,
     stdoutOutput.find("Case comparison operator '===' lowered as 2-state comparison in SNL"));
 
-  auto top = library_->getSNLDesign(NLName("always_comb_enum_case_literal_item_warns"));
+  auto top = library_->getSNLDesign(NLName("always_comb_enum_case_literal_item"));
   ASSERT_NE(top, nullptr);
 }
 
@@ -27442,6 +27442,115 @@ endmodule
   const auto executable = dumpedPath.parent_path() / "simulation.vvp";
   const auto compile = "iverilog -g2012 -s tb -o " + quote(executable) +
     " " + quote(tbPath) + " " + quote(referencePath) + " " + quote(dumpedPath) +
+    " " + quote(dumpedPath.parent_path() / "naja_primitives.v");
+  ASSERT_EQ(0, std::system(compile.c_str()));
+  ASSERT_EQ(0, std::system(("vvp " + quote(executable)).c_str()));
+}
+
+TEST_F(SNLSVConstructorTestSimple, caseComparisonWithUnknownConstants) {
+  const auto sourcePath = writeSVTestFile("case_comparison_constants", R"(
+module case_comparison_constants(
+  input logic clk,
+  input logic [2:0] sel,
+  input logic data_i,
+  output logic [9:0] result,
+  output logic registered_o
+);
+  localparam logic [2:0] PATTERN = 3'bx01;
+  assign result[0] = sel === PATTERN;
+  assign result[1] = 'z !== sel;
+  assign result[2] = {1'bx, sel} === {1'bx, 3'b010};
+  assign result[3] = {1'bx, sel} !== {1'bz, sel};
+  assign result[4] = sel === 3'b110;
+  assign result[5] = sel === 3'(1'bx);
+  always_comb begin
+    unique case (sel)
+      PATTERN: result[6] = 1'b1;
+      3'b0z0, 3'b110: result[6] = data_i;
+      default: result[6] = 1'b0;
+    endcase
+    case (3'b0zx)
+      3'b0xx: result[7] = 1'b0;
+      3'b0zx: result[7] = 1'b1;
+      default: result[7] = 1'b0;
+    endcase
+    case (1'b1)
+      sel[0]: result[8] = data_i;
+      default: result[8] = 1'b0;
+    endcase
+    case (sel)
+      3'b001: result[9] = data_i;
+      default: result[9] = 1'b0;
+    endcase
+  end
+  always_ff @(posedge clk) begin
+    case (sel)
+      3'bz11: registered_o <= 1'b1;
+      3'b011: registered_o <= data_i;
+      default: registered_o <= 1'b0;
+    endcase
+  end
+endmodule
+)");
+  SNLSVConstructor constructor(library_);
+  SNLSVConstructor::ConstructOptions options;
+  options.diagnosticsReportPath = sourcePath.parent_path() / "diagnostics.log";
+  constructor.construct(sourcePath, options);
+  const auto report = readTextFile(*options.diagnosticsReportPath);
+  EXPECT_NE(std::string::npos, report.find("case_comparison_xz_constant"));
+  EXPECT_EQ(std::string::npos, report.find("case_comparison_two_state"));
+
+  auto* top = library_->getSNLDesign(NLName("case_comparison_constants"));
+  ASSERT_NE(nullptr, top);
+  EXPECT_GT(countEqualityPrimitiveInstances(top), 0u);
+  for (auto* instance : top->getInstances()) {
+    for (auto* term : instance->getInstTerms()) {
+      if (auto* net = term->getNet()) {
+        EXPECT_FALSE(net->isConstantX() || net->isConstantZ());
+      }
+    }
+  }
+
+  if (std::system("command -v iverilog >/dev/null 2>&1") ||
+      std::system("command -v vvp >/dev/null 2>&1")) {
+    return;
+  }
+  const auto dumpedPath = dumpTopAndGetVerilogPath(top, "case_comparison_constants_dump");
+  const auto tbPath = dumpedPath.parent_path() / "tb.sv";
+  std::ofstream tb(tbPath);
+  tb << R"(module tb;
+  reg clk = 0;
+  reg [2:0] sel;
+  reg data_i;
+  wire [9:0] result;
+  wire registered_o;
+  reg [9:0] expected;
+  case_comparison_constants dut(.*);
+  initial begin
+    for (integer i = 0; i < 16; i = i + 1) begin
+      {sel, data_i} = i[3:0];
+      expected = {sel == 1 && data_i, sel[0] && data_i, 1'b1,
+                  sel == 6 && data_i, 1'b0, sel == 6, 1'b1, sel == 2, 1'b1, 1'b0};
+      #1;
+      if (result !== expected)
+        $fatal(1, "sel=%b data=%b expected=%b got=%b", sel, data_i, expected, result);
+      clk = 1;
+      #1;
+      if (registered_o !== (sel == 3 && data_i))
+        $fatal(1, "incorrect registered result for sel=%b data=%b", sel, data_i);
+      clk = 0;
+    end
+    $finish;
+  end
+endmodule
+)";
+  tb.close();
+  const auto quote = [](const std::filesystem::path& path) {
+    return "\"" + path.string() + "\"";
+  };
+  const auto executable = dumpedPath.parent_path() / "simulation.vvp";
+  const auto compile = "iverilog -g2012 -s tb -o " + quote(executable) +
+    " " + quote(tbPath) + " " + quote(dumpedPath) +
     " " + quote(dumpedPath.parent_path() / "naja_primitives.v");
   ASSERT_EQ(0, std::system(compile.c_str()));
   ASSERT_EQ(0, std::system(("vvp " + quote(executable)).c_str()));

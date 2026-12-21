@@ -377,18 +377,6 @@ bool isRelationalBinaryOp(slang::ast::BinaryOperator op) {
   }
 }
 
-bool isKnown2StateConstantExpr(const Expression& expr) {
-  const auto* stripped = stripConversions(expr);
-  if (!stripped) {
-    // LCOV_EXCL_START
-    throw SNLSVInternalError(
-      "Internal error: null expression in isKnown2StateConstantExpr");
-    // LCOV_EXCL_STOP
-  }
-  const auto* symbol = stripped->getSymbolReference();
-  return symbol && symbol->kind == SymbolKind::EnumValue;
-}
-
 std::optional<SNLTerm::Direction> toSNLDirection(ArgumentDirection direction) {
   switch (direction) {
     case ArgumentDirection::In:
