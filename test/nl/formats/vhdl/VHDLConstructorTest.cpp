@@ -4180,6 +4180,75 @@ end;
   for (auto* bit : design->getBusTerm(NLName("y"))->getBits()) EXPECT_TRUE(assignSource(bit->getNet())->isConstant1());
 }
 
+TEST_F(VHDLConstructorTest, PredefinedIntegerBoundsInStaticFunction) {
+  auto* design = VHDLConstructor(library_).construct(R"(
+package bounds is
+  function width(limit : positive) return positive;
+end;
+package body bounds is
+  function width(limit : positive) return positive is
+  begin
+    if boolean(integer'ascending and integer'left = integer'low and
+        integer'right = integer'high and natural'low = 0 and positive'left = 1 and
+        natural'high = positive'right and positive'high = 2147483647 and
+        integer'low = -2147483648) then
+      return positive'high - limit;
+    end if;
+    return 1;
+  end;
+end;
+use work.bounds.all;
+entity sized is port(y : out bit_vector(width(2147483642) - 1 downto natural'low)); end;
+architecture rtl of sized is begin y <= (others => '0'); end;
+)");
+  ASSERT_NE(design, nullptr);
+  const auto* output = design->getBusTerm(NLName("y"));
+  ASSERT_NE(output, nullptr);
+  EXPECT_EQ(output->getWidth(), 5u);
+}
+
+TEST_F(VHDLConstructorTest, RejectsInvalidPredefinedIntegerAttributes) {
+  for (const auto* attribute : {"integer'high(1)", "natural'length"}) {
+    SCOPED_TRACE(attribute);
+    EXPECT_THROW(VHDLConstructor(library_).construct(std::string(R"(
+entity invalid is port(y : out bit); end;
+architecture rtl of invalid is
+  function bound return integer is begin return )") + attribute + R"(; end;
+  constant size : integer := bound;
+begin y <= '0'; end;
+)"), NLException);
+    EXPECT_TRUE(library_->getSNLDesigns().empty());
+  }
+}
+
+TEST_F(VHDLConstructorTest, StaticArrayParameterShadowsPredefinedIntegerType) {
+  auto* design = VHDLConstructor(library_).construct(R"(
+entity shadowed is port(y : out bit); end;
+architecture rtl of shadowed is
+  type numbers is array(2 to 4) of integer;
+  constant data : numbers := (3, 5, 7);
+  function last_index(integer : numbers) return natural is
+  begin return integer'high(1); end;
+  constant last : natural := last_index(data);
+begin y <= '1' when last = 4 else '0'; end;
+)");
+  ASSERT_NE(design, nullptr);
+  EXPECT_TRUE(assignSource(design->getScalarTerm(NLName("y"))->getNet())->isConstant1());
+}
+
+TEST_F(VHDLConstructorTest, ArrayObjectShadowsPredefinedIntegerType) {
+  auto* design = VHDLConstructor(library_).construct(R"(
+entity shadowed is port(y : out bit); end;
+architecture rtl of shadowed is
+  constant positive : bit_vector(2 to 4) := "101";
+  constant last : integer := positive'high(1);
+  constant count : integer := positive'length;
+begin y <= '1' when last = 4 and count = 3 else '0'; end;
+)");
+  ASSERT_NE(design, nullptr);
+  EXPECT_TRUE(assignSource(design->getScalarTerm(NLName("y"))->getNet())->isConstant1());
+}
+
 TEST_F(VHDLConstructorTest, StaticBooleanConversionsPreserveShortCircuitEvaluation) {
   for (const auto& [expression, expected] : std::vector<std::pair<std::string, bool>>{
       {"false and boolean((1 / 0) = 0)", false},
