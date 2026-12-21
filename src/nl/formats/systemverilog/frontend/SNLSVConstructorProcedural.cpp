@@ -1671,10 +1671,7 @@ bool SNLSVConstructorImpl::applyCombinationalStreamingAssignment(
       if (!replaySymbols->contains(symbol)) {
         continue;
       }
-      auto [it, inserted] = activeProceduralReplayEnv_->try_emplace(symbol);
-      if (inserted) {
-        it->second = makeCombinationalInitialBits(design, physical);
-      }
+      auto it = activeProceduralReplayEnv_->try_emplace(symbol, physical).first;
       if (it->second.size() != physical.size()) {
         // Replay entries retain the width of their physical storage root.
         // LCOV_EXCL_START

@@ -1157,6 +1157,119 @@ endmodule
   EXPECT_NE(top->getNet(NLName("flat_o")), nullptr);
 }
 
+TEST_F(SNLSVConstructorTestAlwaysComb, nestedDynamicWriteUsesOnlyItsFixedPackedElement) {
+  const auto outPath = createTestDirectory("nested_dynamic_write_fixed_element");
+  const auto svPath = outPath / "fixed_element.sv";
+  std::ofstream svFile(svPath);
+  ASSERT_TRUE(svFile.good());
+  svFile << R"(module fixed_element(
+  input logic [1:0][0:2] base,
+  input logic [1:0] index,
+  input logic [1:0] value,
+  output logic [1:0][0:2] result
+);
+  for (genvar i = 0; i < 2; ++i) begin : lane
+    always_comb begin
+      result[i] = base[i];
+      result[i][index] = value[i];
+    end
+  end
+endmodule
+)";
+  svFile.close();
+  SNLSVConstructor(library_).construct(svPath);
+
+  auto* top = library_->getSNLDesign(NLName("fixed_element"));
+  ASSERT_NE(top, nullptr);
+  auto* base = top->getBusTerm(NLName("base"));
+  auto* value = top->getBusTerm(NLName("value"));
+  ASSERT_NE(base, nullptr);
+  ASSERT_NE(value, nullptr);
+  size_t updates = 0;
+  for (auto* instance : top->getInstances()) {
+    auto* model = instance->getModel();
+    if (!NLDB0::isVectorUpdate(model)) continue;
+    ++updates;
+    auto* basePort = NLDB0::getVectorUpdateBase(model);
+    ASSERT_EQ(3u, basePort->getWidth());
+    auto* dataPort = NLDB0::getVectorUpdateData(model);
+    ASSERT_EQ(1u, dataPort->getWidth());
+    auto* data = instance->getInstTerm(dataPort->getBit(0))->getNet();
+    ASSERT_TRUE(data == value->getBit(0)->getNet() || data == value->getBit(1)->getNet());
+    const int lane = data == value->getBit(0)->getNet() ? 0 : 1;
+    for (int bit = 0; bit < 3; ++bit) {
+      EXPECT_EQ(base->getBit(lane * 3 + bit)->getNet(),
+                instance->getInstTerm(basePort->getBit(bit))->getNet());
+    }
+  }
+  EXPECT_EQ(2u, updates);
+}
+
+TEST_F(SNLSVConstructorTestAlwaysComb, parseAlwaysCombDisjointCrossBlockReads) {
+  SNLSVConstructor constructor(library_);
+  const auto outPath = createTestDirectory("always_comb_disjoint_cross_block_reads");
+  const auto svPath = outPath / "disjoint_writes.sv";
+  std::ofstream svFile(svPath);
+  ASSERT_TRUE(svFile.good());
+  svFile << R"(module disjoint_writes(
+  input logic [1:0] a,
+  output logic [5:0] y,
+  output logic [1:0] z,
+  output logic [2:7] w
+);
+  assign y[5:4] = a;
+  always_comb y[2] = y[4];
+  always_comb y[1:0] = y[3:2];
+  always_comb y[3] = y[5];
+
+  logic [1:0] s;
+  always_comb begin
+    {<<{s[0]}} = a[0];
+    z = s;
+  end
+  always_comb s[1] = a[1];
+
+  assign w[6] = a[1];
+  assign w[7] = a[0];
+  for (genvar i = 2; i < 4; ++i) begin : stage
+    always_comb w[i] = w[i+1];
+  end
+  always_comb w[4:5] = w[6 +: 2];
+endmodule
+)";
+  svFile.close();
+
+  constructor.construct(svPath);
+
+  auto* top = library_->getSNLDesign(NLName("disjoint_writes"));
+  ASSERT_NE(top, nullptr);
+  auto* a = top->getBusNet(NLName("a"));
+  auto* y = top->getBusNet(NLName("y"));
+  auto* z = top->getBusNet(NLName("z"));
+  auto* s = top->getBusNet(NLName("s"));
+  auto* w = top->getBusNet(NLName("w"));
+  ASSERT_NE(a, nullptr);
+  ASSERT_NE(y, nullptr);
+  ASSERT_NE(z, nullptr);
+  ASSERT_NE(s, nullptr);
+  ASSERT_NE(w, nullptr);
+  for (int bit = 0; bit < 2; ++bit) {
+    EXPECT_EQ(y->getBit(bit + 2), getSingleAssignInputDriving(y->getBit(bit)));
+    EXPECT_EQ(y->getBit(bit + 4), getSingleAssignInputDriving(y->getBit(bit + 2)));
+    EXPECT_EQ(a->getBit(bit), getSingleAssignInputDriving(y->getBit(bit + 4)));
+  }
+  EXPECT_EQ(a->getBit(0), getSingleAssignInputDriving(z->getBit(0)));
+  EXPECT_EQ(s->getBit(1), getSingleAssignInputDriving(z->getBit(1)));
+  EXPECT_EQ(a->getBit(1), getSingleAssignInputDriving(s->getBit(1)));
+  for (int bit = 2; bit < 4; ++bit) {
+    EXPECT_EQ(w->getBit(bit + 1), getSingleAssignInputDriving(w->getBit(bit)));
+  }
+  for (int bit = 4; bit < 6; ++bit) {
+    EXPECT_EQ(w->getBit(bit + 2), getSingleAssignInputDriving(w->getBit(bit)));
+    EXPECT_EQ(a->getBit(5 - bit), getSingleAssignInputDriving(w->getBit(bit + 2)));
+  }
+}
+
 TEST_F(
   SNLSVConstructorTestAlwaysComb,
   parseAlwaysCombRHSCurrentLHSUsesReplayValueNoFeedback) {

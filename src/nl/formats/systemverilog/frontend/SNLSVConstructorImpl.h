@@ -3310,7 +3310,8 @@ class SNLSVConstructorImpl {
 
     std::vector<SNLBitNet*> makeCombinationalInitialBits(
       SNLDesign* design,
-      const std::vector<SNLBitNet*>& lhsBits);
+      const std::vector<SNLBitNet*>& lhsBits,
+      const std::vector<bool>& assignedBitMask);
 
     bool hasDynamicSelectionInLHS(const Expression& expr) const;
 

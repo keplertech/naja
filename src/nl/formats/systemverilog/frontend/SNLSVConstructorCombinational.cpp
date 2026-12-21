@@ -1778,12 +1778,16 @@ bool SNLSVConstructorImpl::hasOutputInstTermDriver(SNLBitNet* bit) const {
 
 std::vector<SNLBitNet*> SNLSVConstructorImpl::makeCombinationalInitialBits(
   SNLDesign* design,
-  const std::vector<SNLBitNet*>& lhsBits) {
+  const std::vector<SNLBitNet*>& lhsBits,
+  const std::vector<bool>& assignedBitMask) {
   auto* const0 = static_cast<SNLBitNet*>(getConstNet(design, false));
-  std::vector<SNLBitNet*> initialBits;
-  initialBits.reserve(lhsBits.size());
-  for (auto* bit : lhsBits) {
-    initialBits.push_back(hasOutputInstTermDriver(bit) ? bit : const0);
+  auto initialBits = lhsBits;
+  for (size_t i = 0; i < lhsBits.size(); ++i) {
+    // Bits outside this block's writes keep their design nets even when
+    // their drivers have yet to be lowered.
+    if (assignedBitMask[i] && !hasOutputInstTermDriver(lhsBits[i])) {
+      initialBits[i] = const0;
+    }
   }
   return initialBits;
 }
@@ -2770,7 +2774,7 @@ bool SNLSVConstructorImpl::lowerCombinationalProceduralBlock(
         lhsBits,
         ignoredSymbols);
       std::vector<SNLBitNet*> dataBits =
-        makeCombinationalInitialBits(design, lhsBits);
+        makeCombinationalInitialBits(design, lhsBits, assignedBitMask);
       ProceduralReplayEnv replayEnv;
       if (trackedSymbol) {
         replayEnv[trackedSymbol] = dataBits;
