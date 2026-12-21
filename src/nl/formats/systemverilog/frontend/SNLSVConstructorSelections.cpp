@@ -1781,7 +1781,14 @@ bool SNLSVConstructorImpl::tryApplyNestedPackedVectorUpdate(
   for (const auto& step : steps) {
     Frame frame;
     frame.base = selected;
-    if (step.element || (step.range && hasDynamicSelectionInLHS(*step.range))) {
+    int32_t constantIndex = 0;
+    // A fixed element can be gathered and written back directly. Only the
+    // dynamic dimension needs a vector primitive and its full input cone.
+    const bool fixedElement = step.element &&
+      getConstantInt32(step.element->selector(), constantIndex) &&
+      step.element->value().type->getCanonicalType().getFixedRange().containsPoint(constantIndex);
+    if ((step.element && !fixedElement) ||
+        (step.range && hasDynamicSelectionInLHS(*step.range))) {
       const auto& value = step.element ? step.element->value() : step.range->value();
       const auto& selector = step.element ? step.element->selector() : step.range->left();
       const auto range = value.type->getCanonicalType().getFixedRange();

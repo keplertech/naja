@@ -1157,6 +1157,54 @@ endmodule
   EXPECT_NE(top->getNet(NLName("flat_o")), nullptr);
 }
 
+TEST_F(SNLSVConstructorTestAlwaysComb, nestedDynamicWriteUsesOnlyItsFixedPackedElement) {
+  const auto outPath = createTestDirectory("nested_dynamic_write_fixed_element");
+  const auto svPath = outPath / "fixed_element.sv";
+  std::ofstream svFile(svPath);
+  ASSERT_TRUE(svFile.good());
+  svFile << R"(module fixed_element(
+  input logic [1:0][0:2] base,
+  input logic [1:0] index,
+  input logic [1:0] value,
+  output logic [1:0][0:2] result
+);
+  for (genvar i = 0; i < 2; ++i) begin : lane
+    always_comb begin
+      result[i] = base[i];
+      result[i][index] = value[i];
+    end
+  end
+endmodule
+)";
+  svFile.close();
+  SNLSVConstructor(library_).construct(svPath);
+
+  auto* top = library_->getSNLDesign(NLName("fixed_element"));
+  ASSERT_NE(top, nullptr);
+  auto* base = top->getBusTerm(NLName("base"));
+  auto* value = top->getBusTerm(NLName("value"));
+  ASSERT_NE(base, nullptr);
+  ASSERT_NE(value, nullptr);
+  size_t updates = 0;
+  for (auto* instance : top->getInstances()) {
+    auto* model = instance->getModel();
+    if (!NLDB0::isVectorUpdate(model)) continue;
+    ++updates;
+    auto* basePort = NLDB0::getVectorUpdateBase(model);
+    ASSERT_EQ(3u, basePort->getWidth());
+    auto* dataPort = NLDB0::getVectorUpdateData(model);
+    ASSERT_EQ(1u, dataPort->getWidth());
+    auto* data = instance->getInstTerm(dataPort->getBit(0))->getNet();
+    ASSERT_TRUE(data == value->getBit(0)->getNet() || data == value->getBit(1)->getNet());
+    const int lane = data == value->getBit(0)->getNet() ? 0 : 1;
+    for (int bit = 0; bit < 3; ++bit) {
+      EXPECT_EQ(base->getBit(lane * 3 + bit)->getNet(),
+                instance->getInstTerm(basePort->getBit(bit))->getNet());
+    }
+  }
+  EXPECT_EQ(2u, updates);
+}
+
 TEST_F(SNLSVConstructorTestAlwaysComb, parseAlwaysCombDisjointCrossBlockReads) {
   SNLSVConstructor constructor(library_);
   const auto outPath = createTestDirectory("always_comb_disjoint_cross_block_reads");

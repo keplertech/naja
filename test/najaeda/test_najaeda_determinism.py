@@ -818,13 +818,25 @@ endmodule
 
     def test_systemverilog_disjoint_combinational_writes(self):
         self.check_determinism("sv", """
-module top(input logic a, b, output logic y);
+module top(
+  input logic a, b,
+  input logic [1:0] index,
+  input logic [1:0][0:2] seed,
+  output logic y,
+  output logic [1:0][0:2] result
+);
   logic [0:3] v;
   assign v[3] = a;
   for (genvar i = 0; i < 3; ++i) begin : stage
     always_comb v[i] = v[i+1] ^ b;
   end
   assign y = v[0];
+  for (genvar j = 0; j < 2; ++j) begin : element
+    always_comb begin
+      result[j] = seed[j];
+      result[j][index] = y;
+    end
+  end
 endmodule
 """)
 
