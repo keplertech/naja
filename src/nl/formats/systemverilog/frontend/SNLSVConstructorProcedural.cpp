@@ -2328,6 +2328,10 @@ const Statement& SNLSVConstructorImpl::getStaticLoopBody(const Statement& stmt) 
   if (stmt.kind == slang::ast::StatementKind::ForeachLoop) {
     return stmt.as<slang::ast::ForeachLoopStatement>().body;
   }
+  if (activeGuardedForLoops_) {
+    const auto found = activeGuardedForLoops_->find(&stmt);
+    if (found != activeGuardedForLoops_->end()) return found->second.body;
+  }
   return stmt.as<slang::ast::ForLoopStatement>().body;
 }
 
@@ -2337,9 +2341,14 @@ bool SNLSVConstructorImpl::unrollStaticLoopStatement(
   std::string& failureReason,
   const std::function<void(const Symbol&, int64_t)>& normalExitCallback) const {
   if (stmt.kind == slang::ast::StatementKind::ForLoop) {
+    std::optional<ForLoopRange> range;
+    if (activeGuardedForLoops_) {
+      const auto found = activeGuardedForLoops_->find(&stmt);
+      if (found != activeGuardedForLoops_->end()) range = found->second.range;
+    }
     return unrollForLoopStatement(
       stmt.as<slang::ast::ForLoopStatement>(), bodyCallback,
-      failureReason, normalExitCallback);
+      failureReason, normalExitCallback, nullptr, range);
   }
   const auto& loop = stmt.as<slang::ast::ForeachLoopStatement>();
   for (const auto& dim : loop.loopDims) {
@@ -2424,21 +2433,9 @@ bool SNLSVConstructorImpl::unrollForLoopStatement(
           loopValue,
           shouldExecuteBody,
           stopFailureReason)) {
-      if (!activeInlinedCallSubroutines_.empty()) {
-        failureReason = stopFailureReason;
-        popBreakContext();
-        return false;
-      }
-      // The loop bound is not statically evaluable (e.g. it depends on a
-      // runtime signal like a counter).  Treat the loop as zero iterations:
-      // the LHS signals retain whatever values they had before the loop.
-      // Emit a warning so the caller knows something was skipped, but do
-      // NOT propagate the failure — doing so would abort the whole block.
-      // Also do NOT set failureReason here: returning true with a non-empty
-      // failureReason is an inconsistent state that causes callers to take
-      // a fallback path and generate duplicate (MULTIDRIVEN) assignments.
+      failureReason = stopFailureReason;
       popBreakContext();
-      return true;  // zero-iteration skip, not a hard failure
+      return false;
     }
 
     if (!shouldExecuteBody) {

@@ -20324,21 +20324,21 @@ endmodule
 
 TEST_F(
   SNLSVConstructorTestSimple,
-  parseAlwaysCombForLoopUnsignedBoundAboveInt64Supported) {
+  parseAlwaysCombForLoopUnsignedBoundAboveInt64ReportedUnsupported) {
   SNLSVConstructor constructor(library_);
   std::filesystem::path outPath(SNL_SV_DUMPER_TEST_PATH);
-  outPath = outPath / "always_comb_for_loop_unsigned_bound_above_int64_supported";
+  outPath = outPath / "always_comb_for_loop_unsigned_bound_above_int64_reported_unsupported";
   if (std::filesystem::exists(outPath)) {
     std::filesystem::remove_all(outPath);
   }
   std::filesystem::create_directory(outPath);
 
   const auto svPath =
-    outPath / "always_comb_for_loop_unsigned_bound_above_int64_supported.sv";
+    outPath / "always_comb_for_loop_unsigned_bound_above_int64_reported_unsupported.sv";
   std::ofstream svFile(svPath);
   ASSERT_TRUE(svFile.good());
   svFile
-    << R"(module always_comb_for_loop_unsigned_bound_above_int64_supported(
+    << R"(module always_comb_for_loop_unsigned_bound_above_int64_reported_unsupported(
   output logic y
 );
   always_comb begin
@@ -20352,11 +20352,7 @@ endmodule
 )";
   svFile.close();
 
-  constructor.construct(svPath);
-
-  auto top = library_->getSNLDesign(NLName("always_comb_for_loop_unsigned_bound_above_int64_supported"));
-  ASSERT_NE(top, nullptr);
-  EXPECT_NE(top->getNet(NLName("y")), nullptr);
+  expectUnsupportedConstruct(constructor, svPath, {"unsupported non-constant for-loop bound expression"});
 }
 
 TEST_F(
@@ -20427,10 +20423,7 @@ endmodule
 )";
   svFile.close();
 
-  // Bound overflows int64_t — the for-loop is now treated as zero iterations.
-  EXPECT_NO_THROW(constructor.construct(svPath));
-  auto top = SNLUtils::findTop(library_);
-  ASSERT_NE(nullptr, top);
+  expectUnsupportedConstruct(constructor, svPath, {"unsupported non-constant for-loop bound expression"});
 }
 
 TEST_F(
@@ -20464,10 +20457,7 @@ endmodule
 )";
   svFile.close();
 
-  // BOUND overflows int64_t — for-loop treated as zero iterations.
-  EXPECT_NO_THROW(constructor.construct(svPath));
-  auto top = SNLUtils::findTop(library_);
-  ASSERT_NE(nullptr, top);
+  expectUnsupportedConstruct(constructor, svPath, {"unsupported non-constant for-loop bound expression"});
 }
 
 TEST_F(
@@ -21406,10 +21396,7 @@ endmodule
 )";
   svFile.close();
 
-  // Non-standard stop comparison (&&) — for-loop treated as zero iterations.
-  EXPECT_NO_THROW(constructor.construct(svPath));
-  auto top = SNLUtils::findTop(library_);
-  ASSERT_NE(nullptr, top);
+  expectUnsupportedConstruct(constructor, svPath, {"unsupported for-loop comparison operator in stop expression"});
 }
 
 TEST_F(
@@ -21441,10 +21428,7 @@ endmodule
 )";
   svFile.close();
 
-  // Non-binary stop expression — for-loop treated as zero iterations.
-  EXPECT_NO_THROW(constructor.construct(svPath));
-  auto top = SNLUtils::findTop(library_);
-  ASSERT_NE(nullptr, top);
+  expectUnsupportedConstruct(constructor, svPath, {"expected binary comparison"});
 }
 
 TEST_F(
@@ -21478,10 +21462,7 @@ endmodule
 )";
   svFile.close();
 
-  // Loop variable on both sides — treated as zero iterations.
-  EXPECT_NO_THROW(constructor.construct(svPath));
-  auto top = SNLUtils::findTop(library_);
-  ASSERT_NE(nullptr, top);
+  expectUnsupportedConstruct(constructor, svPath, {"control variable not isolated"});
 }
 
 TEST_F(
@@ -30812,7 +30793,7 @@ module runtime_bound(input logic clk, input int limit, output logic q);
 endmodule
 )");
   SNLSVConstructor constructor(library_);
-  expectUnsupportedConstruct(constructor, source, {"statement does not contain assignments"});
+  expectUnsupportedConstruct(constructor, source, {"unsupported non-constant for-loop bound expression"});
 }
 
 TEST_F(SNLSVConstructorTestSimple, sequentialZeroIterationCounterInitializerHasSideEffects) {
@@ -42744,6 +42725,67 @@ endmodule
       EXPECT_EQ(bool((expected >> bit->getBit()) & 1u),
         evaluateFunctionResultBit(top, bit->getNet(), input));
     }
+  }
+}
+
+TEST_F(SNLSVConstructorTestSimple, combinationalForLoopsWithRuntimeBounds) {
+  const auto path = writeSVTestFile("combinational_runtime_bounds", R"(
+module top(input logic [3:0] a, output logic [7:0] y, output logic [3:0] z, w);
+  localparam logic [15:0] DATA = 16'h9e27;
+  wire [1:0] offset = a[3:2];
+  logic [1:0] count;
+  always_comb begin
+    count = a[1:0];
+    y = '0;
+    for (int unsigned i = 0; i <= count; i++)
+      y[i*2 +: 2] = DATA[(offset + i)*2 +: 2];
+    z = 4'd2;
+    for (int i = 0; i < count; ++i)
+      z = z + 4'(i + 1);
+    w = '0;
+    for (int i = 1; count >= i; ++i)
+      w[i] = 1'b1;
+  end
+endmodule
+)");
+  SNLSVConstructor constructor(library_);
+  ASSERT_NO_THROW(constructor.construct(path));
+  auto* top = library_->getSNLDesign(NLName("top"));
+  ASSERT_NE(nullptr, top);
+  for (unsigned input = 0; input < 16; ++input) {
+    SCOPED_TRACE(input);
+    const unsigned count = input & 3;
+    const unsigned offset = input >> 2;
+    const unsigned y = (0x9e27u >> (2 * offset)) & ((1u << (2 * (count + 1))) - 1);
+    const unsigned z = 2 + count * (count + 1) / 2;
+    const unsigned w = (1u << (count + 1)) - 2;
+    std::unordered_map<SNLBitNet*, std::optional<bool>> memo;
+    for (const auto& [name, expected] : {std::pair{"y", y}, {"z", z}, {"w", w}}) {
+      auto* term = top->getBusTerm(NLName(name));
+      ASSERT_NE(nullptr, term);
+      for (auto* bit : term->getBits()) {
+        EXPECT_EQ(bool((expected >> bit->getBit()) & 1u),
+          evaluateFunctionResultBit(top, bit->getNet(), input, 0, &memo)) << name;
+      }
+    }
+  }
+}
+
+TEST_F(SNLSVConstructorTestSimple, combinationalForLoopRejectsUnsafeRuntimeBounds) {
+  for (const std::string variant : {"wide", "wrap", "write_bound", "break"}) {
+    SCOPED_TRACE(variant);
+    const auto name = "combinational_runtime_bound_" + variant;
+    const auto path = writeSVTestFile(name,
+      "module " + name + "(input logic [15:0] a, output logic [3:0] y);\n"
+      "logic [1:0] count;\n"
+      "always_comb begin count = a[1:0]; y = '0;\n"
+      "for (" + std::string(variant == "wrap" ? "bit [1:0]" : "int") +
+      " i = 0; i <= " + (variant == "wide" ? "a" : "count") + "; ++i) begin\n" +
+      (variant == "write_bound" ? "count = count - 1;\n" : "") +
+      (variant == "break" ? "if (a[2]) break;\n" : "") +
+      "y[i] = 1; end end endmodule\n");
+    SNLSVConstructor constructor(library_);
+    expectUnsupportedConstruct(constructor, path, {"unsupported non-constant for-loop bound expression"});
   }
 }
 

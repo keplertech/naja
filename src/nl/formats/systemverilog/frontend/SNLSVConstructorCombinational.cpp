@@ -2540,6 +2540,62 @@ bool SNLSVConstructorImpl::readsOnlyWrittenProceduralBits(
   return analyze(analyze, stmt, written);
 }
 
+void SNLSVConstructorImpl::collectGuardedForLoops(
+  const Statement& stmt,
+  GuardedForLoops& loops) {
+  using namespace slang::ast;
+  auto visitor = slang::ast::makeVisitor(
+    [&](auto& visitor, const ForLoopStatement& loop) {
+      visitor.visitDefault(loop);
+      const auto limit = getRuntimeForLoopLimit(loop);
+      if (!limit || (limit->bound.kind != SymbolKind::Net &&
+                     limit->bound.kind != SymbolKind::Variable)) return;
+
+      const Symbol* index = nullptr;
+      int64_t initial = 0;
+      bool execute = false;
+      std::string reason;
+      if (!extractForLoopControl(loop, index, initial, reason) || initial < 0 ||
+          evaluateForLoopStopCondition(*loop.stopExpr, *index, initial, execute, reason)) return;
+
+      // Independent guards preserve loop exit only when the original test
+      // cannot become true again after failing. The index increases without
+      // wrapping, and the bound must stay fixed throughout the loop.
+      bool safe = true;
+      const auto checkWrite = [&](const Expression& lhs) {
+        const ValueSymbol* root = nullptr;
+        if (tryGetRootValueSymbolReference(lhs, root)) {
+          safe &= root != index && root != &limit->bound;
+        } else {
+          std::unordered_set<const ValueSymbol*> symbols;
+          collectExpressionRootValueSymbols(lhs, symbols);
+          safe &= !symbols.contains(&index->as<ValueSymbol>()) &&
+                  !symbols.contains(&limit->bound);
+        }
+      };
+      auto effects = slang::ast::makeVisitor(
+        [&](auto& visitor, const AssignmentExpression& assignment) {
+          checkWrite(assignment.left());
+          visitor.visitDefault(assignment);
+        },
+        [&](auto& visitor, const UnaryExpression& unary) {
+          using Op = UnaryOperator;
+          if (unary.op == Op::Preincrement || unary.op == Op::Postincrement ||
+              unary.op == Op::Predecrement || unary.op == Op::Postdecrement) {
+            checkWrite(unary.operand());
+          }
+          visitor.visitDefault(unary);
+        },
+        [&](auto&, const CallExpression& call) { safe &= isPureProceduralValue(call); },
+        [&](auto&, const BreakStatement&) { safe = false; },
+        [&](auto&, const ContinueStatement&) { safe = false; },
+        [&](auto&, const ReturnStatement&) { safe = false; });
+      loop.body.visit(effects);
+      if (safe) loops.try_emplace(&loop, loop, ForLoopRange{initial, limit->exclusiveUpperBound});
+    });
+  stmt.visit(visitor);
+}
+
 bool SNLSVConstructorImpl::lowerCombinationalProceduralBlock(
   SNLDesign* design,
   const Statement& stmt,
@@ -2547,6 +2603,12 @@ bool SNLSVConstructorImpl::lowerCombinationalProceduralBlock(
   std::string& failureReason,
   const std::unordered_set<const slang::ast::ValueSymbol*>* ignoredSymbols,
   bool allowNonBlockingAssignments) {
+  GuardedForLoops guardedLoops;
+  collectGuardedForLoops(stmt, guardedLoops);
+  const auto* savedGuardedLoops = activeGuardedForLoops_;
+  activeGuardedForLoops_ = &guardedLoops;
+  const auto loopGuard = slang::ScopeGuard([&]() { activeGuardedForLoops_ = savedGuardedLoops; });
+
   NLID::DesignObjectID firstInstanceID = 0;
   for (auto* instance : design->getInstances()) {
     firstInstanceID = std::max(firstInstanceID, instance->getID() + 1);

@@ -741,7 +741,7 @@ bool SNLSVConstructorImpl::collectAssignedLHSExpressions(
               ignoredSymbols);
           },
           forLoopFailureReason)) {
-      setFailureReason(forLoopFailureReason);
+      if (!forLoopFailureReason.empty()) setFailureReason(forLoopFailureReason);
       appendFailureContext(getStaticLoopBody(forStmt), "for-loop body");
       return false;
     }

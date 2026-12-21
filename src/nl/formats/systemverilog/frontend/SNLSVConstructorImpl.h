@@ -2742,6 +2742,14 @@ class SNLSVConstructorImpl {
 
     static constexpr int64_t kMaxForLoopUnrollIterations = 4096;
 
+    struct RuntimeForLoopLimit {
+      const slang::ast::ValueSymbol& bound;
+      int64_t exclusiveUpperBound;
+    };
+
+    std::optional<RuntimeForLoopLimit> getRuntimeForLoopLimit(
+      const slang::ast::ForLoopStatement& loop) const;
+
     std::optional<int64_t> getFunctionRuntimeLoopCeiling(
       const slang::ast::ForLoopStatement& loop) const;
 
@@ -2776,6 +2784,20 @@ class SNLSVConstructorImpl {
       int64_t initial;
       int64_t exclusiveUpperBound;
     };
+
+    struct GuardedForLoop {
+      ForLoopRange range;
+      slang::ast::ConditionalStatement::Condition condition;
+      slang::ast::ConditionalStatement body;
+
+      GuardedForLoop(const slang::ast::ForLoopStatement& loop, ForLoopRange range):
+        range(range),
+        condition{loop.stopExpr},
+        body(std::span(&condition, 1), slang::ast::UniquePriorityCheck::None,
+             loop.body, nullptr, loop.sourceRange) {}
+    };
+    using GuardedForLoops = std::unordered_map<const Statement*, GuardedForLoop>;
+    void collectGuardedForLoops(const Statement& stmt, GuardedForLoops& loops);
 
     bool unrollForLoopStatement(
       const slang::ast::ForLoopStatement& forStmt,
@@ -3838,6 +3860,7 @@ class SNLSVConstructorImpl {
     const std::vector<SNLBitNet*>* activeProceduralReplayBits_ {nullptr};
     ProceduralReplayEnv* activeProceduralReplayEnv_ {nullptr};
     bool* activeClippedCombinationalWrite_ {nullptr};
+    const GuardedForLoops* activeGuardedForLoops_ {nullptr};
     mutable std::vector<std::pair<const Symbol*, int64_t>> activeForLoopConstants_ {};
     mutable std::vector<std::pair<std::string, int64_t>> activeForLoopNameConstants_ {};
     mutable std::vector<bool> activeForLoopBreaks_ {};

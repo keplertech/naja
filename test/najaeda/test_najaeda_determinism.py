@@ -1085,6 +1085,17 @@ module top(input logic [3:0] a, input logic [1:0] count, output logic [3:0] y);
 endmodule
 """)
 
+    def test_systemverilog_combinational_runtime_loop_bound(self):
+        self.check_determinism("sv", """
+module top(input logic [4:0] a, input logic [1:0] count, output logic [4:0] y);
+  always_comb begin
+    y = a;
+    for (int i = 1; i <= count; ++i)
+      y[i] = y[i - 1] ^ a[i];
+  end
+endmodule
+""")
+
     def test_systemverilog_zero_iteration_sequential_loops(self):
         self.check_determinism("sv", """
 module top(input logic clk, reset, data, output logic sampled, output wire flag);

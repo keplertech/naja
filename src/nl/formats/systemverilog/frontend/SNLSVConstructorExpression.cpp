@@ -3087,7 +3087,8 @@ static bool isLoopConjunction(const Expression* expr) {
     expr->as<slang::ast::BinaryExpression>().op == slang::ast::BinaryOperator::LogicalAnd;
 }
 
-std::optional<int64_t> SNLSVConstructorImpl::getFunctionRuntimeLoopCeiling(
+std::optional<SNLSVConstructorImpl::RuntimeForLoopLimit>
+SNLSVConstructorImpl::getRuntimeForLoopLimit(
   const slang::ast::ForLoopStatement& loop) const {
   using namespace slang::ast;
   if (loop.loopVars.size() != 1 || !loop.stopExpr || loop.steps.size() != 1) {
@@ -3127,11 +3128,10 @@ std::optional<int64_t> SNLSVConstructorImpl::getFunctionRuntimeLoopCeiling(
   if (!control || !isForLoopControlSymbolRef(*control, index) ||
       !bound || !ValueExpressionBase::isKind(bound->kind)) return std::nullopt;
   const auto& symbol = bound->as<ValueExpressionBase>().symbol;
-  if (symbol.kind != SymbolKind::FormalArgument ||
-      symbol.as<FormalArgumentSymbol>().direction != ArgumentDirection::In ||
-      !bound->type->isIntegral() || bound->type->isSigned()) return std::nullopt;
+  if (&symbol == &index || !bound->type->isIntegral() ||
+      bound->type->isSigned()) return std::nullopt;
 
-  // Use the formal's width before Slang widens the operands for comparison.
+  // Use the bound's width before Slang widens the operands for comparison.
   const auto width = bound->type->getBitWidth();
   if (width > std::bit_width(static_cast<uint64_t>(kMaxForLoopUnrollIterations)) - 1) {
     return std::nullopt;
@@ -3140,7 +3140,16 @@ std::optional<int64_t> SNLSVConstructorImpl::getFunctionRuntimeLoopCeiling(
   // The index must be able to reach the first failing value without wrapping.
   if (std::bit_width(static_cast<uint64_t>(ceiling)) + indexType.isSigned() >
       indexType.getBitWidth()) return std::nullopt;
-  return ceiling;
+  return RuntimeForLoopLimit{symbol, ceiling};
+}
+
+std::optional<int64_t> SNLSVConstructorImpl::getFunctionRuntimeLoopCeiling(
+  const slang::ast::ForLoopStatement& loop) const {
+  const auto limit = getRuntimeForLoopLimit(loop);
+  if (!limit || limit->bound.kind != slang::ast::SymbolKind::FormalArgument ||
+      limit->bound.as<slang::ast::FormalArgumentSymbol>().direction !=
+        slang::ast::ArgumentDirection::In) return std::nullopt;
+  return limit->exclusiveUpperBound;
 }
 
 bool SNLSVConstructorImpl::replayFunctionLoopTransfers(
