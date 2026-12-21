@@ -1339,10 +1339,6 @@ bool SNLSVConstructorImpl::applyCombinationalStatementForLhs(
       }
       mergedBits = std::move(defaultBits);
     } else if (useLastItem) {
-      if (caseStmt.defaultCase && caseStmt.expr.type->isFourState()) {
-        reportCaseComparison2StateWarning(slang::ast::BinaryOperator::CaseEquality,
-                                          getSourceRange(caseStmt));
-      }
       const auto lastItem = caseStmt.items.rbegin();
       std::vector<SNLBitNet*> lastItemBits = dataBits;
       ProceduralReplayEnv lastItemReplayEnv = incomingReplayEnv;
@@ -1980,15 +1976,14 @@ std::vector<bool> SNLSVConstructorImpl::makeProceduralAssignedBitMask(
       if (selector && selector.isInteger() && !selector.integer().hasUnknown()) {
         const auto [branch, known] = caseStmt.getKnownBranch(context);
         bool stable = known;
-        // Plain case comparisons are lowered as two-state operations. Do not
-        // prune with four-state equality when a compared item contains X/Z.
+        // A binary constant selector cannot match an X/Z item in a plain case.
         // Items after the selected arm cannot affect ordinary case priority.
         if (known) for (const auto& item : caseStmt.items) {
           for (const auto* expression : item.expressions) {
             if (!isPureProceduralValue(*expression)) stable = false;
             if (caseStmt.condition == slang::ast::CaseStatementCondition::Normal) {
               const auto value = expression->eval(context);
-              if (!value || !value.isInteger() || value.integer().hasUnknown()) stable = false;
+              if (!value || !value.isInteger()) stable = false;
             }
           }
           if (item.stmt == branch) break;

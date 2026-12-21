@@ -2954,19 +2954,16 @@ bool SNLSVConstructorImpl::createComparisonAssign(
   const Expression& rightExpr,
   slang::ast::BinaryOperator op,
   const std::optional<slang::SourceRange>& sourceRange) {
-  const bool wildcardRhs =
-    op == slang::ast::BinaryOperator::WildcardEquality ||
-    op == slang::ast::BinaryOperator::WildcardInequality;
-  std::vector<slang::logic_t> patternBits;
-  auto rightWidth = getIntegralExpressionBitWidth(rightExpr);
-  // Constant wildcard patterns are represented exactly. Runtime four-state
-  // comparison retains the existing two-state limitation diagnostic.
-  if (!wildcardRhs || !rightWidth ||
-      !resolveWildcardCaseItemPattern(rightExpr, *rightWidth, false, patternBits)) {
-    reportCaseComparison2StateWarning(op, sourceRange);
+  if (op == slang::ast::BinaryOperator::WildcardEquality ||
+      op == slang::ast::BinaryOperator::WildcardInequality) {
+    std::vector<slang::logic_t> patternBits;
+    auto rightWidth = getIntegralExpressionBitWidth(rightExpr);
+    if (!rightWidth ||
+        !resolveWildcardCaseItemPattern(rightExpr, *rightWidth, false, patternBits)) {
+      reportCaseComparison2StateWarning(op, sourceRange);
+    }
   }
-  return createEqualityAssign(design, lhsNet, leftExpr, rightExpr, sourceRange,
-    wildcardRhs, isInequalityBinaryOp(op));
+  return createEqualityAssign(design, lhsNet, leftExpr, rightExpr, sourceRange, op);
 }
 
 bool SNLSVConstructorImpl::createEqualityAssign(
@@ -2975,8 +2972,10 @@ bool SNLSVConstructorImpl::createEqualityAssign(
   const Expression& leftExpr,
   const Expression& rightExpr,
   const std::optional<slang::SourceRange>& sourceRange,
-  bool wildcardRhs,
-  bool invert) {
+  slang::ast::BinaryOperator op) {
+  using Op = slang::ast::BinaryOperator;
+  const bool wildcardRhs = op == Op::WildcardEquality || op == Op::WildcardInequality;
+  const bool invert = isInequalityBinaryOp(op);
   auto* lhsBit = getSingleBitNet(lhsNet);
   if (!lhsBit) {
     return false;
@@ -2987,7 +2986,7 @@ bool SNLSVConstructorImpl::createEqualityAssign(
   if (!leftWidth || !rightWidth) {
     return false;
   }
-  const auto compareWidth = std::max(*leftWidth, *rightWidth);
+  auto compareWidth = std::max(*leftWidth, *rightWidth);
   if (!compareWidth) {
     return false; // LCOV_EXCL_LINE
   }
@@ -3053,6 +3052,58 @@ bool SNLSVConstructorImpl::createEqualityAssign(
     createAssignInstance(design, result, lhsBit, sourceRange);
     return true;
   };
+
+  if (op == Op::CaseEquality || op == Op::CaseInequality) {
+    const auto assignConstant = [&](bool equal) {
+      createAssignInstance(design, getConstNet(design, equal != invert), lhsBit, sourceRange);
+      return true;
+    };
+    const bool leftFourState = leftExpr.type->isFourState();
+    const bool rightFourState = rightExpr.type->isFourState();
+    bool unknownMismatch = false;
+    bool runtimeComparison = false;
+    size_t retained = 0;
+    for (size_t bit = 0; bit < compareWidth; ++bit) {
+      auto* a = leftBits[bit];
+      auto* b = rightBits[bit];
+      const bool aUnknown = a->isConstantX() || a->isConstantZ();
+      const bool bUnknown = b->isConstantX() || b->isConstantZ();
+      if (aUnknown || bUnknown) {
+        if (aUnknown && bUnknown && a->isConstantX() == b->isConstantX()) {
+          continue;
+        }
+        // A runtime bit cannot match X/Z under the binary hardware model.
+        // Two explicit constants still compare using four-state identity.
+        if ((aUnknown && (b->isConstant() || !rightFourState)) ||
+            (bUnknown && (a->isConstant() || !leftFourState))) {
+          return assignConstant(false);
+        }
+        unknownMismatch = true;
+        continue;
+      }
+      if ((a->isConstant0() && b->isConstant1()) || (a->isConstant1() && b->isConstant0())) {
+        return assignConstant(false);
+      }
+      runtimeComparison |= a != b && !a->isConstant() && !b->isConstant() &&
+        (leftFourState || rightFourState);
+      leftBits[retained] = a;
+      rightBits[retained] = b;
+      ++retained;
+    }
+    if (unknownMismatch) {
+      reportWarning("case_comparison_xz_constant",
+        "Case comparison with a constant X/Z bit assumes the corresponding runtime bit is binary",
+        sourceRange);
+      return assignConstant(false);
+    }
+    if (runtimeComparison) {
+      reportCaseComparison2StateWarning(op, sourceRange);
+    }
+    if (!retained) {
+      return assignConstant(true);
+    }
+    compareWidth = retained;
+  }
 
   if (!wildcardRhs) {
     bool equal = true, known = true;

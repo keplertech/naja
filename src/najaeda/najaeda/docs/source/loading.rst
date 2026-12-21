@@ -509,6 +509,13 @@ priority. A result must be defined for every selector value; functions with an
 uncovered path are rejected. Calls whose return values cannot be lowered,
 including DPI imports used as values, are rejected rather than replaced by zero.
 
+Case equality (``===``), case inequality (``!==``), and plain ``case`` compare
+explicit ``X`` and ``Z`` bits by identity after operand sizing. Neither value
+matches a binary bit. When the result depends on a runtime bit being binary,
+an explicit X/Z comparison emits ``case_comparison_xz_constant``. Comparisons
+between runtime bits that can carry X/Z emit ``case_comparison_two_state``.
+Comparisons with binary patterns also use the two-state hardware model.
+
 Wildcard equality (``==?``) and inequality (``!=?``) ignore ``X``, ``Z``, and
 ``?`` bits in constant right-hand patterns after operand sizing and extension.
 This includes parameter, concatenation, replication, and cast expressions in

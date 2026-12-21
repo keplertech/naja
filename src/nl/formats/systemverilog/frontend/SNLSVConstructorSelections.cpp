@@ -452,14 +452,6 @@ SNLBitNet* SNLSVConstructorImpl::buildCaseItemMatchBit(
   const bool wildcardCase =
     caseStmt.condition == slang::ast::CaseStatementCondition::WildcardJustZ ||
     caseStmt.condition == slang::ast::CaseStatementCondition::WildcardXOrZ;
-  if (!insideCase &&
-      !wildcardCase &&
-      !shouldSuppressCaseComparison2StateWarning(caseStmt)) {
-    reportCaseComparison2StateWarning(
-      slang::ast::BinaryOperator::CaseEquality,
-      caseSourceRange);
-  }
-
   auto* const0 = static_cast<SNLBitNet*>(getConstNet(design, false));
   auto* const1 = static_cast<SNLBitNet*>(getConstNet(design, true));
   SNLBitNet* itemMatchBit = const0;
@@ -493,7 +485,8 @@ SNLBitNet* SNLSVConstructorImpl::buildCaseItemMatchBit(
             exprMatchBit,
             caseExpr,
             *itemExpr,
-            caseSourceRange)) {
+            caseSourceRange,
+            slang::ast::BinaryOperator::CaseEquality)) {
         failureReason = formatDescribedFailure(
           "unable to resolve always_comb case item match for ",
           describeExpression(*itemExpr));
@@ -614,6 +607,9 @@ SNLBitNet* SNLSVConstructorImpl::buildCaseItemMatchBit(
       }
     }
 
+    if (exprMatchBit == const0) {
+      continue;
+    }
     if (itemMatchBit == const0) {
       itemMatchBit = exprMatchBit;
       continue;
