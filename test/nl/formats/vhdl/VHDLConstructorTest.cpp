@@ -6401,6 +6401,101 @@ u: entity work.leaf generic map()") + actuals + R"() port map(y); end;
   }
 }
 
+TEST_F(VHDLConstructorTest, CompositeGenericsPreserveValuesAndArrayBounds) {
+  auto* top = VHDLConstructor(library_).construct(R"(
+library ieee; use ieee.std_logic_1164.all;
+package settings is
+  type rule_t is record
+    limit : std_logic_vector(2 downto 0);
+    invert : boolean;
+  end record;
+  type rules_t is array (natural range <>) of rule_t;
+  constant base : rules_t(0 to 1) := (("010", false), ("101", true));
+  constant reversed : rules_t(6 downto 5) := (("010", false), ("101", true));
+end;
+library ieee; use ieee.std_logic_1164.all;
+use work.settings.all;
+entity leaf is
+  generic (rules : rules_t := base);
+  port (a : in std_logic_vector(2 downto 0); y : out bit_vector(rules'range));
+end;
+architecture rtl of leaf is
+begin
+  g: for i in rules'range generate
+    y(i) <= '1' when (a < rules(i).limit) xor rules(i).invert else '0';
+  end generate;
+end;
+library ieee; use ieee.std_logic_1164.all;
+use work.settings.all;
+entity top is
+  port (a : in std_logic_vector(2 downto 0); y0, y1, y2, y3 : out bit_vector(1 downto 0));
+end;
+architecture rtl of top is
+  component leaf is
+    generic (rules : rules_t := reversed);
+    port (a : in std_logic_vector(2 downto 0); y : out bit_vector(rules'range));
+  end component;
+begin
+  default_i: entity work.leaf port map(a, y0);
+  repeat_i: entity work.leaf generic map((("010", false), ("101", true))) port map(a, y1);
+  reverse_i: leaf port map(a, y2);
+  changed_i: entity work.leaf generic map((("011", false), ("101", true))) port map(a, y3);
+end;
+)", "top");
+  auto* base = top->getInstance(NLName("default_i"))->getModel();
+  EXPECT_EQ(top->getInstance(NLName("repeat_i"))->getModel(), base);
+  auto* reversed = top->getInstance(NLName("reverse_i"))->getModel();
+  auto* changed = top->getInstance(NLName("changed_i"))->getModel();
+  EXPECT_NE(reversed, base);
+  EXPECT_NE(changed, base);
+  for (auto* model : {base, reversed, changed}) {
+    const auto* a = model->getBusTerm(NLName("a"));
+    const auto* y = model->getBusTerm(NLName("y"));
+    const bool descending = model == reversed;
+    EXPECT_EQ(y->getMSB(), descending ? 6 : 0);
+    EXPECT_EQ(y->getLSB(), descending ? 5 : 1);
+    for (unsigned input = 0; input < 8; ++input) {
+      std::unordered_map<SNLBitNet*, bool> values;
+      std::unordered_set<SNLBitNet*> visiting;
+      for (int bit = 0; bit < 3; ++bit) values[a->getBit(bit)->getNet()] = (input >> bit) & 1;
+      EXPECT_EQ(evaluateRTL(y->getBit(y->getMSB())->getNet(), values, visiting),
+          input < (model == changed ? 3u : 2u));
+      EXPECT_EQ(evaluateRTL(y->getBit(y->getLSB())->getNet(), values, visiting), input >= 5u);
+    }
+  }
+}
+
+TEST_F(VHDLConstructorTest, RejectsInvalidCompositeGenericActuals) {
+  for (const auto& [actual, diagnostic] : {
+      std::pair{"different", "assignment or expression type/length mismatch"},
+      std::pair{"(flag => a)", "composite generic actual must be static"}}) {
+    SCOPED_TRACE(actual);
+    const auto source = std::string(R"(
+package settings is
+  type options_t is record flag : bit; end record;
+  type different_t is record flag : bit; end record;
+end;
+use work.settings.all;
+entity leaf is generic(options : options_t); port(y : out bit); end;
+architecture rtl of leaf is begin y <= options.flag; end;
+use work.settings.all;
+entity top is port(a : in bit; y : out bit); end;
+architecture rtl of top is
+  constant different : different_t := (flag => '1');
+begin
+  u: entity work.leaf generic map(options => )") + actual + R"() port map(y);
+end;
+)";
+    try {
+      VHDLConstructor(library_).construct(source, "top");
+      FAIL() << "expected invalid composite generic rejection";
+    } catch (const NLException& error) {
+      EXPECT_NE(std::string(error.what()).find(diagnostic), std::string::npos);
+    }
+    EXPECT_TRUE(library_->getSNLDesigns().empty());
+  }
+}
+
 TEST_F(VHDLConstructorTest, SimplePathValidationDiagnostics) {
   const auto check = [&](const std::string& source, const std::string& diagnostic,
                          const std::string& top = "") {
