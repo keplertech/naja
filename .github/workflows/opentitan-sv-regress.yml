@@ -1,0 +1,287 @@
+# SPDX-FileCopyrightText: 2026 The Naja authors <https://github.com/najaeda/naja/blob/main/AUTHORS>
+# SPDX-License-Identifier: Apache-2.0
+
+# Pinned OpenTitan Earl Grey: full-chip load against a diagnostics baseline, and
+# block-level RTL vs Naja netlist co-simulation with Verilator. Pull requests run
+# the smoke blocks; the nightly run covers every supported block.
+# See regress/sv/opentitan_regress.py.
+name: OpenTitan SV Regress
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'src/nl/**'
+      - 'src/najaeda/**'
+      - 'thirdparty/slang'
+      - 'regress/sv/opentitan_regress.py'
+      - 'regress/sv/tests/test_opentitan_regress.py'
+      - '.github/actions/setup-linux-release/**'
+      - '.github/scripts/configure-linux-release.sh'
+      - '.github/workflows/opentitan-sv-regress.yml'
+  push:
+    branches: [main]
+  schedule:
+    - cron: '7 4 * * *'
+  workflow_dispatch:
+    inputs:
+      all_blocks:
+        description: 'Co-simulate every supported block (otherwise the smoke selection)'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  runner-tests:
+    runs-on: ubuntu-24.04
+    name: OpenTitan runner tests
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - run: python3 -m unittest discover -s regress/sv/tests -p test_opentitan_regress.py
+
+  plan:
+    runs-on: ubuntu-24.04
+    name: OpenTitan sources and plan
+    outputs:
+      shards: ${{ steps.matrix.outputs.shards }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/opentitan-cache
+          key: opentitan-source-v1-${{ hashFiles('regress/sv/opentitan_regress.py') }}
+      - name: Prepare pinned OpenTitan file list
+        run: |
+          python3 -m venv "${RUNNER_TEMP}/fusesoc"
+          "${RUNNER_TEMP}/fusesoc/bin/pip" install fusesoc==2.4.5 edalize==0.6.3
+          python3 regress/sv/opentitan_regress.py --prepare-only \
+            --fusesoc "${RUNNER_TEMP}/fusesoc/bin/fusesoc" \
+            --cache "${RUNNER_TEMP}/opentitan-cache"
+          python3 - <<'PYCODE'
+          import os, sys, tarfile
+          from pathlib import Path
+          sys.path.insert(0, 'regress/sv')
+          import opentitan_regress as ot
+          package = ot.validate_package(Path(os.environ['RUNNER_TEMP']) / 'opentitan-cache' / ot.PACKAGE)
+          with tarfile.open(Path(os.environ['RUNNER_TEMP']) / 'opentitan-rtl.tar.gz', 'w:gz') as output:
+              output.add(package, arcname=ot.PACKAGE)
+          PYCODE
+      - name: Select block shards
+        id: matrix
+        env:
+          ALL: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.all_blocks) }}
+        run: |
+          if [[ "$ALL" == true ]]; then
+            rows='[{"name":"all-0","args":"--all-blocks --shard 0/6"},{"name":"all-1","args":"--all-blocks --shard 1/6"},{"name":"all-2","args":"--all-blocks --shard 2/6"},{"name":"all-3","args":"--all-blocks --shard 3/6"},{"name":"all-4","args":"--all-blocks --shard 4/6"},{"name":"all-5","args":"--all-blocks --shard 5/6"}]'
+          else
+            rows='[{"name":"smoke","args":""}]'
+          fi
+          echo "shards={\"include\":${rows}}" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: opentitan-prepared-rtl
+          path: ${{ runner.temp }}/opentitan-rtl.tar.gz
+          retention-days: 1
+
+  build-naja:
+    runs-on: ubuntu-24.04
+    name: Build shared Naja runtime
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -yq ccache libboost-dev libfl-dev capnproto libcapnp-dev libtbb-dev
+      - uses: ./.github/actions/setup-linux-release
+        with:
+          cache-scope: naja-module
+      - name: Configure canonical Release build
+        run: bash .github/scripts/configure-linux-release.sh
+      - name: Build najaeda Python extension
+        run: cmake --build build --target naja --parallel $(nproc)
+      - name: Package relocatable runtime
+        run: |
+          python3 - <<'PYCODE'
+          import hashlib, shutil
+          from pathlib import Path
+          package = Path('build/opentitan-runtime/najaeda')
+          shutil.copytree('src/najaeda/najaeda', package)
+          # Preserve SONAME aliases when gathering all built shared libraries.
+          for library in Path('build').rglob('*.so*'):
+              if library.is_file() and 'opentitan-runtime' not in library.parts:
+                  destination = package / library.name
+                  if destination.exists():
+                      assert hashlib.sha256(destination.read_bytes()).digest() == hashlib.sha256(library.read_bytes()).digest(), library
+                  else:
+                      shutil.copy2(library, destination)
+          assert (package / 'naja.so').is_file()
+          PYCODE
+          export LD_LIBRARY_PATH="${GITHUB_WORKSPACE}/build/opentitan-runtime/najaeda:${LD_LIBRARY_PATH:-}"
+          PYTHONPATH=build/opentitan-runtime python3 -c 'from najaeda import netlist; print(netlist.create_top("runtime_check").get_name()); netlist.reset()'
+          tar -czf "${RUNNER_TEMP}/opentitan-naja-runtime.tar.gz" -C build/opentitan-runtime najaeda
+      - uses: actions/upload-artifact@v7
+        with:
+          name: opentitan-naja-runtime
+          path: ${{ runner.temp }}/opentitan-naja-runtime.tar.gz
+          retention-days: 1
+      - name: Show ccache statistics
+        if: always()
+        run: ccache --show-stats
+
+  # Same pinned Verilator and cache entry as the PULP and Ibex regressions.
+  build-verilator:
+    runs-on: ubuntu-24.04
+    name: Build shared Verilator 5.052
+    timeout-minutes: 30
+    steps:
+      - uses: actions/cache@v5
+        id: verilator
+        with:
+          path: ${{ runner.temp }}/ita-verilator
+          key: ita-verilator-${{ runner.os }}-${{ runner.arch }}-ubuntu24-ea338be98e1e838d3518809ce8899f85a009963c-v1
+      - name: Build pinned Verilator
+        if: steps.verilator.outputs.cache-hit != 'true'
+        env:
+          VERILATOR_REV: ea338be98e1e838d3518809ce8899f85a009963c
+        run: |
+          sudo apt-get update
+          sudo apt-get install -yq autoconf bison flex libfl-dev help2man
+          git init "${RUNNER_TEMP}/verilator-src"
+          git -C "${RUNNER_TEMP}/verilator-src" fetch --depth 1 https://github.com/verilator/verilator.git "${VERILATOR_REV}"
+          git -C "${RUNNER_TEMP}/verilator-src" checkout --detach FETCH_HEAD
+          cd "${RUNNER_TEMP}/verilator-src"
+          autoconf
+          ./configure --prefix="${RUNNER_TEMP}/ita-verilator"
+          make -j "$(nproc)"
+          make install
+      - name: Package Verilator
+        run: |
+          "${RUNNER_TEMP}/ita-verilator/bin/verilator" --version
+          tar -czf "${RUNNER_TEMP}/opentitan-verilator.tar.gz" -C "${RUNNER_TEMP}" ita-verilator
+      - uses: actions/upload-artifact@v7
+        with:
+          name: opentitan-verilator-runtime
+          path: ${{ runner.temp }}/opentitan-verilator.tar.gz
+          retention-days: 1
+
+  chip:
+    needs: [plan, build-naja]
+    runs-on: ubuntu-24.04
+    name: opentitan-chip
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: Install runtime dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -yq libboost-dev libcapnp-dev libtbb-dev libfl2
+      - uses: actions/download-artifact@v8
+        with:
+          name: opentitan-naja-runtime
+          path: ${{ runner.temp }}/opentitan-naja-runtime
+      - uses: actions/download-artifact@v8
+        with:
+          name: opentitan-prepared-rtl
+          path: ${{ runner.temp }}
+      - name: Restore Naja runtime
+        run: |
+          mkdir -p build/test/najaeda
+          tar -xzf "${RUNNER_TEMP}/opentitan-naja-runtime/opentitan-naja-runtime.tar.gz" -C build/test/najaeda
+          echo "LD_LIBRARY_PATH=${GITHUB_WORKSPACE}/build/test/najaeda/najaeda:${LD_LIBRARY_PATH:-}" >> "${GITHUB_ENV}"
+      - name: Load the full chip
+        run: |
+          python3 regress/sv/opentitan_regress.py --stage chip \
+            --archive "${RUNNER_TEMP}/opentitan-rtl.tar.gz"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: opentitan-chip
+          path: |
+            build/opentitan-regress/summary.json
+            build/opentitan-regress/chip/*.json
+            build/opentitan-regress/chip/*.log
+          retention-days: 7
+
+  blocks:
+    needs: [plan, build-naja, build-verilator]
+    runs-on: ubuntu-24.04
+    name: opentitan-blocks-${{ matrix.name }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.shards) }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: Install runtime dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -yq libboost-dev libcapnp-dev libtbb-dev libfl2
+      - uses: actions/download-artifact@v8
+        with:
+          name: opentitan-naja-runtime
+          path: ${{ runner.temp }}/opentitan-naja-runtime
+      - uses: actions/download-artifact@v8
+        with:
+          name: opentitan-verilator-runtime
+          path: ${{ runner.temp }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: opentitan-prepared-rtl
+          path: ${{ runner.temp }}
+      - name: Restore Naja runtime and Verilator
+        run: |
+          mkdir -p build/test/najaeda
+          tar -xzf "${RUNNER_TEMP}/opentitan-naja-runtime/opentitan-naja-runtime.tar.gz" -C build/test/najaeda
+          tar -xzf "${RUNNER_TEMP}/opentitan-verilator.tar.gz" -C "${RUNNER_TEMP}"
+          echo "LD_LIBRARY_PATH=${GITHUB_WORKSPACE}/build/test/najaeda/najaeda:${LD_LIBRARY_PATH:-}" >> "${GITHUB_ENV}"
+          echo "${RUNNER_TEMP}/ita-verilator/bin" >> "${GITHUB_PATH}"
+      - name: Co-simulate RTL and Naja netlists
+        env:
+          SHARD_ARGS: ${{ matrix.args }}
+        run: |
+          verilator --version
+          # shellcheck disable=SC2086
+          python3 regress/sv/opentitan_regress.py --stage blocks \
+            --archive "${RUNNER_TEMP}/opentitan-rtl.tar.gz" ${SHARD_ARGS} --jobs "$(nproc)"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: opentitan-blocks-${{ matrix.name }}
+          path: |
+            build/opentitan-regress/summary.json
+            build/opentitan-regress/blocks/*/*.json
+            build/opentitan-regress/blocks/*/*.log
+            build/opentitan-regress/blocks/*/*/*.log
+            !build/opentitan-regress/blocks/*/*/sim.log
+          retention-days: 7
+      - name: Upload failing netlists and testbenches
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: opentitan-blocks-${{ matrix.name }}-failure
+          path: |
+            build/opentitan-regress/blocks/*/netlist.v
+            build/opentitan-regress/blocks/*/naja_primitives.v
+            build/opentitan-regress/blocks/*/rtl/tb.sv
+          retention-days: 7
