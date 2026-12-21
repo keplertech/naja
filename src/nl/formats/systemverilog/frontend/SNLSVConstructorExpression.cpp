@@ -3087,8 +3087,8 @@ static bool isLoopConjunction(const Expression* expr) {
     expr->as<slang::ast::BinaryExpression>().op == slang::ast::BinaryOperator::LogicalAnd;
 }
 
-std::optional<int64_t> SNLSVConstructorImpl::getFunctionRuntimeLoopCeiling(
-  const slang::ast::ForLoopStatement& loop) const {
+std::optional<int64_t> SNLSVConstructorImpl::getRuntimeForLoopCeiling(
+  const slang::ast::ForLoopStatement& loop, bool inputFormalsOnly) const {
   using namespace slang::ast;
   if (loop.loopVars.size() != 1 || !loop.stopExpr || loop.steps.size() != 1) {
     return std::nullopt;
@@ -3125,13 +3125,15 @@ std::optional<int64_t> SNLSVConstructorImpl::getFunctionRuntimeLoopCeiling(
   const auto* control = unpromotedOperand(reversed ? comparison.right() : comparison.left(), false);
   const auto* bound = unpromotedOperand(reversed ? comparison.left() : comparison.right(), true);
   if (!control || !isForLoopControlSymbolRef(*control, index) ||
-      !bound || !ValueExpressionBase::isKind(bound->kind)) return std::nullopt;
-  const auto& symbol = bound->as<ValueExpressionBase>().symbol;
-  if (symbol.kind != SymbolKind::FormalArgument ||
-      symbol.as<FormalArgumentSymbol>().direction != ArgumentDirection::In ||
+      !bound || !ValueExpressionBase::isKind(bound->kind) ||
       !bound->type->isIntegral() || bound->type->isSigned()) return std::nullopt;
+  if (inputFormalsOnly) {
+    const auto& symbol = bound->as<ValueExpressionBase>().symbol;
+    if (symbol.kind != SymbolKind::FormalArgument ||
+        symbol.as<FormalArgumentSymbol>().direction != ArgumentDirection::In) return std::nullopt;
+  }
 
-  // Use the formal's width before Slang widens the operands for comparison.
+  // Use the bound's width before Slang widens the operands for comparison.
   const auto width = bound->type->getBitWidth();
   if (width > std::bit_width(static_cast<uint64_t>(kMaxForLoopUnrollIterations)) - 1) {
     return std::nullopt;
@@ -3272,7 +3274,7 @@ bool SNLSVConstructorImpl::replayFunctionLoopTransfers(
           &current->as<slang::ast::ForLoopStatement>() : nullptr;
         const Expression* bound = nullptr;
         std::optional<ForLoopRange> runtimeRange;
-        const auto ceiling = loop ? getFunctionRuntimeLoopCeiling(*loop) : std::nullopt;
+        const auto ceiling = loop ? getRuntimeForLoopCeiling(*loop, true) : std::nullopt;
         std::vector<const Expression*> guards;
         if (loop && loop->stopExpr && isLoopConjunction(stripConversions(*loop->stopExpr))) {
           // A conjunct can bound the entire loop. Keep every other operand
@@ -3330,40 +3332,7 @@ bool SNLSVConstructorImpl::replayFunctionLoopTransfers(
             return false;
           }
           runtimeRange = ForLoopRange{initial, *ceiling};
-          bool writesIndex = false;
-          const auto checkWrite = [&](const Expression& lhs) {
-            const ValueSymbol* root = nullptr;
-            if (tryGetRootValueSymbolReference(lhs, root)) {
-              writesIndex |= root == index;
-            } else {
-              std::unordered_set<const ValueSymbol*> symbols;
-              collectExpressionRootValueSymbols(lhs, symbols);
-              writesIndex |= symbols.contains(index);
-            }
-          };
-          auto writes = slang::ast::makeVisitor(
-            [&](auto& visitor, const slang::ast::AssignmentExpression& assignment) {
-              checkWrite(assignment.left());
-              visitor.visitDefault(assignment);
-            },
-            [&](auto& visitor, const slang::ast::UnaryExpression& unary) {
-              using Op = slang::ast::UnaryOperator;
-              if (unary.op == Op::Preincrement || unary.op == Op::Postincrement ||
-                  unary.op == Op::Predecrement || unary.op == Op::Postdecrement) {
-                checkWrite(unary.operand());
-              }
-              visitor.visitDefault(unary);
-            },
-            [&](auto& visitor, const slang::ast::ExpressionStatement& statement) {
-              std::vector<const Expression*> outputs;
-              if (appendOutputFunctionCallAssignedLHSExpressions(
-                    statement, outputs, false, false, nullptr)) {
-                for (const auto* output : outputs) checkWrite(*output);
-              }
-              visitor.visitDefault(statement);
-            });
-          loopBody.visit(writes);
-          if (writesIndex) {
+          if (statementWritesLoopIndex(loopBody, *index)) {
             reason = "unsupported write to the control variable of a runtime-bounded for-loop";
             return false;
           }
@@ -3576,7 +3545,7 @@ bool SNLSVConstructorImpl::resolveSimpleProceduralReturnFunctionCallBits(
   auto transfers = slang::ast::makeVisitor(
     [&](auto& visitor, const slang::ast::ForLoopStatement& loop) {
       if (loop.stopExpr && (isLoopConjunction(stripConversions(*loop.stopExpr)) ||
-                           getFunctionRuntimeLoopCeiling(loop))) loopTransfer = true;
+                           getRuntimeForLoopCeiling(loop, true))) loopTransfer = true;
       visitLoop(visitor, loop);
     },
     [&](auto& visitor, const slang::ast::ForeachLoopStatement& loop) { visitLoop(visitor, loop); },

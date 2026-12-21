@@ -596,10 +596,17 @@ void SNLSVConstructorImpl::collectProceduralReplayDependencies(
 
   if (current->kind == slang::ast::StatementKind::ForLoop ||
       current->kind == slang::ast::StatementKind::ForeachLoop) {
+    auto loopConditionSymbols = conditionSymbols;
+    if (current->kind == slang::ast::StatementKind::ForLoop) {
+      const auto& loop = current->as<slang::ast::ForLoopStatement>();
+      if (getRuntimeForLoopCeiling(loop, false)) {
+        collectExpressionRootValueSymbols(*loop.stopExpr, loopConditionSymbols);
+      }
+    }
     collectProceduralReplayDependencies(
       getStaticLoopBody(*current),
       dependencyMap,
-      conditionSymbols,
+      loopConditionSymbols,
       ignoredSymbols);
     return;
   }
@@ -2331,15 +2338,54 @@ const Statement& SNLSVConstructorImpl::getStaticLoopBody(const Statement& stmt) 
   return stmt.as<slang::ast::ForLoopStatement>().body;
 }
 
+bool SNLSVConstructorImpl::statementWritesLoopIndex(
+  const Statement& loopBody, const ValueSymbol& index) const {
+  bool writesIndex = false;
+  const auto checkWrite = [&](const Expression& lhs) {
+    const ValueSymbol* root = nullptr;
+    if (tryGetRootValueSymbolReference(lhs, root)) {
+      writesIndex |= root == &index;
+    } else {
+      std::unordered_set<const ValueSymbol*> symbols;
+      collectExpressionRootValueSymbols(lhs, symbols);
+      writesIndex |= symbols.contains(&index);
+    }
+  };
+  auto writes = slang::ast::makeVisitor(
+    [&](auto& visitor, const slang::ast::AssignmentExpression& assignment) {
+      checkWrite(assignment.left());
+      visitor.visitDefault(assignment);
+    },
+    [&](auto& visitor, const slang::ast::UnaryExpression& unary) {
+      using Op = slang::ast::UnaryOperator;
+      if (unary.op == Op::Preincrement || unary.op == Op::Postincrement ||
+          unary.op == Op::Predecrement || unary.op == Op::Postdecrement) {
+        checkWrite(unary.operand());
+      }
+      visitor.visitDefault(unary);
+    },
+    [&](auto& visitor, const slang::ast::ExpressionStatement& statement) {
+      std::vector<const Expression*> outputs;
+      if (appendOutputFunctionCallAssignedLHSExpressions(
+            statement, outputs, false, false, nullptr)) {
+        for (const auto* output : outputs) checkWrite(*output);
+      }
+      visitor.visitDefault(statement);
+    });
+  loopBody.visit(writes);
+  return writesIndex;
+}
+
 bool SNLSVConstructorImpl::unrollStaticLoopStatement(
   const Statement& stmt,
   const std::function<bool()>& bodyCallback,
   std::string& failureReason,
-  const std::function<void(const Symbol&, int64_t)>& normalExitCallback) const {
+  const std::function<void(const Symbol&, int64_t)>& normalExitCallback,
+  const std::function<bool(const Expression&)>& guardedBodyCallback) const {
   if (stmt.kind == slang::ast::StatementKind::ForLoop) {
     return unrollForLoopStatement(
-      stmt.as<slang::ast::ForLoopStatement>(), bodyCallback,
-      failureReason, normalExitCallback);
+      stmt.as<slang::ast::ForLoopStatement>(), bodyCallback, failureReason,
+      normalExitCallback, nullptr, std::nullopt, guardedBodyCallback);
   }
   const auto& loop = stmt.as<slang::ast::ForeachLoopStatement>();
   for (const auto& dim : loop.loopDims) {
@@ -2383,7 +2429,8 @@ bool SNLSVConstructorImpl::unrollForLoopStatement(
   std::string& failureReason,
   const std::function<void(const Symbol&, int64_t)>& normalExitCallback,
   const Expression* staticStop,
-  std::optional<ForLoopRange> runtimeRange) const {
+  std::optional<ForLoopRange> runtimeRange,
+  const std::function<bool(const Expression&)>& guardedBodyCallback) const {
   const Symbol* loopSymbol = nullptr;
   int64_t loopValue = 0;
   if (runtimeRange) {
@@ -2404,13 +2451,42 @@ bool SNLSVConstructorImpl::unrollForLoopStatement(
   }
 
   activeForLoopBreaks_.push_back(false);
-  auto popBreakContext = [&]() {
-    if (!activeForLoopBreaks_.empty()) {
-      activeForLoopBreaks_.pop_back();
+  const auto breakContext = slang::ScopeGuard([&]() { activeForLoopBreaks_.pop_back(); });
+
+  std::optional<bool> writesIndex;
+  const auto bodyWritesIndex = [&]() {
+    if (!writesIndex) {
+      writesIndex = statementWritesLoopIndex(forStmt.body, loopSymbol->as<ValueSymbol>());
     }
+    return *writesIndex;
+  };
+  const auto evaluateTypedStop = [&](bool& execute) {
+    // Let Slang handle constant tests that the isolated int64 comparison
+    // evaluator cannot express, including wide operands and SV conversions.
+    bool hasSideEffects = false;
+    auto effects = slang::ast::makeVisitor(
+      [&](auto&, const slang::ast::AssignmentExpression&) { hasSideEffects = true; },
+      [&](auto&, const slang::ast::CallExpression&) { hasSideEffects = true; },
+      [&](auto& visitor, const slang::ast::UnaryExpression& unary) {
+        using Op = slang::ast::UnaryOperator;
+        hasSideEffects |= unary.op == Op::Preincrement || unary.op == Op::Postincrement ||
+                          unary.op == Op::Predecrement || unary.op == Op::Postdecrement;
+        visitor.visitDefault(unary);
+      });
+    staticStop->visit(effects);
+    if (hasSideEffects) return false;
+
+    activeForLoopConstants_.emplace_back(loopSymbol, loopValue);
+    const auto binding = slang::ScopeGuard([&]() { activeForLoopConstants_.pop_back(); });
+    int64_t value = 0;
+    if (expressionReferencesRuntimeValueSymbol(*staticStop) ||
+        !evaluateConfigurationConstant(*staticStop, value)) return false;
+    execute = value != 0;
+    return !execute || !bodyWritesIndex();
   };
 
   size_t iterationCount = 0;
+  bool guardIterations = false;
   while (true) {
     setCurrentForLoopBreakRequested(false);
 
@@ -2419,33 +2495,48 @@ bool SNLSVConstructorImpl::unrollForLoopStatement(
     if (runtimeRange) {
       shouldExecuteBody = loopValue < runtimeRange->exclusiveUpperBound;
     } else if (!evaluateForLoopStopCondition(
-          *staticStop,
-          *loopSymbol,
-          loopValue,
-          shouldExecuteBody,
-          stopFailureReason)) {
-      if (!activeInlinedCallSubroutines_.empty()) {
+          *staticStop, *loopSymbol, loopValue, shouldExecuteBody, stopFailureReason) &&
+        !(guardedBodyCallback && evaluateTypedStop(shouldExecuteBody))) {
+      if (!guardedBodyCallback) {
+        if (activeInlinedCallSubroutines_.empty()) {
+          // Legacy callers may still treat an unresolved stop as loop exit.
+          return true;
+        }
         failureReason = stopFailureReason;
-        popBreakContext();
         return false;
       }
-      // The loop bound is not statically evaluable (e.g. it depends on a
-      // runtime signal like a counter).  Treat the loop as zero iterations:
-      // the LHS signals retain whatever values they had before the loop.
-      // Emit a warning so the caller knows something was skipped, but do
-      // NOT propagate the failure — doing so would abort the whole block.
-      // Also do NOT set failureReason here: returning true with a non-empty
-      // failureReason is an inconsistent state that causes callers to take
-      // a fallback path and generate duplicate (MULTIDRIVEN) assignments.
-      popBreakContext();
-      return true;  // zero-iteration skip, not a hard failure
+      const auto ceiling = getRuntimeForLoopCeiling(forStmt, false);
+      if (!ceiling || loopValue < 0) {
+        failureReason = stopFailureReason;
+        return false;
+      }
+      if (bodyWritesIndex()) {
+        failureReason = "unsupported write to the control variable of a runtime-bounded for-loop";
+        return false;
+      }
+
+      // Combinational replay handles statically resolved breaks. A guarded
+      // iteration requires a path-dependent exit, which it cannot represent.
+      bool hasLoopTransfer = false;
+      auto transfers = slang::ast::makeVisitor(
+        [](auto&, const slang::ast::ForLoopStatement&) {},
+        [](auto&, const slang::ast::ForeachLoopStatement&) {},
+        [&](auto&, const slang::ast::BreakStatement&) { hasLoopTransfer = true; },
+        [&](auto&, const slang::ast::ContinueStatement&) { hasLoopTransfer = true; });
+      forStmt.body.visit(transfers);
+      if (hasLoopTransfer) {
+        failureReason = "unsupported break or continue in a runtime-bounded for-loop";
+        return false;
+      }
+      runtimeRange = ForLoopRange{loopValue, *ceiling};
+      guardIterations = true;
+      shouldExecuteBody = loopValue < *ceiling;
     }
 
     if (!shouldExecuteBody) {
-      if (normalExitCallback) {
+      if (!guardIterations && normalExitCallback) {
         normalExitCallback(*loopSymbol, loopValue);
       }
-      popBreakContext();
       return true;
     }
 
@@ -2459,19 +2550,16 @@ bool SNLSVConstructorImpl::unrollForLoopStatement(
       }
       reason << ")";
       failureReason = reason.str();
-      popBreakContext();
       return false;
     }
 
     activeForLoopConstants_.emplace_back(loopSymbol, loopValue);
-    const bool bodyOk = bodyCallback();
+    const bool bodyOk = guardIterations ? guardedBodyCallback(*staticStop) : bodyCallback();
     activeForLoopConstants_.pop_back();
     if (!bodyOk) {
-      popBreakContext();
       return false;
     }
     if (isCurrentForLoopBreakRequested()) {
-      popBreakContext();
       return true;
     }
 
@@ -2480,7 +2568,6 @@ bool SNLSVConstructorImpl::unrollForLoopStatement(
           *loopSymbol,
           loopValue,
           failureReason)) {
-      popBreakContext();
       return false;
     }
   }
@@ -3566,8 +3653,12 @@ bool SNLSVConstructorImpl::lowerIndependentLatchWrites(
     if (current->kind == slang::ast::StatementKind::ForLoop ||
         current->kind == slang::ast::StatementKind::ForeachLoop) {
       const auto& loop = *current;
-      return unrollStaticLoopStatement(loop, [&]() { return visit(getStaticLoopBody(loop), guard); },
-                                    failureReason);
+      return unrollStaticLoopStatement(
+        loop, [&]() { return visit(getStaticLoopBody(loop), guard); },
+        failureReason, {}, [&](const Expression&) {
+          failureReason = "unsupported runtime-bounded for-loop in latch replay";
+          return false;
+        });
     }
     if (current->kind == slang::ast::StatementKind::Conditional) {
       const auto& conditional = current->as<slang::ast::ConditionalStatement>();
