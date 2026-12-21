@@ -2742,16 +2742,10 @@ class SNLSVConstructorImpl {
 
     static constexpr int64_t kMaxForLoopUnrollIterations = 4096;
 
-    struct RuntimeForLoopLimit {
-      const slang::ast::ValueSymbol& bound;
-      int64_t exclusiveUpperBound;
-    };
+    std::optional<int64_t> getRuntimeForLoopCeiling(
+      const slang::ast::ForLoopStatement& loop, bool inputFormalsOnly) const;
 
-    std::optional<RuntimeForLoopLimit> getRuntimeForLoopLimit(
-      const slang::ast::ForLoopStatement& loop) const;
-
-    std::optional<int64_t> getFunctionRuntimeLoopCeiling(
-      const slang::ast::ForLoopStatement& loop) const;
+    bool statementWritesLoopIndex(const Statement& loopBody, const ValueSymbol& index) const;
 
     bool evaluateForLoopStepRHS(
       const Expression& rhsExpr,
@@ -2778,26 +2772,13 @@ class SNLSVConstructorImpl {
       const Statement& stmt,
       const std::function<bool()>& bodyCallback,
       std::string& failureReason,
-      const std::function<void(const Symbol&, int64_t)>& normalExitCallback = {}) const;
+      const std::function<void(const Symbol&, int64_t)>& normalExitCallback = {},
+      const std::function<bool(const Expression&)>& guardedBodyCallback = {}) const;
 
     struct ForLoopRange {
       int64_t initial;
       int64_t exclusiveUpperBound;
     };
-
-    struct GuardedForLoop {
-      ForLoopRange range;
-      slang::ast::ConditionalStatement::Condition condition;
-      slang::ast::ConditionalStatement body;
-
-      GuardedForLoop(const slang::ast::ForLoopStatement& loop, ForLoopRange range):
-        range(range),
-        condition{loop.stopExpr},
-        body(std::span(&condition, 1), slang::ast::UniquePriorityCheck::None,
-             loop.body, nullptr, loop.sourceRange) {}
-    };
-    using GuardedForLoops = std::unordered_map<const Statement*, GuardedForLoop>;
-    void collectGuardedForLoops(const Statement& stmt, GuardedForLoops& loops);
 
     bool unrollForLoopStatement(
       const slang::ast::ForLoopStatement& forStmt,
@@ -2805,7 +2786,8 @@ class SNLSVConstructorImpl {
       std::string& failureReason,
       const std::function<void(const Symbol&, int64_t)>& normalExitCallback = {},
       const Expression* staticStop = nullptr,
-      std::optional<ForLoopRange> runtimeRange = std::nullopt) const;
+      std::optional<ForLoopRange> runtimeRange = std::nullopt,
+      const std::function<bool(const Expression&)>& guardedBodyCallback = {}) const;
 
     void updateProceduralReplayLoopSymbolFinalValue(
       SNLDesign* design,
@@ -3077,7 +3059,8 @@ class SNLSVConstructorImpl {
       std::string* failureReason = nullptr,
       bool trackAlwaysCombDynamicLHS = false,
       bool trackSequentialFallbackLHS = false,
-      const std::unordered_set<const slang::ast::ValueSymbol*>* ignoredSymbols = nullptr) const;
+      const std::unordered_set<const slang::ast::ValueSymbol*>* ignoredSymbols = nullptr,
+      bool checkRuntimeLoopBounds = false) const;
 
     bool resolveFixedUnpackedArraySelectionBits(
       SNLDesign* design,
@@ -3332,7 +3315,8 @@ class SNLSVConstructorImpl {
 
     std::vector<SNLBitNet*> makeCombinationalInitialBits(
       SNLDesign* design,
-      const std::vector<SNLBitNet*>& lhsBits);
+      const std::vector<SNLBitNet*>& lhsBits,
+      const std::vector<bool>& assignedBitMask);
 
     bool hasDynamicSelectionInLHS(const Expression& expr) const;
 
@@ -3348,7 +3332,8 @@ class SNLSVConstructorImpl {
       const Expression& lhsExpr,
       const std::vector<SNLBitNet*>& lhsBits,
       const std::unordered_set<const slang::ast::ValueSymbol*>* ignoredSymbols,
-      bool requireDefiniteAssignment = false);
+      bool requireDefiniteAssignment = false,
+      bool checkRuntimeLoopBounds = false);
 
     bool checkCombinationalBlockCycles(
       SNLDesign* design,
@@ -3860,7 +3845,6 @@ class SNLSVConstructorImpl {
     const std::vector<SNLBitNet*>* activeProceduralReplayBits_ {nullptr};
     ProceduralReplayEnv* activeProceduralReplayEnv_ {nullptr};
     bool* activeClippedCombinationalWrite_ {nullptr};
-    const GuardedForLoops* activeGuardedForLoops_ {nullptr};
     mutable std::vector<std::pair<const Symbol*, int64_t>> activeForLoopConstants_ {};
     mutable std::vector<std::pair<std::string, int64_t>> activeForLoopNameConstants_ {};
     mutable std::vector<bool> activeForLoopBreaks_ {};

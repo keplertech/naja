@@ -1021,34 +1021,83 @@ bool SNLSVConstructorImpl::applyCombinationalStatementForLhs(
     return true;
   }
 
+  const auto resolveCondition = [&](const Expression& condition) {
+    const auto* savedLhs = activeProceduralReplayLHS_;
+    const auto* savedBits = activeProceduralReplayBits_;
+    activeProceduralReplayLHS_ = &lhsExpr;
+    // With preserved scheduling, a condition reads the active value.
+    activeProceduralReplayBits_ = preserveAssignmentScheduling
+      ? &getActiveProceduralReplayValue(lhsExpr, lhsBits) : &dataBits;
+    const auto restoreReplay = slang::ScopeGuard([&]() {
+      activeProceduralReplayLHS_ = savedLhs;
+      activeProceduralReplayBits_ = savedBits;
+    });
+    std::string conditionFailure;
+    auto* test = resolveCombinationalConditionNet(design, condition, &conditionFailure);
+    if (!test) failureReason = std::move(conditionFailure);
+    return test;
+  };
+
   if (current->kind == slang::ast::StatementKind::ForLoop ||
       current->kind == slang::ast::StatementKind::ForeachLoop) {
     const auto& forStmt = *current;
+    const auto& body = getStaticLoopBody(forStmt);
     const auto mark = functionFailures_.size();
+    const auto replayBody = [&](std::vector<SNLBitNet*>& bits) {
+      return applyCombinationalStatementForLhs(
+        design, body, lhsExpr, lhsBits, bits, tempIndex, failureReason,
+        ignoredSymbols, subtreeSummaryCache, replaySymbols, preserveAssignmentScheduling);
+    };
+    std::function<bool(const Expression&)> replayGuardedBody;
+    SNLBitNet* running = nullptr;
+    if (!preserveAssignmentScheduling && activeInlinedCallSubroutines_.empty()) {
+      replayGuardedBody = [&](const Expression& stop) {
+        auto* test = resolveCondition(stop);
+        if (!test) return false;
+        // A failed test exits permanently, even if a later iteration's
+        // blocking values would make its test true.
+        const auto source = getSourceRange(stop);
+        running = running ? createAndBitGate(design, running, test, source) : test;
+        if (running->isConstant0()) {
+          requestCurrentForLoopBreak();
+          return true;
+        }
+        if (running->isConstant1()) return replayBody(dataBits);
+
+        auto nextBits = dataBits;
+        auto* incomingEnv = activeProceduralReplayEnv_;
+        const bool mergeEnv = incomingEnv && replaySymbols;
+        ProceduralReplayEnv nextEnv;
+        const auto restoreEnv = slang::ScopeGuard([&]() { activeProceduralReplayEnv_ = incomingEnv; });
+        if (mergeEnv) {
+          nextEnv = *incomingEnv;
+          activeProceduralReplayEnv_ = &nextEnv;
+        }
+        if (!replayBody(nextBits)) return false;
+        if (nextBits != dataBits) {
+          auto selected = mergeMuxSelection(design, running,
+            PendingMuxSelection(dataBits), PendingMuxSelection(nextBits), source);
+          dataBits = materializeMuxSelection(design, selected);
+        }
+        if (mergeEnv) {
+          const ValueSymbol* tracked = nullptr;
+          tryGetRootValueSymbolReference(lhsExpr, tracked);
+          ProceduralReplayEnv merged;
+          if (!mergeProceduralReplayEnvs(design, running, *incomingEnv, nextEnv,
+                merged, source, failureReason, tracked, &dataBits)) return false;
+          *incomingEnv = std::move(merged);
+        }
+        return true;
+      };
+    }
     const bool unrolled = unrollStaticLoopStatement(
       forStmt,
-      [&]() {
-        return applyCombinationalStatementForLhs(
-          design,
-          getStaticLoopBody(forStmt),
-          lhsExpr,
-          lhsBits,
-          dataBits,
-          tempIndex,
-          failureReason,
-          ignoredSymbols,
-          subtreeSummaryCache,
-          replaySymbols,
-          preserveAssignmentScheduling);
-      },
+      [&]() { return replayBody(dataBits); },
       failureReason,
       [&](const Symbol& loopSymbol, int64_t loopValue) {
-        updateProceduralReplayLoopSymbolFinalValue(
-          design,
-          loopSymbol,
-          loopValue,
-          replaySymbols);
-      });
+        updateProceduralReplayLoopSymbolFinalValue(design, loopSymbol, loopValue, replaySymbols);
+      },
+      replayGuardedBody);
     if (!unrolled && functionFailures_.size() == mark && !activeCallSites_.empty()) {
       noteFunctionFailure(forStmt.sourceRange, "loop (" + failureReason + ")");
     }
@@ -1057,29 +1106,8 @@ bool SNLSVConstructorImpl::applyCombinationalStatementForLhs(
 
   if (current->kind == slang::ast::StatementKind::Conditional) {
     const auto& condStmt = current->as<slang::ast::ConditionalStatement>();
-    std::string conditionFailureReason;
-    SNLBitNet* conditionBit = nullptr;
-    {
-      const auto* savedActiveProceduralReplayLHS = activeProceduralReplayLHS_;
-      const auto* savedActiveProceduralReplayBits = activeProceduralReplayBits_;
-      activeProceduralReplayLHS_ = &lhsExpr;
-      // With preserved scheduling a condition reads the active value, not
-      // the non-blocking writes scheduled so far in dataBits.
-      activeProceduralReplayBits_ = preserveAssignmentScheduling
-        ? &getActiveProceduralReplayValue(lhsExpr, lhsBits) : &dataBits;
-      const auto activeProceduralReplayGuard = slang::ScopeGuard([&]() {
-        activeProceduralReplayLHS_ = savedActiveProceduralReplayLHS;
-        activeProceduralReplayBits_ = savedActiveProceduralReplayBits;
-      });
-      conditionBit = resolveCombinationalConditionNet(
-        design,
-        *condStmt.conditions[0].expr,
-        &conditionFailureReason);
-    }
-    if (!conditionBit) {
-      failureReason = conditionFailureReason;
-      return false;
-    }
+    auto* conditionBit = resolveCondition(*condStmt.conditions[0].expr);
+    if (!conditionBit) return false;
 
     auto* const0 = static_cast<SNLBitNet*>(getConstNet(design, false));
     auto* const1 = static_cast<SNLBitNet*>(getConstNet(design, true));
@@ -1778,12 +1806,16 @@ bool SNLSVConstructorImpl::hasOutputInstTermDriver(SNLBitNet* bit) const {
 
 std::vector<SNLBitNet*> SNLSVConstructorImpl::makeCombinationalInitialBits(
   SNLDesign* design,
-  const std::vector<SNLBitNet*>& lhsBits) {
+  const std::vector<SNLBitNet*>& lhsBits,
+  const std::vector<bool>& assignedBitMask) {
   auto* const0 = static_cast<SNLBitNet*>(getConstNet(design, false));
-  std::vector<SNLBitNet*> initialBits;
-  initialBits.reserve(lhsBits.size());
-  for (auto* bit : lhsBits) {
-    initialBits.push_back(hasOutputInstTermDriver(bit) ? bit : const0);
+  auto initialBits = lhsBits;
+  for (size_t i = 0; i < lhsBits.size(); ++i) {
+    // Bits outside this block's writes keep their design nets even when
+    // their drivers have yet to be lowered.
+    if (assignedBitMask[i] && !hasOutputInstTermDriver(lhsBits[i])) {
+      initialBits[i] = const0;
+    }
   }
   return initialBits;
 }
@@ -1904,12 +1936,14 @@ std::vector<bool> SNLSVConstructorImpl::makeProceduralAssignedBitMask(
   const Expression& lhsExpr,
   const std::vector<SNLBitNet*>& lhsBits,
   const std::unordered_set<const slang::ast::ValueSymbol*>* ignoredSymbols,
-  bool requireDefiniteAssignment) {
+  bool requireDefiniteAssignment,
+  bool checkRuntimeLoopBounds) {
   std::vector<bool> assignedMask(lhsBits.size(), false);
   const auto* current = unwrapStatement(stmt);
   auto mergeStatement = [&](const Statement& child) {
     const auto childMask = makeProceduralAssignedBitMask(
-      design, child, lhsExpr, lhsBits, ignoredSymbols, requireDefiniteAssignment);
+      design, child, lhsExpr, lhsBits, ignoredSymbols,
+      requireDefiniteAssignment, checkRuntimeLoopBounds);
     for (size_t bit = 0; bit < assignedMask.size(); ++bit) {
       assignedMask[bit] = assignedMask[bit] || childMask[bit];
     }
@@ -1919,10 +1953,18 @@ std::vector<bool> SNLSVConstructorImpl::makeProceduralAssignedBitMask(
       current->kind == slang::ast::StatementKind::ForeachLoop) {
     const auto& loop = *current;
     std::string reason;
-    if (!unrollStaticLoopStatement(loop, [&]() {
-          mergeStatement(getStaticLoopBody(loop));
-          return true;
-        }, reason)) {
+    const auto mergeBody = [&]() {
+      mergeStatement(getStaticLoopBody(loop));
+      return true;
+    };
+    std::function<bool(const Expression&)> mergeGuardedBody;
+    if (checkRuntimeLoopBounds) {
+      mergeGuardedBody = [&](const Expression&) {
+        // The loop can execute zero times.
+        return requireDefiniteAssignment || mergeBody();
+      };
+    }
+    if (!unrollStaticLoopStatement(loop, mergeBody, reason, {}, mergeGuardedBody)) {
       std::fill(assignedMask.begin(), assignedMask.end(), true); // LCOV_EXCL_LINE: Loop collection / replay rejects non-unrollable loops before mask construction.
     }
     return assignedMask;
@@ -1947,7 +1989,7 @@ std::vector<bool> SNLSVConstructorImpl::makeProceduralAssignedBitMask(
       if (requireDefiniteAssignment) {
         const auto falseMask = conditional.ifFalse
           ? makeProceduralAssignedBitMask(
-              design, *conditional.ifFalse, lhsExpr, lhsBits, ignoredSymbols, true)
+              design, *conditional.ifFalse, lhsExpr, lhsBits, ignoredSymbols, true, checkRuntimeLoopBounds)
           : std::vector<bool>(lhsBits.size(), false);
         for (size_t bit = 0; bit < assignedMask.size(); ++bit) {
           assignedMask[bit] = assignedMask[bit] && falseMask[bit];
@@ -2005,7 +2047,7 @@ std::vector<bool> SNLSVConstructorImpl::makeProceduralAssignedBitMask(
       mergeStatement(*fallback);
       for (const auto& item : caseStmt.items) {
         const auto itemMask = makeProceduralAssignedBitMask(
-          design, *item.stmt, lhsExpr, lhsBits, ignoredSymbols, true);
+          design, *item.stmt, lhsExpr, lhsBits, ignoredSymbols, true, checkRuntimeLoopBounds);
         for (size_t bit = 0; bit < assignedMask.size(); ++bit) {
           assignedMask[bit] = assignedMask[bit] && itemMask[bit];
         }
@@ -2494,7 +2536,10 @@ bool SNLSVConstructorImpl::readsOnlyWrittenProceduralBits(
         std::string unusedReason;
         return unrollStaticLoopStatement(*current, [&]() {
           return analyze(analyze, getStaticLoopBody(*current), written);
-        }, unusedReason);
+        }, unusedReason, {}, [&](const Expression& stop) {
+          auto onEntry = written;
+          return canRead(stop, written) && analyze(analyze, getStaticLoopBody(*current), onEntry);
+        });
       }
       case Kind::VariableDeclaration: {
         const auto* initializer = current->as<slang::ast::VariableDeclStatement>().symbol.getInitializer();
@@ -2540,62 +2585,6 @@ bool SNLSVConstructorImpl::readsOnlyWrittenProceduralBits(
   return analyze(analyze, stmt, written);
 }
 
-void SNLSVConstructorImpl::collectGuardedForLoops(
-  const Statement& stmt,
-  GuardedForLoops& loops) {
-  using namespace slang::ast;
-  auto visitor = slang::ast::makeVisitor(
-    [&](auto& visitor, const ForLoopStatement& loop) {
-      visitor.visitDefault(loop);
-      const auto limit = getRuntimeForLoopLimit(loop);
-      if (!limit || (limit->bound.kind != SymbolKind::Net &&
-                     limit->bound.kind != SymbolKind::Variable)) return;
-
-      const Symbol* index = nullptr;
-      int64_t initial = 0;
-      bool execute = false;
-      std::string reason;
-      if (!extractForLoopControl(loop, index, initial, reason) || initial < 0 ||
-          evaluateForLoopStopCondition(*loop.stopExpr, *index, initial, execute, reason)) return;
-
-      // Independent guards preserve loop exit only when the original test
-      // cannot become true again after failing. The index increases without
-      // wrapping, and the bound must stay fixed throughout the loop.
-      bool safe = true;
-      const auto checkWrite = [&](const Expression& lhs) {
-        const ValueSymbol* root = nullptr;
-        if (tryGetRootValueSymbolReference(lhs, root)) {
-          safe &= root != index && root != &limit->bound;
-        } else {
-          std::unordered_set<const ValueSymbol*> symbols;
-          collectExpressionRootValueSymbols(lhs, symbols);
-          safe &= !symbols.contains(&index->as<ValueSymbol>()) &&
-                  !symbols.contains(&limit->bound);
-        }
-      };
-      auto effects = slang::ast::makeVisitor(
-        [&](auto& visitor, const AssignmentExpression& assignment) {
-          checkWrite(assignment.left());
-          visitor.visitDefault(assignment);
-        },
-        [&](auto& visitor, const UnaryExpression& unary) {
-          using Op = UnaryOperator;
-          if (unary.op == Op::Preincrement || unary.op == Op::Postincrement ||
-              unary.op == Op::Predecrement || unary.op == Op::Postdecrement) {
-            checkWrite(unary.operand());
-          }
-          visitor.visitDefault(unary);
-        },
-        [&](auto&, const CallExpression& call) { safe &= isPureProceduralValue(call); },
-        [&](auto&, const BreakStatement&) { safe = false; },
-        [&](auto&, const ContinueStatement&) { safe = false; },
-        [&](auto&, const ReturnStatement&) { safe = false; });
-      loop.body.visit(effects);
-      if (safe) loops.try_emplace(&loop, loop, ForLoopRange{initial, limit->exclusiveUpperBound});
-    });
-  stmt.visit(visitor);
-}
-
 bool SNLSVConstructorImpl::lowerCombinationalProceduralBlock(
   SNLDesign* design,
   const Statement& stmt,
@@ -2603,12 +2592,6 @@ bool SNLSVConstructorImpl::lowerCombinationalProceduralBlock(
   std::string& failureReason,
   const std::unordered_set<const slang::ast::ValueSymbol*>* ignoredSymbols,
   bool allowNonBlockingAssignments) {
-  GuardedForLoops guardedLoops;
-  collectGuardedForLoops(stmt, guardedLoops);
-  const auto* savedGuardedLoops = activeGuardedForLoops_;
-  activeGuardedForLoops_ = &guardedLoops;
-  const auto loopGuard = slang::ScopeGuard([&]() { activeGuardedForLoops_ = savedGuardedLoops; });
-
   NLID::DesignObjectID firstInstanceID = 0;
   for (auto* instance : design->getInstances()) {
     firstInstanceID = std::max(firstInstanceID, instance->getID() + 1);
@@ -2690,7 +2673,8 @@ bool SNLSVConstructorImpl::lowerCombinationalProceduralBlock(
           &failureReason,
           true,
           false,
-          ignoredSymbols)) {
+          ignoredSymbols,
+          true)) {
       return false;
     }
   }
@@ -2726,9 +2710,9 @@ bool SNLSVConstructorImpl::lowerCombinationalProceduralBlock(
     std::string resolutionFailure;
     if (!resolveAssignmentLHSBits(design, *lhs, bits, &resolutionFailure, true)) continue;
     const auto assigned = makeProceduralAssignedBitMask(
-      design, stmt, *lhs, bits, ignoredSymbols);
+      design, stmt, *lhs, bits, ignoredSymbols, false, true);
     const auto definite = makeProceduralAssignedBitMask(
-      design, stmt, *lhs, bits, ignoredSymbols, true);
+      design, stmt, *lhs, bits, ignoredSymbols, true, true);
     std::ostringstream missing;
     bool checkedTemporary = false;
     for (size_t bit = 0; bit < bits.size(); ++bit) {
@@ -2830,9 +2814,9 @@ bool SNLSVConstructorImpl::lowerCombinationalProceduralBlock(
         stmt,
         *lhsExpr,
         lhsBits,
-        ignoredSymbols);
+        ignoredSymbols, false, true);
       std::vector<SNLBitNet*> dataBits =
-        makeCombinationalInitialBits(design, lhsBits);
+        makeCombinationalInitialBits(design, lhsBits, assignedBitMask);
       ProceduralReplayEnv replayEnv;
       if (trackedSymbol) {
         replayEnv[trackedSymbol] = dataBits;
@@ -2875,7 +2859,7 @@ bool SNLSVConstructorImpl::lowerCombinationalProceduralBlock(
       }
       if (clippedWrite) {
         const auto definiteMask = makeProceduralAssignedBitMask(
-          design, stmt, *lhsExpr, lhsBits, ignoredSymbols, true);
+          design, stmt, *lhsExpr, lhsBits, ignoredSymbols, true, true);
         for (size_t bit = 0; bit < lhsBits.size(); ++bit) {
           if (assignedBitMask[bit] && !definiteMask[bit]) {
             failureReason = "ignored constant select write leaves combinational target incompletely assigned: " +

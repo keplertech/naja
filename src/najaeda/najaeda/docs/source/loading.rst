@@ -559,14 +559,16 @@ iteration for multiple indices and support for omitted indices. Named blocks
 and compound assignments use the same lowering as in ``for`` loops. Dynamically
 sized iterated dimensions are rejected; the unroll limit is 4096 body executions.
 
-Combinational ``for`` loops can also use an unsigned signal as a runtime upper
-bound. The loop must declare its index with a nonnegative constant initializer
-and increment it by one without wrapping. Naja uses the bound's bit width to
-limit unrolling to at most 4096 iterations and guards each iteration with the
-original ``<`` or ``<=`` comparison, including the equivalent reversed forms.
-The body must leave the index and bound unchanged and must have no early exits.
-The guards follow the existing combinational lowering for binary signal values.
-Unsupported loop bounds produce a load diagnostic.
+In ``always_comb``, a ``for`` loop can use an unsigned integral variable or
+net as a runtime upper bound. The loop must declare its index with a
+nonnegative constant initializer and increment it by one without wrapping.
+Naja uses the bound's bit width to limit unrolling to at most 4096 iterations.
+Each iteration tests the original ``<`` or ``<=`` comparison, including the
+equivalent reversed forms, against the current blocking values. The first
+failed test prevents all later iterations, even when the body updates the
+bound. The body must leave the index unchanged. Runtime-bounded loops with
+``break`` or ``continue``, or loops whose bounds cannot be resolved, produce
+a load diagnostic.
 
 SystemVerilog addition, subtraction, multiplication and dynamic shifts
 use compact canonical NLDB0 primitives. Arithmetic operands are sized and

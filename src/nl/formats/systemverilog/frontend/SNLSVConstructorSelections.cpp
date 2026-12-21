@@ -1777,7 +1777,14 @@ bool SNLSVConstructorImpl::tryApplyNestedPackedVectorUpdate(
   for (const auto& step : steps) {
     Frame frame;
     frame.base = selected;
-    if (step.element || (step.range && hasDynamicSelectionInLHS(*step.range))) {
+    int32_t constantIndex = 0;
+    // A fixed element can be gathered and written back directly. Only the
+    // dynamic dimension needs a vector primitive and its full input cone.
+    const bool fixedElement = step.element &&
+      getConstantInt32(step.element->selector(), constantIndex) &&
+      step.element->value().type->getCanonicalType().getFixedRange().containsPoint(constantIndex);
+    if ((step.element && !fixedElement) ||
+        (step.range && hasDynamicSelectionInLHS(*step.range))) {
       const auto& value = step.element ? step.element->value() : step.range->value();
       const auto& selector = step.element ? step.element->selector() : step.range->left();
       const auto range = value.type->getCanonicalType().getFixedRange();
@@ -2605,12 +2612,14 @@ bool SNLSVConstructorImpl::tryApplyCombinationalRangeSelectAssignmentForLhs(
   auto assignedSourceRange = getSourceRange(assignedLHS);
 
   const auto sliceElements = *selectedWidth / elementWidth;
+  const bool ascending = !baseType.getFixedRange().isDescending();
   const auto collectSliceOffsets =
-    [&](int64_t lsbIndex, std::vector<size_t>& offsets) {
+    [&](int64_t lowestIndex, std::vector<size_t>& offsets) {
       offsets.clear();
       offsets.reserve(*selectedWidth);
       for (size_t elem = 0; elem < sliceElements; ++elem) {
-        const int64_t elemIndex = lsbIndex + static_cast<int64_t>(elem);
+        const auto position = ascending ? sliceElements - 1 - elem : elem;
+        const int64_t elemIndex = lowestIndex + static_cast<int64_t>(position);
         if (elemIndex < std::numeric_limits<int32_t>::min() ||
             elemIndex > std::numeric_limits<int32_t>::max()) {
           return false; // LCOV_EXCL_LINE

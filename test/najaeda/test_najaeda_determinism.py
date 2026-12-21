@@ -816,6 +816,30 @@ module top(input logic a, valid, input logic [1:0] select,
 endmodule
 """)
 
+    def test_systemverilog_disjoint_combinational_writes(self):
+        self.check_determinism("sv", """
+module top(
+  input logic a, b,
+  input logic [1:0] index,
+  input logic [1:0][0:2] seed,
+  output logic y,
+  output logic [1:0][0:2] result
+);
+  logic [0:3] v;
+  assign v[3] = a;
+  for (genvar i = 0; i < 3; ++i) begin : stage
+    always_comb v[i] = v[i+1] ^ b;
+  end
+  assign y = v[0];
+  for (genvar j = 0; j < 2; ++j) begin : element
+    always_comb begin
+      result[j] = seed[j];
+      result[j][index] = y;
+    end
+  end
+endmodule
+""")
+
     def test_systemverilog_exhaustive_case_empty_default(self):
         self.check_determinism("sv", """
 module top(input bit [1:0] select, input logic [2:0] data, output logic [2:0] y);
@@ -1085,13 +1109,14 @@ module top(input logic [3:0] a, input logic [1:0] count, output logic [3:0] y);
 endmodule
 """)
 
-    def test_systemverilog_combinational_runtime_loop_bound(self):
+    def test_systemverilog_always_comb_runtime_loop_bound(self):
         self.check_determinism("sv", """
-module top(input logic [4:0] a, input logic [1:0] count, output logic [4:0] y);
+module top(input logic [6:0] data, input logic [1:0] count, offset,
+           output logic [3:0] y);
   always_comb begin
-    y = a;
-    for (int i = 1; i <= count; ++i)
-      y[i] = y[i - 1] ^ a[i];
+    y = 4'b0101;
+    for (int i = 0; i <= count; ++i)
+      y[i] = data[offset + i];
   end
 endmodule
 """)
