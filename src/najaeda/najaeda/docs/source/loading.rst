@@ -78,7 +78,9 @@ API; see :doc:`raw_api`. Names do not replace that metadata. Supported generic
 types remain subject to each frontend's language subset. VHDL logic generics
 preserve supported X/Z constants. VHDL logic generics use the synthesis mapping
 ``L`` to zero, ``H`` to one, and ``U``, ``W`` and ``-`` to X.
-Unsupported composite generic types produce diagnostics.
+Static record and user-defined array generics use hash-based specialization
+names when a suffix is needed. Array bounds and direction contribute to the
+identity of unconstrained array generics.
 VHDL real generics support finite static real expressions; they do not imply
 real-valued hardware support. Enumeration generics use their declared literal names.
 
@@ -1400,7 +1402,17 @@ Boolean values remain distinct from integers: ``0``/``1`` cannot replace
 ``false``/``true``. Boolean specializations have separate cached models, and
 conditions can select generate branches or drive supported boolean expressions.
 Required boolean generics follow the same deferred dependency-loading convention
-as required integer generics. Vector generic values are not yet supported.
+as required integer generics.
+
+VHDL generics also accept constrained logic vectors and supported static
+records and user-defined arrays, including arrays of records. An unconstrained
+array generic takes its bounds and direction from its actual or default.
+A positional aggregate derives bounds from the index subtype. Use a typed
+constant with explicit bounds for a named aggregate passed to an unconstrained
+formal. A constrained formal uses its declared bounds and binds values by
+position. During elaboration, array attributes can size ports or set generate
+ranges, and record fields can supply constant operands. Null composite generic
+values and runtime actuals are rejected.
 
 Default component binding resolves each component generic from the instance's
 actual or, when omitted, its component declaration default. Those values bind to

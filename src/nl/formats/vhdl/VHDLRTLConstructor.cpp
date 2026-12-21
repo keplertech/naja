@@ -290,6 +290,7 @@ struct GenericValue {
   std::optional<std::string> bits;
   std::optional<std::string> text;
   std::optional<double> real;
+  std::optional<Shape> compositeShape;
 };
 using GenericValues = std::map<std::string, GenericValue>;
 
@@ -347,9 +348,14 @@ class RTLConstructor {
       const bool vector = type == "bit_vector" || type == "std_logic_vector" ||
           type == "std_ulogic_vector" || type == "unsigned" || type == "signed";
       const bool logic = type == "bit" || type == "std_logic" || type == "std_ulogic";
+      const auto resolvedType = resolveSubtype(generic.type);
+      const auto base = key(resolvedType.name);
+      const bool composite = arrays_.contains(base) || records_.contains(base);
+      const bool unconstrained = arrays_.contains(base) && arrayDeclarations_.at(base)->indexSubtype &&
+          !resolvedType.constraint;
       const bool enumeration = enumerations_.contains(type);
-      if (!vector && !logic && !enumeration && type != "real" && type != "integer" && type != "natural" && type != "positive" && type != "boolean" && type != "string")
-        fail("RTL generics require an integer subtype, boolean, real, enumeration, string, bit, or constrained logic vector");
+      if (!composite && !vector && !logic && !enumeration && type != "real" && type != "integer" && type != "natural" && type != "positive" && type != "boolean" && type != "string")
+        fail("RTL generics require an integer subtype, boolean, real, enumeration, string, bit, constrained logic vector, or supported composite type");
       std::optional<Shape> target;
       if (type == "string") {
         if (generic.type.constraint) fail("constrained string generics are unsupported");
@@ -357,9 +363,9 @@ class RTLConstructor {
       } else if (type == "real") {
         if (generic.type.constraint) fail("constrained real generics are unsupported");
         target = Shape{{"real"}, {}};
-      } else if (vector || logic || enumeration) {
-        target = shape(generic.type);
-        target->size();
+      } else if (composite || vector || logic || enumeration) {
+        target = shape(generic.type, unconstrained);
+        if (!unconstrained) target->size();
       }
       for (const auto& name : generic.names) {
         DiagnosticScope location(name.span);
@@ -368,13 +374,24 @@ class RTLConstructor {
           fail("missing generic value: " + id);
         if (interfaceBindings_->names.contains(id)) fail("duplicate generic");
         const auto* expected = target ? &*target : nullptr;
+        const auto* openArray = unconstrained ? arrayDeclarations_.at(base) : nullptr;
         if (genericOverrides_.contains(id) && genericActual_)
-          genericOverrides_.at(id) = genericActual_(id, expected);
-        const auto value = genericOverrides_.contains(id) ? genericOverrides_.at(id) :
-            genericValue(*generic.defaultValue, expected);
+          genericOverrides_.at(id) = genericActual_(id, expected, openArray);
+        auto value = genericOverrides_.contains(id) ? genericOverrides_.at(id) :
+            genericValue(*generic.defaultValue, expected, openArray);
+        if (composite) {
+          if (!value.compositeShape || !value.bits ||
+              (openArray && value.compositeShape->ranges.empty()))
+            fail("composite generic type mismatch: " + id);
+          auto effective = *target;
+          if (openArray) effective.ranges.front() = value.compositeShape->ranges.front();
+          if (!compatible(effective, *value.compositeShape) || effective.size() != value.bits->size())
+            fail("composite generic type or length mismatch: " + id);
+          value.compositeShape = std::move(effective);
+        }
         if (retainingIntent()) {
           auto record = intentDeclaration(name, "generic");
-          record["declared_type"] = declaredTypeIntent(generic.type, target ? &*target : nullptr);
+          record["declared_type"] = declaredTypeIntent(generic.type, unconstrained ? nullptr : expected);
           record["default_expression"] = expressionIntent(generic.defaultValue.get());
           record["overridden"] = genericOverrides_.contains(id);
           if (value.real) {
@@ -384,11 +401,12 @@ class RTLConstructor {
           else if (value.bits) {
             record["effective_value"] = *value.bits;
             record["value_format"] = "bits_in_declaration_order";
+            if (value.compositeShape) record["resolved_type"] = shapeIntent(*value.compositeShape);
           } else if (value.scalar.boolean) record["effective_value"] = bool(value.scalar.value);
           else record["effective_value"] = value.scalar.value;
           if (!genericOverrides_.contains(id)) record["default_value"] = record["effective_value"];
           else if (!generic.defaultValue) record["default_value_status"] = "absent";
-          else if (generic.defaultValue && pureIntentScalar(*generic.defaultValue)) {
+          else if (!composite && pureIntentScalar(*generic.defaultValue)) {
             try {
               const auto defaultValue = scalar(*generic.defaultValue);
               record["default_value"] = defaultValue.boolean ? Intent(bool(defaultValue.value)) : Intent(defaultValue.value);
@@ -416,6 +434,9 @@ class RTLConstructor {
           parameter.literal += '"';
           const auto readableString = SNLHDLSpecialization::identifierValue(*value.text);
           if (readableString == *value.text) parameter.nameValue = readableString;
+        } else if (value.compositeShape) {
+          size_t offset = 0;
+          parameter.literal = compositeLiteral(*value.compositeShape, *value.bits, offset);
         } else if (value.bits && enumeration) {
           size_t index = 0;
           for (const char bit : *value.bits) index = 2 * index + (bit == '1');
@@ -434,6 +455,11 @@ class RTLConstructor {
           parameter.nameValue = SNLHDLSpecialization::integerValue(parameter.literal);
         }
         parameter.identity = type + ":" + parameter.literal;
+        if (openArray) {
+          const auto& bounds = value.compositeShape->ranges.front();
+          parameter.identity += ":" + std::to_string(bounds.left) + (bounds.ascending ? " to " : " downto ") +
+              std::to_string(bounds.right);
+        }
         specializationParameters_.push_back(std::move(parameter));
         interfaceBindings_->declare(id);
         if (retainingIntent()) intentBindings_[id] = intentDeclarations_.back();
@@ -443,10 +469,13 @@ class RTLConstructor {
         } else if (type == "string") {
           if (!value.text) fail("string generic requires a static string value: " + id);
           strings_.emplace(id, *value.text);
-        } else if (vector || logic || enumeration) {
-          if (!value.bits || value.bits->size() != target->size()) fail("vector generic type or length mismatch: " + id);
-          Value object{*target, {}};
-          for (char bit : *value.bits) object.bits.push_back(logicLiteral(bit, *target));
+        } else if (composite || vector || logic || enumeration) {
+          const auto& objectShape = composite ? *value.compositeShape : *target;
+          if (!value.bits || value.bits->size() != objectShape.size()) fail("vector generic type or length mismatch: " + id);
+          Value object{objectShape, {}};
+          const Shape logicBit{{"std_logic"}, {}};
+          for (char bit : *value.bits)
+            object.bits.push_back(logicLiteral(bit, composite ? logicBit : objectShape));
           objects_.emplace(id, Object{std::move(object), false, false, false, true});
         } else {
           if (value.real || value.text || value.bits || value.scalar.boolean != (type == "boolean")) fail("generic value type mismatch: " + id);
@@ -574,23 +603,89 @@ class RTLConstructor {
     return value;
   }
 
-  GenericValue genericValue(const Expr& actual, const Shape* expected) {
+  std::string compositeLiteral(const Shape& type, const std::string& bits, size_t& offset) {
+    if (!type.ranges.empty()) {
+      if (type.declarations.empty() || !type.declarations.front()) {
+        const auto width = type.size();
+        const auto literal = "\"" + bits.substr(offset, width) + "\"";
+        offset += width;
+        return literal;
+      }
+      auto element = type;
+      element.removeOuterType();
+      element.ranges.erase(element.ranges.begin());
+      const auto& bounds = type.ranges.front();
+      std::string literal = "(";
+      for (size_t i = 0; i < bounds.size(); ++i) {
+        if (i) literal += ", ";
+        if (bounds.size() == 1) {
+          literal += bounds.indexEnumeration ? key(bounds.indexEnumeration->literals.at(bounds.left)) :
+              std::to_string(bounds.left);
+          literal += " => ";
+        }
+        literal += compositeLiteral(element, bits, offset);
+      }
+      return literal + ")";
+    }
+    if (!type.fields.empty()) {
+      std::string literal = "(";
+      for (const auto& [name, field] : type.fields) {
+        if (literal.size() > 1) literal += ", ";
+        literal += name + " => " + compositeLiteral(*field, bits, offset);
+      }
+      return literal + ")";
+    }
+    if (type.integerWidth || type.enumeration) {
+      const auto width = type.size();
+      int64_t value = type.signedInteger && bits.at(offset) == '1' ? -1 : 0;
+      for (size_t i = 0; i < width; ++i) value = value * 2 + (bits.at(offset++) == '1');
+      if (type.enumeration) return key(type.enumeration->literals.at(value));
+      return std::to_string(value);
+    }
+    const auto bit = bits.at(offset++);
+    if (type.types.front() == "boolean") return bit == '1' ? "true" : "false";
+    return std::string{"'"} + bit + "'";
+  }
+
+  GenericValue genericValue(const Expr& actual, const Shape* expected,
+                            const vhdl::ArrayTypeDeclaration* openArray) {
     DiagnosticScope location(actual.span);
     if (expected && expected->types == std::vector<std::string>{"real"})
       return {{}, {}, {}, realValue(actual)};
     if (expected && expected->types == std::vector<std::string>{"string"})
       return {{}, {}, stringValue(actual)};
     if (!expected) return {scalar(actual), {}};
-    const auto value = expression(actual, State{}, expected);
+    const bool composite = !expected->declarations.empty();
+    auto effective = *expected;
+    const auto value = [&] {
+      if (!openArray) return expression(actual, State{}, expected);
+      if (actual.kind == Expr::Kind::Aggregate || actual.kind == Expr::Kind::Others) {
+        const auto subtype = key(*openArray->indexSubtype);
+        const auto* enumeration = effective.ranges.front().indexEnumeration;
+        const int64_t lower = subtype == "positive" ? 1 : subtype == "integer" ? INT32_MIN : 0;
+        const int64_t upper = enumeration ? int64_t(enumeration->literals.size()) - 1 : INT32_MAX;
+        effective.ranges.front() = positionalArrayBounds(actual, lower, upper, enumeration);
+        return expression(actual, State{}, &effective);
+      }
+      auto actualValue = expression(actual, State{});
+      if (actualValue.shape.ranges.empty()) fail("unconstrained array generic requires an array actual");
+      effective.ranges.front() = actualValue.shape.ranges.front();
+      if (!compatible(effective, actualValue.shape)) fail("composite generic type or length mismatch");
+      return actualValue;
+    }();
+    if (composite && (!effective.size() || value.shape.dynamicBounds))
+      fail("composite generic requires non-null static bounds");
     std::string bits;
     for (auto* bit : value.bits) {
       const auto binary = constantValue(bit);
       if (binary) bits += *binary ? '1' : '0';
       else if (bit && bit->isConstantX()) bits += 'X';
       else if (bit && bit->isConstantZ()) bits += 'Z';
-      else fail("logic generic actual must be static");
+      else fail(composite ? "composite generic actual must be static" : "logic generic actual must be static");
     }
-    return {{}, std::move(bits)};
+    GenericValue result{{}, std::move(bits)};
+    if (composite) result.compositeShape = std::move(effective);
+    return result;
   }
 
   const auto& getInitializationFiles() const { return *initializationFiles_; }
@@ -1901,6 +1996,17 @@ class RTLConstructor {
     if (type.constraint) range(*type.constraint).position(value);
   }
 
+  Range positionalArrayBounds(const Expr& value, int64_t lower, int64_t upper,
+                              const vhdl::EnumerationTypeDeclaration* enumeration = nullptr) {
+    if (value.kind != Expr::Kind::Aggregate || value.elements.empty() ||
+        std::any_of(value.elements.begin(), value.elements.end(),
+            [](const auto& item) { return item->kind == Expr::Kind::Association; }))
+      fail("unconstrained array requires a positional aggregate or explicit bounds");
+    const auto right = lower + int64_t(value.elements.size()) - 1;
+    if (right > upper) fail("array bounds violate the index subtype");
+    return {lower, right, true, enumeration};
+  }
+
   Range constantBounds(const vhdl::ArrayTypeDeclaration& array,
                        const vhdl::TypeMark& type, const Expr& value, StaticScope* scope = nullptr) {
     if (!array.indexSubtype) {
@@ -1921,13 +2027,7 @@ class RTLConstructor {
       fail("unsupported static integer table index subtype: " + subtype);
     const int64_t lower = subtype == "natural" ? 0 : subtype == "positive" ? 1 : INT32_MIN;
     if (type.constraint) bounds = scope ? staticRange(*type.constraint, scope) : range(*type.constraint);
-    else {
-      if (value.kind != Expr::Kind::Aggregate || value.elements.empty() ||
-          std::any_of(value.elements.begin(), value.elements.end(),
-              [](const auto& item) { return item->kind == Expr::Kind::Association; }))
-        fail("unconstrained array constant requires a positional aggregate or explicit bounds");
-      bounds = {lower, lower + int64_t(value.elements.size()) - 1, true};
-    }
+    else bounds = positionalArrayBounds(value, lower, INT32_MAX);
     if (bounds.left < lower || bounds.right < lower || bounds.left > INT32_MAX || bounds.right > INT32_MAX)
       fail("array bounds violate the index subtype");
     return bounds;
@@ -2306,15 +2406,17 @@ class RTLConstructor {
       } else {
         componentScope.inheritStaticScope(*this);
       }
-      componentScope.genericActual_ = [&](const std::string& name, const Shape* expected) {
-        return genericValue(*actuals.at(name), expected);
+      componentScope.genericActual_ = [&](const std::string& name, const Shape* expected,
+                                         const vhdl::ArrayTypeDeclaration* openArray) {
+        return genericValue(*actuals.at(name), expected, openArray);
       };
       componentScope.prepareEntity();
       overrides = componentScope.resolvedGenerics_;
     }
     RTLConstructor childScope(design_, *entity, architecture_, syntax_, libraryContext_, overrides, build_);
-    if (!instance.component) childScope.genericActual_ = [&](const std::string& name, const Shape* expected) {
-      return genericValue(*actuals.at(name), expected);
+    if (!instance.component) childScope.genericActual_ = [&](const std::string& name, const Shape* expected,
+                                                           const vhdl::ArrayTypeDeclaration* openArray) {
+      return genericValue(*actuals.at(name), expected, openArray);
     };
     if (primitive) {
       childScope.stdLogic_ = stdLogic_ || generatedInterface;
@@ -2325,25 +2427,6 @@ class RTLConstructor {
     }
     childScope.prepareEntity();
     overrides = childScope.genericOverrides_;
-    const auto parentObjects = objects_;
-    const auto parentIntegers = integers_;
-    const auto parentBooleans = booleans_;
-    const auto parentStrings = strings_;
-    const auto parentReals = reals_;
-    for (const auto& generic : entity->generics)
-      for (const auto& name : generic.names) {
-        const auto id = key(name);
-        integers_.erase(id);
-        booleans_.erase(id);
-        strings_.erase(id);
-        reals_.erase(id);
-        objects_.erase(id);
-        if (childScope.objects_.contains(id)) objects_[id] = childScope.objects_.at(id);
-        else if (childScope.booleans_.contains(id)) booleans_[id] = childScope.booleans_.at(id);
-        else if (childScope.strings_.contains(id)) strings_[id] = childScope.strings_.at(id);
-        else if (childScope.reals_.contains(id)) reals_[id] = childScope.reals_.at(id);
-        else integers_[id] = childScope.integers_.at(id);
-      }
     std::map<std::string, Shape> formalShapes;
     for (const auto& port : entity->ports)
       for (const auto& name : port.names) formalShapes.emplace(key(name), childScope.shape(port.type));
@@ -2355,7 +2438,7 @@ class RTLConstructor {
       std::set<std::string> declaredPorts;
       for (const auto& port : component.ports) for (const auto& name : port.names) {
         const auto id = key(name);
-        const auto declaredShape = shape(port.type);
+        const auto declaredShape = componentDefaultScope->shape(port.type);
         if (!declaredPorts.insert(id).second || !modes.contains(id) || modes.at(id) != port.mode ||
             !compatible(declaredShape, formalShapes.at(id))) fail("component port interface mismatch");
         // Formal selections name the component interface; binding to the entity
@@ -2374,11 +2457,6 @@ class RTLConstructor {
             fail("component generic interface mismatch: " + id);
         }
     }
-    objects_ = parentObjects;
-    integers_ = parentIntegers;
-    booleans_ = parentBooleans;
-    strings_ = parentStrings;
-    reals_ = parentReals;
     auto* model = primitive ? primitive : build_(targetLibrary, key(instance.entity), overrides);
     if (const auto* property = dynamic_cast<RTLSourceProperty*>(model->getProperty("VHDLRTLSource")))
       for (const auto& [path, content] : property->initializationFiles) {
@@ -4301,7 +4379,7 @@ class RTLConstructor {
             range.ascending};
   }
 
-  Shape shape(const vhdl::TypeMark& original) {
+  Shape shape(const vhdl::TypeMark& original, bool allowUnconstrainedArray = false) {
     const bool alias = subtypes_.contains(key(original.name));
     const auto type = resolveSubtype(original);
     DiagnosticScope location(type.name.span);
@@ -4326,7 +4404,10 @@ class RTLConstructor {
       auto result = found->second;
       const auto& declaration = *arrayDeclarations_.at(name);
       if (declaration.indexSubtype) {
-        if (!type.constraint) fail("unconstrained array object requires bounds");
+        if (!type.constraint) {
+          if (!allowUnconstrainedArray) fail("unconstrained array object requires bounds");
+          return result;
+        }
         Expr unused;
         result.ranges.front() = constantBounds(declaration, type, unused);
       } else if (type.constraint) fail("reconstraining an array type is not supported");
@@ -6012,8 +6093,11 @@ class RTLConstructor {
         if ((left.shape.enumeration || right.shape.enumeration) && !comparison)
           fail("enumeration operators currently support only equality and inequality");
         if (comparison) {
-          if (ordering && !left.shape.integerWidth && !left.shape.enumeration &&
-              !(unsigned_ && left.shape.types.front() == "std_logic_vector"))
+          // For equal-length binary std_logic_vectors, predefined
+          // lexicographic ordering is equivalent to an unsigned comparison.
+          const bool logicVector = left.shape.types.front() == "std_logic_vector" &&
+              left.shape.ranges.size() == 1;
+          if (ordering && !left.shape.integerWidth && !left.shape.enumeration && !logicVector)
             fail("ordering requires numeric vectors or hardware integers");
           auto* result = usedWidth ? compareBits(left.bits, right.bits, expr.text, left.shape.integerWidth != 0) : constant(false);
           value = {{{"boolean"}, {}}, {result}};
@@ -7317,7 +7401,7 @@ class RTLConstructor {
   GenericValues genericOverrides_;
   GenericValues resolvedGenerics_;
   std::vector<SNLHDLParameter> specializationParameters_;
-  std::function<GenericValue(const std::string&, const Shape*)> genericActual_;
+  std::function<GenericValue(const std::string&, const Shape*, const vhdl::ArrayTypeDeclaration*)> genericActual_;
   std::function<SNLDesign*(NLLibrary*, const std::string&, const GenericValues&)> build_;
   std::set<std::pair<NLLibrary*, std::string>> imported_;
   std::map<std::string, const vhdl::EntityDeclaration*> components_;

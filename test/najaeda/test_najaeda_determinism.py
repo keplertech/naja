@@ -2543,6 +2543,33 @@ begin
 end;
 """)
 
+    def test_vhdl_composite_generic_specializations(self):
+        self.check_determinism("vhd_intent", """
+package settings is
+  type item_t is record
+    invert : boolean;
+    mask : bit_vector(2 downto 0);
+  end record;
+  type items_t is array (positive range <>) of item_t;
+  constant base : items_t(1 to 2) := ((true, "001"), (false, "110"));
+  constant shifted : items_t(9 downto 8) := ((true, "001"), (false, "110"));
+end;
+use work.settings.all;
+entity leaf is generic(items : items_t := base);
+  port(a : in bit_vector(2 downto 0); y : out bit_vector(items'range)); end;
+architecture rtl of leaf is begin
+  g: for i in items'range generate
+    y(i) <= '1' when (a = items(i).mask) xor items(i).invert else '0';
+  end generate;
+end;
+use work.settings.all;
+entity top is port(a : in bit_vector(2 downto 0); y, z : out bit_vector(1 downto 0)); end;
+architecture rtl of top is begin
+  u: entity work.leaf port map(a, y);
+  v: entity work.leaf generic map(shifted) port map(a, z);
+end;
+""")
+
     def test_vhdl_component_generic_defaults(self):
         self.check_determinism("vhd", """
 package settings is constant base : natural := 5; end;
