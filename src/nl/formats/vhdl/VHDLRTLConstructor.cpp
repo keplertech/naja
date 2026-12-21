@@ -686,12 +686,12 @@ class RTLConstructor {
     declarations(architecture_.arrayTypes, architecture_.constants, architecture_.recordTypes,
                  architecture_.signals, architecture_.enumerationTypes, architecture_.functions, architecture_.subtypes,
                  &architectureBindings, architecture_.aliases, architecture_.sharedVariables);
-    inferMemories();
+    inferMemories(architecture_);
     checkLabels(architecture_);
     State empty;
     for (const auto& assignment : architecture_.assignments)
       concurrent(assignment, empty);
-    for (const auto& generate : architecture_.generates) lowerGenerate(generate, empty);
+    lowerNestedScopes(architecture_, empty, "");
     for (const auto& instance : architecture_.instantiations) lowerInstance(instance);
     for (const auto& process : architecture_.processes)
       if (!lowerSharedMemoryPort(process)) lowerProcess(process);
@@ -757,6 +757,10 @@ class RTLConstructor {
         for (const auto& function : process.functions) addScope(function.span, function.name.spelling, "subprogram");
       }
       for (const auto& function : scope.functions) addScope(function.span, function.name.spelling, "subprogram");
+      for (const auto& block : scope.blocks) {
+        addScope(block.span, block.label.spelling, "block");
+        self(self, block);
+      }
       for (const auto& generate : scope.generates) {
         self(self, generate);
         for (const auto& branch : generate.alternatives) self(self, branch);
@@ -1313,7 +1317,7 @@ class RTLConstructor {
   // unrolled partial writes must share an address, checked during lowering.
   // Whole-word writes inside loops keep register lowering. Initial contents
   // belong to the inferred memory, without allocating per-word signal nets.
-  void inferMemories(const vhdl::GenerateStatement* scope = nullptr, std::set<std::string>* names = nullptr) {
+  void inferMemories(const auto& scope, std::set<std::string>* names = nullptr) {
     // A record field owns storage just like an ordinary array signal. Retain
     // the record's layout for other fields, but infer its array leaves using
     // the same write census and bounds contract as top-level arrays.
@@ -1385,36 +1389,47 @@ class RTLConstructor {
           for (const auto& body : statement.caseBodies) scan(body, process, loop);
         }
       };
-      for (const auto& process : scope ? scope->processes : architecture_.processes) {
+      for (const auto& process : scope.processes) {
         scan(process.statements, &process, false);
         scan(process.resetStatements, &process, false);
         for (const auto& a : process.assignments)
           assignment(a, process.sensitivityList.empty() ? &process : nullptr, false);
         for (const auto& a : process.resetAssignments) assignment(a, &process, false);
       }
-      for (const auto& a : scope ? scope->assignments : architecture_.assignments) assignment(a, nullptr, false);
+      for (const auto& a : scope.assignments) assignment(a, nullptr, false);
       const auto instances = [&](const auto& instances) {
         for (const auto& instance : instances)
           for (const auto& actual : instance.actuals)
             if (key(actual) == name) supported = false;
       };
-      instances(scope ? scope->instantiations : architecture_.instantiations);
-      std::function<void(const std::vector<vhdl::GenerateStatement>&)> generates;
-      generates = [&](const auto& statements) {
-        for (const auto& generate : statements) {
-          for (const auto& a : generate.assignments) assignment(a, nullptr, true);
-          instances(generate.instantiations);
-          for (const auto& process : generate.processes) {
-            scan(process.statements, &process, true);
-            scan(process.resetStatements, &process, true);
-            for (const auto& a : process.assignments) assignment(a, &process, true);
-            for (const auto& a : process.resetAssignments) assignment(a, &process, true);
-          }
-          generates(generate.generates);
-          generates(generate.alternatives);
+      instances(scope.instantiations);
+      const auto scanNestedBody = [&](const std::vector<vhdl::Assignment>& assignments,
+                                      const std::vector<vhdl::EntityInstantiation>& instantiations,
+                                      const std::vector<vhdl::ClockedProcess>& processes) {
+        for (const auto& a : assignments) assignment(a, nullptr, true);
+        instances(instantiations);
+        for (const auto& process : processes) {
+          scan(process.statements, &process, true);
+          scan(process.resetStatements, &process, true);
+          for (const auto& a : process.assignments) assignment(a, &process, true);
+          for (const auto& a : process.resetAssignments) assignment(a, &process, true);
         }
       };
-      generates(scope ? scope->generates : architecture_.generates);
+      std::function<void(const vhdl::GenerateStatement&)> scanGenerate;
+      std::function<void(const vhdl::BlockStatement&)> scanBlock;
+      scanGenerate = [&](const vhdl::GenerateStatement& generate) {
+        scanNestedBody(generate.assignments, generate.instantiations, generate.processes);
+        for (const auto& child : generate.generates) scanGenerate(child);
+        for (const auto& block : generate.blocks) scanBlock(block);
+        for (const auto& branch : generate.alternatives) scanGenerate(branch);
+      };
+      scanBlock = [&](const vhdl::BlockStatement& block) {
+        scanNestedBody(block.assignments, block.instantiations, block.processes);
+        for (const auto& generate : block.generates) scanGenerate(generate);
+        for (const auto& child : block.blocks) scanBlock(child);
+      };
+      for (const auto& generate : scope.generates) scanGenerate(generate);
+      for (const auto& block : scope.blocks) scanBlock(block);
       if (!supported || writes != 1) continue;
       Memory memory;
       memory.process = owner;
@@ -2041,6 +2056,10 @@ class RTLConstructor {
       if (!labels.insert(key(instance.label)).second) fail("duplicate concurrent label");
     for (const auto& process : scope.processes)
       if (process.label && !labels.insert(key(*process.label)).second) fail("duplicate concurrent label");
+    for (const auto& block : scope.blocks) {
+      if (!labels.insert(key(block.label)).second) fail("duplicate concurrent label");
+      checkLabels(block);
+    }
     for (const auto& generate : scope.generates) {
       if (!generate.label.spelling.empty() && !labels.insert(key(generate.label)).second)
         fail("duplicate concurrent label");
@@ -2050,89 +2069,104 @@ class RTLConstructor {
     }
   }
 
-  void lowerGenerate(const vhdl::GenerateStatement& generate, const State& state,
-                     const std::string& prefix = "") {
-    DiagnosticScope location(generate.conditional ? generate.label.span : generate.iterator.span);
-    const auto body = [&](const vhdl::GenerateStatement& branch, const std::string& scope) {
-      if (++steps_ > 100000) fail("static generate elaboration limit exceeded");
-      const auto outerPrefix = objectPrefix_;
-      objectPrefix_ = scope;
-      declarations(branch.arrayTypes, branch.constants, branch.recordTypes, branch.signals, branch.enumerationTypes, branch.functions, branch.subtypes);
-      std::set<std::string> localSignals;
-      for (const auto& signal : branch.signals) for (const auto& name : signal.names) localSignals.insert(key(name));
-      inferMemories(&branch, &localSignals);
-      for (const auto& assignment : branch.assignments) concurrent(assignment, state);
-      for (const auto& child : branch.generates) lowerGenerate(child, state, scope);
-      for (const auto& instance : branch.instantiations) lowerInstance(instance, scope);
-      for (const auto& process : branch.processes) lowerProcess(process);
-      finalizeMemories(&localSignals);
-      for (const auto& name : localSignals) {
-        memories_.erase(name);
-        if (recordMemoryObjects_.erase(name)) objects_.erase(name);
+  void lowerNestedScopes(const auto& parent, const State& state, const std::string& prefix) {
+    for (const auto& generate : parent.generates) lowerGenerate(generate, state, prefix);
+    for (const auto& block : parent.blocks) {
+      DiagnosticScope location(block.label.span);
+      lowerScopedBody(block, state, prefix + block.label.spelling + ".", true);
+    }
+  }
+
+  void lowerScopedBody(const auto& branch, const State& state, const std::string& scope,
+                       bool block = false) {
+    if (++steps_ > 100000)
+      fail(block ? "static block elaboration limit exceeded" :
+                                       "static generate elaboration limit exceeded");
+    const auto outerPrefix = objectPrefix_;
+    objectPrefix_ = scope;
+    std::optional<LocalBindings> bindings;
+    if (block) bindings.emplace(*this, true);
+    declarations(branch.arrayTypes, branch.constants, branch.recordTypes, branch.signals,
+                 branch.enumerationTypes, branch.functions, branch.subtypes, bindings ? &*bindings : nullptr);
+    std::set<std::string> localSignals;
+    for (const auto& signal : branch.signals) for (const auto& name : signal.names) localSignals.insert(key(name));
+    inferMemories(branch, &localSignals);
+    for (const auto& assignment : branch.assignments) concurrent(assignment, state);
+    lowerNestedScopes(branch, state, scope);
+    for (const auto& instance : branch.instantiations) lowerInstance(instance, scope);
+    for (const auto& process : branch.processes) lowerProcess(process);
+    finalizeMemories(&localSignals);
+    for (const auto& name : localSignals) {
+      memories_.erase(name);
+      if (recordMemoryObjects_.erase(name)) objects_.erase(name);
+    }
+    // Bindings are local to this elaborated body; hardware and driver tracking
+    // remain live after the scope ends, including reads through outer signals.
+    for (const auto& signal : branch.signals) for (const auto& name : signal.names) {
+      generatedObjects_.emplace_back(scope + name.spelling, objects_.at(key(name)));
+      objects_.erase(key(name));
+    }
+    for (const auto& constant : branch.constants) for (const auto& name : constant.object.names) {
+      objects_.erase(key(name));
+      integers_.erase(key(name));
+      locallyStaticIntegers_.erase(key(name));
+      booleans_.erase(key(name));
+      integerTables_.erase(key(name));
+    }
+    for (const auto& array : branch.arrayTypes) {
+      arrays_.erase(key(array.name));
+      arrayDeclarations_.erase(key(array.name));
+      arrayTypeOffsets_.erase(key(array.name));
+      arrayTypeRanges_.erase(key(array.name));
+    }
+    for (const auto& record : branch.recordTypes) {
+      records_.erase(key(record.name));
+      recordOffsets_.erase(key(record.name));
+    }
+    for (const auto& subtype : branch.subtypes) subtypes_.erase(key(subtype.name));
+    for (const auto& function : branch.functions) {
+      functions_.erase(key(function.name));
+      localFunctionEnvironments_.erase(&function);
+    }
+    for (const auto& enumeration : branch.enumerationTypes) {
+      for (const auto& literal : enumeration.literals) {
+        const auto id = key(literal);
+        auto& values = enumLiterals_.at(id);
+        std::erase_if(values, [&](const auto& value) { return value.shape.enumeration == &enumeration; });
+        if (values.empty()) { enumLiterals_.erase(id); objects_.erase(id); }
+        else objects_.at(id).value = values.front();
       }
-      // Bindings are local to this elaborated body; hardware and driver tracking
-      // remain live after the scope ends, including reads through outer signals.
-      for (const auto& signal : branch.signals) for (const auto& name : signal.names) {
-        generatedObjects_.emplace_back(scope + name.spelling, objects_.at(key(name)));
-        objects_.erase(key(name));
-      }
-      for (const auto& constant : branch.constants) for (const auto& name : constant.object.names) {
-        objects_.erase(key(name));
-        integers_.erase(key(name));
-        locallyStaticIntegers_.erase(key(name));
-        booleans_.erase(key(name));
-        integerTables_.erase(key(name));
-      }
-      for (const auto& array : branch.arrayTypes) {
-        arrays_.erase(key(array.name));
-        arrayDeclarations_.erase(key(array.name));
-        arrayTypeOffsets_.erase(key(array.name));
-        arrayTypeRanges_.erase(key(array.name));
-      }
-      for (const auto& record : branch.recordTypes) {
-        records_.erase(key(record.name));
-        recordOffsets_.erase(key(record.name));
-      }
-      for (const auto& subtype : branch.subtypes) subtypes_.erase(key(subtype.name));
-      for (const auto& function : branch.functions) {
-        functions_.erase(key(function.name));
-        localFunctionEnvironments_.erase(&function);
-      }
-      for (const auto& enumeration : branch.enumerationTypes) {
-        for (const auto& literal : enumeration.literals) {
-          const auto id = key(literal);
-          auto& values = enumLiterals_.at(id);
-          std::erase_if(values, [&](const auto& value) { return value.shape.enumeration == &enumeration; });
-          if (values.empty()) { enumLiterals_.erase(id); objects_.erase(id); }
-          else objects_.at(id).value = values.front();
-        }
-        enumerations_.erase(key(enumeration.name));
-      }
-      objectPrefix_ = outerPrefix;
-    };
-    if (generate.conditional) {
+      enumerations_.erase(key(enumeration.name));
+    }
+    objectPrefix_ = outerPrefix;
+  }
+
+  void lowerGenerate(const vhdl::GenerateStatement& statement, const State& state,
+                     const std::string& prefix) {
+    DiagnosticScope location(statement.conditional ? statement.label.span : statement.iterator.span);
+    if (statement.conditional) {
       const auto selected = [&](const vhdl::GenerateStatement& branch) {
         if (!branch.condition) return true;
         const auto value = scalar(*branch.condition, nullptr);
         if (!value.boolean) fail("if generate condition must be a static boolean");
         return value.value != 0;
       };
-      const auto scope = prefix + generate.label.spelling + ".";
-      if (selected(generate)) body(generate, scope);
-      else for (const auto& branch : generate.alternatives) {
-        if (selected(branch)) { body(branch, scope); break; }
+      const auto scope = prefix + statement.label.spelling + ".";
+      if (selected(statement)) lowerScopedBody(statement, state, scope);
+      else for (const auto& branch : statement.alternatives) {
+        if (selected(branch)) { lowerScopedBody(branch, state, scope); break; }
       }
       return;
     }
-    auto name = key(generate.iterator);
+    auto name = key(statement.iterator);
     if (reals_.contains(name) || integers_.contains(name) || objects_.contains(name) || integerTables_.contains(name) ||
         (enumerations_.contains(name) || records_.contains(name)) || arrayDeclarations_.contains(name)) fail("shadowed generate parameter");
-    const auto bounds = range(generate.range);
+    const auto bounds = range(statement.range);
     for (size_t i = 0; i < bounds.size(); ++i) {
       integers_[name] = bounds.ascending ? bounds.left + i : bounds.left - i;
-      const auto scope = prefix + (generate.label.spelling.empty() ? name : generate.label.spelling) +
+      const auto scope = prefix + (statement.label.spelling.empty() ? name : statement.label.spelling) +
           "[" + std::to_string(integers_[name]) + "].";
-      body(generate, scope);
+      lowerScopedBody(statement, state, scope);
     }
     integers_.erase(name);
   }
@@ -6618,9 +6652,10 @@ class RTLConstructor {
 
   struct LocalBindings {
     RTLConstructor& owner;
+    bool block = false;
     std::set<std::string> names;
     std::vector<std::function<void()>> restore;
-    explicit LocalBindings(RTLConstructor& constructor): owner(constructor) {}
+    explicit LocalBindings(RTLConstructor& constructor, bool block = false): owner(constructor), block(block) {}
     ~LocalBindings() { for (auto it = restore.rbegin(); it != restore.rend(); ++it) (*it)(); }
     template<typename Map> void hide(Map& map, const std::string& name) {
       auto saved = std::make_shared<typename Map::node_type>(map.extract(name));
@@ -6631,6 +6666,16 @@ class RTLConstructor {
     }
     void declare(const std::string& name) {
       if (!names.insert(name).second) fail("duplicate local declaration: " + name);
+      if (block) {
+        if (std::any_of(owner.aliases_.begin(), owner.aliases_.end(),
+                [&](const auto& alias) { return alias.second.name == name; }))
+          fail("block declaration shadows the target of an outer alias: " + name);
+        const auto fieldPrefix = name + ".";
+        const auto field = owner.recordMemoryObjects_.lower_bound(fieldPrefix);
+        if (field != owner.recordMemoryObjects_.end() && field->starts_with(fieldPrefix))
+          fail("block declaration shadows an outer record with inferred memory: " + name);
+        hide(owner.pendingSignals_, name);
+      }
       hide(owner.intentBindings_, name);
       hide(owner.objects_, name);
       hide(owner.aliases_, name);
@@ -7371,7 +7416,7 @@ bool requiresVHDLRTL(const vhdl::DesignFile& syntax) {
     if (!architecture.functions.empty() || !architecture.subtypes.empty() || !architecture.sharedVariables.empty()) return true;
     if (!architecture.arrayTypes.empty() || !architecture.recordTypes.empty() || !architecture.enumerationTypes.empty()) return true;
     if (rtlContext(architecture.context)) return true;
-    if (!architecture.generates.empty() || !architecture.components.empty() || !architecture.constants.empty()) return true;
+    if (!architecture.generates.empty() || !architecture.blocks.empty() || !architecture.components.empty() || !architecture.constants.empty()) return true;
     for (const auto& signal : architecture.signals) if (signal.initializer || key(signal.type.name) == "boolean" || key(signal.type.name) == "std_ulogic" || key(signal.type.name) == "std_ulogic_vector" || key(signal.type.name) == "unsigned" || key(signal.type.name) == "signed") return true;
     for (const auto& instance : architecture.instantiations) {
       if (key(instance.library) != "work" || std::any_of(instance.actualOpen.begin(), instance.actualOpen.end(),
@@ -7472,6 +7517,7 @@ SNLDesign* constructVHDLRTL(NLLibrary* library, const vhdl::DesignFile& syntax,
         if (key(instance.library) == "work" ||
             context.resolve(library, key(instance.library)) == library) candidates.erase(key(instance.entity));
       for (const auto& generate : scope.generates) self(self, generate);
+      for (const auto& block : scope.blocks) self(self, block);
       if constexpr (requires { scope.alternatives; })
         for (const auto& branch : scope.alternatives) self(self, branch);
     };

@@ -735,6 +735,10 @@ private:
             (look(2).canonical == "for" || look(2).canonical == "if"));
     }
 
+    bool startsBlock() const {
+        return isNameToken() && look().text == ":" && look(2).canonical == "block";
+    }
+
     bool startsIgnoredDiagnostic() const {
         if (!synthesis_) return false;
         auto offset = isNameToken() && look().text == ":" ? 2u : 0u;
@@ -802,7 +806,7 @@ private:
         return true;
     }
 
-    bool parseGenerateBody(GenerateStatement& generate) {
+    bool parseScopedBody(auto& scope, bool block = false) {
         bool declarations = false;
         while (word("signal") || word("constant") || word("type") || word("subtype") ||
                word("attribute") || word("function") || word("pure") || word("impure") || word("procedure")) {
@@ -810,48 +814,49 @@ private:
             if (word("function") || word("pure") || word("impure") || word("procedure")) {
                 auto function = parseFunction();
                 if (!function) return false;
-                generate.functions.push_back(std::move(*function));
+                scope.functions.push_back(std::move(*function));
             } else if (word("attribute")) {
                 if (!parseSynthesisAttribute()) return false;
             } else if (word("subtype")) {
                 auto subtype = parseSubtypeDeclaration();
                 if (!subtype) return false;
-                generate.subtypes.push_back(std::move(*subtype));
+                scope.subtypes.push_back(std::move(*subtype));
             } else if (acceptWord("signal")) {
                 auto signal = parseObjectDeclaration(true);
                 if (!signal) return false;
-                generate.signals.push_back(std::move(*signal));
+                scope.signals.push_back(std::move(*signal));
             } else if (acceptWord("constant")) {
                 auto constant = parseConstantDeclaration();
                 if (!constant) return false;
-                generate.constants.push_back(std::move(*constant));
+                scope.constants.push_back(std::move(*constant));
             } else {
                 advance();
                 if (look(2).text == "(") {
                     auto type = parseEnumerationTypeDeclaration();
                     if (!type) return false;
-                    generate.enumerationTypes.push_back(std::move(*type));
+                    scope.enumerationTypes.push_back(std::move(*type));
                 } else if (look(2).canonical == "record") {
                     auto record = parseRecordTypeDeclaration();
                     if (!record) return false;
-                    generate.recordTypes.push_back(std::move(*record));
+                    scope.recordTypes.push_back(std::move(*record));
                 } else {
                     auto array = parseArrayTypeDeclaration();
                     if (!array) return false;
-                    generate.arrayTypes.push_back(std::move(*array));
+                    scope.arrayTypes.push_back(std::move(*array));
                 }
             }
         }
         for (const auto declaration : {"subtype", "function", "procedure", "component", "attribute", "shared", "file", "alias", "use"}) {
             if (word(declaration)) {
-                error("generate-local " + std::string(declaration) + " declarations are not supported", current().span);
+                error(std::string(block ? "block-local " : "generate-local ") + declaration +
+                      " declarations are not supported", current().span);
                 return false;
             }
         }
-        if (declarations) {
+        if (block || declarations) {
             if (!expectWord("begin")) return false;
         } else acceptWord("begin");
-        while (!atEnd() && !word("end") && !word("elsif") && !word("else")) {
+        while (!atEnd() && !word("end") && (block || (!word("elsif") && !word("else")))) {
             std::optional<Name> processLabel;
             if (isNameToken() && look().text == ":" && look(2).canonical == "process") {
                 processLabel = parseName();
@@ -861,27 +866,59 @@ private:
                 if (!parseIgnoredDiagnostic()) return false;
                 continue;
             }
-            if (startsGenerate()) {
+            if (startsBlock()) {
+                auto child = parseBlock();
+                if (!child) return false;
+                scope.blocks.push_back(std::move(*child));
+            } else if (startsGenerate()) {
                 auto child = parseGenerate();
                 if (!child) return false;
-                generate.generates.push_back(std::move(*child));
+                scope.generates.push_back(std::move(*child));
             } else if (word("process")) {
                 auto process = parseClockedProcess(processLabel);
                 if (!process) return false;
-                generate.processes.push_back(std::move(*process));
+                scope.processes.push_back(std::move(*process));
             } else if (auto call = parseConcurrentProcedureCall()) {
-                generate.processes.push_back(std::move(*call));
+                scope.processes.push_back(std::move(*call));
             } else if (isNameToken() && look().text == ":") {
                 auto instance = parseEntityInstantiation();
                 if (!instance) return false;
-                generate.instantiations.push_back(std::move(*instance));
+                scope.instantiations.push_back(std::move(*instance));
             } else {
                 auto assignment = parseAssignment(false, true);
                 if (!assignment) return false;
-                generate.assignments.push_back(std::move(*assignment));
+                scope.assignments.push_back(std::move(*assignment));
             }
         }
         return true;
+    }
+
+    std::optional<BlockStatement> parseBlock() {
+        BlockStatement block;
+        block.label = *parseName();
+        advance(); // Colon after the label.
+        advance(); // Block keyword.
+        if (symbol("(")) {
+            error("guarded block statements are not supported", current().span);
+            return std::nullopt;
+        }
+        acceptWord("is");
+        if (word("generic") || word("port")) {
+            error("block generic and port clauses are not supported", current().span);
+            return std::nullopt;
+        }
+        if (!parseScopedBody(block, true) || !expectWord("end") || !expectWord("block"))
+            return std::nullopt;
+        if (isNameToken()) {
+            auto closing = parseName();
+            if (nameKey(*closing) != nameKey(block.label)) {
+                error("block end name mismatch", closing->span);
+                return std::nullopt;
+            }
+        }
+        if (!expectSymbol(";")) return std::nullopt;
+        block.span = join(block.label.span, lexed_.tokens[index_ - 1].span);
+        return block;
     }
 
     std::optional<GenerateStatement> parseGenerate() {
@@ -903,7 +940,7 @@ private:
             generate.iterator = *iterator;
             generate.range = std::move(*range);
         }
-        if (!expectWord("generate") || !parseGenerateBody(generate)) return std::nullopt;
+        if (!expectWord("generate") || !parseScopedBody(generate)) return std::nullopt;
         if (generate.conditional) {
             while (word("elsif") || word("else")) {
                 const bool otherwise = acceptWord("else");
@@ -914,7 +951,7 @@ private:
                     branch.condition = parseExpression(0);
                     if (!branch.condition) return std::nullopt;
                 }
-                if (!expectWord("generate") || !parseGenerateBody(branch)) return std::nullopt;
+                if (!expectWord("generate") || !parseScopedBody(branch)) return std::nullopt;
                 generate.alternatives.push_back(std::move(branch));
                 if (otherwise) break;
             }
@@ -1058,7 +1095,11 @@ private:
                 if (!parseIgnoredDiagnostic()) return std::nullopt;
                 continue;
             }
-            if (startsGenerate()) {
+            if (startsBlock()) {
+                auto block = parseBlock();
+                if (!block) return std::nullopt;
+                architecture.blocks.push_back(std::move(*block));
+            } else if (startsGenerate()) {
                 auto generate = parseGenerate();
                 if (!generate) return std::nullopt;
                 architecture.generates.push_back(std::move(*generate));

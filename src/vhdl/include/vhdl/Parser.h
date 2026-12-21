@@ -283,6 +283,8 @@ struct EntityInstantiation {
     std::vector<bool> actualOpen;
 };
 
+struct BlockStatement;
+
 struct GenerateStatement {
     Name iterator;
     DiscreteRange range;
@@ -302,6 +304,24 @@ struct GenerateStatement {
     std::vector<EnumerationTypeDeclaration> enumerationTypes;
     std::vector<SubtypeDeclaration> subtypes;
     std::vector<FunctionDeclaration> functions;
+    std::vector<BlockStatement> blocks;
+};
+
+struct BlockStatement {
+    Name label;
+    SourceSpan span;
+    std::vector<Assignment> assignments;
+    std::vector<EntityInstantiation> instantiations;
+    std::vector<ClockedProcess> processes;
+    std::vector<SignalDeclaration> signals;
+    std::vector<ConstantDeclaration> constants;
+    std::vector<ArrayTypeDeclaration> arrayTypes;
+    std::vector<RecordTypeDeclaration> recordTypes;
+    std::vector<EnumerationTypeDeclaration> enumerationTypes;
+    std::vector<SubtypeDeclaration> subtypes;
+    std::vector<FunctionDeclaration> functions;
+    std::vector<GenerateStatement> generates;
+    std::vector<BlockStatement> blocks;
 };
 
 struct PackageDeclaration {
@@ -336,6 +356,7 @@ struct ArchitectureBody {
     std::vector<SubtypeDeclaration> subtypes;
     std::vector<AliasDeclaration> aliases;
     std::vector<VariableDeclaration> sharedVariables;
+    std::vector<BlockStatement> blocks;
 };
 
 struct DesignFile {

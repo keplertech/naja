@@ -2454,6 +2454,24 @@ begin
 end;
 """)
 
+    def test_vhdl_block_scopes(self):
+        self.check_determinism("vhd", """
+entity top is port(a : in bit_vector(2 downto 0); y : out bit_vector(2 downto 0)); end;
+architecture rtl of top is signal value : bit;
+begin
+  value <= a(2);
+  y(2) <= value;
+  lanes: for i in 0 to 1 generate
+    region: block is
+      signal value : bit;
+    begin
+      value <= not a(i);
+      process(all) begin y(i) <= value; end process;
+    end block region;
+  end generate;
+end;
+""")
+
     def test_vhdl_soc_language_features(self):
         self.check_determinism("vhd", """
 entity leaf is generic(filename : string); port(clk, en : in bit;
