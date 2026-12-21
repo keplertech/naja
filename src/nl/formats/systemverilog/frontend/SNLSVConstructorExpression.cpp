@@ -4367,6 +4367,7 @@ bool SNLSVConstructorImpl::resolveProceduralReplayEnvSelectionBits(
   // LCOV_EXCL_STOP
 
   std::optional<slang::ConstantRange> selectedRange;
+  bool selectedRangeUsesBitOffsets = false;
   const auto* symbolRef = expr.getSymbolReference();
   // LCOV_EXCL_START
   // Well-formed selections generally carry the symbol reference on the
@@ -4377,8 +4378,12 @@ bool SNLSVConstructorImpl::resolveProceduralReplayEnvSelectionBits(
   // LCOV_EXCL_STOP
   if (symbolRef) {
     slang::ast::EvalContext evalContext(*symbolRef);
-    if (auto evaluatedRange = expr.evalSelector(evalContext, true)) {
+    const bool packedSelection = baseType.isIntegral();
+    if (auto evaluatedRange = expr.evalSelector(evalContext, !packedSelection)) {
       selectedRange = *evaluatedRange;
+      // Slang returns packed offsets. Leave them unclipped so out-of-bounds
+      // selections fall through to the general selection lowering.
+      selectedRangeUsesBitOffsets = packedSelection;
     }
   }
 
@@ -4434,7 +4439,7 @@ bool SNLSVConstructorImpl::resolveProceduralReplayEnvSelectionBits(
   const int32_t end = selectedRange->left;
   const int32_t step = index <= end ? 1 : -1;
   while (index != end + step) {
-    const auto translated = baseRange.translateIndex(index);
+    const auto translated = selectedRangeUsesBitOffsets ? index : baseRange.translateIndex(index);
     if (translated < 0 ||
         translated >= static_cast<int32_t>(baseBits.size())) {
       return false;

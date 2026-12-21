@@ -816,6 +816,18 @@ module top(input logic a, valid, input logic [1:0] select,
 endmodule
 """)
 
+    def test_systemverilog_disjoint_combinational_writes(self):
+        self.check_determinism("sv", """
+module top(input logic a, b, output logic y);
+  logic [0:3] v;
+  assign v[3] = a;
+  for (genvar i = 0; i < 3; ++i) begin : stage
+    always_comb v[i] = v[i+1] ^ b;
+  end
+  assign y = v[0];
+endmodule
+""")
+
     def test_systemverilog_exhaustive_case_empty_default(self):
         self.check_determinism("sv", """
 module top(input bit [1:0] select, input logic [2:0] data, output logic [2:0] y);
