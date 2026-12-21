@@ -1414,10 +1414,16 @@ class RTLConstructor {
     }
   }
 
+  static bool isFieldSelector(const Expr& expression) {
+    // A selector from ".field" has no prefix. A selected expression used
+    // as an array index (for example, "(record_value.field)") has one.
+    return expression.kind == Expr::Kind::Selected && !expression.left;
+  }
+
   static std::pair<std::string, size_t> memoryTarget(const vhdl::Assignment& assignment) {
     auto name = key(assignment.target);
     size_t index = 0;
-    while (index < assignment.indices.size() && assignment.indices[index]->kind == Expr::Kind::Selected)
+    while (index < assignment.indices.size() && isFieldSelector(*assignment.indices[index]))
       name += "." + key(*assignment.indices[index++]);
     return {name, index};
   }
@@ -2540,7 +2546,7 @@ class RTLConstructor {
       if (!instance.formalIndices.empty()) {
         for (const auto& indexExpr : instance.formalIndices[i]) {
           DiagnosticScope location(indexExpr->span);
-          if (indexExpr->kind != Expr::Kind::Selected && !locallyStaticPortIndex(*indexExpr))
+          if (!isFieldSelector(*indexExpr) && !locallyStaticPortIndex(*indexExpr))
             fail("port formal index requires a locally static integer expression; "
                  "only literals, integer constants, and predefined arithmetic are supported");
           index(formal, *indexExpr);
@@ -4567,7 +4573,7 @@ class RTLConstructor {
   }
 
   void index(Selection& selected, const Expr& expression) {
-    if (expression.kind == Expr::Kind::Selected && !expression.left) {
+    if (isFieldSelector(expression)) {
       field(selected, key(expression));
       return;
     }
@@ -6364,7 +6370,7 @@ class RTLConstructor {
       return;
     }
     const bool dynamic = std::any_of(assignment.indices.begin(), assignment.indices.end(), [&](const auto& index) {
-      return index->kind != Expr::Kind::Range && index->kind != Expr::Kind::Selected && !isStaticIndex(*index);
+      return index->kind != Expr::Kind::Range && !isFieldSelector(*index) && !isStaticIndex(*index);
     });
     if (dynamic) {
       const auto root = selection(key(assignment.target));
@@ -6442,7 +6448,8 @@ class RTLConstructor {
       }
       std::vector<std::pair<Selection, SNLBitNet*>> targets{{root, constant(true)}};
       for (const auto& indexExpression : assignment.indices) {
-        if (indexExpression->kind == Expr::Kind::Selected || indexExpression->kind == Expr::Kind::Range || isStaticIndex(*indexExpression)) {
+        if (isFieldSelector(*indexExpression) || indexExpression->kind == Expr::Kind::Range ||
+            isStaticIndex(*indexExpression)) {
           for (auto& [selected, guard] : targets) index(selected, *indexExpression);
           continue;
         }
