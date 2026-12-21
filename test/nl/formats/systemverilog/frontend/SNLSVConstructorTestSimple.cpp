@@ -20353,10 +20353,13 @@ endmodule
   svFile.close();
 
   constructor.construct(svPath);
-
-  auto top = library_->getSNLDesign(NLName("always_comb_for_loop_unsigned_bound_above_int64_supported"));
-  ASSERT_NE(top, nullptr);
-  EXPECT_NE(top->getNet(NLName("y")), nullptr);
+  auto* top = SNLUtils::findTop(library_);
+  ASSERT_NE(nullptr, top);
+  auto* output = top->getScalarTerm(NLName("y"));
+  ASSERT_NE(nullptr, output);
+  auto* driver = traceSingleAssignInputDriving(output->getNet());
+  ASSERT_NE(nullptr, driver);
+  EXPECT_TRUE(driver->isConstant1());
 }
 
 TEST_F(
@@ -20399,7 +20402,7 @@ endmodule
 
 TEST_F(
   SNLSVConstructorTestSimple,
-  parseAlwaysCombForLoopSignedBoundAboveInt64ReportedUnsupported) {
+  parseAlwaysCombForLoopWideSignedOperandUsesSvComparison) {
   SNLSVConstructor constructor(library_);
   std::filesystem::path outPath(SNL_SV_DUMPER_TEST_PATH);
   outPath = outPath / "always_comb_for_loop_signed_bound_above_int64_reported_unsupported";
@@ -20418,7 +20421,7 @@ TEST_F(
 );
   always_comb begin
     y = 1'b0;
-    for (int i = 0; i < 65'sh1_0000_0000_0000_0000; i++) begin
+    for (int i = 0; i < 66'sh1_0000_0000_0000_0000; i++) begin
       y = 1'b1;
       break;
     end
@@ -20427,15 +20430,19 @@ endmodule
 )";
   svFile.close();
 
-  // Bound overflows int64_t — the for-loop is now treated as zero iterations.
-  EXPECT_NO_THROW(constructor.construct(svPath));
-  auto top = SNLUtils::findTop(library_);
+  constructor.construct(svPath);
+  auto* top = SNLUtils::findTop(library_);
   ASSERT_NE(nullptr, top);
+  auto* output = top->getScalarTerm(NLName("y"));
+  ASSERT_NE(nullptr, output);
+  auto* driver = traceSingleAssignInputDriving(output->getNet());
+  ASSERT_NE(nullptr, driver);
+  EXPECT_TRUE(driver->isConstant1());
 }
 
 TEST_F(
   SNLSVConstructorTestSimple,
-  parseAlwaysCombForLoopUnsignedParameterBoundAboveInt64ReportedUnsupported) {
+  parseAlwaysCombForLoopWideUnsignedParameterBoundSupported) {
   SNLSVConstructor constructor(library_);
   std::filesystem::path outPath(SNL_SV_DUMPER_TEST_PATH);
   outPath = outPath / "always_comb_for_loop_unsigned_parameter_bound_above_int64_reported_unsupported";
@@ -20464,10 +20471,14 @@ endmodule
 )";
   svFile.close();
 
-  // BOUND overflows int64_t — for-loop treated as zero iterations.
-  EXPECT_NO_THROW(constructor.construct(svPath));
-  auto top = SNLUtils::findTop(library_);
+  constructor.construct(svPath);
+  auto* top = SNLUtils::findTop(library_);
   ASSERT_NE(nullptr, top);
+  auto* output = top->getScalarTerm(NLName("y"));
+  ASSERT_NE(nullptr, output);
+  auto* driver = traceSingleAssignInputDriving(output->getNet());
+  ASSERT_NE(nullptr, driver);
+  EXPECT_TRUE(driver->isConstant1());
 }
 
 TEST_F(
@@ -21379,7 +21390,7 @@ endmodule
 
 TEST_F(
   SNLSVConstructorTestSimple,
-  parseAlwaysCombForLoopUnsupportedStopComparisonOperatorReportedUnsupported) {
+  parseAlwaysCombForLoopLogicalStopExpressionCanBeZeroTrip) {
   SNLSVConstructor constructor(library_);
   std::filesystem::path outPath(SNL_SV_DUMPER_TEST_PATH);
   outPath = outPath / "always_comb_for_loop_unsupported_stop_comparison_operator_reported_unsupported";
@@ -21406,15 +21417,19 @@ endmodule
 )";
   svFile.close();
 
-  // Non-standard stop comparison (&&) — for-loop treated as zero iterations.
-  EXPECT_NO_THROW(constructor.construct(svPath));
-  auto top = SNLUtils::findTop(library_);
+  constructor.construct(svPath);
+  auto* top = SNLUtils::findTop(library_);
   ASSERT_NE(nullptr, top);
+  auto* output = top->getScalarTerm(NLName("y"));
+  ASSERT_NE(nullptr, output);
+  auto* driver = traceSingleAssignInputDriving(output->getNet());
+  ASSERT_NE(nullptr, driver);
+  EXPECT_TRUE(driver->isConstant0());
 }
 
 TEST_F(
   SNLSVConstructorTestSimple,
-  parseAlwaysCombForLoopNonBinaryStopExpressionReportedUnsupported) {
+  parseAlwaysCombForLoopBareIndexStopExpressionCanBeZeroTrip) {
   SNLSVConstructor constructor(library_);
   std::filesystem::path outPath(SNL_SV_DUMPER_TEST_PATH);
   outPath = outPath / "always_comb_for_loop_non_binary_stop_expression_reported_unsupported";
@@ -21441,15 +21456,19 @@ endmodule
 )";
   svFile.close();
 
-  // Non-binary stop expression — for-loop treated as zero iterations.
-  EXPECT_NO_THROW(constructor.construct(svPath));
-  auto top = SNLUtils::findTop(library_);
+  constructor.construct(svPath);
+  auto* top = SNLUtils::findTop(library_);
   ASSERT_NE(nullptr, top);
+  auto* output = top->getScalarTerm(NLName("y"));
+  ASSERT_NE(nullptr, output);
+  auto* driver = traceSingleAssignInputDriving(output->getNet());
+  ASSERT_NE(nullptr, driver);
+  EXPECT_TRUE(driver->isConstant0());
 }
 
 TEST_F(
   SNLSVConstructorTestSimple,
-  parseAlwaysCombForLoopStopExpressionLoopVariableNotIsolatedReportedUnsupported) {
+  parseAlwaysCombForLoopTwoIndexOperandsCanBeZeroTrip) {
   SNLSVConstructor constructor(library_);
   std::filesystem::path outPath(SNL_SV_DUMPER_TEST_PATH);
   outPath =
@@ -21478,10 +21497,14 @@ endmodule
 )";
   svFile.close();
 
-  // Loop variable on both sides — treated as zero iterations.
-  EXPECT_NO_THROW(constructor.construct(svPath));
-  auto top = SNLUtils::findTop(library_);
+  constructor.construct(svPath);
+  auto* top = SNLUtils::findTop(library_);
   ASSERT_NE(nullptr, top);
+  auto* output = top->getScalarTerm(NLName("y"));
+  ASSERT_NE(nullptr, output);
+  auto* driver = traceSingleAssignInputDriving(output->getNet());
+  ASSERT_NE(nullptr, driver);
+  EXPECT_TRUE(driver->isConstant0());
 }
 
 TEST_F(

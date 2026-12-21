@@ -2742,8 +2742,10 @@ class SNLSVConstructorImpl {
 
     static constexpr int64_t kMaxForLoopUnrollIterations = 4096;
 
-    std::optional<int64_t> getFunctionRuntimeLoopCeiling(
-      const slang::ast::ForLoopStatement& loop) const;
+    std::optional<int64_t> getRuntimeForLoopCeiling(
+      const slang::ast::ForLoopStatement& loop, bool inputFormalsOnly) const;
+
+    bool statementWritesLoopIndex(const Statement& loopBody, const ValueSymbol& index) const;
 
     bool evaluateForLoopStepRHS(
       const Expression& rhsExpr,
@@ -2770,7 +2772,8 @@ class SNLSVConstructorImpl {
       const Statement& stmt,
       const std::function<bool()>& bodyCallback,
       std::string& failureReason,
-      const std::function<void(const Symbol&, int64_t)>& normalExitCallback = {}) const;
+      const std::function<void(const Symbol&, int64_t)>& normalExitCallback = {},
+      const std::function<bool(const Expression&)>& guardedBodyCallback = {}) const;
 
     struct ForLoopRange {
       int64_t initial;
@@ -2783,7 +2786,8 @@ class SNLSVConstructorImpl {
       std::string& failureReason,
       const std::function<void(const Symbol&, int64_t)>& normalExitCallback = {},
       const Expression* staticStop = nullptr,
-      std::optional<ForLoopRange> runtimeRange = std::nullopt) const;
+      std::optional<ForLoopRange> runtimeRange = std::nullopt,
+      const std::function<bool(const Expression&)>& guardedBodyCallback = {}) const;
 
     void updateProceduralReplayLoopSymbolFinalValue(
       SNLDesign* design,
@@ -3055,7 +3059,8 @@ class SNLSVConstructorImpl {
       std::string* failureReason = nullptr,
       bool trackAlwaysCombDynamicLHS = false,
       bool trackSequentialFallbackLHS = false,
-      const std::unordered_set<const slang::ast::ValueSymbol*>* ignoredSymbols = nullptr) const;
+      const std::unordered_set<const slang::ast::ValueSymbol*>* ignoredSymbols = nullptr,
+      bool checkRuntimeLoopBounds = false) const;
 
     bool resolveFixedUnpackedArraySelectionBits(
       SNLDesign* design,
@@ -3327,7 +3332,8 @@ class SNLSVConstructorImpl {
       const Expression& lhsExpr,
       const std::vector<SNLBitNet*>& lhsBits,
       const std::unordered_set<const slang::ast::ValueSymbol*>* ignoredSymbols,
-      bool requireDefiniteAssignment = false);
+      bool requireDefiniteAssignment = false,
+      bool checkRuntimeLoopBounds = false);
 
     bool checkCombinationalBlockCycles(
       SNLDesign* design,

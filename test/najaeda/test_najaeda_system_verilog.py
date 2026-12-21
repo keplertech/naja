@@ -28,6 +28,111 @@ class NajaEDASystemVerilogTest(unittest.TestCase):
     def tearDown(self):
         netlist.reset()
 
+    @unittest.skipUnless(shutil.which("iverilog") and shutil.which("vvp"),
+                         "Icarus Verilog is required for RTL comparison")
+    def test_always_comb_runtime_loop_bound(self):
+        rtl = """
+module top(input logic [1:0] count, offset, input logic [13:0] data,
+           output logic [7:0] selected, output logic [3:0] flags,
+           output logic [2:0] total, rebound);
+  always_comb begin
+    selected = 8'h35;
+    for (int unsigned i = 0; i <= count; i++)
+      selected[i * 2 +: 2] = data[(offset + i) * 2 +: 2];
+  end
+  always_comb begin
+    flags = 4'b1010;
+    for (int j = 1; count >= j; ++j)
+      flags[j] = 1'b1;
+  end
+  always_comb begin
+    logic [1:0] limit;
+    total = '0;
+    limit = count;
+    for (int k = 0; k < limit; ++k) begin
+      total = total + 1;
+      limit = limit - 1;
+    end
+    rebound = '0;
+    limit = 1;
+    for (int k = 0; k <= limit; ++k) begin
+      rebound = rebound + 1;
+      limit = count;
+    end
+  end
+endmodule
+"""
+        bench = """
+module tb;
+  logic [1:0] count, offset;
+  logic [13:0] data;
+  wire [17:0] actual, expected;
+  top dut(count, offset, data, actual[17:10], actual[9:6], actual[5:3], actual[2:0]);
+  reference_rtl ref_dut(count, offset, data,
+                       expected[17:10], expected[9:6], expected[5:3], expected[2:0]);
+  initial begin
+    for (int i = 0; i < 16; ++i) begin
+      {count, offset} = i[3:0];
+      for (int bit_index = 0; bit_index < 14; ++bit_index) begin
+        data = 14'b1 << bit_index;
+        #1;
+        if (actual !== expected)
+          $fatal(1, "count=%0d offset=%0d data=%h actual=%h expected=%h",
+                 count, offset, data, actual, expected);
+      end
+    end
+    $finish;
+  end
+endmodule
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            source = directory / "source.sv"
+            source.write_text(rtl)
+            design = netlist.load_system_verilog(str(source), diagnostics_report_path=None)
+            dump = directory / "design.v"
+            design.dump_gate_level_verilog(str(dump))
+            tb = directory / "tb.sv"
+            tb.write_text(rtl.replace("module top(", "module reference_rtl(") + bench)
+            simulator = directory / "simulation"
+            sources = [str(dump), str(tb)]
+            primitives = directory / "naja_primitives.v"
+            if primitives.exists():
+                sources.append(str(primitives))
+            subprocess.run(["iverilog", "-g2012", "-s", "tb", "-o", str(simulator), *sources],
+                           check=True)
+            result = subprocess.run(["vvp", str(simulator)], text=True, capture_output=True)
+            self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+
+    def test_always_comb_rejects_unsupported_runtime_loop_bound(self):
+        cases = (
+            ("logic [31:0]", "int", "value = ~value;",
+             "unsupported non-constant for-loop bound expression"),
+            ("logic [1:0]", "logic [1:0]", "value = ~value;",
+             "unsupported non-constant for-loop bound expression"),
+            ("logic [1:0]", "int", "if (value) break;",
+             "unsupported break or continue in a runtime-bounded for-loop"),
+            ("logic [1:0]", "int", "++i;",
+             "unsupported write to the control variable of a runtime-bounded for-loop"),
+        )
+        for bound_type, index_type, body, diagnostic in cases:
+            with self.subTest(bound=bound_type, index=index_type, body=body):
+                with tempfile.TemporaryDirectory() as directory:
+                    source = Path(directory) / "source.sv"
+                    source.write_text(f"""
+module top(input {bound_type} count, output logic value);
+  always_comb begin
+    value = 0;
+    for ({index_type} i = 0; i <= count; ++i) begin
+      {body}
+    end
+  end
+endmodule
+""")
+                    with self.assertRaisesRegex(RuntimeError, diagnostic):
+                        netlist.load_system_verilog(str(source), diagnostics_report_path=None)
+                netlist.reset()
+
     def test_inlined_branch_local_replay(self):
         for branch in (
             "if (select) result = data; else begin WORK end",

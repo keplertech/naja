@@ -672,7 +672,8 @@ bool SNLSVConstructorImpl::collectAssignedLHSExpressions(
   std::string* failureReason,
   bool trackAlwaysCombDynamicLHS,
   bool trackSequentialFallbackLHS,
-  const std::unordered_set<const slang::ast::ValueSymbol*>* ignoredSymbols) const {
+  const std::unordered_set<const slang::ast::ValueSymbol*>* ignoredSymbols,
+  bool checkRuntimeLoopBounds) const {
   auto setFailureReason = [&](std::string reason) {
     if (failureReason) {
       *failureReason = std::move(reason);
@@ -714,7 +715,8 @@ bool SNLSVConstructorImpl::collectAssignedLHSExpressions(
             failureReason,
             trackAlwaysCombDynamicLHS,
             trackSequentialFallbackLHS,
-            ignoredSymbols)) {
+            ignoredSymbols,
+            checkRuntimeLoopBounds)) {
         appendFailureContext(*item, "statement-list item");
         return false;
       }
@@ -729,19 +731,23 @@ bool SNLSVConstructorImpl::collectAssignedLHSExpressions(
       current->kind == slang::ast::StatementKind::ForeachLoop) {
     const auto& forStmt = *current;
     std::string forLoopFailureReason;
+    const auto collectBody = [&]() {
+      return collectAssignedLHSExpressions(
+        getStaticLoopBody(forStmt),
+        lhsExpressions,
+        failureReason,
+        trackAlwaysCombDynamicLHS,
+        trackSequentialFallbackLHS,
+        ignoredSymbols,
+        checkRuntimeLoopBounds);
+    };
+    std::function<bool(const Expression&)> collectGuardedBody;
+    if (checkRuntimeLoopBounds) {
+      collectGuardedBody = [&](const Expression&) { return collectBody(); };
+    }
     if (!unrollStaticLoopStatement(
-          forStmt,
-          [&]() {
-            return collectAssignedLHSExpressions(
-              getStaticLoopBody(forStmt),
-              lhsExpressions,
-              failureReason,
-              trackAlwaysCombDynamicLHS,
-              trackSequentialFallbackLHS,
-              ignoredSymbols);
-          },
-          forLoopFailureReason)) {
-      setFailureReason(forLoopFailureReason);
+          forStmt, collectBody, forLoopFailureReason, {}, collectGuardedBody)) {
+      if (!forLoopFailureReason.empty()) setFailureReason(forLoopFailureReason);
       appendFailureContext(getStaticLoopBody(forStmt), "for-loop body");
       return false;
     }
@@ -769,7 +775,8 @@ bool SNLSVConstructorImpl::collectAssignedLHSExpressions(
               failureReason,
               trackAlwaysCombDynamicLHS,
               trackSequentialFallbackLHS,
-              ignoredSymbols)) {
+              ignoredSymbols,
+              checkRuntimeLoopBounds)) {
           appendFailureContext(*selectedStmt, "constant-selected branch");
           return false;
         }
@@ -792,7 +799,8 @@ bool SNLSVConstructorImpl::collectAssignedLHSExpressions(
           failureReason,
           trackAlwaysCombDynamicLHS,
           trackSequentialFallbackLHS,
-          ignoredSymbols)) {
+          ignoredSymbols,
+          checkRuntimeLoopBounds)) {
       appendFailureContext(conditional.ifTrue, "true branch");
       return false;
     }
@@ -808,7 +816,8 @@ bool SNLSVConstructorImpl::collectAssignedLHSExpressions(
           failureReason,
           trackAlwaysCombDynamicLHS,
           trackSequentialFallbackLHS,
-          ignoredSymbols)) {
+          ignoredSymbols,
+          checkRuntimeLoopBounds)) {
       appendFailureContext(*conditional.ifFalse, "false branch");
       return false;
     }
@@ -830,7 +839,8 @@ bool SNLSVConstructorImpl::collectAssignedLHSExpressions(
             failureReason,
             trackAlwaysCombDynamicLHS,
             trackSequentialFallbackLHS,
-            ignoredSymbols)) {
+            ignoredSymbols,
+            checkRuntimeLoopBounds)) {
         appendFailureContext(*item.stmt, "case item");
         return false;
       }
@@ -842,7 +852,8 @@ bool SNLSVConstructorImpl::collectAssignedLHSExpressions(
           failureReason,
           trackAlwaysCombDynamicLHS,
           trackSequentialFallbackLHS,
-          ignoredSymbols)) {
+          ignoredSymbols,
+          checkRuntimeLoopBounds)) {
       appendFailureContext(*caseStmt.defaultCase, "case default");
       return false;
     }
