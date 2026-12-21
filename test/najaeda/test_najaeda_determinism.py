@@ -475,7 +475,7 @@ def worker(kind, source, output, run):
             naja.SNLInstance.create(top, cell, cell.getName())
         gate = db.getLibrary("gate_polarity").getSNLDesign("cell6").getInvertedInputGate()
         assert gate[0] == "nand" and [t.getName() for t in gate[1]] == ["P", "Q"]
-    elif kind in ("sv", "sv_timing", "sv_resets", "sv_top", "sv_recursive_top", "sv_formal"):
+    elif kind in ("sv", "sv_timing", "sv_resets", "sv_top", "sv_recursive_top", "sv_formal", "sv_tristate"):
         options = None
         if kind == "sv_top":
             options = {"slang": ["-GWIDTH=5"]}
@@ -483,6 +483,15 @@ def worker(kind, source, output, run):
             options = {"slang": ["--top=top", "-GN=2"]}
         db.loadSystemVerilog([source], diagnostics_report_path=None, frontend_options=options,
                              preserve_assertions=kind == "sv_formal")
+        if kind == "sv_tristate":
+            top = universe.getTopDesign()
+            pad = top.getNet("shared_bus")
+            drivers = [instance for instance in top.getInstances()
+                       if instance.getModel().getName() == "naja_tristate_low"]
+            assert len(drivers) == pad.getWidth()
+            for index, driver in enumerate(drivers):
+                model = driver.getModel()
+                assert driver.getInstTerm(model.getTerm("Y")).getNet() == pad.getBit(index)
     elif kind == "v_graph":
         db.loadGateLevelVerilog([source])
     elif kind == "v":
@@ -575,7 +584,7 @@ class NajaEDADeterminismTest(unittest.TestCase):
         self.assertGreaterEqual(runs, 5, "determinism requires at least five fresh processes")
         with tempfile.TemporaryDirectory(dir=os.environ.get("NAJAEDA_TEST_PATH")) as directory:
             directory = Path(directory)
-            source_path = directory / ("source." + ("sv" if kind in ("sv_timing", "sv_resets", "sv_top", "sv_recursive_top", "sv_formal") else "v" if kind == "v_graph" else kind))
+            source_path = directory / ("source." + ("sv" if kind in ("sv_timing", "sv_resets", "sv_top", "sv_recursive_top", "sv_formal", "sv_tristate") else "v" if kind == "v_graph" else kind))
             for name, contents in (files or {}).items():
                 (directory / name).write_text(contents, encoding="utf-8")
             source_path.write_text(source.replace("__DATA_DIRECTORY__", str(directory)), encoding="utf-8")
@@ -2198,6 +2207,34 @@ architecture rtl of top is begin
   x: entity work.leaf port map(a,b,s,y0,z0);
   y: entity work.leaf port map(a,b,s,y1,z1);
 end;
+""")
+
+    def test_vhdl_bidirectional_bus(self):
+        self.check_determinism("vhd", """
+library ieee; use ieee.std_logic_1164.all;
+entity lane is port(bits_in : in std_logic_vector(1 to 3); enable : in std_logic;
+                    shared_bus : inout std_logic_vector(1 to 3);
+                    bits_out : out std_logic_vector(1 to 3)); end;
+architecture rtl of lane is begin
+  shared_bus <= bits_in when enable = '1' else (others => 'Z');
+  bits_out <= shared_bus;
+end;
+library ieee; use ieee.std_logic_1164.all;
+entity top is port(bits_in : in std_logic_vector(7 downto 5); enable : in std_logic;
+                   shared_bus : inout std_logic_vector(7 downto 5);
+                   bits_out : out std_logic_vector(7 downto 5)); end;
+architecture rtl of top is begin
+  u: entity work.lane port map(bits_in, enable, shared_bus, bits_out);
+end;
+""")
+
+    def test_systemverilog_bidirectional_bus(self):
+        self.check_determinism("sv_tristate", """
+module top(input [1:0] data, input enable, inout wire [1:0] shared_bus,
+           output wire [1:0] readback);
+  assign shared_bus = enable ? 2'bzz : data;
+  assign readback = shared_bus;
+endmodule
 """)
 
     def test_vhdl_constant_ports(self):

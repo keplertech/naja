@@ -2541,6 +2541,51 @@ void SNLSVConstructorImpl::createContinuousAssigns(SNLDesign* design, const Inst
         lhsAssignBits = collectBits(lhsNet);
       }
 
+      const auto isInOut = [](const SNLBitNet* bit) {
+        const auto terms = bit->getBitTerms();
+        return std::any_of(terms.begin(), terms.end(), [](const auto* term) {
+          return term->getDirection() == SNLTerm::Direction::InOut;
+        });
+      };
+      const auto& conditional = rhs->as<slang::ast::ConditionalExpression>();
+      if (!lhsAssignBits.empty() && std::all_of(lhsAssignBits.begin(), lhsAssignBits.end(), isInOut) &&
+          !conditional.knownSide() && conditional.conditions.size() == 1 && !conditional.conditions.front().pattern) {
+        const auto width = lhsAssignBits.size();
+        const auto allZBits = [&](const slang::SVInt& value) {
+          if (value.getBitWidth() != width || !value.hasUnknown()) return false;
+          for (size_t i = 0; i < width; ++i) {
+            if (!exactlyEqual(value[static_cast<int32_t>(i)], slang::logic_t::z)) return false;
+          }
+          return true;
+        };
+        const auto allZ = [&](const Expression& expression) {
+          if (!expression.type->isFourState()) return false;
+          const auto* operand = stripConversions(expression);
+          if (operand->kind == slang::ast::ExpressionKind::UnbasedUnsizedIntegerLiteral) {
+            return exactlyEqual(operand->as<slang::ast::UnbasedUnsizedIntegerLiteral>().getLiteralValue(),
+                slang::logic_t::z);
+          }
+          if (operand->kind == slang::ast::ExpressionKind::IntegerLiteral)
+            return allZBits(operand->as<slang::ast::IntegerLiteral>().getValue());
+          const auto* constant = operand->getConstant();
+          return constant && constant->isInteger() && allZBits(constant->integer());
+        };
+        const bool yesIsZ = allZ(conditional.left());
+        const bool noIsZ = allZ(conditional.right());
+        if (yesIsZ != noIsZ) {
+          auto* select = resolveCombinationalConditionNet(design, *conditional.conditions.front().expr);
+          std::vector<SNLBitNet*> data;
+          const auto& value = noIsZ ? conditional.left() : conditional.right();
+          if (select && resolveExpressionBits(design, value, width, data) && data.size() == width) {
+            for (size_t i = 0; i < width; ++i) {
+              annotateSourceInfo(SNLRTLPrimitives::createTriStateBuffer(
+                  design, data[i], select, noIsZ, lhsAssignBits[i]), assignSourceRange);
+            }
+            continue;
+          }
+        }
+      }
+
       std::vector<SNLBitNet*> rhsBits;
       bool usedUnknownLiteralFallback = false;
       UnknownLiteralKinds unknownKinds;

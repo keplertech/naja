@@ -1954,6 +1954,20 @@ bool SNLVRLDumper::dumpInstance(
         " on instance " + instance->getString());
     }
   }
+  if (const auto* model = instance->getModel(); NLDB0::isTriStateBuffer(model)) {
+    const auto* output = instance->getInstTerm(NLDB0::getTriStateBufferOutput(model))->getNet();
+    if (!output) return false;
+    const auto* input = instance->getInstTerm(NLDB0::getTriStateBufferInput(model))->getNet();
+    const auto* enable = instance->getInstTerm(NLDB0::getTriStateBufferEnable(model))->getNet();
+    const auto data = getBitNetString(input, naming);
+    const bool activeHigh = NLDB0::isTriStateBufferActiveHigh(model);
+    dumpAttributes(instance, o, AttributeDumpSite::Instance);
+    o << "assign " << getBitNetString(output, naming) << " = " << getBitNetString(enable, naming);
+    if (NLDB0::isTriStateBufferKnownOne(model)) o << " === 1'b1";
+    o << " ? " << (activeHigh ? data : "1'bz")
+      << " : " << (activeHigh ? "1'bz" : data) << ";\n";
+    return true;
+  }
   if (NLDB0::isMux2(instance->getModel())) {
     emitNajaMux2Model_ = true;
     emitNajaPrimitiveModels_ = true;
