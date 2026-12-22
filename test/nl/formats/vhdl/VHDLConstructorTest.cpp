@@ -8296,6 +8296,55 @@ end;
   }
 }
 
+TEST_F(VHDLConstructorTest, RecordFieldsIndexVariableAndSignalTargets) {
+  auto* design = VHDLConstructor(library_).construct(R"(
+library ieee; use ieee.numeric_std.all;
+entity field_indices is port(address : in unsigned(1 downto 0); data : in bit;
+  variable_result, signal_result : out bit_vector(3 downto 0)); end;
+architecture rtl of field_indices is
+  type index_t is record position : integer range 0 to 3; end record;
+  type vector_t is record
+    bits : bit_vector(3 downto 0);
+    position : integer range 0 to 3;
+  end record;
+  type lane_t is record flag, spare : bit; end record;
+  type lanes_t is array(0 to 3) of lane_t;
+  signal selector : index_t;
+  signal lanes : lanes_t;
+begin
+  selector.position <= to_integer(address);
+  process(all)
+    variable buffer_value : vector_t;
+  begin
+    buffer_value.bits := "1010";
+    buffer_value.position := 3 - to_integer(address);
+    buffer_value.bits(buffer_value.position) := data;
+    variable_result <= buffer_value.bits;
+
+    lanes <= (others => (flag => '0', spare => '1'));
+    lanes(selector.position).flag <= data;
+  end process;
+  signal_result <= lanes(3).flag & lanes(2).flag & lanes(1).flag & lanes(0).flag;
+end;
+)");
+  for (unsigned address = 0; address < 4; ++address) {
+    for (bool data : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << "address=" << address << " data=" << data);
+      std::unordered_map<SNLBitNet*, bool> values;
+      std::unordered_set<SNLBitNet*> visiting;
+      values[design->getScalarTerm(NLName("data"))->getNet()] = data;
+      for (unsigned bit = 0; bit < 2; ++bit)
+        values[design->getBusTerm(NLName("address"))->getBit(bit)->getNet()] = (address >> bit) & 1;
+      for (unsigned bit = 0; bit < 4; ++bit) {
+        const auto variableBit = design->getBusTerm(NLName("variable_result"))->getBit(bit)->getNet();
+        const auto signalBit = design->getBusTerm(NLName("signal_result"))->getBit(bit)->getNet();
+        EXPECT_EQ(evaluateRTL(variableBit, values, visiting), bit == 3 - address ? data : bool((0b1010 >> bit) & 1));
+        EXPECT_EQ(evaluateRTL(signalBit, values, visiting), bit == address && data);
+      }
+    }
+  }
+}
+
 TEST_F(VHDLConstructorTest, PowerOfTwoModuloPreservesNegativeDividendSemantics) {
   auto* design = VHDLConstructor(library_).construct(R"(
 library ieee; use ieee.std_logic_1164.all; use ieee.numeric_std.all;

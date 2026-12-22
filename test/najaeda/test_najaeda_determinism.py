@@ -2415,6 +2415,38 @@ architecture rtl of top is begin
 end;
 """)
 
+    def test_vhdl_record_field_assignment_indices(self):
+        self.check_determinism("vhd", """
+library ieee; use ieee.numeric_std.all;
+entity top is port(address : in unsigned(1 downto 0); data, enable : in bit;
+                   y, z : out bit_vector(3 downto 0)); end;
+architecture rtl of top is
+  type cursor_t is record position : integer range 0 to 3; end record;
+  type word_t is record bits : bit_vector(3 downto 0); end record;
+  type lane_t is record flag : bit; end record;
+  type lanes_t is array(0 to 3) of lane_t;
+  signal cursor : cursor_t;
+  signal lanes : lanes_t;
+begin
+  cursor.position <= to_integer(address);
+  process(all)
+    variable local_cursor : cursor_t;
+    variable word_value : word_t;
+  begin
+    local_cursor := cursor;
+    word_value.bits := "1001";
+    if enable = '1' then
+      local_cursor.position := 3 - to_integer(address);
+      word_value.bits(local_cursor.position) := data;
+    end if;
+    y <= word_value.bits;
+    lanes <= (others => (flag => '0'));
+    lanes(cursor.position).flag <= data;
+  end process;
+  z <= lanes(0).flag & lanes(1).flag & lanes(2).flag & lanes(3).flag;
+end;
+""")
+
     def test_vhdl_null_arrays_shadowing_and_logic_conversions(self):
         self.check_determinism("vhd", """
 package defaults is constant mask : bit_vector(4 downto 0) := "00110"; end;
