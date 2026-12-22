@@ -1637,8 +1637,13 @@ Canonical primitive terminals, timing arcs, roles and sequential/memory modeling
 are reconstructed by Naja's existing primitive constructors.
 
 
-VHDL RAM initialization from text files
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+VHDL RAM inference and initialization
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Supported clocked array signals can infer RAMs deeper than 65,536 words.
+Indexed accesses use the RAM primitive with its declared depth. Array
+initializers, whole-array reads and arrays lowered into individual nets still
+have static elaboration limits.
 
 VHDL signal and constant initializers can call supported impure functions that
 read local text files during elaboration. Supported operations are read-only
