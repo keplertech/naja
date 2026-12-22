@@ -1200,6 +1200,10 @@ actual, and reads still see the current signal value. A concurrent procedure
 call uses a combinational process with sensitivity derived from its input
 actuals. Overlapping writable actuals are rejected. Signal-class function
 parameters and file-class subprogram parameters remain unsupported.
+Unconstrained array formals, including arrays of records, take their static
+bounds and direction from the actual at each call. A positional aggregate
+passed directly to an unconstrained user-defined array input takes its lower
+bound from the array's index subtype.
 Procedures can initialize local unconstrained logic-vector constants from
 vector values and local scalar constants from runtime integer or boolean
 expressions.
