@@ -9717,7 +9717,7 @@ TEST_F(VHDLConstructorTest, SelectedIEEEUseExposesOnlyNamedDeclarations) {
     EXPECT_EQ(evaluateRTL(design->getBusTerm(NLName("y"))->getBit(bit)->getNet(), values, visiting), bit != 1);
 }
 
-TEST_F(VHDLConstructorTest, SynopsysLogicVectorConversionResizesRuntimeIntegers) {
+TEST_F(VHDLConstructorTest, ConvStdLogicVectorResizesRuntimeIntegers) {
   auto* design = VHDLConstructor(library_).construct(R"(
 library ieee;
 use ieee.std_logic_1164.all;
@@ -9748,7 +9748,7 @@ end;
   }
 }
 
-TEST_F(VHDLConstructorTest, SynopsysIntegerConversionPreservesIntegerValues) {
+TEST_F(VHDLConstructorTest, ConvIntegerPreservesIntegerValues) {
   auto* design = VHDLConstructor(library_).construct(R"(
 library ieee;
 use ieee.std_logic_1164.all;
@@ -9780,7 +9780,7 @@ end;
   }
 }
 
-TEST_F(VHDLConstructorTest, SynopsysUnsignedTypeAndConversion) {
+TEST_F(VHDLConstructorTest, StdLogicArithUnsignedTypeAndConversion) {
   auto* design = VHDLConstructor(library_).construct(R"(
 library ieee;
 use ieee.std_logic_1164.all;
@@ -9808,7 +9808,7 @@ end;
   }
 }
 
-TEST_F(VHDLConstructorTest, SynopsysAndNumericStdUnsignedAreDistinct) {
+TEST_F(VHDLConstructorTest, StdLogicArithAndNumericStdUnsignedAreDistinct) {
   const std::string source = R"(
 library ieee;
 use ieee.std_logic_1164.all;

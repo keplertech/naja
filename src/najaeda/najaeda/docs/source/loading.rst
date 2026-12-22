@@ -1152,7 +1152,8 @@ They share case-statement type, duplicate-choice, and coverage checks and lower
 to combinational multiplexers. Delays and matching selections remain unsupported.
 
 The netlist loader honors case-insensitive ``translate_off`` / ``translate_on``
-comment directives prefixed by ``pragma``, ``synthesis``, or ``synopsys``.
+comment directives, such as ``-- pragma translate_off`` and
+``-- pragma translate_on``.
 Excluded simulation code contributes no hardware; source locations are preserved.
 Nested, unmatched, and unterminated regions are rejected. Ordinary lexer/parser
 calls retain simulation code unless their synthesis option is enabled. Unmarked
@@ -1257,8 +1258,9 @@ see :doc:`raw_api` for the dictionary fields. General signal or variable arrays 
 after the read is lowered. Identical
 lookups within a design share the primitive. Nonnegative ascending and descending
 bounds are supported, including nonzero lower bounds. Indices can use
-``conv_integer`` on a Synopsys ``unsigned`` vector, on a ``std_logic_vector``
-with both Synopsys packages visible, or on an integer. The integer overload
+``conv_integer`` on a ``std_logic_arith.unsigned`` vector, on a
+``std_logic_vector`` with both ``std_logic_arith`` and ``std_logic_unsigned``
+visible, or on an integer. The integer overload
 returns its argument unchanged, including signed values. The vector overloads
 and ``numeric_std.to_integer(unsigned(...))`` accept up to 31 input bits.
 Address bits are preserved so
