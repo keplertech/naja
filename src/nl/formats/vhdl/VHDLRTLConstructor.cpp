@@ -6502,6 +6502,7 @@ class RTLConstructor {
       contained.emplace(net, safe);
       return safe;
     };
+    std::map<std::pair<size_t, std::string>, vhdl::SourceSpan> ignoredInitializers;
     for (const auto& [bit, value] : initialValues_) if (!initializedFlops_.contains(bit)) {
       // Output defaults initialize local drivers; combinational drivers replace
       // them without the startup-value proof required for internal signals.
@@ -6520,12 +6521,28 @@ class RTLConstructor {
       if (!sameConstant && (!actual || actual != constantValue(value)) && !behindRegister(behindRegister, bit)) {
         const auto found = initialDeclarations_.find(bit);
         if (found != initialDeclarations_.end()) {
-          DiagnosticScope location(found->second.second);
-          fail("signal initializer is neither registered nor provably redundant: " + found->second.first);
+          const auto& [name, span] = found->second;
+          // Combinational assignments use Assign instances or fold directly
+          // into constants. Stateful drivers must preserve their startup value.
+          const bool combinationalDriver = bit->isConstant() ||
+              std::any_of(terms.begin(), terms.end(), [](auto* term) {
+                return term->getDirection() == SNLTerm::Direction::Output &&
+                    NLDB0::isAssign(term->getInstance()->getModel());
+              });
+          if (combinationalDriver) {
+            ignoredInitializers.try_emplace({span.start.offset, name}, span);
+            continue;
+          }
+          DiagnosticScope location(span);
+          fail("signal initializer is neither registered nor provably redundant: " + name);
         }
         fail("signal initializer is neither registered nor provably redundant: " + bit->getName().getString()); // LCOV_EXCL_LINE: signal initial values carry declaration locations; retained-variable initial values belong to initialized flops.
       }
     }
+    for (const auto& [declaration, span] : ignoredInitializers)
+      libraryContext_.warn("ignored-combinational-initializer",
+          "ignoring initial value on combinationally driven signal '" + declaration.second +
+              "' during synthesis. Startup behavior may differ.", span);
   }
 
   void drive(SNLBitNet* target, SNLBitNet* source) {

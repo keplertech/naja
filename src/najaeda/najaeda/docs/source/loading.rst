@@ -1297,11 +1297,13 @@ unused RTL registers. Loading does not run DLE automatically.
 VHDL signal wiring can retain explicit Assign
 primitives; traverse Assigns when comparing arithmetic connectivity.
 Explicit constant logic signal initializers on locally clocked registers are preserved
-as DFF ``INIT`` parameters. A combinational initializer must either match the
-startup value proved from constant logic and explicitly initialized local
-registers, or affect only registered data/enable paths after combinational
-settling. Register INIT values remain intact. Initializers reaching observable
-outputs or asynchronous controls without such a proof are rejected.
+as DFF ``INIT`` parameters. Combinational drivers determine the synthesized
+value of the bits they drive. The loader emits an
+``ignored-combinational-initializer`` warning when dropping a declaration
+initializer may change startup behavior. It omits the warning when the
+initializer matches the proved startup value or affects only registered
+data and enable paths after combinational settling. Bits without a driver
+retain their declaration values, including in partially driven signals.
 
 Arrays with one dynamically indexed, whole-word clocked write
 site are inferred as canonical RAM primitives. Conditional write enables are

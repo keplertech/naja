@@ -3047,7 +3047,6 @@ TEST_F(VHDLConstructorTest, PortDefaultErrorsNameThePortAndItsLocation) {
 TEST_F(VHDLConstructorTest, RejectsUnrepresentableSignalInitializers) {
   for (const auto* body : {
       "signal s : bit := d; begin process(clk) begin if clk'event and clk = '1' then s <= d; end if; end process; q <= s;",
-      "signal s : bit := '1'; begin s <= d; q <= s;",
       "signal s : bit := 'X'; begin process(clk) begin if clk'event and clk = '1' then s <= d; end if; end process; q <= s;"}) {
     EXPECT_THROW(VHDLConstructor(library_).construct(std::string(
         "entity invalid is port(clk, d : in bit; q : out bit); end; architecture rtl of invalid is ") + body + " end;"), NLException);
@@ -7664,23 +7663,60 @@ architecture rtl of parent is begin u: entity work.leaf port map(phase => active
 }
 
 
-TEST_F(VHDLConstructorTest, CombinationalInitializersMustMatchInitializedState) {
+TEST_F(VHDLConstructorTest, CombinationalInitializersWarnWhenStartupDiffers) {
+  VHDLConstructor::ConstructOptions options;
+  options.diagnosticsReportPath.reset();
   for (const auto* initial : {"'0'", "'1'"}) {
     SCOPED_TRACE(initial);
     const auto source = std::string("entity startup is port(clk, d : in bit; y : out bit); end; ") +
         "architecture rtl of startup is signal stored : bit := '0'; signal next_value : bit := " + initial +
         "; begin process(clk) begin if rising_edge(clk) then stored <= d; end if; end process; "
         "next_value <= not stored; y <= next_value; end;";
-    if (std::string(initial) == "'0'") EXPECT_THROW(VHDLConstructor(library_).construct(source), NLException);
-    else {
-      auto* design = VHDLConstructor(library_).construct(source);
-      ASSERT_NE(design, nullptr);
-      const auto flops = dffBits(design);
-      ASSERT_EQ(flops.size(), 1u);
-      std::unordered_map<SNLBitNet*, bool> values{{flops.front().output, false}};
-      std::unordered_set<SNLBitNet*> visiting;
-      EXPECT_TRUE(evaluateRTL(design->getScalarTerm(NLName("y"))->getNet(), values, visiting));
-    }
+    testing::internal::CaptureStdout();
+    auto* design = VHDLConstructor(library_, options).construct(source);
+    const auto console = testing::internal::GetCapturedStdout();
+    EXPECT_EQ(console.find("[ignored-combinational-initializer]") != std::string::npos, initial[1] == '0');
+    ASSERT_NE(design, nullptr);
+    const auto flops = dffBits(design);
+    ASSERT_EQ(flops.size(), 1u);
+    std::unordered_map<SNLBitNet*, bool> values{{flops.front().output, false}};
+    std::unordered_set<SNLBitNet*> visiting;
+    EXPECT_TRUE(evaluateRTL(design->getScalarTerm(NLName("y"))->getNet(), values, visiting));
+    design->destroy();
+  }
+}
+
+TEST_F(VHDLConstructorTest, PartiallyDrivenSignalInitializerWarnsOnceAndKeepsUndrivenBits) {
+  const auto reportPath = std::filesystem::temp_directory_path() / "naja-vhdl-combinational-initializer.log";
+  VHDLConstructor::ConstructOptions options;
+  options.diagnosticsReportPath = reportPath;
+  auto* design = VHDLConstructor(library_, options).construct(R"(
+entity lanes is port(d : in bit; y : out bit_vector(0 to 3)); end;
+architecture rtl of lanes is
+  signal payload : bit_vector(0 to 3) := "0001";
+begin
+  payload(0) <= '1';
+  payload(1) <= not d;
+  process(all) begin payload(2) <= d; end process;
+  y <= payload;
+end;
+)");
+  std::ifstream input(reportPath);
+  const std::string report((std::istreambuf_iterator<char>(input)), {});
+  std::filesystem::remove(reportPath);
+  const std::string warning = "[ignored-combinational-initializer]";
+  EXPECT_NE(report.find("<source>:4:3: warning " + warning +
+      ": ignoring initial value on combinationally driven signal 'payload'"), std::string::npos);
+  EXPECT_EQ(report.find(warning), report.rfind(warning));
+  EXPECT_EQ(report.find("[undriven-signal]"), std::string::npos);
+  ASSERT_NE(design, nullptr);
+  auto* output = design->getBusTerm(NLName("y"));
+  ASSERT_NE(output, nullptr);
+  for (bool data : {false, true}) {
+    std::unordered_map<SNLBitNet*, bool> values{{design->getScalarTerm(NLName("d"))->getNet(), data}};
+    std::unordered_set<SNLBitNet*> visiting;
+    for (const auto& [bit, expected] : std::vector<std::pair<int, bool>>{{0, true}, {1, !data}, {2, data}, {3, true}})
+      EXPECT_EQ(evaluateRTL(output->getBit(bit)->getNet(), values, visiting), expected);
   }
 }
 
