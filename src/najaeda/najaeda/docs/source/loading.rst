@@ -1031,9 +1031,11 @@ inside static function bodies remain unsupported and are diagnosed.
 Vector conversions between ``std_logic_vector``, ``std_ulogic_vector``,
 ``unsigned``, and ``signed`` preserve bit order and width, including ascending
 source ranges. Logic-vector conversions require ``std_logic_1164``;
-``signed`` and ``unsigned`` type marks require ``numeric_std``. Conversions do
-not resize or sign-extend their operands. Constrained vector subtype marks
-check the length and supply the result bounds.
+``signed`` requires ``numeric_std``. The ``unsigned`` types from ``numeric_std``
+and ``std_logic_arith`` are distinct. An unqualified ``unsigned`` type mark
+requires exactly one of those types to be visible. These type conversions
+preserve the operand width. Constrained vector subtype marks check the length
+and supply the result bounds.
 
 The visible ``std_logic_1164`` functions ``to_bit``, ``to_stdulogic``,
 ``to_bitvector``, ``to_stdlogicvector``, and ``to_stdulogicvector`` support
@@ -1255,8 +1257,11 @@ see :doc:`raw_api` for the dictionary fields. General signal or variable arrays 
 after the read is lowered. Identical
 lookups within a design share the primitive. Nonnegative ascending and descending
 bounds are supported, including nonzero lower bounds. Indices can use
-``conv_integer`` with the Synopsys packages or ``to_integer(unsigned(...))``
-with ``numeric_std`` (up to 31 input bits). Address bits are preserved so
+``conv_integer`` on a Synopsys ``unsigned`` vector, on a ``std_logic_vector``
+with both Synopsys packages visible, or on an integer. The integer overload
+returns its argument unchanged, including signed values. The vector overloads
+and ``numeric_std.to_integer(unsigned(...))`` accept up to 31 input bits.
+Address bits are preserved so
 out-of-range or unknown addresses produce X in exported Verilog rather than
 wrapping to a valid entry. Dynamic negative bounds and signed ``to_integer``
 remain unsupported. Inferred writable memories retain their existing memory
