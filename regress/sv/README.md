@@ -25,8 +25,21 @@ time; nothing from OpenTitan is committed here.
   periodic reset pulses). Every output is compared on every cycle. Naja
   elaborates with `VERILATOR` defined so both sides see the same source.
   `REFERENCE_DEVIATIONS` masks output bits where Verilator 5.052 itself
-  deviates from the language semantics, each with its reason; `EXCLUDED`
-  lists blocks the generated testbench cannot drive yet.
+  deviates from the language semantics, each with its reason. Naja exposes an
+  unpacked-array port as one vector; `UNPACKED_PORTS` gives the RTL shape so
+  the RTL-side bench declares the array and packs it in streaming order.
+  `TL_WINDOWS` adds register windows above the default 4 KiB address range to
+  the random requests. Inout ports are left undriven and compared like outputs.
+  `EXCLUDED` lists blocks the generated testbench cannot drive yet (none
+  currently).
+- A matching trace only means something for outputs that move, so each block
+  also records how many bits of each output toggle in the RTL trace.
+  `QUIET_OUTPUTS` is the baseline of outputs that never toggle at the default
+  seed and cycle count: some are constant by design, most need directed
+  stimulus (initialization handshakes, life-cycle and key sequencing, bus
+  protocols) that the random bench does not give. At the defaults, any other
+  quiet output fails the block, and so does a listed output that toggles, so
+  the baseline shrinks as the stimulus improves.
 
 Pull requests run the chip stage and the `SMOKE` blocks; the nightly run shards
 all blocks over six jobs. Locally, with fusesoc 2.4.5 and Verilator 5.052 on

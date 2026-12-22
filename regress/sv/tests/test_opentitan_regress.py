@@ -117,8 +117,12 @@ class OpenTitanRegressTest(unittest.TestCase):
         self.assertEqual(["tl_i"], classes["tl"])
         self.assertEqual([("cio_rx_i", 1), ("tl_extra_i", 8)], classes["inputs"])
         self.assertEqual([("tl_o", 66)], classes["outputs"])
-        with self.assertRaises(ValueError):
-            ot.classify_ports(ports + [dict(name="pad", direction="inout", width=1)])
+        with_pad = ot.classify_ports(ports + [dict(name="pad_io", direction="inout", width=2)])
+        self.assertEqual([("tl_o", 66), ("pad_io", 2)], with_pad["outputs"])
+        self.assertEqual(classes["inputs"], with_pad["inputs"])
+        bench = ot.testbench("dut_top", ports + [dict(name="pad_io", direction="inout", width=2)], 1, 1)
+        self.assertIn("  wire [1:0] pad_io;", bench)
+        self.assertNotIn("pad_io = ", bench)
 
     def test_testbench_is_deterministic_and_drives_every_port(self):
         ports = [dict(name="clk_i", direction="input", width=1), dict(name="rst_ni", direction="input", width=1),
@@ -165,9 +169,43 @@ class OpenTitanRegressTest(unittest.TestCase):
         self.assertEqual(sorted(ot.BLOCKS), sorted(sum(shards, [])))
         self.assertTrue(set(ot.SMOKE) <= set(ot.BLOCKS))
         self.assertFalse(set(ot.EXCLUDED) & set(ot.BLOCKS))
-        for names in (["rv_plic"], ["unknown"]):
-            with self.subTest(names=names), self.assertRaises(ValueError):
-                ot.select_blocks(names, False, None)
+        with self.assertRaises(ValueError):
+            ot.select_blocks(["unknown"], False, None)
+        self.assertTrue(set(ot.UNPACKED_PORTS) <= set(ot.BLOCKS))
+
+    def test_testbench_packs_unpacked_rtl_ports(self):
+        ports = [dict(name="clk_i", direction="input", width=1), dict(name="a_i", direction="input", width=4),
+                 dict(name="id_o", direction="output", width=12)]
+        flat = ot.testbench("dut_top", ports, cycles=10, seed=7)
+        rtl = ot.testbench("dut_top", ports, cycles=10, seed=7, unpacked={"id_o": (4, 3)})
+        self.assertNotIn("__unpacked", flat)
+        self.assertIn("logic [3:0] id_o__unpacked [3];", rtl)
+        self.assertIn("assign id_o = {>>{id_o__unpacked}};", rtl)
+        self.assertIn(".id_o(id_o__unpacked)", rtl)
+        self.assertIn('$display("%0d id_o=%h", cyc, id_o);', rtl)
+        for shape in ({"id_o": (4, 2)}, {"a_i": (2, 2)}, {"missing_o": (1, 1)}):
+            with self.subTest(shape=shape), self.assertRaises(ValueError):
+                ot.testbench("dut_top", ports, cycles=10, seed=7, unpacked=shape)
+
+    def test_testbench_register_windows(self):
+        ports = [dict(name="clk_i", direction="input", width=1),
+                 dict(name="tl_i", direction="input", width=ot.TL_WIDTH), dict(name="y_o", direction="output", width=1)]
+        plain = ot.testbench("dut_top", ports, cycles=10, seed=7)
+        self.assertEqual(plain, ot.testbench("dut_top", ports, cycles=10, seed=7, windows=()))
+        bench = ot.testbench("dut_top", ports, cycles=10, seed=7, windows=(0x2000, 0x200000))
+        self.assertIn("case (rnd() % 2)", bench)
+        self.assertIn("1: t.a_address = 32'h200000 + 32'((rnd() % 64) << 2);", bench)
+        self.assertTrue(set(ot.TL_WINDOWS) <= set(ot.BLOCKS))
+
+    def test_toggle_activity(self):
+        samples = ["0 a_o=0", "0 b_o=f", "1 a_o=5", "1 b_o=f", "2 a_o=1", "2 b_o=f", "3 a_o=x"]
+        activity = ot.toggle_activity(samples, [("a_o", 4), ("b_o", 4), ("c_o", 1)])
+        self.assertEqual({"a_o": 2, "b_o": 0, "c_o": 0}, activity)
+        self.assertEqual((["b_o", "c_o"], []), ot.activity_problems(activity, {}))
+        self.assertEqual((["c_o"], ["a_o", "gone_o"]), ot.activity_problems(activity, ("b_o", "a_o", "gone_o")))
+        for block, ports in ot.QUIET_OUTPUTS.items():
+            self.assertIn(block, ot.BLOCKS)
+            self.assertEqual(sorted(set(ports)), list(ports))
 
     def test_shard_argument(self):
         self.assertEqual((1, 4), ot.parse_shard("1/4"))

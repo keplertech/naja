@@ -58,11 +58,148 @@ BLOCKS = (
     "kmac", "lc_ctrl", "otbn", "otp_ctrl", "pinmux_jtag_breakout", "pinmux_part_primary",
     "pinmux_part_secondary", "pwrmgr", "rom_ctrl", "rram_ctrl", "rram_macro",
     "rstmgr_part_primary", "rstmgr_part_secondary", "rv_core_ibex", "rv_dm", "rv_timer",
-    "sensor_ctrl", "spi_device", "spi_host", "sram_ctrl", "sysrst_ctrl", "uart", "usbdev",
-    "xbar_main", "xbar_peri",
+    "rv_plic", "sensor_ctrl", "spi_device", "spi_host", "sram_ctrl", "sysrst_ctrl", "uart",
+    "usbdev", "xbar_main", "xbar_peri",
 )
 # Blocks the generated testbench cannot drive yet.
-EXCLUDED = {"rv_plic": "unpacked-array output port irq_id_o"}
+EXCLUDED = {}
+# RTL ports declared as unpacked arrays: name -> (element width, element count).
+# Naja exposes them as one vector, element 0 of an ascending range most
+# significant, which is the SV streaming order; the RTL bench packs them so.
+UNPACKED_PORTS = {
+    "rv_plic": {"irq_id_o": (8, 1)},
+}
+# Outputs that never toggle in the RTL trace at the default seed and cycle
+# count, recorded as a baseline. Some are constant by design (RAM configuration,
+# output enables, scan and analog pins); most need directed stimulus the
+# random bench does not give (initialization handshakes, life-cycle and key
+# sequencing, bus protocols). At the defaults any other quiet output fails the
+# block, since it would match vacuously, and so does a listed output that
+# toggles: shorten the list when the stimulus improves.
+QUIET_OUTPUTS = {
+    "adc_ctrl": (
+        "wkup_req_o",
+    ),
+    "aes": (
+        "idle_o", "input_ready_o", "output_valid_o",
+    ),
+    "alert_handler": (
+        "crashdump_o", "esc_tx_o",
+    ),
+    "ast_part_primary": (
+        "clk_src_io_o", "clk_src_sys_o", "clk_src_usb_o",
+    ),
+    "ast_part_secondary": (
+        "ast2pad_t1_a_o", "ast2padmux_o", "clk_src_aon_o", "dft_scan_md_o", "flash_bist_en_o",
+        "mem_cfg_o", "obs_ctrl_o", "otp_power_seq_h_o", "rstmgr_por_n_o", "scan_reset_n_o",
+        "scan_shift_en_o", "usb_io_pu_cal_o",
+    ),
+    "cheriot_mem_sys": (
+        "cored_tag_d2h_o", "intr_tbre_done_o", "tbre_tl_h_o",
+    ),
+    "edn": (
+        "csrng_cmd_o", "edn_o",
+    ),
+    "entropy_src": (
+        "entropy_src_hw_if_o",
+    ),
+    "hmac": (
+        "idle_o",
+    ),
+    "i2c": (
+        "cio_scl_o", "cio_sda_o", "lsio_trigger_o", "ram_cfg_o",
+    ),
+    "i3c_part_primary": (
+        "cio_ctrl_sda_pu_en_o", "cio_ctrl_sda_pu_o", "cio_scl_en_o", "cio_scl_o", "cio_sda_en_o",
+        "cio_sda_o", "ctrl_scl_pu_en_o", "dat_cfg_o", "dct_cfg_o", "ram_cfg_o",
+    ),
+    "i3c_part_secondary": (
+        "rstdet_target_rst_o", "rstdet_wkup_req_o",
+    ),
+    "keymgr_dpe": (
+        "aes_key_o", "edn_o", "hmac_key_o", "kmac_key_o", "kmac_sensitive_key_o", "otbn_app_o",
+        "otbn_key_o", "otbn_sensitive_key_o",
+    ),
+    "kmac": (
+        "en_masking_o", "entropy_o",
+    ),
+    "lc_ctrl": (
+        "dmi_tl_o", "hw_rev_o", "kmac_data_o", "lc_check_byp_en_o", "lc_clk_byp_req_o",
+        "lc_cpu_en_o", "lc_creator_seed_sw_rw_en_o", "lc_dft_en_o", "lc_hw_debug_en_o",
+        "lc_iso_part_sw_rd_en_o", "lc_iso_part_sw_wr_en_o", "lc_keymgr_div_o", "lc_keymgr_en_o",
+        "lc_nvm_debug_en_o", "lc_nvm_rma_req_o", "lc_nvm_rma_seed_o", "lc_otp_vendor_test_o",
+        "lc_owner_seed_sw_rw_en_o", "lc_raw_test_rma_o", "lc_rma_state_o", "lc_seed_hw_rd_en_o",
+        "strap_en_override_o",
+    ),
+    "otbn": (
+        "edn_rnd_o", "otbn_otp_key_o", "ram_cfg_dmem_o", "ram_cfg_imem_o",
+    ),
+    "otp_ctrl": (
+        "edn_o", "intr_otp_error_o", "intr_otp_operation_done_o", "keymgr_creator_root_key_o",
+        "keymgr_creator_seed_o", "keymgr_field_entropy_o", "keymgr_owner_seed_o",
+        "keymgr_secondary_root_key_o", "lc_otp_program_o", "nvm_otp_key_o", "otbn_otp_key_o",
+        "otp_broadcast_o", "sram_otp_key_o",
+    ),
+    "pinmux_part_primary": (
+        "dft_jtag_o", "pin_wkup_req_o", "rram_jtag_o", "rv_jtag_o",
+    ),
+    "pwrmgr": (
+        "fetch_en_o",
+    ),
+    "rom_ctrl": (
+        "pwrmgr_data_o", "rom_cfg_o",
+    ),
+    "rram_ctrl": (
+        "intr_corr1_err_o", "intr_corr2_err_o", "intr_op_done_o", "intr_rd_full_o", "intr_rd_lvl_o",
+        "intr_wr_empty_o", "intr_wr_lvl_o", "keymgr_creator_seed_o", "keymgr_owner_seed_o",
+        "otp_key_o", "pwrmgr_o", "rma_ack_o", "rram_macro_o",
+    ),
+    "rram_macro": (
+        "rram_analog_io",
+    ),
+    "rv_core_ibex": (
+        "cheriot_ena_cmp_o", "cheriot_ena_memsys_o", "cheriot_ena_memsys_shadow_o", "cheriot_ena_o",
+        "cored_tag_h2d_o", "icache_otp_key_o", "ram_cfg_icache_data_o", "ram_cfg_icache_tag_o",
+        "rst_cpu_n_o",
+    ),
+    "rv_dm": (
+        "dbg_tl_d_o", "debug_req_o", "dmactive_o", "ndmreset_req_o",
+    ),
+    "rv_timer": (
+        "intr_timer_expired_hart0_timer0_o",
+    ),
+    "sensor_ctrl": (
+        "cio_ast_debug_out_en_o",
+    ),
+    "spi_device": (
+        "cio_sd_en_o", "racl_error_o", "ram_cfg_spi2sys_o", "ram_cfg_sys2spi_o",
+    ),
+    "spi_host": (
+        "racl_error_o",
+    ),
+    "sram_ctrl": (
+        "racl_error_o", "ram_cfg_o", "sram_otp_key_o", "sram_rerror_o",
+    ),
+    "sysrst_ctrl": (
+        "cio_bat_disable_en_o", "cio_ec_rst_l_en_o", "cio_flash_wp_l_en_o", "cio_key0_out_en_o",
+        "cio_key1_out_en_o", "cio_key2_out_en_o", "cio_pwrb_out_en_o", "cio_z3_wakeup_en_o",
+        "rst_req_o", "wkup_req_o",
+    ),
+    "uart": (
+        "cio_tx_en_o",
+    ),
+    "usbdev": (
+        "intr_rx_bitstuff_err_o", "ram_cfg_o", "usb_ref_pulse_o", "usb_ref_val_o",
+    ),
+}
+DEFAULT_CYCLES = 20000
+DEFAULT_SEED = 1
+# Register windows above the default 4 KiB TL-UL address range, so random
+# requests also reach them: block -> base byte addresses.
+TL_WINDOWS = {
+    # IP, IE, threshold/claim-complete, MSIP and alert-test registers.
+    "rv_plic": (0x1000, 0x2000, 0x200000, 0x4000000, 0x4004000),
+}
 # Pull-request selection: blocks that exposed frontend bugs, plus a small one.
 SMOKE = ("kmac", "otp_ctrl", "rram_ctrl", "i3c_part_primary", "pinmux_part_primary", "uart")
 # Output bits where Verilator 5.052, the reference simulator, deviates from the
@@ -317,32 +454,52 @@ def block_worker(top_name, flist, artifacts):
 
 def classify_ports(ports):
     def is_input(port):
-        return port["direction"].startswith("in")
+        return port["direction"] == "input"
     clocks = [p["name"] for p in ports if is_input(p) and re.match(r"^clk\w*_i$", p["name"])]
     resets = [p["name"] for p in ports if is_input(p) and re.match(r"^rst\w*_ni$", p["name"])]
     tl = [p["name"] for p in ports if is_input(p) and p["width"] == TL_WIDTH
           and re.match(r"^tl\w*_i$", p["name"])]
     special = set(clocks) | set(resets) | set(tl)
     inputs = [(p["name"], p["width"]) for p in ports if is_input(p) and p["name"] not in special]
+    # Inout ports are left undriven and sampled like outputs.
     outputs = [(p["name"], p["width"]) for p in ports if not is_input(p)]
-    if any(p["direction"].startswith("inout") for p in ports):
-        raise ValueError("inout ports are not supported by the generated testbench")
     return dict(clocks=clocks, resets=resets, tl=tl, inputs=inputs, outputs=outputs)
 
 
-def testbench(top, ports, cycles, seed):
+def testbench(top, ports, cycles, seed, unpacked=None, windows=()):
+    """Return the bench; unpacked gives the RTL's unpacked-array port shapes,
+    windows extra register base addresses for the random TL-UL requests."""
     classes = classify_ports(ports)
+    unpacked = unpacked or {}
+    window = ""
+    if windows:
+        window = f"\n    if (rnd() % 2 == 0) case (rnd() % {len(windows)})"
+        window += "".join(f"\n      {index}: t.a_address = 32'h{base:x} + 32'((rnd() % 64) << 2);"
+                          for index, base in enumerate(windows))
+        window += "\n      default: ;\n    endcase"
+    widths = {p["name"]: p["width"] for p in ports}
+    for name, (element, count) in unpacked.items():
+        if widths.get(name) != element * count:
+            raise ValueError(f"unpacked port {name}: {count} x {element} bits does not match "
+                             f"the netlist width {widths.get(name)}")
+        if name not in dict(classes["outputs"]):
+            raise ValueError(f"unpacked port {name} must be an output")
 
     def random_value(name, width):
         words = ", ".join(["rnd()"] * ((width + 31) // 32))
         return f"{name} = {width}'({{{words}}});"
-    decl = "\n".join(f"  logic [{p['width'] - 1}:0] {p['name']};" for p in ports)
+    decl = "\n".join(f"  {'wire' if p['direction'] == 'inout' else 'logic'} [{p['width'] - 1}:0] {p['name']};"
+                     for p in ports)
+    for name, (element, count) in unpacked.items():
+        decl += (f"\n  logic [{element - 1}:0] {name}__unpacked [{count}];"
+                 f"\n  assign {name} = {{>>{{{name}__unpacked}}}};")
     init = [f"    {random_value(n, w)}" for n, w in classes["inputs"]]
     init += [f"    {n} = '0;" for n in classes["tl"]]
     drive = [f"      if (rnd() % 32 == 0) {random_value(n, w)}" for n, w in classes["inputs"]]
     drive += [f"      {n} = tl_req();" for n in classes["tl"]]
     show = [f'      $display("%0d {n}=%h", cyc, {n});' for n, _ in classes["outputs"]]
-    connections = ", ".join(f".{p['name']}({p['name']})" for p in ports)
+    connections = ", ".join(f".{p['name']}({p['name']}{'__unpacked' if p['name'] in unpacked else ''})"
+                            for p in ports)
     return f"""module tb;
 {decl}
   logic clk = 0, rst_n = 0;
@@ -362,7 +519,7 @@ def testbench(top, ports, cycles, seed):
     t.a_size = 2'd2;
     t.a_mask = (k == 1) ? 4'(rnd()) : 4'hf;
     t.a_source = 8'(rnd());
-    t.a_address = 32'(((rnd() % 4) == 0 ? (rnd() % 1024) : (rnd() % 64)) << 2);
+    t.a_address = 32'(((rnd() % 4) == 0 ? (rnd() % 1024) : (rnd() % 64)) << 2);{window}
     t.a_data = rnd();
     if (rnd() % 8 == 0) begin
       t.a_size = 2'(rnd()); t.a_mask = 4'(rnd()); t.a_param = 3'(rnd());
@@ -399,6 +556,25 @@ endmodule
 
 def sample_lines(text):
     return [line for line in text.splitlines() if re.match(r"^\d+ \w+=", line)]
+
+
+def toggle_activity(samples, outputs):
+    """Per output, the number of bits that take both values in the trace."""
+    first, changed = {}, {name: 0 for name, _ in outputs}
+    for line in samples:
+        name, value = line.split(" ", 1)[1].split("=", 1)
+        if name not in changed or not all(c in "0123456789abcdef" for c in value):
+            continue
+        value = int(value, 16)
+        changed[name] |= value ^ first.setdefault(name, value)
+    return {name: bin(changed[name]).count("1") for name, _ in outputs}
+
+
+def activity_problems(activity, quiet):
+    """Outputs that never toggle outside the baseline, then baseline outputs that do."""
+    silent = sorted(name for name, bits in activity.items() if bits == 0 and name not in quiet)
+    stale = sorted(name for name in quiet if activity.get(name, 0) or name not in activity)
+    return silent, stale
 
 
 def compare(reference, candidate, expected_lines, deviations=None):
@@ -524,9 +700,12 @@ def run_block(package, block, artifacts, najaeda_path, timeout, cycles, seed, jo
         problems += diagnostics_problems(parsed)
     if not problems:
         ports = json.loads((artifacts / "ports.json").read_text())
-        bench = testbench(block, ports, cycles, seed)
+        windows = TL_WINDOWS.get(block, ())
+        bench = testbench(block, ports, cycles, seed, windows=windows)
+        rtl_bench = testbench(block, ports, cycles, seed, UNPACKED_PORTS.get(block), windows)
         outputs = classify_ports(ports)["outputs"]
-        rtl = verilate(artifacts / "rtl", ["-f", str(artifacts / "rtl.f")], bench, timeout, jobs)
+        rtl = verilate(artifacts / "rtl", ["-f", str(artifacts / "rtl.f")], rtl_bench, timeout,
+                       jobs)
         package_files = [value for kind, value in filelist_entries((artifacts / "rtl.f").read_text())
                          if kind == "source" and value.endswith("_pkg.sv")]
         includes = [f"+incdir+{value}" for kind, value in
@@ -543,6 +722,18 @@ def run_block(package, block, artifacts, najaeda_path, timeout, cycles, seed, jo
             result = compare(rtl, naja, cycles * len(outputs), deviations)
             record["comparison"] = result
             record["output_bits"] = sum(width for _, width in outputs)
+            activity = toggle_activity(rtl, outputs)
+            silent, stale = activity_problems(activity, QUIET_OUTPUTS.get(block, ()))
+            record["toggled_output_bits"] = sum(activity.values())
+            record["toggled_bits_per_output"] = activity
+            record.update(quiet_outputs=silent, stale_quiet_outputs=stale)
+            # The baseline holds for the default stimulus only.
+            if cycles == DEFAULT_CYCLES and seed == DEFAULT_SEED:
+                if silent:
+                    problems.append(f"outputs never toggle in the RTL trace: {silent}")
+                if stale:
+                    problems.append(f"QUIET_OUTPUTS entries now toggle or no longer exist, "
+                                    f"remove them: {stale}")
             if not result["passed"]:
                 problems.append(f"{result['mismatches']} mismatching samples on "
                                 f"{result['mismatching_outputs']}" if result["complete"] else
@@ -583,8 +774,8 @@ def main():
     parser.add_argument("--block", action="append", help="Block to co-simulate, repeatable; defaults to the smoke selection")
     parser.add_argument("--all-blocks", action="store_true", help="Co-simulate every supported block")
     parser.add_argument("--shard", type=parse_shard, help="Run only selected blocks INDEX::COUNT")
-    parser.add_argument("--cycles", type=int, default=20000)
-    parser.add_argument("--seed", type=int, default=1)
+    parser.add_argument("--cycles", type=int, default=DEFAULT_CYCLES)
+    parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
     parser.add_argument("--jobs", type=int, default=os.cpu_count() or 1, help="Verilator build jobs")
     parser.add_argument("--timeout", type=int, default=1800, help="Wall-clock limit per load, build or simulation in seconds")
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
@@ -630,8 +821,14 @@ def main():
         if args.stage in ("chip", "all"):
             record(run_chip(package, args.output / "chip", args.najaeda_path.resolve(), args.timeout))
         for block in blocks:
-            record(run_block(package, block, args.output / "blocks" / block, args.najaeda_path.resolve(),
-                             args.timeout, args.cycles, args.seed, args.jobs))
+            try:
+                result = run_block(package, block, args.output / "blocks" / block,
+                                   args.najaeda_path.resolve(), args.timeout, args.cycles, args.seed,
+                                   args.jobs)
+            except Exception as error:  # one broken block must not stop the others
+                result = dict(stage="blocks", top=block, status="failed", seconds=0.0,
+                              problems=[f"runner error: {type(error).__name__}: {error}"])
+            record(result)
     return int(any(result["status"] != "passed" for result in summary["results"]))
 
 
