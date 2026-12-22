@@ -668,11 +668,7 @@ class RTLConstructor {
     const auto value = [&] {
       if (!openArray) return expression(actual, State{}, expected);
       if (actual.kind == Expr::Kind::Aggregate || actual.kind == Expr::Kind::Others) {
-        const auto subtype = key(*openArray->indexSubtype);
-        const auto* enumeration = effective.ranges.front().indexEnumeration;
-        const int64_t lower = subtype == "positive" ? 1 : subtype == "integer" ? INT32_MIN : 0;
-        const int64_t upper = enumeration ? int64_t(enumeration->literals.size()) - 1 : INT32_MAX;
-        effective.ranges.front() = positionalArrayBounds(actual, lower, upper, enumeration);
+        effective.ranges.front() = positionalArrayBounds(actual, *openArray, effective.ranges.front().indexEnumeration);
         return expression(actual, State{}, &effective);
       }
       auto actualValue = expression(actual, State{});
@@ -2022,6 +2018,14 @@ class RTLConstructor {
     const auto right = lower + int64_t(value.elements.size()) - 1;
     if (right > upper) fail("array bounds violate the index subtype");
     return {lower, right, true, enumeration};
+  }
+
+  Range positionalArrayBounds(const Expr& value, const vhdl::ArrayTypeDeclaration& array,
+                              const vhdl::EnumerationTypeDeclaration* enumeration) {
+    const auto subtype = key(*array.indexSubtype);
+    const int64_t lower = subtype == "positive" ? 1 : subtype == "integer" ? INT32_MIN : 0;
+    const int64_t upper = enumeration ? int64_t(enumeration->literals.size()) - 1 : INT32_MAX;
+    return positionalArrayBounds(value, lower, upper, enumeration);
   }
 
   Range constantBounds(const vhdl::ArrayTypeDeclaration& array,
@@ -3464,11 +3468,30 @@ class RTLConstructor {
         });
   }
 
+  const vhdl::ArrayTypeDeclaration* unconstrainedArray(const vhdl::TypeMark& type) const {
+    if (type.constraint) return nullptr;
+    const auto name = key(type.name);
+    if (!arrays_.contains(name)) return nullptr;
+    const auto* array = arrayDeclarations_.at(name);
+    return array->indexSubtype ? array : nullptr;
+  }
+
   Shape functionShape(const vhdl::TypeMark& original, const Shape* actual = nullptr, bool dynamicResult = false) {
     const auto type = resolveSubtype(original);
     const auto name = key(type.name);
     if (name == "boolean") return {{"boolean"}, {}};
     if (name == "integer" || name == "natural" || name == "positive") return shape(original);
+    if (actual && unconstrainedArray(type)) {
+      auto result = shape(original, true);
+      if (actual->ranges.empty()) fail("unconstrained function array requires an array actual");
+      if (actual->dynamicBounds && !dynamicResult) fail("runtime-dependent unconstrained function argument bounds are unsupported");
+      const auto& bounds = actual->ranges.front();
+      auto& formalBounds = result.ranges.front();
+      formalBounds = {bounds.left, bounds.right, bounds.ascending, formalBounds.indexEnumeration};
+      if (!compatible(result, *actual)) fail("function argument type mismatch");
+      result.dynamicBounds = actual->dynamicBounds;
+      return result;
+    }
     if (records_.contains(name) || enumerations_.contains(name) || arrays_.contains(name)) return shape(original);
     const bool vector = name == "bit_vector" || name == "std_logic_vector" ||
         name == "std_ulogic_vector" || name == "unsigned" || name == "signed";
@@ -3944,8 +3967,14 @@ class RTLConstructor {
         const auto name = key(formalType.name);
         const bool vector = name == "bit_vector" || name == "std_logic_vector" ||
             name == "std_ulogic_vector" || name == "unsigned" || name == "signed";
-        auto type = formalType.constraint || !vector ?
-            std::optional<Shape>{frame.functionShape(formal.type)} : std::nullopt;
+        std::optional<Shape> type;
+        if (const auto* array = frame.unconstrainedArray(formalType)) {
+          if (argument->kind == Expr::Kind::Aggregate || argument->kind == Expr::Kind::Others) {
+            type = frame.shape(formal.type, true);
+            auto& bounds = type->ranges.front();
+            bounds = frame.positionalArrayBounds(*argument, *array, bounds.indexEnumeration);
+          }
+        } else if (formalType.constraint || !vector) type = frame.functionShape(formal.type);
         values[i] = evaluator.expression(*argument, argumentState, type ? &*type : nullptr);
       }
     }

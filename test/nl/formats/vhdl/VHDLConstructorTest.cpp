@@ -6749,6 +6749,10 @@ TEST_F(VHDLConstructorTest, RTLFunctionAndTypeDiagnosticsRollBackDesigns) {
     {"type items is array(integer range <>) of integer; constant n : integer := items'length;", "array attribute requires a constrained type or object"},
     {"function f(x : bit) return integer is begin return 1; end; constant n : bit := f(a);", "assignment or expression type/length mismatch"},
     {"function f(x : bit_vector) return bit is begin return x(0); end; constant n : bit := f(a);", "unconstrained function vector requires a vector actual"},
+    {"type items is array(natural range <>) of bit; type other_items is array(natural range <>) of bit; "
+     "constant values : other_items(1 to 2) := ('0', '1'); "
+     "function f(x : items) return bit is begin return x(x'left); end; constant n : bit := f(values);",
+     "function argument type mismatch"},
     {"function f(x : bit) return bit is begin x := '0'; return x; end; constant n : bit := f(a);", "initializer functions may assign only local variables"},
     {"function f(x : bit) return bit is begin for x in 0 to 1 loop null; end loop; return x; end; constant n : bit := f(a);", "shadowed runtime function loop parameters are unsupported"},
     {"function f(x : bit) return bit is variable x : bit; begin return x; end; constant n : bit := f(a);", "shadowed runtime function locals are unsupported"},
@@ -6838,6 +6842,63 @@ end;
     std::unordered_set<SNLBitNet*> visiting;
     EXPECT_EQ(evaluateRTL(design->getScalarTerm(NLName("y"))->getNet(), values, visiting), a && !b);
     EXPECT_EQ(evaluateRTL(design->getScalarTerm(NLName("z"))->getNet(), values, visiting), a);
+  }
+}
+
+TEST_F(VHDLConstructorTest, UnconstrainedArraySubprogramFormalsTakeActualBounds) {
+  auto* design = VHDLConstructor(library_).construct(R"(
+package helpers is
+  type entry_t is record
+    flag : bit;
+  end record;
+  type entries_t is array (positive range <>) of entry_t;
+  subtype entries_view_t is entries_t;
+  function first_flag(items : entries_view_t) return bit;
+  procedure last_flag(constant items : entries_t; variable result : out bit);
+end;
+package body helpers is
+  function first_flag(items : entries_view_t) return bit is
+  begin
+    if items'length = 0 then return '0'; end if;
+    return items(items'left).flag;
+  end;
+  procedure last_flag(constant items : entries_t; variable result : out bit) is
+  begin
+    result := '0';
+    for i in items'range loop
+      result := items(i).flag;
+    end loop;
+  end;
+end;
+use work.helpers.all;
+entity checks is port(a, b : in bit; w, x, y, z : out bit); end;
+architecture rtl of checks is
+  constant descending : entries_t(8 downto 7) := ((flag => '1'), (flag => '0'));
+  constant ascending : entries_t(3 to 5) := ((flag => '0'), (flag => '0'), (flag => '1'));
+begin
+  w <= first_flag(descending) and not first_flag(ascending);
+  x <= first_flag(((flag => a), (flag => b)));
+  process(all)
+    variable items : entries_t(5 downto 4);
+    variable result : bit;
+  begin
+    items := ((flag => a), (flag => b));
+    last_flag(items, result);
+    y <= result;
+    last_flag(ascending, result);
+    z <= result;
+  end process;
+end;
+)");
+  for (const bool a : {false, true}) for (const bool b : {false, true}) {
+    std::unordered_map<SNLBitNet*, bool> values{
+        {design->getScalarTerm(NLName("a"))->getNet(), a},
+        {design->getScalarTerm(NLName("b"))->getNet(), b}};
+    std::unordered_set<SNLBitNet*> visiting;
+    EXPECT_TRUE(evaluateRTL(design->getScalarTerm(NLName("w"))->getNet(), values, visiting));
+    EXPECT_EQ(evaluateRTL(design->getScalarTerm(NLName("x"))->getNet(), values, visiting), a);
+    EXPECT_EQ(evaluateRTL(design->getScalarTerm(NLName("y"))->getNet(), values, visiting), b);
+    EXPECT_TRUE(evaluateRTL(design->getScalarTerm(NLName("z"))->getNet(), values, visiting));
   }
 }
 
