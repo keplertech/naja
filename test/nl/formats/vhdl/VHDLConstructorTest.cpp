@@ -1070,6 +1070,111 @@ end;
             design->getScalarTerm(NLName("q"))->getNet());
 }
 
+TEST_F(VHDLConstructorTest, ConcatenatedVectorElementsDriveClockedArray) {
+  auto* design = VHDLConstructor(library_).construct(R"(
+library ieee; use ieee.std_logic_1164.all;
+entity sample is port(clk : in std_logic; a : in std_logic_vector(5 to 7);
+  y : out std_logic_vector(2 downto 0)); end;
+architecture rtl of sample is
+  type lanes_t is array(6 to 7) of std_logic_vector(2 downto 0);
+  signal lanes : lanes_t;
+begin
+  process(clk) begin
+    if rising_edge(clk) then lanes <= a & lanes(6); end if;
+  end process;
+  y <= lanes(7);
+end;
+)");
+  const auto flops = dffBits(design);
+  ASSERT_EQ(flops.size(), 6u);
+  std::unordered_map<SNLBitNet*, bool> registers;
+  for (const auto& flop : flops) {
+    EXPECT_EQ(flop.clock, design->getScalarTerm(NLName("clk"))->getNet());
+    registers.emplace(flop.output, false);
+  }
+  unsigned previous = 0;
+  for (const unsigned input : {4u, 1u, 6u, 2u}) {
+    auto values = registers;
+    std::unordered_set<SNLBitNet*> visiting;
+    for (int bit = 0; bit < 3; ++bit)
+      values[design->getBusTerm(NLName("a"))->getBit(7 - bit)->getNet()] = (input >> bit) & 1;
+    for (const auto& flop : flops)
+      registers[flop.output] = evaluateRTL(flop.data, values, visiting);
+    values = registers;
+    for (int bit = 0; bit < 3; ++bit)
+      EXPECT_EQ(evaluateRTL(design->getBusTerm(NLName("y"))->getBit(bit)->getNet(), values, visiting),
+                bool((previous >> bit) & 1));
+    previous = input;
+  }
+}
+
+TEST_F(VHDLConstructorTest, VectorArrayConcatenationOverloadsPreservePosition) {
+  auto* design = VHDLConstructor(library_).construct(R"(
+entity sample is port(a, b : in bit_vector(2 downto 0);
+  y, z : out bit_vector(8 downto 0); w : out bit_vector(11 downto 0)); end;
+architecture rtl of sample is
+  type lanes_t is array(natural range <>) of bit_vector(2 downto 0);
+  signal source : lanes_t(2 to 3);
+  signal first, second : lanes_t(9 downto 7);
+  signal third : lanes_t(9 downto 6);
+begin
+  source <= a & b;
+  first <= "010" & source;
+  second <= source & a;
+  third <= source & source;
+  y <= first(9) & first(8) & first(7);
+  z <= second(9) & second(8) & second(7);
+  w <= third(9) & third(8) & third(7) & third(6);
+end;
+)");
+  for (unsigned a = 0; a < 8; ++a) {
+    for (unsigned b = 0; b < 8; ++b) {
+      std::unordered_map<SNLBitNet*, bool> values;
+      std::unordered_set<SNLBitNet*> visiting;
+      for (int bit = 0; bit < 3; ++bit) {
+        values[design->getBusTerm(NLName("a"))->getBit(bit)->getNet()] = (a >> bit) & 1;
+        values[design->getBusTerm(NLName("b"))->getBit(bit)->getNet()] = (b >> bit) & 1;
+      }
+      const auto pair = (a << 3) | b;
+      for (const auto& [port, pattern] : std::vector<std::pair<std::string, unsigned>>{
+          {"y", (2 << 6) | pair}, {"z", (pair << 3) | a},
+          {"w", (pair << 6) | pair}}) {
+        auto* output = design->getBusTerm(NLName(port));
+        for (int bit = 0; bit < output->getWidth(); ++bit)
+          EXPECT_EQ(evaluateRTL(output->getBit(bit)->getNet(), values, visiting),
+                    bool((pattern >> bit) & 1));
+      }
+    }
+  }
+}
+
+TEST_F(VHDLConstructorTest, VectorArrayConcatenationRejectsIncompatibleOperands) {
+  for (const auto& [operands, diagnostic] : std::vector<std::pair<std::string, std::string>>{
+      {"a(1) & a(0)", "concatenation operand type/length mismatch"},
+      {"b(1)(0) & c(0)", "concatenation operand type/length mismatch"},
+      {"b & c", "assignment or expression type/length mismatch"},
+      {"d & d", "concatenation operand type/length mismatch"}}) {
+    SCOPED_TRACE(operands);
+    try {
+      VHDLConstructor(library_).construct(std::string(R"(
+entity sample is end;
+architecture rtl of sample is
+  type lanes_t is array(natural range <>) of bit_vector(2 downto 0);
+  type other_t is array(natural range <>) of bit_vector(2 downto 0);
+  type short_t is array(natural range <>) of bit_vector(1 downto 0);
+  signal a : short_t(1 downto 0);
+  signal b, c : lanes_t(1 downto 0);
+  signal d : other_t(0 to 0);
+begin
+  b <= )") + operands + "; end;");
+      FAIL() << "expected: " << diagnostic;
+    } catch (const NLException& error) {
+      EXPECT_NE(std::string(error.what()).find(diagnostic), std::string::npos) << error.what();
+    }
+    EXPECT_TRUE(library_->getSNLDesigns().empty());
+  }
+}
+
 TEST_F(VHDLConstructorTest, InternalSignalClockWiring) {
   for (const auto* driver : {"clk", "clocks(3)", "not clk"}) {
     SCOPED_TRACE(driver);
@@ -2339,7 +2444,7 @@ TEST_F(VHDLConstructorTest, UnsupportedConversionOperandsDoNotPublishDesigns) {
     SCOPED_TRACE(conversion + "(" + operandType + ")");
     const auto source =
         "library ieee; use ieee.std_logic_1164.all; use ieee.numeric_std.all; "
-        "use ieee.std_logic_arith.all; use ieee.std_logic_unsigned.all; "
+        "use ieee.std_logic_arith.conv_integer; use ieee.std_logic_unsigned.all; "
         "entity conversion is port(a : in " + operandType + "); end; "
         "architecture rtl of conversion is signal y : " + resultType + "; "
         "begin y <= " + conversion + "(a); end;";
@@ -3047,7 +3152,6 @@ TEST_F(VHDLConstructorTest, PortDefaultErrorsNameThePortAndItsLocation) {
 TEST_F(VHDLConstructorTest, RejectsUnrepresentableSignalInitializers) {
   for (const auto* body : {
       "signal s : bit := d; begin process(clk) begin if clk'event and clk = '1' then s <= d; end if; end process; q <= s;",
-      "signal s : bit := '1'; begin s <= d; q <= s;",
       "signal s : bit := 'X'; begin process(clk) begin if clk'event and clk = '1' then s <= d; end if; end process; q <= s;"}) {
     EXPECT_THROW(VHDLConstructor(library_).construct(std::string(
         "entity invalid is port(clk, d : in bit; q : out bit); end; architecture rtl of invalid is ") + body + " end;"), NLException);
@@ -6126,6 +6230,68 @@ end;
   EXPECT_EQ(flopCount, 1u);
 }
 
+TEST_F(VHDLConstructorTest, CharacterIndexedIntegerTableInPackage) {
+  auto* top = VHDLConstructor(library_).construct(R"(
+package tables is
+  type codes_t is array (ChArAcTeR) of integer;
+  constant codes : codes_t := (nul => 1, 'Q' => 2, 'q' => 3, c159 => 4, others => 5);
+  type unused_t is array (character) of integer;
+end package;
+
+use work.tables.all;
+entity character_table is port(y : out bit_vector(5 downto 0)); end;
+architecture rtl of character_table is
+  constant lower_q : character := 'q';
+begin
+  y(0) <= '1' when codes(nul) = 1 else '0';
+  y(1) <= '1' when codes('Q') = 2 else '0';
+  y(2) <= '1' when codes(lower_q) = 3 else '0';
+  y(3) <= '1' when codes(c159) = 4 else '0';
+  y(4) <= '1' when codes('!') = 5 else '0';
+  y(5) <= '1' when codes'length = 256 else '0';
+end;
+)");
+  std::unordered_map<SNLBitNet*, bool> values;
+  std::unordered_set<SNLBitNet*> visiting;
+  for (int i = 0; i < 6; ++i)
+    EXPECT_TRUE(evaluateRTL(top->getBusTerm(NLName("y"))->getBit(i)->getNet(), values, visiting));
+}
+
+TEST_F(VHDLConstructorTest, CharacterIndexedArrayWithExplicitDescendingBounds) {
+  auto* top = VHDLConstructor(library_).construct(R"(
+entity character_bounds is port(y : out bit_vector(1 downto 0)); end;
+architecture rtl of character_bounds is
+  type flags_t is array (character range <>) of bit;
+  constant flags : flags_t('C' downto 'A') := ('1', '0', '0');
+  type table_t is array (character range <>) of integer;
+  constant codes : table_t('C' downto 'A') := (1, 2, 3);
+begin
+  y(0) <= flags('C') when codes('C') = 1 and codes('A') = 3 else '0';
+  y(1) <= flags('A');
+end;
+)");
+  std::unordered_map<SNLBitNet*, bool> values;
+  std::unordered_set<SNLBitNet*> visiting;
+  EXPECT_TRUE(evaluateRTL(top->getBusTerm(NLName("y"))->getBit(0)->getNet(), values, visiting));
+  EXPECT_FALSE(evaluateRTL(top->getBusTerm(NLName("y"))->getBit(1)->getNet(), values, visiting));
+}
+
+TEST_F(VHDLConstructorTest, RejectsInvalidCharacterTableIndices) {
+  for (const auto* selection : {"1", "other", "'D'"}) {
+    SCOPED_TRACE(selection);
+    EXPECT_THROW(VHDLConstructor(library_).construct(std::string(R"(
+entity invalid_character_index is port(y : out bit); end;
+architecture rtl of invalid_character_index is
+  type other_t is (other, second);
+  type table_t is array (character range <>) of integer;
+  constant codes : table_t('A' to 'C') := (1, 2, 3);
+begin
+  y <= '1' when codes(
+)") + selection + ") = 2 else '0'; end;"), NLException);
+    EXPECT_TRUE(library_->getSNLDesigns().empty());
+  }
+}
+
 TEST_F(VHDLConstructorTest, EnumerationIndexedRecordsPreserveLiteralOrder) {
   auto* top = VHDLConstructor(library_).construct(R"(
 entity enum_records is port(d : in bit_vector(1 downto 0); y : out bit_vector(1 downto 0)); end;
@@ -7663,23 +7829,60 @@ architecture rtl of parent is begin u: entity work.leaf port map(phase => active
 }
 
 
-TEST_F(VHDLConstructorTest, CombinationalInitializersMustMatchInitializedState) {
+TEST_F(VHDLConstructorTest, CombinationalInitializersWarnWhenStartupDiffers) {
+  VHDLConstructor::ConstructOptions options;
+  options.diagnosticsReportPath.reset();
   for (const auto* initial : {"'0'", "'1'"}) {
     SCOPED_TRACE(initial);
     const auto source = std::string("entity startup is port(clk, d : in bit; y : out bit); end; ") +
         "architecture rtl of startup is signal stored : bit := '0'; signal next_value : bit := " + initial +
         "; begin process(clk) begin if rising_edge(clk) then stored <= d; end if; end process; "
         "next_value <= not stored; y <= next_value; end;";
-    if (std::string(initial) == "'0'") EXPECT_THROW(VHDLConstructor(library_).construct(source), NLException);
-    else {
-      auto* design = VHDLConstructor(library_).construct(source);
-      ASSERT_NE(design, nullptr);
-      const auto flops = dffBits(design);
-      ASSERT_EQ(flops.size(), 1u);
-      std::unordered_map<SNLBitNet*, bool> values{{flops.front().output, false}};
-      std::unordered_set<SNLBitNet*> visiting;
-      EXPECT_TRUE(evaluateRTL(design->getScalarTerm(NLName("y"))->getNet(), values, visiting));
-    }
+    testing::internal::CaptureStdout();
+    auto* design = VHDLConstructor(library_, options).construct(source);
+    const auto console = testing::internal::GetCapturedStdout();
+    EXPECT_EQ(console.find("[ignored-combinational-initializer]") != std::string::npos, initial[1] == '0');
+    ASSERT_NE(design, nullptr);
+    const auto flops = dffBits(design);
+    ASSERT_EQ(flops.size(), 1u);
+    std::unordered_map<SNLBitNet*, bool> values{{flops.front().output, false}};
+    std::unordered_set<SNLBitNet*> visiting;
+    EXPECT_TRUE(evaluateRTL(design->getScalarTerm(NLName("y"))->getNet(), values, visiting));
+    design->destroy();
+  }
+}
+
+TEST_F(VHDLConstructorTest, PartiallyDrivenSignalInitializerWarnsOnceAndKeepsUndrivenBits) {
+  const auto reportPath = std::filesystem::temp_directory_path() / "naja-vhdl-combinational-initializer.log";
+  VHDLConstructor::ConstructOptions options;
+  options.diagnosticsReportPath = reportPath;
+  auto* design = VHDLConstructor(library_, options).construct(R"(
+entity lanes is port(d : in bit; y : out bit_vector(0 to 3)); end;
+architecture rtl of lanes is
+  signal payload : bit_vector(0 to 3) := "0001";
+begin
+  payload(0) <= '1';
+  payload(1) <= not d;
+  process(all) begin payload(2) <= d; end process;
+  y <= payload;
+end;
+)");
+  std::ifstream input(reportPath);
+  const std::string report((std::istreambuf_iterator<char>(input)), {});
+  std::filesystem::remove(reportPath);
+  const std::string warning = "[ignored-combinational-initializer]";
+  EXPECT_NE(report.find("<source>:4:3: warning " + warning +
+      ": ignoring initial value on combinationally driven signal 'payload'"), std::string::npos);
+  EXPECT_EQ(report.find(warning), report.rfind(warning));
+  EXPECT_EQ(report.find("[undriven-signal]"), std::string::npos);
+  ASSERT_NE(design, nullptr);
+  auto* output = design->getBusTerm(NLName("y"));
+  ASSERT_NE(output, nullptr);
+  for (bool data : {false, true}) {
+    std::unordered_map<SNLBitNet*, bool> values{{design->getScalarTerm(NLName("d"))->getNet(), data}};
+    std::unordered_set<SNLBitNet*> visiting;
+    for (const auto& [bit, expected] : std::vector<std::pair<int, bool>>{{0, true}, {1, !data}, {2, data}, {3, true}})
+      EXPECT_EQ(evaluateRTL(output->getBit(bit)->getNet(), values, visiting), expected);
   }
 }
 
@@ -9778,7 +9981,7 @@ TEST_F(VHDLConstructorTest, SelectedIEEEUseExposesOnlyNamedDeclarations) {
     EXPECT_EQ(evaluateRTL(design->getBusTerm(NLName("y"))->getBit(bit)->getNet(), values, visiting), bit != 1);
 }
 
-TEST_F(VHDLConstructorTest, SynopsysLogicVectorConversionResizesRuntimeIntegers) {
+TEST_F(VHDLConstructorTest, ConvStdLogicVectorResizesRuntimeIntegers) {
   auto* design = VHDLConstructor(library_).construct(R"(
 library ieee;
 use ieee.std_logic_1164.all;
@@ -9789,9 +9992,10 @@ entity resized is
         wide : out std_logic_vector(5 downto 0));
 end;
 architecture rtl of resized is
+  constant pattern : std_logic_vector(5 downto 0) := conv_std_logic_vector(-9, 6);
 begin
   narrow <= conv_std_logic_vector(a, 2);
-  wide <= conv_std_logic_vector(size => 6, arg => a);
+  wide <= conv_std_logic_vector(size => 6, arg => a) xor pattern;
 end;
 )");
   for (int input = -4; input <= 7; ++input) {
@@ -9801,10 +10005,98 @@ end;
       values[design->getBusTerm(NLName("a"))->getBit(bit)->getNet()] = (uint32_t(input) >> bit) & 1;
     for (const auto* name : {"narrow", "wide"}) {
       auto* output = design->getBusTerm(NLName(name));
+      const auto expected = output->getWidth() == 6 ? input ^ -9 : input;
       for (unsigned bit = 0; bit < output->getWidth(); ++bit)
-        EXPECT_EQ(evaluateRTL(output->getBit(bit)->getNet(), values, visiting), bool((uint32_t(input) >> bit) & 1));
+        EXPECT_EQ(evaluateRTL(output->getBit(bit)->getNet(), values, visiting), bool((uint32_t(expected) >> bit) & 1));
     }
   }
+}
+
+TEST_F(VHDLConstructorTest, ConvIntegerPreservesIntegerValues) {
+  auto* design = VHDLConstructor(library_).construct(R"(
+library ieee;
+use ieee.std_logic_1164.all;
+use ieee.std_logic_arith.conv_integer;
+entity integer_conversion is
+  port (index_in : in natural range 0 to 3; signed_in : in integer range -4 to 7;
+        selected_bit, signed_bit, static_bit : out std_logic);
+end;
+architecture rtl of integer_conversion is
+  constant position : integer := conv_integer(arg => -2) + 4;
+  constant data : std_logic_vector(3 downto 0) := "1100";
+begin
+  selected_bit <= data(conv_integer(index_in));
+  signed_bit <= '1' when conv_integer(arg => signed_in) < 0 else '0';
+  static_bit <= data(position);
+end;
+)");
+  for (int input = -4; input <= 7; ++input) {
+    std::unordered_map<SNLBitNet*, bool> values;
+    std::unordered_set<SNLBitNet*> visiting;
+    for (unsigned bit = 0; bit < 2; ++bit)
+      values[design->getBusTerm(NLName("index_in"))->getBit(bit)->getNet()] = (uint32_t(input) >> bit) & 1;
+    for (unsigned bit = 0; bit < 32; ++bit)
+      values[design->getBusTerm(NLName("signed_in"))->getBit(bit)->getNet()] = (uint32_t(input) >> bit) & 1;
+    EXPECT_EQ(evaluateRTL(design->getScalarTerm(NLName("selected_bit"))->getNet(), values, visiting),
+        bool(uint32_t(input) & 2));
+    EXPECT_EQ(evaluateRTL(design->getScalarTerm(NLName("signed_bit"))->getNet(), values, visiting), input < 0);
+    EXPECT_TRUE(evaluateRTL(design->getScalarTerm(NLName("static_bit"))->getNet(), values, visiting));
+  }
+}
+
+TEST_F(VHDLConstructorTest, StdLogicArithUnsignedTypeAndConversion) {
+  auto* design = VHDLConstructor(library_).construct(R"(
+library ieee;
+use ieee.std_logic_1164.all;
+use ieee.std_logic_arith.unsigned;
+use ieee.std_logic_arith.conv_integer;
+entity unsigned_conversion is
+  port (data : in std_logic_vector(2 to 4); result : out natural range 0 to 7);
+end;
+architecture rtl of unsigned_conversion is
+  subtype word is unsigned(2 to 4);
+  signal converted : word;
+begin
+  converted <= unsigned(data);
+  result <= conv_integer(converted);
+end;
+)");
+  for (unsigned input = 0; input < 8; ++input) {
+    std::unordered_map<SNLBitNet*, bool> values;
+    std::unordered_set<SNLBitNet*> visiting;
+    for (unsigned bit = 0; bit < 3; ++bit)
+      values[design->getBusTerm(NLName("data"))->getBit(4 - bit)->getNet()] = (input >> bit) & 1;
+    for (unsigned bit = 0; bit < 3; ++bit)
+      EXPECT_EQ(evaluateRTL(design->getBusTerm(NLName("result"))->getBit(bit)->getNet(), values, visiting),
+          bool((input >> bit) & 1));
+  }
+}
+
+TEST_F(VHDLConstructorTest, StdLogicArithAndNumericStdUnsignedAreDistinct) {
+  const std::string source = R"(
+library ieee;
+use ieee.std_logic_1164.all;
+use ieee.std_logic_arith.unsigned;
+use ieee.numeric_std.to_integer;
+entity distinct_unsigned is
+  port (data : in unsigned(2 downto 0); result : out natural range 0 to 7);
+end;
+architecture rtl of distinct_unsigned is begin
+  result <= to_integer(data);
+end;
+)";
+  EXPECT_THROW(VHDLConstructor(library_).construct(source), NLException);
+  const auto pos = source.find("use ieee.numeric_std.to_integer;");
+  ASSERT_NE(pos, std::string::npos);
+  auto ambiguous = source;
+  ambiguous.replace(pos, std::string("use ieee.numeric_std.to_integer;").size(), "use ieee.numeric_std.all;");
+  try {
+    VHDLConstructor(library_).construct(ambiguous);
+    FAIL() << "ambiguous unsigned type accepted";
+  } catch (const NLException& error) {
+    EXPECT_NE(std::string(error.what()).find("ambiguous RTL type: unsigned"), std::string::npos) << error.what();
+  }
+  EXPECT_TRUE(library_->getSNLDesigns().empty());
 }
 
 TEST_F(VHDLConstructorTest, IEEELogicConversionsPreserveValuesBoundsAndUnknownMapping) {

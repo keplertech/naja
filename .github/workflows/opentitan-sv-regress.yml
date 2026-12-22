@@ -22,7 +22,8 @@ on:
   push:
     branches: [main]
   schedule:
-    - cron: '7 4 * * *'
+    # 02:37 Paris in winter (CET), 03:37 in summer (CEST).
+    - cron: '37 1 * * *'
   workflow_dispatch:
     inputs:
       all_blocks:

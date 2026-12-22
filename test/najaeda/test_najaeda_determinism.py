@@ -2415,6 +2415,21 @@ architecture rtl of top is begin
 end;
 """)
 
+    def test_vhdl_vector_array_concatenation(self):
+        self.check_determinism("vhd", """
+entity top is port(clk : in bit; data : in bit_vector(2 downto 0);
+                   y : out bit_vector(2 downto 0)); end;
+architecture rtl of top is
+  type stages_t is array(4 to 6) of bit_vector(2 downto 0);
+  signal stages : stages_t;
+begin
+  process(clk) begin
+    if rising_edge(clk) then stages <= data & stages(4 to 5); end if;
+  end process;
+  y <= stages(6);
+end;
+""")
+
     def test_vhdl_record_field_assignment_indices(self):
         self.check_determinism("vhd", """
 library ieee; use ieee.numeric_std.all;
@@ -2693,16 +2708,23 @@ end;
 library ieee;
 use ieee.std_logic_1164.std_logic_vector;
 use ieee.std_logic_arith.conv_std_logic_vector;
+use ieee.std_logic_arith.conv_integer;
+use ieee.std_logic_arith.unsigned;
 use work.defaults.width, work.defaults.pattern;
 entity top is
   port (value : in integer range -4 to 7;
+        index_in : in natural range 0 to width - 1;
+        vector_index : in unsigned(0 to 1);
         mask : out bit_vector(width - 1 downto 0);
+        selected_bit, vector_bit : out bit;
         result : out std_logic_vector(width - 1 downto 0));
 end;
 architecture rtl of top is
 begin
   mask <= pattern;
-  result <= conv_std_logic_vector(value, width);
+  selected_bit <= pattern(conv_integer(index_in));
+  vector_bit <= pattern(conv_integer(vector_index));
+  result <= conv_std_logic_vector(conv_integer(value), width);
 end;
 """
         self.check_determinism("vhd", source)

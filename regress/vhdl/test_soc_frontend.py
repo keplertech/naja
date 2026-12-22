@@ -41,9 +41,15 @@ class SocFrontendTest(unittest.TestCase):
         subprocess.run(['vvp', 'sim'], cwd=self.directory, check=True,
                        capture_output=True, text=True)
 
-    def test_initializer_diagnostic_names_signal_and_declaration(self):
-        with self.assertRaisesRegex(RuntimeError, r'startup_flag.*14_initializer.vhdl.*line 5, column 3'):
-            self.load('14_initializer.vhdl')
+    def test_initializer_warning_names_signal_and_declaration(self):
+        design = self.load('14_initializer.vhdl')
+        report = (self.directory / 'diagnostics.log').read_text()
+        self.assertIn(
+            "14_initializer.vhdl:5:3: warning [ignored-combinational-initializer]: "
+            "ignoring initial value on combinationally driven signal 'startup_flag'",
+            report,
+        )
+        self.check_unary(design)
 
     def test_conditional_assignment_holds_when_false(self):
         design = self.load('01_conditional.vhdl')

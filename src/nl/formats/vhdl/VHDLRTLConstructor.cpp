@@ -73,6 +73,16 @@ using Expr = vhdl::Expression;
 using Statement = vhdl::SequentialStatement;
 using Bits = std::vector<SNLBitNet*>;
 constexpr size_t maximumHardwareBits = 1 << 20;
+constexpr auto arithUnsigned = "std_logic_arith.unsigned";
+
+bool numericVectorType(const std::string& name) {
+  return name == "unsigned" || name == "signed" || name == arithUnsigned;
+}
+
+bool logicVectorType(const std::string& name) {
+  return name == "bit_vector" || name == "std_logic_vector" || name == "std_ulogic_vector" ||
+      numericVectorType(name);
+}
 
 // Nested lowering restores the enclosing location, including on exceptions.
 // Thread-local storage keeps independent constructors' diagnostics isolated.
@@ -97,6 +107,37 @@ std::string key(const vhdl::Name& name) {
 
 std::string key(const Expr& expression) {
   return expression.canonical.empty() ? expression.text : expression.canonical;
+}
+
+const vhdl::EnumerationTypeDeclaration& standardCharacter() {
+  static const auto declaration = [] {
+    vhdl::EnumerationTypeDeclaration type{};
+    type.name.spelling = "character";
+    // std.standard declares CHARACTER in ISO 8859-1 order. Store graphic
+    // literals in UTF-8 so their spelling can also be used in retained intent.
+    constexpr const char* controls[] = {
+        "nul", "soh", "stx", "etx", "eot", "enq", "ack", "bel", "bs", "ht", "lf", "vt", "ff", "cr", "so", "si",
+        "dle", "dc1", "dc2", "dc3", "dc4", "nak", "syn", "etb", "can", "em", "sub", "esc", "fsp", "gsp", "rsp", "usp"};
+    type.literals.reserve(256);
+    for (unsigned ordinal = 0; ordinal < 256; ++ordinal) {
+      std::string spelling;
+      if (ordinal < 32) spelling = controls[ordinal];
+      else if (ordinal == 127) spelling = "del";
+      else if (ordinal >= 128 && ordinal < 160) spelling = "c" + std::to_string(ordinal);
+      else {
+        spelling = "'";
+        if (ordinal < 128) spelling += static_cast<char>(ordinal);
+        else {
+          spelling += static_cast<char>(0xc0 | (ordinal >> 6));
+          spelling += static_cast<char>(0x80 | (ordinal & 0x3f));
+        }
+        spelling += "'";
+      }
+      type.literals.push_back({std::move(spelling), {}, {}});
+    }
+    return type;
+  }();
+  return declaration;
 }
 
 struct Range {
@@ -612,6 +653,12 @@ class RTLConstructor {
   }
 
   std::string compositeLiteral(const Shape& type, const std::string& bits, size_t& offset) {
+    const auto enumLiteral = [](const vhdl::EnumerationTypeDeclaration* enumeration, int64_t ordinal) {
+      // The lexer consumes single-byte graphic characters in VHDL literals.
+      if (enumeration == &standardCharacter() && ordinal >= 160)
+        return std::string{"'"} + static_cast<char>(ordinal) + "'";
+      return key(enumeration->literals.at(ordinal));
+    };
     if (!type.ranges.empty()) {
       if (type.declarations.empty() || !type.declarations.front()) {
         const auto width = type.size();
@@ -627,7 +674,7 @@ class RTLConstructor {
       for (size_t i = 0; i < bounds.size(); ++i) {
         if (i) literal += ", ";
         if (bounds.size() == 1) {
-          literal += bounds.indexEnumeration ? key(bounds.indexEnumeration->literals.at(bounds.left)) :
+          literal += bounds.indexEnumeration ? enumLiteral(bounds.indexEnumeration, bounds.left) :
               std::to_string(bounds.left);
           literal += " => ";
         }
@@ -647,7 +694,7 @@ class RTLConstructor {
       const auto width = type.size();
       int64_t value = type.signedInteger && bits.at(offset) == '1' ? -1 : 0;
       for (size_t i = 0; i < width; ++i) value = value * 2 + (bits.at(offset++) == '1');
-      if (type.enumeration) return key(type.enumeration->literals.at(value));
+      if (type.enumeration) return enumLiteral(type.enumeration, value);
       return std::to_string(value);
     }
     const auto bit = bits.at(offset++);
@@ -928,6 +975,14 @@ class RTLConstructor {
   }
 
   Intent shapeIntent(const Shape& type) const {
+    const auto enumerationIntent = [&](const vhdl::EnumerationTypeDeclaration* enumeration) -> Intent {
+      if (enumeration == &standardCharacter())
+        return IntentDict{{"name", "character"}, {"canonical_name", "character"}, {"kind", "type"},
+            {"identity_status", "builtin"}, {"library", "std"}, {"owner", "standard"}, {"owner_kind", "package"}};
+      const auto definition = intentNominalTypes_.find(enumeration);
+      return definition == intentNominalTypes_.end() ?
+          Intent(intentDeclaration(enumeration->name, "type")) : definition->second;
+    };
     IntentDict result{{"status", "available"}, {"width", int64_t(type.size())},
         {"name", type.types.empty() ? std::string{} : type.types.front()}};
     IntentList ranges;
@@ -935,11 +990,7 @@ class RTLConstructor {
       IntentDict bounds{{"left", range.left}, {"right", range.right},
           {"direction", range.ascending ? "to" : "downto"}, {"length", int64_t(range.size())},
           {"index_kind", range.indexEnumeration ? "enumeration" : "integer"}};
-      if (range.indexEnumeration) {
-        const auto definition = intentNominalTypes_.find(range.indexEnumeration);
-        bounds["index_type"] = definition == intentNominalTypes_.end() ?
-            Intent(intentDeclaration(range.indexEnumeration->name, "type")) : definition->second;
-      }
+      if (range.indexEnumeration) bounds["index_type"] = enumerationIntent(range.indexEnumeration);
       ranges.emplace_back(std::move(bounds));
     }
     result["ranges"] = std::move(ranges);
@@ -951,9 +1002,7 @@ class RTLConstructor {
       result["element_type"] = shapeIntent(element);
     } else if (type.enumeration) {
       result["kind"] = "enumeration";
-      const auto definition = intentNominalTypes_.find(type.enumeration);
-      result["declaration"] = definition == intentNominalTypes_.end() ?
-          Intent(intentDeclaration(type.enumeration->name, "type")) : definition->second;
+      result["declaration"] = enumerationIntent(type.enumeration);
       result["encoding"] = "unsigned_binary_ordinal";
       IntentList literals;
       for (size_t i = 0; i < type.enumeration->literals.size(); ++i) {
@@ -992,7 +1041,7 @@ class RTLConstructor {
       result["declaration_id"] = std::get<IntentDict>(found->second.value).at("id");
     else {
       static const std::set<std::string> builtins{"bit", "bit_vector", "boolean", "integer", "natural", "positive",
-          "string", "std_logic", "std_ulogic", "std_logic_vector", "std_ulogic_vector", "signed", "unsigned"};
+          "character", "string", "std_logic", "std_ulogic", "std_logic_vector", "std_ulogic_vector", "signed", "unsigned"};
       if (builtins.contains(key(type.name))) {
         result["identity_status"] = "builtin";
         result["builtin_type"] = key(type.name);
@@ -1754,11 +1803,15 @@ class RTLConstructor {
       fail("duplicate or shadowing subtype: " + name);
     const bool alias = subtypes_.contains(key(declaration.type.name));
     auto type = resolveSubtype(declaration.type);
-    const auto base = key(type.name);
+    auto base = key(type.name);
+    if (base == "unsigned" && !alias && arithUnsignedVisible()) {
+      base = arithUnsigned;
+      type.name.canonical = base;
+    }
     const bool integerType = base == "integer" || base == "natural" || base == "positive";
     const bool vectorType = base == "bit_vector" || ((base == "std_logic_vector" || base == "std_ulogic_vector") &&
         (logicVisible(base) || alias)) ||
-        ((base == "signed" || base == "unsigned") && (numericVisible(base) || alias));
+        base == arithUnsigned || (numericVectorType(base) && (numericVisible(base) || alias));
     if (type.constraint) {
       if (!integerType && !vectorType && !arrayDeclarations_.contains(base))
         fail("unsupported subtype constraint");
@@ -1791,18 +1844,18 @@ class RTLConstructor {
         name == "natural" || name == "positive" || name == "boolean") fail("duplicate or shadowing array type: " + name);
     if (declaration.indexSubtype) {
       const auto subtype = key(*declaration.indexSubtype);
-      if (subtype != "integer" && subtype != "natural" && subtype != "positive" && !enumerations_.contains(subtype))
+      if (subtype != "integer" && subtype != "natural" && subtype != "positive" && !enumerationType(subtype))
         fail("unsupported unconstrained array index subtype: " + subtype);
     }
+    const auto bounds = arrayBounds(declaration);
     arrayDeclarations_.emplace(name, &declaration);
+    arrayTypeRanges_.emplace(name, bounds);
     if (retainingIntent()) intentNominalTypes_[&declaration] = intentDeclaration(declaration.name, "type");
-    if (!declaration.indexSubtype) arrayTypeRanges_.emplace(name, arrayBounds(declaration));
     const auto elementName = key(declaration.elementType.name);
     // Integer tables are evaluated as static values, without synthesizing an
     // integer memory or losing signed values through a bit-vector conversion.
     if (elementName == "integer" || elementName == "natural" || elementName == "positive") {
-      if ((declaration.indexType && enumerations_.contains(key(*declaration.indexType))) || (declaration.indexSubtype && enumerations_.contains(key(*declaration.indexSubtype))) ||
-          (declaration.indexRange.leftExpression && enumIndexType(*declaration.indexRange.leftExpression)))
+      if (bounds.indexEnumeration && bounds.indexEnumeration != &standardCharacter())
         fail("enumeration-indexed integer constant tables are not yet supported");
       if (retainingIntent()) {
         auto record = intentDeclaration(declaration.name, "type");
@@ -1820,7 +1873,7 @@ class RTLConstructor {
     auto element = shape(declaration.elementType);
     element.types.insert(element.types.begin(), name);
     element.declarations.insert(element.declarations.begin(), &declaration);
-    element.ranges.insert(element.ranges.begin(), arrayBounds(declaration));
+    element.ranges.insert(element.ranges.begin(), bounds);
     if (!declaration.indexSubtype) element.size();
     arrays_.emplace(name, std::move(element));
     arrayTypeOffsets_.emplace(name, declaration.span.start.offset);
@@ -2036,13 +2089,15 @@ class RTLConstructor {
         if (array.indexType) fail("enumeration-indexed static integer tables are unsupported");
         return staticRange(array.indexRange, scope);
       }
-      return arrayBounds(array);
+      return arrayTypeRanges_.at(key(array.name));
     }
     Range bounds;
     const auto subtype = key(*array.indexSubtype);
-    if (const auto found = enumerations_.find(subtype); !scope && found != enumerations_.end()) {
-      if (!type.constraint) fail("unconstrained enumeration-indexed arrays require explicit bounds");
-      return enumRange(*type.constraint, found->second);
+    if (!scope) {
+      if (const auto* enumeration = arrayTypeRanges_.at(key(array.name)).indexEnumeration) {
+        if (!type.constraint) fail("unconstrained enumeration-indexed arrays require explicit bounds");
+        return enumRange(*type.constraint, enumeration);
+      }
     }
     if (scope && subtype != "integer" && subtype != "natural" && subtype != "positive")
       fail("unsupported static integer table index subtype: " + subtype);
@@ -2443,6 +2498,7 @@ class RTLConstructor {
       childScope.stdLogic_ = stdLogic_ || generatedInterface;
       childScope.selectedBuiltins_ = selectedBuiltins_;
       childScope.numeric_ = numeric_;
+      childScope.arith_ = arith_;
       childScope.unsigned_ = unsigned_;
       childScope.signed_ = signed_;
       childScope.work_ = work_;
@@ -2764,6 +2820,12 @@ class RTLConstructor {
     return arith_ || selectedBuiltins_.contains({"std_logic_arith", name});
   }
 
+  bool arithUnsignedVisible() const {
+    if (!arithVisible("unsigned")) return false;
+    if (numericVisible("unsigned")) fail("ambiguous RTL type: unsigned");
+    return true;
+  }
+
   void context(const vhdl::ContextClause& clauses) {
     for (const auto& library : clauses.libraries)
       for (const auto& name : library.names) libraries_.insert(key(name));
@@ -2801,7 +2863,7 @@ class RTLConstructor {
               "rising_edge", "falling_edge"}},
           {"numeric_std", {"signed", "unsigned", "to_signed", "to_unsigned", "to_integer", "std_match",
               "resize", "shift_left", "shift_right", "rotate_left", "rotate_right"}},
-          {"std_logic_arith", {"conv_integer", "conv_std_logic_vector"}}
+          {"std_logic_arith", {"conv_integer", "conv_std_logic_vector", "unsigned"}}
         };
         const auto provider = supported.find(package);
         if (provider == supported.end() || !provider->second.contains(member))
@@ -2859,6 +2921,44 @@ class RTLConstructor {
       return name;
     }
   };
+
+  const Expr* convIntegerArgument(const Expr& expr, const StaticScope* scope = nullptr) const {
+    if ((expr.kind != Expr::Kind::Indexed && expr.kind != Expr::Kind::Call) ||
+        expr.left->kind != Expr::Kind::Name || key(*expr.left) != "conv_integer") return nullptr;
+    const std::string name = "conv_integer";
+    if (staticFunction(name, scope).second) return nullptr;
+    if (!scope) {
+      if (!arithVisible(name) || objects_.contains(name) || integers_.contains(name) ||
+          booleans_.contains(name) || strings_.contains(name) || subtypes_.contains(name) ||
+          integerTables_.contains(name) || arrayDeclarations_.contains(name)) return nullptr;
+    } else {
+      if (scope->values.contains(name) || scope->subtypes.contains(name) || staticArray(name, scope)) return nullptr;
+      if (scope->environment) {
+        const auto& env = *scope->environment;
+        if ((!env.arith && !env.selectedBuiltins.contains({"std_logic_arith", name})) ||
+            env.values.contains(name) || env.constants.contains(name) || env.subtypes.contains(name))
+          return nullptr;
+      } else {
+        const auto imports = [&](const vhdl::PackageDeclaration* package) {
+          if (!package) return false;
+          return std::any_of(package->context.uses.begin(), package->context.uses.end(), [&](const auto& use) {
+            const auto& selected = use.selectedName;
+            return selected.size() == 3 && key(selected[0]) == "ieee" &&
+                key(selected[1]) == "std_logic_arith" && (key(selected[2]) == name || key(selected[2]) == "all");
+          });
+        };
+        if (!imports(scope->package) && !imports(scope->packageBody)) return nullptr;
+      }
+    }
+    if (expr.kind == Expr::Kind::Indexed) {
+      if (expr.right->kind != Expr::Kind::Range) return expr.right.get();
+    } else if (expr.elements.size() == 1) {
+      const auto* actual = expr.elements.front().get();
+      if (actual->kind == Expr::Kind::Association && actual->left->kind == Expr::Kind::Name &&
+          key(*actual->left) == "arg") return actual->right.get();
+    }
+    fail("conv_integer requires a single ARG argument");
+  }
 
   const IntegerTable* staticArray(const std::string& name, const StaticScope* scope) const {
     if (scope) {
@@ -3493,8 +3593,7 @@ class RTLConstructor {
       return result;
     }
     if (records_.contains(name) || enumerations_.contains(name) || arrays_.contains(name)) return shape(original);
-    const bool vector = name == "bit_vector" || name == "std_logic_vector" ||
-        name == "std_ulogic_vector" || name == "unsigned" || name == "signed";
+    const bool vector = logicVectorType(name);
     if (!vector && name != "bit" && name != "std_logic" && name != "std_ulogic")
       fail("runtime functions require binary scalar/vector or boolean values");
     if (vector && !type.constraint) {
@@ -3965,8 +4064,7 @@ class RTLConstructor {
       else {
         const auto formalType = frame.resolveSubtype(formal.type);
         const auto name = key(formalType.name);
-        const bool vector = name == "bit_vector" || name == "std_logic_vector" ||
-            name == "std_ulogic_vector" || name == "unsigned" || name == "signed";
+        const bool vector = logicVectorType(name);
         std::optional<Shape> type;
         if (const auto* array = frame.unconstrainedArray(formalType)) {
           if (argument->kind == Expr::Kind::Aggregate || argument->kind == Expr::Kind::Others) {
@@ -3996,8 +4094,7 @@ class RTLConstructor {
     const auto returnType = frame.resolveSubtype(declaration.returnType);
     frame.runtimeReturnType_ = returnType;
     const auto resultName = key(returnType.name);
-    const bool vectorResult = resultName == "bit_vector" || resultName == "std_logic_vector" ||
-        resultName == "std_ulogic_vector" || resultName == "unsigned" || resultName == "signed";
+    const bool vectorResult = logicVectorType(resultName);
     if (!declaration.procedure && (!vectorResult || returnType.constraint))
       frame.runtimeReturnShape_ = frame.functionShape(declaration.returnType);
     if (!declaration.body)
@@ -4116,8 +4213,7 @@ class RTLConstructor {
         for (const auto& name : object.names) declareLocal(name);
         const auto type = frame.resolveSubtype(object.type);
         const auto name = key(type.name);
-        const bool unboundedVector = !type.constraint && (name == "bit_vector" || name == "std_logic_vector" ||
-            name == "std_ulogic_vector" || name == "unsigned" || name == "signed");
+        const bool unboundedVector = !type.constraint && logicVectorType(name);
         const bool runtimeScalar = frame.scalarFunctionType(object.type) && !frame.isStatic(*constant.value);
         if (declaration.procedure && !initializerContext_ && (unboundedVector || runtimeScalar)) {
           const auto target = unboundedVector ? std::nullopt : std::optional<Shape>{frame.functionShape(object.type)};
@@ -4232,12 +4328,22 @@ class RTLConstructor {
         if (!staticBooleanType(*expression.right, scope)) fail("boolean conversion requires a boolean operand");
         return true;
       }
-      if (expression.kind == Expr::Kind::Indexed && staticArray(key(*expression.left), scope)) {
-        if (staticBooleanType(*expression.right, scope)) fail("array index must have integer type");
-        return false;
+      if (expression.kind == Expr::Kind::Indexed) {
+        if (const auto* table = staticArray(key(*expression.left), scope)) {
+          if (table->bounds.indexEnumeration) {
+            if (scope) fail("enumeration-indexed arrays in static functions are unsupported");
+            if (enumIndexType(*expression.right, table->bounds.indexEnumeration) != table->bounds.indexEnumeration)
+              fail("array index enumeration type mismatch");
+          } else if (staticBooleanType(*expression.right, scope)) fail("array index must have integer type");
+          return false;
+        }
       }
       if (const auto function = staticFunction(key(*expression.left), scope); function.second)
         return scalarType(key(resolveSubtype(function.second->returnType).name));
+      if (const auto* argument = convIntegerArgument(expression, scope)) {
+        if (staticBooleanType(*argument, scope)) fail("unsupported conv_integer argument");
+        return false;
+      }
     } else if (expression.kind == Expr::Kind::Unary) {
       const bool operand = staticBooleanType(*expression.left, scope);
       if (expression.text == "not" && operand) return true;
@@ -4318,6 +4424,8 @@ class RTLConstructor {
         if (const auto found = booleans_.find(name); found != booleans_.end()) return {found->second, true};
         if (const auto found = objects_.find(name); found != objects_.end() && found->second.constant &&
             found->second.value.shape.enumeration) {
+          if (found->second.value.shape.enumeration == &standardCharacter())
+            fail("character value requires a character context");
           int64_t value = 0;
           for (size_t i = 0; i < found->second.value.bits.size(); ++i) {
             const auto bit = constantValue(found->second.value.bits[i]);
@@ -4361,8 +4469,19 @@ class RTLConstructor {
         return scalar(*expression.right, scope);
       }
       if (expression.kind == Expr::Kind::Indexed) {
-        if (const auto* table = staticArray(key(*expression.left), scope))
-          return {table->values.at(table->bounds.position(staticInteger(*expression.right, scope))), false};
+        if (const auto* table = staticArray(key(*expression.left), scope)) {
+          if (scope && table->bounds.indexEnumeration)
+            fail("enumeration-indexed arrays in static functions are unsupported");
+          const auto index = scope ? staticInteger(*expression.right, scope) : arrayIndex(*expression.right, table->bounds);
+          return {table->values.at(table->bounds.position(index)), false};
+        }
+      }
+      if (const auto* argument = convIntegerArgument(expression, scope)) {
+        if (!scope && enumIndexType(*argument)) fail("unsupported conv_integer argument");
+        const auto value = scalar(*argument, scope);
+        if (value.boolean || value.value < INT32_MIN || value.value > INT32_MAX)
+          fail("unsupported conv_integer argument");
+        return value;
       }
       return callStatic(expression, scope);
     } else if (expression.kind == Expr::Kind::IntegerLiteral) {
@@ -4463,8 +4582,41 @@ class RTLConstructor {
     return staticInteger(expression, nullptr);
   }
 
+  bool shadowsStandardName(const std::string& name) const {
+    return objects_.contains(name) || integers_.contains(name) || booleans_.contains(name) ||
+        reals_.contains(name) || strings_.contains(name) || functions_.contains(name) ||
+        records_.contains(name) || arrayDeclarations_.contains(name) || subtypes_.contains(name) ||
+        enumerations_.contains(name);
+  }
+
+  const vhdl::EnumerationTypeDeclaration* enumerationType(const std::string& name) const {
+    if (const auto found = enumerations_.find(name); found != enumerations_.end()) return found->second;
+    return name == "character" && !shadowsStandardName(name) ? &standardCharacter() : nullptr;
+  }
+
+  std::optional<int64_t> characterOrdinal(const Expr& expr) const {
+    const auto& literals = standardCharacter().literals;
+    if (expr.kind == Expr::Kind::CharacterLiteral) {
+      const auto ordinal = static_cast<unsigned char>(expr.text.at(1));
+      if (literals[ordinal].spelling.front() == '\'') return ordinal;
+    } else if (expr.kind == Expr::Kind::Name) {
+      static const auto controls = [] {
+        std::map<std::string, int64_t> ordinals;
+        const auto& literals = standardCharacter().literals;
+        for (size_t i = 0; i < literals.size(); ++i)
+          if (literals[i].spelling.front() != '\'') ordinals.emplace(literals[i].spelling, i);
+        return ordinals;
+      }();
+      const auto name = key(expr);
+      if (const auto found = controls.find(name); found != controls.end() && !shadowsStandardName(name))
+        return found->second;
+    }
+    return std::nullopt;
+  }
+
   const vhdl::EnumerationTypeDeclaration* enumIndexType(const Expr& expr,
       const vhdl::EnumerationTypeDeclaration* expected = nullptr) const {
+    if (expected == &standardCharacter() && characterOrdinal(expr)) return expected;
     if (expr.kind != Expr::Kind::Name) return nullptr;
     if (const auto found = enumLiterals_.find(key(expr)); found != enumLiterals_.end()) {
       if (expected) for (const auto& value : found->second) if (value.shape.enumeration == expected) return expected;
@@ -4510,19 +4662,16 @@ class RTLConstructor {
 
   Range arrayBounds(const vhdl::ArrayTypeDeclaration& declaration) {
     if (declaration.indexType) {
-      const auto found = enumerations_.find(key(*declaration.indexType));
-      if (found == enumerations_.end()) {
-        const auto type = resolveSubtype(vhdl::TypeMark{*declaration.indexType, std::nullopt});
-        const auto name = key(type.name);
-        if (!type.constraint || (name != "integer" && name != "natural" && name != "positive"))
-          fail("array index type must name a visible enumeration or constrained integer subtype");
-        return range(*type.constraint);
-      }
-      return {0, int64_t(found->second->literals.size()) - 1, true, found->second};
+      const auto type = resolveSubtype(vhdl::TypeMark{*declaration.indexType, std::nullopt});
+      const auto name = key(type.name);
+      if (const auto* enumeration = enumerationType(name); enumeration && !type.constraint)
+        return {0, int64_t(enumeration->literals.size()) - 1, true, enumeration};
+      if (!type.constraint || (name != "integer" && name != "natural" && name != "positive"))
+        fail("array index type must name a visible enumeration or constrained integer subtype");
+      return range(*type.constraint);
     }
     if (declaration.indexSubtype) {
-      const auto found = enumerations_.find(key(*declaration.indexSubtype));
-      return {0, -1, true, found == enumerations_.end() ? nullptr : found->second};
+      return {0, -1, true, enumerationType(key(*declaration.indexSubtype))};
     }
     if (declaration.indexRange.leftExpression) {
       if (const auto type = enumIndexType(*declaration.indexRange.leftExpression))
@@ -4565,11 +4714,12 @@ class RTLConstructor {
     const bool visibleLogic = logicVisible(name) || alias;
     if (visibleLogic && name == "std_ulogic") name = "std_logic";
     if (visibleLogic && name == "std_ulogic_vector") name = "std_logic_vector";
-    if (const auto found = enumerations_.find(name); found != enumerations_.end()) {
+    if (const auto* enumeration = enumerationType(name)) {
       if (type.constraint) fail("enumeration subtype constraints are not supported");
-      if (libraryContext_.precedes(type.name.span.start.offset, found->second->span.start.offset))
+      if (enumeration != &standardCharacter() &&
+          libraryContext_.precedes(type.name.span.start.offset, enumeration->span.start.offset))
         fail("enumeration used before its declaration");
-      return {{name}, {}, 0, {}, found->second};
+      return {{name}, {}, 0, {}, enumeration};
     }
     if (const auto found = records_.find(name); found != records_.end()) {
       if (type.constraint) fail("record type cannot have an array constraint");
@@ -4607,8 +4757,9 @@ class RTLConstructor {
       if (type.constraint) fail("scalar type cannot have a range");
       return {{name}, {}};
     }
+    if (name == "unsigned" && !alias && arithUnsignedVisible()) name = arithUnsigned;
     if (name == "bit_vector" || (visibleLogic && name == "std_logic_vector") ||
-        ((name == "unsigned" || name == "signed") && (numericVisible(name) || alias))) {
+        name == arithUnsigned || (numericVectorType(name) && (numericVisible(name) || alias))) {
       if (!type.constraint) fail("vector requires a constraint");
       return {{name, name == "bit_vector" ? "bit" : "std_logic"}, {range(*type.constraint)}};
     }
@@ -4962,7 +5113,8 @@ class RTLConstructor {
   }
 
   bool isStaticIndex(const Expr& expr) const {
-    return isStatic(expr) || (expr.kind == Expr::Kind::Name && enumIndexType(expr) && objects_.at(key(expr)).constant);
+    return isStatic(expr) || characterOrdinal(expr) ||
+        (expr.kind == Expr::Kind::Name && enumIndexType(expr) && objects_.at(key(expr)).constant);
   }
 
   bool isStatic(const Expr& expr) const {
@@ -4982,6 +5134,7 @@ class RTLConstructor {
         ((key(expr) == "true" || key(expr) == "false") && !objects_.contains(key(expr)) && !functions_.contains(key(expr)));
     if (expr.kind == Expr::Kind::Indexed && expr.left->kind == Expr::Kind::Name &&
         key(*expr.left) == "boolean") return isStatic(*expr.right);
+    if (const auto* argument = convIntegerArgument(expr)) return isStatic(*argument);
     if ((expr.kind == Expr::Kind::Indexed || expr.kind == Expr::Kind::Call) &&
         expr.left->kind == Expr::Kind::Name && functions_.contains(key(*expr.left)) &&
         scalarFunction(*functions_.at(key(*expr.left)).second)) {
@@ -4994,8 +5147,10 @@ class RTLConstructor {
         (key(*expr.left) == "minimum" || key(*expr.left) == "maximum") &&
         !functions_.contains(key(*expr.left)) && expr.elements.size() == 2)
       return std::all_of(expr.elements.begin(), expr.elements.end(), [&](const auto& argument) { return isStatic(*argument); });
-    if (expr.kind == Expr::Kind::Indexed && expr.left->kind == Expr::Kind::Name &&
-        integerTables_.contains(key(*expr.left))) return isStatic(*expr.right);
+    if (expr.kind == Expr::Kind::Indexed && expr.left->kind == Expr::Kind::Name) {
+      if (const auto table = integerTables_.find(key(*expr.left)); table != integerTables_.end())
+        return table->second.bounds.indexEnumeration ? isStaticIndex(*expr.right) : isStatic(*expr.right);
+    }
     return (expr.kind == Expr::Kind::Unary || expr.kind == Expr::Kind::Binary) &&
         (expr.text == "+" || expr.text == "-" || expr.text == "*" || expr.text == "/" ||
          expr.text == "mod" || expr.text == "rem" || expr.text == "**" || expr.text == "abs" ||
@@ -5438,9 +5593,44 @@ class RTLConstructor {
     if (std::min(bounds.left, bounds.right) < 0 || std::max(bounds.left, bounds.right) > INT32_MAX || !bounds.size())
       fail("invalid concatenated aggregate bounds");
     auto result = vectorShape(bounds.size(), context.types.back());
-    if (context.types.front() == "unsigned" || context.types.front() == "signed") result.types.front() = context.types.front();
+    if (numericVectorType(context.types.front())) result.types.front() = context.types.front();
     result.ranges.front() = bounds;
     return result;
+  }
+
+  Value concatenateVectorArray(const Expr& expr, const State& state, const Shape& array, size_t usedWidth) {
+    auto element = array;
+    element.removeOuterType();
+    element.ranges.erase(element.ranges.begin());
+    size_t elements = 0;
+    const auto operand = [&](const Expr& item) {
+      // A chain needs overload resolution for its intermediate results, which
+      // can have either the array type or the vector element type.
+      if (item.kind == Expr::Kind::Binary && item.text == "&")
+        fail("nested concatenation in a vector array requires an explicitly typed operand");
+      const bool contextual = item.kind == Expr::Kind::Aggregate || item.kind == Expr::Kind::StringLiteral ||
+          item.kind == Expr::Kind::BitStringLiteral;
+      auto value = expression(item, state, contextual ? &element : nullptr, usedWidth);
+      if (compatible(value.shape, element)) {
+        ++elements;
+      } else {
+        if (value.shape.ranges.size() != array.ranges.size()) fail("concatenation operand type/length mismatch");
+        auto operandType = array;
+        // An array operand may have different outer bounds and length. Its
+        // nominal type and its element subtype still need to match.
+        const auto& bounds = value.shape.ranges.front();
+        operandType.ranges.front() = bounds;
+        if (bounds.indexEnumeration != array.ranges.front().indexEnumeration ||
+            !compatible(value.shape, operandType)) fail("concatenation operand type/length mismatch");
+        elements += bounds.size();
+      }
+      return std::move(value.bits);
+    };
+    auto bits = operand(*expr.left);
+    auto right = operand(*expr.right);
+    if (elements != array.ranges.front().size()) fail("assignment or expression type/length mismatch");
+    bits.insert(bits.end(), right.begin(), right.end());
+    return {array, std::move(bits)};
   }
 
   std::optional<std::string> matchLiteral(const Expr& expression) {
@@ -5530,7 +5720,7 @@ class RTLConstructor {
         name == "to_stdlogicvector" || name == "to_stdulogicvector";
   }
 
-  Value synopsysLogicVector(const Expr& call, const State& state) {
+  Value convStdLogicVector(const Expr& call, const State& state) {
     const auto name = key(*call.left);
     if (!arithVisible(name) || objects_.contains(name) || integers_.contains(name) ||
         booleans_.contains(name) || strings_.contains(name) || subtypes_.contains(name))
@@ -5646,6 +5836,9 @@ class RTLConstructor {
   Value expression(const Expr& expr, const State& state, const Shape* expected = nullptr,
       size_t usedWidth = maximumHardwareBits, bool triStateDriver = false) {
     DiagnosticScope location(expr.span);
+    if (expected && expected->ranges.empty() && expected->enumeration == &standardCharacter()) {
+      if (const auto ordinal = characterOrdinal(expr)) return number(*ordinal, *expected);
+    }
     Value value;
     Shape inferred;
     if ((expr.kind == Expr::Kind::Indexed || expr.kind == Expr::Kind::Call) && expr.left->kind == Expr::Kind::Name &&
@@ -5746,8 +5939,7 @@ class RTLConstructor {
       vhdl::TypeMark mark{{prefix.text, prefix.canonical, prefix.span}, std::nullopt};
       const auto resolved = resolveSubtype(mark);
       const auto name = key(resolved.name);
-      const bool vector = name == "std_logic_vector" || name == "std_ulogic_vector" ||
-          name == "bit_vector" || name == "unsigned" || name == "signed";
+      const bool vector = logicVectorType(name);
       if (vector) {
         // Resolve visibility and nominal identity through the same path as declarations.
         // An unconstrained conversion takes its bounds from the operand.
@@ -5756,7 +5948,7 @@ class RTLConstructor {
         value = expression(*expr.right, state, nullptr, usedWidth);
         const auto source = value.shape.types.front();
         const bool logicVector = target.types.back() == "std_logic" &&
-            (source == "std_logic_vector" || source == "unsigned" || source == "signed");
+            (source == "std_logic_vector" || numericVectorType(source));
         if (value.shape.ranges.size() != 1 || (!logicVector && value.shape.types != target.types) ||
             !value.shape.declarations.empty()) fail("unsupported vector conversion operand");
         if (!resolved.constraint) target.ranges = value.shape.ranges;
@@ -5781,6 +5973,19 @@ class RTLConstructor {
                 (!objects_.contains(key(*expr.left)) || enumLiterals_.contains(key(*expr.left))) && !integers_.contains(key(*expr.left)) &&
                 !booleans_.contains(key(*expr.left)))) {
       value = callRuntime(expr, state);
+    } else if (const auto* argument = convIntegerArgument(expr)) {
+      value = expression(*argument, state, nullptr, usedWidth);
+      if (!value.shape.integerWidth) {
+        const auto& type = value.shape.types.front();
+        const bool legacyVector = type == "std_logic_vector" && unsigned_;
+        if ((!legacyVector && type != arithUnsigned) || value.shape.ranges.size() != 1 ||
+            value.bits.empty() || value.bits.size() > 31)
+          fail("unsupported conv_integer argument");
+        if (type == arithUnsigned && std::any_of(value.bits.begin(), value.bits.end(),
+            [](auto* bit) { return bit->isConstantX() || bit->isConstantZ(); }))
+          fail("explicit X/Z operands in conv_integer are unsupported");
+        value.shape = {{"integer"}, {}, value.bits.size()};
+      }
     } else if (expr.kind == Expr::Kind::Name) {
       const auto name = key(expr);
       if (!objects_.contains(name)) fail("no declaration for object: " + name);
@@ -5833,7 +6038,7 @@ class RTLConstructor {
       if (expr.left->kind == Expr::Kind::Name && key(*expr.left) == "std_match") {
         value = standardMatch(expr, state);
       } else if (expr.left->kind == Expr::Kind::Name && key(*expr.left) == "conv_std_logic_vector") {
-        value = synopsysLogicVector(expr, state);
+        value = convStdLogicVector(expr, state);
       } else if (expr.left->kind == Expr::Kind::Name && key(*expr.left) == "sel_suv_f" &&
           expr.elements.size() == 3) {
         const auto condition = scalar(*expr.elements[0]);
@@ -5950,16 +6155,12 @@ class RTLConstructor {
       }
       }
     } else if (expr.kind == Expr::Kind::Indexed) {
-      if (expr.left->kind == Expr::Kind::Name &&
-          (key(*expr.left) == "conv_integer" || key(*expr.left) == "to_integer")) {
-        const bool numeric = key(*expr.left) == "to_integer";
-        if (numeric ? !numericVisible("to_integer") : (!unsigned_ || !arithVisible("conv_integer")))
-          fail(numeric ? "to_integer requires numeric_std" :
-              "conv_integer requires std_logic_arith and std_logic_unsigned");
+      if (expr.left->kind == Expr::Kind::Name && key(*expr.left) == "to_integer") {
+        if (!numericVisible("to_integer")) fail("to_integer requires numeric_std");
         value = expression(*expr.right, state);
         if (value.shape.ranges.size() != 1 ||
-            value.shape.types.front() != (numeric ? "unsigned" : "std_logic_vector") || value.bits.size() > 31)
-          fail(numeric ? "unsupported to_integer argument" : "unsupported conv_integer argument");
+            value.shape.types.front() != "unsigned" || value.bits.size() > 31)
+          fail("unsupported to_integer argument");
         value.shape = {{"integer"}, {}, value.bits.size()};
       } else if (sensitivity_ && isSignalSelection(*expr.left)) {
         // Check the final signal selection after applying all selectors.
@@ -6132,6 +6333,10 @@ class RTLConstructor {
           fail("explicit X/Z operands in arithmetic are unsupported");
         value.shape = {{"integer"}, {}, 32};
         value.bits = resize(resize(std::move(operand.bits), width), 32);
+      } else if (expr.text == "&" && expected && expected->ranges.size() == 2 &&
+          expected->declarations.size() == 1 && expected->fields.empty() && !expected->enumeration &&
+          (expected->types.back() == "std_logic" || expected->types.back() == "bit")) {
+        value = concatenateVectorArray(expr, state, *expected, usedWidth);
       } else if (expr.text == "&") {
         const auto literal = [](const Expr& operand) {
           return operand.kind == Expr::Kind::Aggregate || operand.kind == Expr::Kind::CharacterLiteral ||
@@ -6149,7 +6354,7 @@ class RTLConstructor {
           if (type.ranges.empty()) type.types = {context->types.back()};
           else {
             type.types.back() = context->types.back();
-            type.types.front() = context->types.front() == "unsigned" || context->types.front() == "signed" ?
+            type.types.front() = numericVectorType(context->types.front()) ?
                 context->types.front() : context->types.back() == "bit" ? "bit_vector" : "std_logic_vector";
           }
           return type;
@@ -6165,13 +6370,12 @@ class RTLConstructor {
         value.bits = left.bits;
         value.bits.insert(value.bits.end(), right.bits.begin(), right.bits.end());
         value.shape = vectorShape(value.bits.size(), left.shape.types.back());
-        for (const auto* numericType : {"unsigned", "signed"}) {
-          if (left.shape.types.front() == numericType || right.shape.types.front() == numericType) {
-            if ((left.shape.ranges.size() && left.shape.types.front() != numericType) ||
-                (right.shape.ranges.size() && right.shape.types.front() != numericType))
-              fail("concatenation operand type mismatch");
-            value.shape.types.front() = numericType;
-          }
+        const auto& leftName = left.shape.types.front();
+        const auto& rightName = right.shape.types.front();
+        if (numericVectorType(leftName) || numericVectorType(rightName)) {
+          if (!left.shape.ranges.empty() && !right.shape.ranges.empty() && leftName != rightName)
+            fail("concatenation operand type mismatch");
+          value.shape.types.front() = numericVectorType(leftName) ? leftName : rightName;
         }
       } else {
         const bool numericOperation = (numeric_ || signed_) && (arithmetic || expr.text == "*" || comparison);
@@ -6441,6 +6645,7 @@ class RTLConstructor {
       contained.emplace(net, safe);
       return safe;
     };
+    std::map<std::pair<size_t, std::string>, vhdl::SourceSpan> ignoredInitializers;
     for (const auto& [bit, value] : initialValues_) if (!initializedFlops_.contains(bit)) {
       // Output defaults initialize local drivers; combinational drivers replace
       // them without the startup-value proof required for internal signals.
@@ -6459,12 +6664,28 @@ class RTLConstructor {
       if (!sameConstant && (!actual || actual != constantValue(value)) && !behindRegister(behindRegister, bit)) {
         const auto found = initialDeclarations_.find(bit);
         if (found != initialDeclarations_.end()) {
-          DiagnosticScope location(found->second.second);
-          fail("signal initializer is neither registered nor provably redundant: " + found->second.first);
+          const auto& [name, span] = found->second;
+          // Combinational assignments use Assign instances or fold directly
+          // into constants. Stateful drivers must preserve their startup value.
+          const bool combinationalDriver = bit->isConstant() ||
+              std::any_of(terms.begin(), terms.end(), [](auto* term) {
+                return term->getDirection() == SNLTerm::Direction::Output &&
+                    NLDB0::isAssign(term->getInstance()->getModel());
+              });
+          if (combinationalDriver) {
+            ignoredInitializers.try_emplace({span.start.offset, name}, span);
+            continue;
+          }
+          DiagnosticScope location(span);
+          fail("signal initializer is neither registered nor provably redundant: " + name);
         }
         fail("signal initializer is neither registered nor provably redundant: " + bit->getName().getString()); // LCOV_EXCL_LINE: signal initial values carry declaration locations; retained-variable initial values belong to initialized flops.
       }
     }
+    for (const auto& [declaration, span] : ignoredInitializers)
+      libraryContext_.warn("ignored-combinational-initializer",
+          "ignoring initial value on combinationally driven signal '" + declaration.second +
+              "' during synthesis. Startup behavior may differ.", span);
   }
 
   void drive(SNLBitNet* target, SNLBitNet* source) {

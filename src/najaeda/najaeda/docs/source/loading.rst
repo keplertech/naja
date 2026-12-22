@@ -1031,9 +1031,11 @@ inside static function bodies remain unsupported and are diagnosed.
 Vector conversions between ``std_logic_vector``, ``std_ulogic_vector``,
 ``unsigned``, and ``signed`` preserve bit order and width, including ascending
 source ranges. Logic-vector conversions require ``std_logic_1164``;
-``signed`` and ``unsigned`` type marks require ``numeric_std``. Conversions do
-not resize or sign-extend their operands. Constrained vector subtype marks
-check the length and supply the result bounds.
+``signed`` requires ``numeric_std``. The ``unsigned`` types from ``numeric_std``
+and ``std_logic_arith`` are distinct. An unqualified ``unsigned`` type mark
+requires exactly one of those types to be visible. These type conversions
+preserve the operand width. Constrained vector subtype marks check the length
+and supply the result bounds.
 
 The visible ``std_logic_1164`` functions ``to_bit``, ``to_stdulogic``,
 ``to_bitvector``, ``to_stdlogicvector``, and ``to_stdulogicvector`` support
@@ -1150,7 +1152,8 @@ They share case-statement type, duplicate-choice, and coverage checks and lower
 to combinational multiplexers. Delays and matching selections remain unsupported.
 
 The netlist loader honors case-insensitive ``translate_off`` / ``translate_on``
-comment directives prefixed by ``pragma``, ``synthesis``, or ``synopsys``.
+comment directives, such as ``-- pragma translate_off`` and
+``-- pragma translate_on``.
 Excluded simulation code contributes no hardware; source locations are preserved.
 Nested, unmatched, and unterminated regions are rejected. Ordinary lexer/parser
 calls retain simulation code unless their synthesis option is enabled. Unmarked
@@ -1259,8 +1262,12 @@ see :doc:`raw_api` for the dictionary fields. General signal or variable arrays 
 after the read is lowered. Identical
 lookups within a design share the primitive. Nonnegative ascending and descending
 bounds are supported, including nonzero lower bounds. Indices can use
-``conv_integer`` with the Synopsys packages or ``to_integer(unsigned(...))``
-with ``numeric_std`` (up to 31 input bits). Address bits are preserved so
+``conv_integer`` on a ``std_logic_arith.unsigned`` vector, on a
+``std_logic_vector`` with both ``std_logic_arith`` and ``std_logic_unsigned``
+visible, or on an integer. The integer overload
+returns its argument unchanged, including signed values. The vector overloads
+and ``numeric_std.to_integer(unsigned(...))`` accept up to 31 input bits.
+Address bits are preserved so
 out-of-range or unknown addresses produce X in exported Verilog rather than
 wrapping to a valid entry. Dynamic negative bounds and signed ``to_integer``
 remain unsupported. Inferred writable memories retain their existing memory
@@ -1301,11 +1308,13 @@ unused RTL registers. Loading does not run DLE automatically.
 VHDL signal wiring can retain explicit Assign
 primitives; traverse Assigns when comparing arithmetic connectivity.
 Explicit constant logic signal initializers on locally clocked registers are preserved
-as DFF ``INIT`` parameters. A combinational initializer must either match the
-startup value proved from constant logic and explicitly initialized local
-registers, or affect only registered data/enable paths after combinational
-settling. Register INIT values remain intact. Initializers reaching observable
-outputs or asynchronous controls without such a proof are rejected.
+as DFF ``INIT`` parameters. Combinational drivers determine the synthesized
+value of the bits they drive. The loader emits an
+``ignored-combinational-initializer`` warning when dropping a declaration
+initializer may change startup behavior. It omits the warning when the
+initializer matches the proved startup value or affects only registered
+data and enable paths after combinational settling. Bits without a driver
+retain their declaration values, including in partially driven signals.
 
 Arrays with one dynamically indexed, whole-word clocked write
 site are inferred as canonical RAM primitives. Conditional write enables are
