@@ -2651,6 +2651,30 @@ begin
 end;
 """)
 
+    def test_vhdl_selected_package_declarations(self):
+        source = """
+package defaults is
+  constant base : positive := 2;
+  constant width : positive := base + 2;
+  constant pattern, spare : bit_vector(width - 1 downto 0) := "1001";
+end;
+library ieee;
+use ieee.std_logic_1164.std_logic_vector;
+use ieee.std_logic_arith.conv_std_logic_vector;
+use work.defaults.width, work.defaults.pattern;
+entity top is
+  port (value : in integer range -4 to 7;
+        mask : out bit_vector(width - 1 downto 0);
+        result : out std_logic_vector(width - 1 downto 0));
+end;
+architecture rtl of top is
+begin
+  mask <= pattern;
+  result <= conv_std_logic_vector(value, width);
+end;
+"""
+        self.check_determinism("vhd", source)
+
     def test_vhdl(self):
         self.check_determinism("vhd", VHDL)
 

@@ -1532,6 +1532,14 @@ their own library context, and identically named units in different libraries
 remain distinct. ``std.standard`` and supported IEEE packages use built-in
 providers; general standard-library source compilation is not supported.
 
+Use ``use cells.types.word_t;`` or ``use work.defaults.width;`` to make an
+individual package declaration visible. Selected imports also work for
+supported IEEE types and functions, for example
+``use ieee.numeric_std.to_unsigned;``. The
+``ieee.std_logic_arith.conv_std_logic_vector`` integer overload accepts a
+static positive size and produces a descending logic vector of that width,
+using the low bits of the integer and sign-extending when needed.
+
 Load package-only or generic-dependent files through the raw API first:
 
 .. code-block:: python
