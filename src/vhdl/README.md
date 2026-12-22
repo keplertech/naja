@@ -819,8 +819,11 @@ Explicit enum ranges, descending slices, and unconstrained enum-indexed arrays
 with explicit object bounds are supported. Runtime enum indices use mux reads
 and decoded signal writes; clocked enum-indexed arrays retain register lowering
 rather than RAM inference. Integer-indexed arrays reject enum indices, and
-enum-indexed arrays reject integer or unrelated-enum indices. Enumeration-indexed
-integer constant tables and enumeration subtype declarations remain unsupported.
+enum-indexed arrays reject integer or unrelated-enum indices. The predefined
+`character` type can index arrays and static integer constant tables, including
+named aggregate choices and static element lookups. Other enumeration index
+types for integer constant tables and enumeration subtype constraints remain
+unsupported.
 
 
 Concurrent selected assignments (``with ... select``) support static choices,
