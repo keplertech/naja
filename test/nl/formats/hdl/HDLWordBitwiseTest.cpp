@@ -4,7 +4,6 @@
 #include "gtest/gtest.h"
 #include "NLDB.h"
 #include "NLDB0.h"
-#include "NLException.h"
 #include "NLLibrary.h"
 #include "NLUniverse.h"
 #include "SNLBusNet.h"
@@ -171,13 +170,16 @@ endmodule
 }
 
 TEST_F(HDLWordBitwiseTest, VHDLStartupEvaluationUsesWordOutputLane) {
+  VHDLConstructor::ConstructOptions options;
+  options.diagnosticsReportPath.reset();
+  const std::string warning = "[ignored-combinational-initializer]";
   for (const auto& [op, expected] : std::vector<std::pair<std::string, std::string>>{
       {"and", "0000"}, {"nand", "1111"}, {"or", "1111"}, {"nor", "0000"},
       {"xor", "1111"}, {"xnor", "0000"}, {"not", "1010"}}) {
-    for (bool valid : {true, false}) {
-      SCOPED_TRACE(op + ":" + std::to_string(valid));
+    for (bool matchesStartup : {true, false}) {
+      SCOPED_TRACE(op + ":" + std::to_string(matchesStartup));
       auto initial = expected;
-      if (!valid) initial[0] = initial[0] == '0' ? '1' : '0';
+      if (!matchesStartup) initial[0] = initial[0] == '0' ? '1' : '0';
       const auto expression = op == "not" ? "not stored" : "stored " + op + " \"1010\"";
       const auto source = "entity top is port(clk : in bit; d : in bit_vector(3 downto 0); "
           "y : out bit_vector(3 downto 0)); end; architecture rtl of top is "
@@ -186,16 +188,18 @@ TEST_F(HDLWordBitwiseTest, VHDLStartupEvaluationUsesWordOutputLane) {
           "process(clk) begin if rising_edge(clk) then stored <= d; end if; end process; "
           "next_value <= " + expression + "; y <= next_value; end;";
       auto* target = NLLibrary::create(library_->getDB());
-      if (valid) {
-        auto* design = VHDLConstructor(target).construct(source);
-        noScalarGates(design);
-        size_t count = 0;
-        for (auto* instance : design->getInstances()) if (NLDB0::isWordBitwiseGate(instance->getModel())) {
-          ++count;
-          EXPECT_EQ(4, NLDB0::getWordBitwiseGateSignature(instance).width);
-        }
-        EXPECT_EQ(1, count);
-      } else EXPECT_THROW(VHDLConstructor(target).construct(source), NLException);
+      testing::internal::CaptureStdout();
+      auto* design = VHDLConstructor(target, options).construct(source);
+      const auto console = testing::internal::GetCapturedStdout();
+      EXPECT_EQ(console.find(warning) == std::string::npos, matchesStartup);
+      ASSERT_NE(nullptr, design);
+      noScalarGates(design);
+      size_t count = 0;
+      for (auto* instance : design->getInstances()) if (NLDB0::isWordBitwiseGate(instance->getModel())) {
+        ++count;
+        EXPECT_EQ(4, NLDB0::getWordBitwiseGateSignature(instance).width);
+      }
+      EXPECT_EQ(1, count);
       target->destroy();
     }
   }
@@ -203,10 +207,14 @@ TEST_F(HDLWordBitwiseTest, VHDLStartupEvaluationUsesWordOutputLane) {
       {"and", "0000", "0000"}, {"nand", "0000", "1111"},
       {"or", "1111", "1111"}, {"nor", "1111", "0000"}}) {
     auto* target = NLLibrary::create(library_->getDB());
-    auto* design = VHDLConstructor(target).construct(
+    testing::internal::CaptureStdout();
+    auto* design = VHDLConstructor(target, options).construct(
         "entity top is port(a : in bit_vector(3 downto 0); y : out bit_vector(3 downto 0)); end; "
         "architecture rtl of top is signal next_value : bit_vector(3 downto 0) := \"" + initial +
         "\"; begin next_value <= a " + op + " \"" + mask + "\"; y <= next_value; end;");
+    const auto console = testing::internal::GetCapturedStdout();
+    EXPECT_EQ(console.find(warning), std::string::npos);
+    ASSERT_NE(nullptr, design);
     noScalarGates(design);
     target->destroy();
   }
