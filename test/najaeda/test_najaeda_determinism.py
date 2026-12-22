@@ -2415,6 +2415,21 @@ architecture rtl of top is begin
 end;
 """)
 
+    def test_vhdl_vector_array_concatenation(self):
+        self.check_determinism("vhd", """
+entity top is port(clk : in bit; data : in bit_vector(2 downto 0);
+                   y : out bit_vector(2 downto 0)); end;
+architecture rtl of top is
+  type stages_t is array(4 to 6) of bit_vector(2 downto 0);
+  signal stages : stages_t;
+begin
+  process(clk) begin
+    if rising_edge(clk) then stages <= data & stages(4 to 5); end if;
+  end process;
+  y <= stages(6);
+end;
+""")
+
     def test_vhdl_record_field_assignment_indices(self):
         self.check_determinism("vhd", """
 library ieee; use ieee.numeric_std.all;

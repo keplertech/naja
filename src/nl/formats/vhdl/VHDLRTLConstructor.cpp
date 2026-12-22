@@ -5569,6 +5569,41 @@ class RTLConstructor {
     return result;
   }
 
+  Value concatenateVectorArray(const Expr& expr, const State& state, const Shape& array, size_t usedWidth) {
+    auto element = array;
+    element.removeOuterType();
+    element.ranges.erase(element.ranges.begin());
+    size_t elements = 0;
+    const auto operand = [&](const Expr& item) {
+      // A chain needs overload resolution for its intermediate results, which
+      // can have either the array type or the vector element type.
+      if (item.kind == Expr::Kind::Binary && item.text == "&")
+        fail("nested concatenation in a vector array requires an explicitly typed operand");
+      const bool contextual = item.kind == Expr::Kind::Aggregate || item.kind == Expr::Kind::StringLiteral ||
+          item.kind == Expr::Kind::BitStringLiteral;
+      auto value = expression(item, state, contextual ? &element : nullptr, usedWidth);
+      if (compatible(value.shape, element)) {
+        ++elements;
+      } else {
+        if (value.shape.ranges.size() != array.ranges.size()) fail("concatenation operand type/length mismatch");
+        auto operandType = array;
+        // An array operand may have different outer bounds and length. Its
+        // nominal type and its element subtype still need to match.
+        const auto& bounds = value.shape.ranges.front();
+        operandType.ranges.front() = bounds;
+        if (bounds.indexEnumeration != array.ranges.front().indexEnumeration ||
+            !compatible(value.shape, operandType)) fail("concatenation operand type/length mismatch");
+        elements += bounds.size();
+      }
+      return std::move(value.bits);
+    };
+    auto bits = operand(*expr.left);
+    auto right = operand(*expr.right);
+    if (elements != array.ranges.front().size()) fail("assignment or expression type/length mismatch");
+    bits.insert(bits.end(), right.begin(), right.end());
+    return {array, std::move(bits)};
+  }
+
   std::optional<std::string> matchLiteral(const Expr& expression) {
     if (expression.kind != Expr::Kind::StringLiteral && expression.kind != Expr::Kind::CharacterLiteral &&
         expression.kind != Expr::Kind::BitStringLiteral) return std::nullopt;
@@ -6269,6 +6304,10 @@ class RTLConstructor {
           fail("explicit X/Z operands in arithmetic are unsupported");
         value.shape = {{"integer"}, {}, 32};
         value.bits = resize(resize(std::move(operand.bits), width), 32);
+      } else if (expr.text == "&" && expected && expected->ranges.size() == 2 &&
+          expected->declarations.size() == 1 && expected->fields.empty() && !expected->enumeration &&
+          (expected->types.back() == "std_logic" || expected->types.back() == "bit")) {
+        value = concatenateVectorArray(expr, state, *expected, usedWidth);
       } else if (expr.text == "&") {
         const auto literal = [](const Expr& operand) {
           return operand.kind == Expr::Kind::Aggregate || operand.kind == Expr::Kind::CharacterLiteral ||

@@ -1070,6 +1070,111 @@ end;
             design->getScalarTerm(NLName("q"))->getNet());
 }
 
+TEST_F(VHDLConstructorTest, ConcatenatedVectorElementsDriveClockedArray) {
+  auto* design = VHDLConstructor(library_).construct(R"(
+library ieee; use ieee.std_logic_1164.all;
+entity sample is port(clk : in std_logic; a : in std_logic_vector(5 to 7);
+  y : out std_logic_vector(2 downto 0)); end;
+architecture rtl of sample is
+  type lanes_t is array(6 to 7) of std_logic_vector(2 downto 0);
+  signal lanes : lanes_t;
+begin
+  process(clk) begin
+    if rising_edge(clk) then lanes <= a & lanes(6); end if;
+  end process;
+  y <= lanes(7);
+end;
+)");
+  const auto flops = dffBits(design);
+  ASSERT_EQ(flops.size(), 6u);
+  std::unordered_map<SNLBitNet*, bool> registers;
+  for (const auto& flop : flops) {
+    EXPECT_EQ(flop.clock, design->getScalarTerm(NLName("clk"))->getNet());
+    registers.emplace(flop.output, false);
+  }
+  unsigned previous = 0;
+  for (const unsigned input : {4u, 1u, 6u, 2u}) {
+    auto values = registers;
+    std::unordered_set<SNLBitNet*> visiting;
+    for (int bit = 0; bit < 3; ++bit)
+      values[design->getBusTerm(NLName("a"))->getBit(7 - bit)->getNet()] = (input >> bit) & 1;
+    for (const auto& flop : flops)
+      registers[flop.output] = evaluateRTL(flop.data, values, visiting);
+    values = registers;
+    for (int bit = 0; bit < 3; ++bit)
+      EXPECT_EQ(evaluateRTL(design->getBusTerm(NLName("y"))->getBit(bit)->getNet(), values, visiting),
+                bool((previous >> bit) & 1));
+    previous = input;
+  }
+}
+
+TEST_F(VHDLConstructorTest, VectorArrayConcatenationOverloadsPreservePosition) {
+  auto* design = VHDLConstructor(library_).construct(R"(
+entity sample is port(a, b : in bit_vector(2 downto 0);
+  y, z : out bit_vector(8 downto 0); w : out bit_vector(11 downto 0)); end;
+architecture rtl of sample is
+  type lanes_t is array(natural range <>) of bit_vector(2 downto 0);
+  signal source : lanes_t(2 to 3);
+  signal first, second : lanes_t(9 downto 7);
+  signal third : lanes_t(9 downto 6);
+begin
+  source <= a & b;
+  first <= "010" & source;
+  second <= source & a;
+  third <= source & source;
+  y <= first(9) & first(8) & first(7);
+  z <= second(9) & second(8) & second(7);
+  w <= third(9) & third(8) & third(7) & third(6);
+end;
+)");
+  for (unsigned a = 0; a < 8; ++a) {
+    for (unsigned b = 0; b < 8; ++b) {
+      std::unordered_map<SNLBitNet*, bool> values;
+      std::unordered_set<SNLBitNet*> visiting;
+      for (int bit = 0; bit < 3; ++bit) {
+        values[design->getBusTerm(NLName("a"))->getBit(bit)->getNet()] = (a >> bit) & 1;
+        values[design->getBusTerm(NLName("b"))->getBit(bit)->getNet()] = (b >> bit) & 1;
+      }
+      const auto pair = (a << 3) | b;
+      for (const auto& [port, pattern] : std::vector<std::pair<std::string, unsigned>>{
+          {"y", (2 << 6) | pair}, {"z", (pair << 3) | a},
+          {"w", (pair << 6) | pair}}) {
+        auto* output = design->getBusTerm(NLName(port));
+        for (int bit = 0; bit < output->getWidth(); ++bit)
+          EXPECT_EQ(evaluateRTL(output->getBit(bit)->getNet(), values, visiting),
+                    bool((pattern >> bit) & 1));
+      }
+    }
+  }
+}
+
+TEST_F(VHDLConstructorTest, VectorArrayConcatenationRejectsIncompatibleOperands) {
+  for (const auto& [operands, diagnostic] : std::vector<std::pair<std::string, std::string>>{
+      {"a(1) & a(0)", "concatenation operand type/length mismatch"},
+      {"b(1)(0) & c(0)", "concatenation operand type/length mismatch"},
+      {"b & c", "assignment or expression type/length mismatch"},
+      {"d & d", "concatenation operand type/length mismatch"}}) {
+    SCOPED_TRACE(operands);
+    try {
+      VHDLConstructor(library_).construct(std::string(R"(
+entity sample is end;
+architecture rtl of sample is
+  type lanes_t is array(natural range <>) of bit_vector(2 downto 0);
+  type other_t is array(natural range <>) of bit_vector(2 downto 0);
+  type short_t is array(natural range <>) of bit_vector(1 downto 0);
+  signal a : short_t(1 downto 0);
+  signal b, c : lanes_t(1 downto 0);
+  signal d : other_t(0 to 0);
+begin
+  b <= )") + operands + "; end;");
+      FAIL() << "expected: " << diagnostic;
+    } catch (const NLException& error) {
+      EXPECT_NE(std::string(error.what()).find(diagnostic), std::string::npos) << error.what();
+    }
+    EXPECT_TRUE(library_->getSNLDesigns().empty());
+  }
+}
+
 TEST_F(VHDLConstructorTest, InternalSignalClockWiring) {
   for (const auto* driver : {"clk", "clocks(3)", "not clk"}) {
     SCOPED_TRACE(driver);
