@@ -63,9 +63,11 @@ arrays to `naja_table_select`, with element nets packed in numeric index order.
 Constant-driven ROM signals keep constant DATA even when their assignment appears
 after the read. Nonnegative nonzero bounds are normalized without dropping high
 address bits; ascending and descending declarations preserve element order.
-Unknown and out-of-range addresses yield X in exported Verilog. Both Synopsys
-`conv_integer` and `numeric_std.to_integer(unsigned(...))` indices are supported
-up to 31 bits; signed conversions and dynamic negative bounds are diagnosed.
+Unknown and out-of-range addresses yield X in exported Verilog. Indices can
+use `conv_integer` with `std_logic_arith` and `std_logic_unsigned`, or
+`numeric_std.to_integer(unsigned(...))`. The loader accepts up to 31 input
+bits for these vector conversions and diagnoses signed vector conversions
+and dynamic negative bounds.
 Combinational gates, muxes and table reads are shared within each design, gates
 fold constant operands, and equality uses a reduction of the nonconstant matches.
 Inferred memories continue to use `naja_mem`.
@@ -703,7 +705,7 @@ return the maximum operand width; multiplication returns the sum of the widths.
 Mixed numeric signedness requires an explicit conversion. Other signed-package operators,
 dynamic integer conversions, and null vectors remain outside this profile.
 The implementation follows the [IEEE numeric conversion package](https://github.com/ghdl/ghdl/blob/master/libraries/ieee2008/numeric_std-body.vhdl)
-and [Synopsys signed-vector package](https://github.com/ghdl/ghdl/blob/master/libraries/synopsys/std_logic_signed.vhdl).
+and [`std_logic_signed` package](https://github.com/ghdl/ghdl/blob/master/libraries/synopsys/std_logic_signed.vhdl).
 
 `fir_generated.vhd` exercises these constructs with ascending and descending
 coefficient tables and nested generated instances. `VHDLGeneratedFIRReference`
@@ -832,7 +834,8 @@ They share case-statement type, duplicate-choice, and coverage checks and lower
 to combinational multiplexers. Delays and matching selections remain unsupported.
 
 The netlist loader honors case-insensitive ``translate_off`` / ``translate_on``
-comment directives prefixed by ``pragma``, ``synthesis``, or ``synopsys``.
+comment directives, such as ``-- pragma translate_off`` and
+``-- pragma translate_on``.
 Excluded simulation code contributes no hardware; source locations are preserved.
 Nested, unmatched, and unterminated regions are rejected. Ordinary lexer/parser
 calls retain simulation code unless their synthesis option is enabled. Unmarked

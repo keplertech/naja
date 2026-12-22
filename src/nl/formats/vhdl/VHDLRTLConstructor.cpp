@@ -73,6 +73,16 @@ using Expr = vhdl::Expression;
 using Statement = vhdl::SequentialStatement;
 using Bits = std::vector<SNLBitNet*>;
 constexpr size_t maximumHardwareBits = 1 << 20;
+constexpr auto arithUnsigned = "std_logic_arith.unsigned";
+
+bool numericVectorType(const std::string& name) {
+  return name == "unsigned" || name == "signed" || name == arithUnsigned;
+}
+
+bool logicVectorType(const std::string& name) {
+  return name == "bit_vector" || name == "std_logic_vector" || name == "std_ulogic_vector" ||
+      numericVectorType(name);
+}
 
 // Nested lowering restores the enclosing location, including on exceptions.
 // Thread-local storage keeps independent constructors' diagnostics isolated.
@@ -1797,11 +1807,15 @@ class RTLConstructor {
       fail("duplicate or shadowing subtype: " + name);
     const bool alias = subtypes_.contains(key(declaration.type.name));
     auto type = resolveSubtype(declaration.type);
-    const auto base = key(type.name);
+    auto base = key(type.name);
+    if (base == "unsigned" && !alias && arithUnsignedVisible()) {
+      base = arithUnsigned;
+      type.name.canonical = base;
+    }
     const bool integerType = base == "integer" || base == "natural" || base == "positive";
     const bool vectorType = base == "bit_vector" || ((base == "std_logic_vector" || base == "std_ulogic_vector") &&
         (logicVisible(base) || alias)) ||
-        ((base == "signed" || base == "unsigned") && (numericVisible(base) || alias));
+        base == arithUnsigned || (numericVectorType(base) && (numericVisible(base) || alias));
     if (type.constraint) {
       if (!integerType && !vectorType && !arrayDeclarations_.contains(base))
         fail("unsupported subtype constraint");
@@ -2480,6 +2494,7 @@ class RTLConstructor {
       childScope.stdLogic_ = stdLogic_ || generatedInterface;
       childScope.selectedBuiltins_ = selectedBuiltins_;
       childScope.numeric_ = numeric_;
+      childScope.arith_ = arith_;
       childScope.unsigned_ = unsigned_;
       childScope.signed_ = signed_;
       childScope.work_ = work_;
@@ -2801,6 +2816,12 @@ class RTLConstructor {
     return arith_ || selectedBuiltins_.contains({"std_logic_arith", name});
   }
 
+  bool arithUnsignedVisible() const {
+    if (!arithVisible("unsigned")) return false;
+    if (numericVisible("unsigned")) fail("ambiguous RTL type: unsigned");
+    return true;
+  }
+
   void context(const vhdl::ContextClause& clauses) {
     for (const auto& library : clauses.libraries)
       for (const auto& name : library.names) libraries_.insert(key(name));
@@ -2838,7 +2859,7 @@ class RTLConstructor {
               "rising_edge", "falling_edge"}},
           {"numeric_std", {"signed", "unsigned", "to_signed", "to_unsigned", "to_integer", "std_match",
               "resize", "shift_left", "shift_right", "rotate_left", "rotate_right"}},
-          {"std_logic_arith", {"conv_integer", "conv_std_logic_vector"}}
+          {"std_logic_arith", {"conv_integer", "conv_std_logic_vector", "unsigned"}}
         };
         const auto provider = supported.find(package);
         if (provider == supported.end() || !provider->second.contains(member))
@@ -2896,6 +2917,44 @@ class RTLConstructor {
       return name;
     }
   };
+
+  const Expr* convIntegerArgument(const Expr& expr, const StaticScope* scope = nullptr) const {
+    if ((expr.kind != Expr::Kind::Indexed && expr.kind != Expr::Kind::Call) ||
+        expr.left->kind != Expr::Kind::Name || key(*expr.left) != "conv_integer") return nullptr;
+    const std::string name = "conv_integer";
+    if (staticFunction(name, scope).second) return nullptr;
+    if (!scope) {
+      if (!arithVisible(name) || objects_.contains(name) || integers_.contains(name) ||
+          booleans_.contains(name) || strings_.contains(name) || subtypes_.contains(name) ||
+          integerTables_.contains(name) || arrayDeclarations_.contains(name)) return nullptr;
+    } else {
+      if (scope->values.contains(name) || scope->subtypes.contains(name) || staticArray(name, scope)) return nullptr;
+      if (scope->environment) {
+        const auto& env = *scope->environment;
+        if ((!env.arith && !env.selectedBuiltins.contains({"std_logic_arith", name})) ||
+            env.values.contains(name) || env.constants.contains(name) || env.subtypes.contains(name))
+          return nullptr;
+      } else {
+        const auto imports = [&](const vhdl::PackageDeclaration* package) {
+          if (!package) return false;
+          return std::any_of(package->context.uses.begin(), package->context.uses.end(), [&](const auto& use) {
+            const auto& selected = use.selectedName;
+            return selected.size() == 3 && key(selected[0]) == "ieee" &&
+                key(selected[1]) == "std_logic_arith" && (key(selected[2]) == name || key(selected[2]) == "all");
+          });
+        };
+        if (!imports(scope->package) && !imports(scope->packageBody)) return nullptr;
+      }
+    }
+    if (expr.kind == Expr::Kind::Indexed) {
+      if (expr.right->kind != Expr::Kind::Range) return expr.right.get();
+    } else if (expr.elements.size() == 1) {
+      const auto* actual = expr.elements.front().get();
+      if (actual->kind == Expr::Kind::Association && actual->left->kind == Expr::Kind::Name &&
+          key(*actual->left) == "arg") return actual->right.get();
+    }
+    fail("conv_integer requires a single ARG argument");
+  }
 
   const IntegerTable* staticArray(const std::string& name, const StaticScope* scope) const {
     if (scope) {
@@ -3511,8 +3570,7 @@ class RTLConstructor {
     if (name == "boolean") return {{"boolean"}, {}};
     if (name == "integer" || name == "natural" || name == "positive") return shape(original);
     if (records_.contains(name) || enumerations_.contains(name) || arrays_.contains(name)) return shape(original);
-    const bool vector = name == "bit_vector" || name == "std_logic_vector" ||
-        name == "std_ulogic_vector" || name == "unsigned" || name == "signed";
+    const bool vector = logicVectorType(name);
     if (!vector && name != "bit" && name != "std_logic" && name != "std_ulogic")
       fail("runtime functions require binary scalar/vector or boolean values");
     if (vector && !type.constraint) {
@@ -3983,8 +4041,7 @@ class RTLConstructor {
       else {
         const auto formalType = frame.resolveSubtype(formal.type);
         const auto name = key(formalType.name);
-        const bool vector = name == "bit_vector" || name == "std_logic_vector" ||
-            name == "std_ulogic_vector" || name == "unsigned" || name == "signed";
+        const bool vector = logicVectorType(name);
         auto type = formalType.constraint || !vector ?
             std::optional<Shape>{frame.functionShape(formal.type)} : std::nullopt;
         values[i] = evaluator.expression(*argument, argumentState, type ? &*type : nullptr);
@@ -4008,8 +4065,7 @@ class RTLConstructor {
     const auto returnType = frame.resolveSubtype(declaration.returnType);
     frame.runtimeReturnType_ = returnType;
     const auto resultName = key(returnType.name);
-    const bool vectorResult = resultName == "bit_vector" || resultName == "std_logic_vector" ||
-        resultName == "std_ulogic_vector" || resultName == "unsigned" || resultName == "signed";
+    const bool vectorResult = logicVectorType(resultName);
     if (!declaration.procedure && (!vectorResult || returnType.constraint))
       frame.runtimeReturnShape_ = frame.functionShape(declaration.returnType);
     if (!declaration.body)
@@ -4128,8 +4184,7 @@ class RTLConstructor {
         for (const auto& name : object.names) declareLocal(name);
         const auto type = frame.resolveSubtype(object.type);
         const auto name = key(type.name);
-        const bool unboundedVector = !type.constraint && (name == "bit_vector" || name == "std_logic_vector" ||
-            name == "std_ulogic_vector" || name == "unsigned" || name == "signed");
+        const bool unboundedVector = !type.constraint && logicVectorType(name);
         const bool runtimeScalar = frame.scalarFunctionType(object.type) && !frame.isStatic(*constant.value);
         if (declaration.procedure && !initializerContext_ && (unboundedVector || runtimeScalar)) {
           const auto target = unboundedVector ? std::nullopt : std::optional<Shape>{frame.functionShape(object.type)};
@@ -4256,6 +4311,10 @@ class RTLConstructor {
       }
       if (const auto function = staticFunction(key(*expression.left), scope); function.second)
         return scalarType(key(resolveSubtype(function.second->returnType).name));
+      if (const auto* argument = convIntegerArgument(expression, scope)) {
+        if (staticBooleanType(*argument, scope)) fail("unsupported conv_integer argument");
+        return false;
+      }
     } else if (expression.kind == Expr::Kind::Unary) {
       const bool operand = staticBooleanType(*expression.left, scope);
       if (expression.text == "not" && operand) return true;
@@ -4387,6 +4446,13 @@ class RTLConstructor {
           const auto index = scope ? staticInteger(*expression.right, scope) : arrayIndex(*expression.right, table->bounds);
           return {table->values.at(table->bounds.position(index)), false};
         }
+      }
+      if (const auto* argument = convIntegerArgument(expression, scope)) {
+        if (!scope && enumIndexType(*argument)) fail("unsupported conv_integer argument");
+        const auto value = scalar(*argument, scope);
+        if (value.boolean || value.value < INT32_MIN || value.value > INT32_MAX)
+          fail("unsupported conv_integer argument");
+        return value;
       }
       return callStatic(expression, scope);
     } else if (expression.kind == Expr::Kind::IntegerLiteral) {
@@ -4662,8 +4728,9 @@ class RTLConstructor {
       if (type.constraint) fail("scalar type cannot have a range");
       return {{name}, {}};
     }
+    if (name == "unsigned" && !alias && arithUnsignedVisible()) name = arithUnsigned;
     if (name == "bit_vector" || (visibleLogic && name == "std_logic_vector") ||
-        ((name == "unsigned" || name == "signed") && (numericVisible(name) || alias))) {
+        name == arithUnsigned || (numericVectorType(name) && (numericVisible(name) || alias))) {
       if (!type.constraint) fail("vector requires a constraint");
       return {{name, name == "bit_vector" ? "bit" : "std_logic"}, {range(*type.constraint)}};
     }
@@ -5038,6 +5105,7 @@ class RTLConstructor {
         ((key(expr) == "true" || key(expr) == "false") && !objects_.contains(key(expr)) && !functions_.contains(key(expr)));
     if (expr.kind == Expr::Kind::Indexed && expr.left->kind == Expr::Kind::Name &&
         key(*expr.left) == "boolean") return isStatic(*expr.right);
+    if (const auto* argument = convIntegerArgument(expr)) return isStatic(*argument);
     if ((expr.kind == Expr::Kind::Indexed || expr.kind == Expr::Kind::Call) &&
         expr.left->kind == Expr::Kind::Name && functions_.contains(key(*expr.left)) &&
         scalarFunction(*functions_.at(key(*expr.left)).second)) {
@@ -5496,7 +5564,7 @@ class RTLConstructor {
     if (std::min(bounds.left, bounds.right) < 0 || std::max(bounds.left, bounds.right) > INT32_MAX || !bounds.size())
       fail("invalid concatenated aggregate bounds");
     auto result = vectorShape(bounds.size(), context.types.back());
-    if (context.types.front() == "unsigned" || context.types.front() == "signed") result.types.front() = context.types.front();
+    if (numericVectorType(context.types.front())) result.types.front() = context.types.front();
     result.ranges.front() = bounds;
     return result;
   }
@@ -5588,7 +5656,7 @@ class RTLConstructor {
         name == "to_stdlogicvector" || name == "to_stdulogicvector";
   }
 
-  Value synopsysLogicVector(const Expr& call, const State& state) {
+  Value convStdLogicVector(const Expr& call, const State& state) {
     const auto name = key(*call.left);
     if (!arithVisible(name) || objects_.contains(name) || integers_.contains(name) ||
         booleans_.contains(name) || strings_.contains(name) || subtypes_.contains(name))
@@ -5807,8 +5875,7 @@ class RTLConstructor {
       vhdl::TypeMark mark{{prefix.text, prefix.canonical, prefix.span}, std::nullopt};
       const auto resolved = resolveSubtype(mark);
       const auto name = key(resolved.name);
-      const bool vector = name == "std_logic_vector" || name == "std_ulogic_vector" ||
-          name == "bit_vector" || name == "unsigned" || name == "signed";
+      const bool vector = logicVectorType(name);
       if (vector) {
         // Resolve visibility and nominal identity through the same path as declarations.
         // An unconstrained conversion takes its bounds from the operand.
@@ -5817,7 +5884,7 @@ class RTLConstructor {
         value = expression(*expr.right, state, nullptr, usedWidth);
         const auto source = value.shape.types.front();
         const bool logicVector = target.types.back() == "std_logic" &&
-            (source == "std_logic_vector" || source == "unsigned" || source == "signed");
+            (source == "std_logic_vector" || numericVectorType(source));
         if (value.shape.ranges.size() != 1 || (!logicVector && value.shape.types != target.types) ||
             !value.shape.declarations.empty()) fail("unsupported vector conversion operand");
         if (!resolved.constraint) target.ranges = value.shape.ranges;
@@ -5842,6 +5909,19 @@ class RTLConstructor {
                 (!objects_.contains(key(*expr.left)) || enumLiterals_.contains(key(*expr.left))) && !integers_.contains(key(*expr.left)) &&
                 !booleans_.contains(key(*expr.left)))) {
       value = callRuntime(expr, state);
+    } else if (const auto* argument = convIntegerArgument(expr)) {
+      value = expression(*argument, state, nullptr, usedWidth);
+      if (!value.shape.integerWidth) {
+        const auto& type = value.shape.types.front();
+        const bool legacyVector = type == "std_logic_vector" && unsigned_;
+        if ((!legacyVector && type != arithUnsigned) || value.shape.ranges.size() != 1 ||
+            value.bits.empty() || value.bits.size() > 31)
+          fail("unsupported conv_integer argument");
+        if (type == arithUnsigned && std::any_of(value.bits.begin(), value.bits.end(),
+            [](auto* bit) { return bit->isConstantX() || bit->isConstantZ(); }))
+          fail("explicit X/Z operands in conv_integer are unsupported");
+        value.shape = {{"integer"}, {}, value.bits.size()};
+      }
     } else if (expr.kind == Expr::Kind::Name) {
       const auto name = key(expr);
       if (!objects_.contains(name)) fail("no declaration for object: " + name);
@@ -5894,7 +5974,7 @@ class RTLConstructor {
       if (expr.left->kind == Expr::Kind::Name && key(*expr.left) == "std_match") {
         value = standardMatch(expr, state);
       } else if (expr.left->kind == Expr::Kind::Name && key(*expr.left) == "conv_std_logic_vector") {
-        value = synopsysLogicVector(expr, state);
+        value = convStdLogicVector(expr, state);
       } else if (expr.left->kind == Expr::Kind::Name && key(*expr.left) == "sel_suv_f" &&
           expr.elements.size() == 3) {
         const auto condition = scalar(*expr.elements[0]);
@@ -6011,16 +6091,12 @@ class RTLConstructor {
       }
       }
     } else if (expr.kind == Expr::Kind::Indexed) {
-      if (expr.left->kind == Expr::Kind::Name &&
-          (key(*expr.left) == "conv_integer" || key(*expr.left) == "to_integer")) {
-        const bool numeric = key(*expr.left) == "to_integer";
-        if (numeric ? !numericVisible("to_integer") : (!unsigned_ || !arithVisible("conv_integer")))
-          fail(numeric ? "to_integer requires numeric_std" :
-              "conv_integer requires std_logic_arith and std_logic_unsigned");
+      if (expr.left->kind == Expr::Kind::Name && key(*expr.left) == "to_integer") {
+        if (!numericVisible("to_integer")) fail("to_integer requires numeric_std");
         value = expression(*expr.right, state);
         if (value.shape.ranges.size() != 1 ||
-            value.shape.types.front() != (numeric ? "unsigned" : "std_logic_vector") || value.bits.size() > 31)
-          fail(numeric ? "unsupported to_integer argument" : "unsupported conv_integer argument");
+            value.shape.types.front() != "unsigned" || value.bits.size() > 31)
+          fail("unsupported to_integer argument");
         value.shape = {{"integer"}, {}, value.bits.size()};
       } else if (sensitivity_ && isSignalSelection(*expr.left)) {
         // Check the final signal selection after applying all selectors.
@@ -6210,7 +6286,7 @@ class RTLConstructor {
           if (type.ranges.empty()) type.types = {context->types.back()};
           else {
             type.types.back() = context->types.back();
-            type.types.front() = context->types.front() == "unsigned" || context->types.front() == "signed" ?
+            type.types.front() = numericVectorType(context->types.front()) ?
                 context->types.front() : context->types.back() == "bit" ? "bit_vector" : "std_logic_vector";
           }
           return type;
@@ -6226,13 +6302,12 @@ class RTLConstructor {
         value.bits = left.bits;
         value.bits.insert(value.bits.end(), right.bits.begin(), right.bits.end());
         value.shape = vectorShape(value.bits.size(), left.shape.types.back());
-        for (const auto* numericType : {"unsigned", "signed"}) {
-          if (left.shape.types.front() == numericType || right.shape.types.front() == numericType) {
-            if ((left.shape.ranges.size() && left.shape.types.front() != numericType) ||
-                (right.shape.ranges.size() && right.shape.types.front() != numericType))
-              fail("concatenation operand type mismatch");
-            value.shape.types.front() = numericType;
-          }
+        const auto& leftName = left.shape.types.front();
+        const auto& rightName = right.shape.types.front();
+        if (numericVectorType(leftName) || numericVectorType(rightName)) {
+          if (!left.shape.ranges.empty() && !right.shape.ranges.empty() && leftName != rightName)
+            fail("concatenation operand type mismatch");
+          value.shape.types.front() = numericVectorType(leftName) ? leftName : rightName;
         }
       } else {
         const bool numericOperation = (numeric_ || signed_) && (arithmetic || expr.text == "*" || comparison);

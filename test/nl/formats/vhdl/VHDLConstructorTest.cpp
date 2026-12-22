@@ -2339,7 +2339,7 @@ TEST_F(VHDLConstructorTest, UnsupportedConversionOperandsDoNotPublishDesigns) {
     SCOPED_TRACE(conversion + "(" + operandType + ")");
     const auto source =
         "library ieee; use ieee.std_logic_1164.all; use ieee.numeric_std.all; "
-        "use ieee.std_logic_arith.all; use ieee.std_logic_unsigned.all; "
+        "use ieee.std_logic_arith.conv_integer; use ieee.std_logic_unsigned.all; "
         "entity conversion is port(a : in " + operandType + "); end; "
         "architecture rtl of conversion is signal y : " + resultType + "; "
         "begin y <= " + conversion + "(a); end;";
@@ -9779,7 +9779,7 @@ TEST_F(VHDLConstructorTest, SelectedIEEEUseExposesOnlyNamedDeclarations) {
     EXPECT_EQ(evaluateRTL(design->getBusTerm(NLName("y"))->getBit(bit)->getNet(), values, visiting), bit != 1);
 }
 
-TEST_F(VHDLConstructorTest, SynopsysLogicVectorConversionResizesRuntimeIntegers) {
+TEST_F(VHDLConstructorTest, ConvStdLogicVectorResizesRuntimeIntegers) {
   auto* design = VHDLConstructor(library_).construct(R"(
 library ieee;
 use ieee.std_logic_1164.all;
@@ -9790,9 +9790,10 @@ entity resized is
         wide : out std_logic_vector(5 downto 0));
 end;
 architecture rtl of resized is
+  constant pattern : std_logic_vector(5 downto 0) := conv_std_logic_vector(-9, 6);
 begin
   narrow <= conv_std_logic_vector(a, 2);
-  wide <= conv_std_logic_vector(size => 6, arg => a);
+  wide <= conv_std_logic_vector(size => 6, arg => a) xor pattern;
 end;
 )");
   for (int input = -4; input <= 7; ++input) {
@@ -9802,10 +9803,98 @@ end;
       values[design->getBusTerm(NLName("a"))->getBit(bit)->getNet()] = (uint32_t(input) >> bit) & 1;
     for (const auto* name : {"narrow", "wide"}) {
       auto* output = design->getBusTerm(NLName(name));
+      const auto expected = output->getWidth() == 6 ? input ^ -9 : input;
       for (unsigned bit = 0; bit < output->getWidth(); ++bit)
-        EXPECT_EQ(evaluateRTL(output->getBit(bit)->getNet(), values, visiting), bool((uint32_t(input) >> bit) & 1));
+        EXPECT_EQ(evaluateRTL(output->getBit(bit)->getNet(), values, visiting), bool((uint32_t(expected) >> bit) & 1));
     }
   }
+}
+
+TEST_F(VHDLConstructorTest, ConvIntegerPreservesIntegerValues) {
+  auto* design = VHDLConstructor(library_).construct(R"(
+library ieee;
+use ieee.std_logic_1164.all;
+use ieee.std_logic_arith.conv_integer;
+entity integer_conversion is
+  port (index_in : in natural range 0 to 3; signed_in : in integer range -4 to 7;
+        selected_bit, signed_bit, static_bit : out std_logic);
+end;
+architecture rtl of integer_conversion is
+  constant position : integer := conv_integer(arg => -2) + 4;
+  constant data : std_logic_vector(3 downto 0) := "1100";
+begin
+  selected_bit <= data(conv_integer(index_in));
+  signed_bit <= '1' when conv_integer(arg => signed_in) < 0 else '0';
+  static_bit <= data(position);
+end;
+)");
+  for (int input = -4; input <= 7; ++input) {
+    std::unordered_map<SNLBitNet*, bool> values;
+    std::unordered_set<SNLBitNet*> visiting;
+    for (unsigned bit = 0; bit < 2; ++bit)
+      values[design->getBusTerm(NLName("index_in"))->getBit(bit)->getNet()] = (uint32_t(input) >> bit) & 1;
+    for (unsigned bit = 0; bit < 32; ++bit)
+      values[design->getBusTerm(NLName("signed_in"))->getBit(bit)->getNet()] = (uint32_t(input) >> bit) & 1;
+    EXPECT_EQ(evaluateRTL(design->getScalarTerm(NLName("selected_bit"))->getNet(), values, visiting),
+        bool(uint32_t(input) & 2));
+    EXPECT_EQ(evaluateRTL(design->getScalarTerm(NLName("signed_bit"))->getNet(), values, visiting), input < 0);
+    EXPECT_TRUE(evaluateRTL(design->getScalarTerm(NLName("static_bit"))->getNet(), values, visiting));
+  }
+}
+
+TEST_F(VHDLConstructorTest, StdLogicArithUnsignedTypeAndConversion) {
+  auto* design = VHDLConstructor(library_).construct(R"(
+library ieee;
+use ieee.std_logic_1164.all;
+use ieee.std_logic_arith.unsigned;
+use ieee.std_logic_arith.conv_integer;
+entity unsigned_conversion is
+  port (data : in std_logic_vector(2 to 4); result : out natural range 0 to 7);
+end;
+architecture rtl of unsigned_conversion is
+  subtype word is unsigned(2 to 4);
+  signal converted : word;
+begin
+  converted <= unsigned(data);
+  result <= conv_integer(converted);
+end;
+)");
+  for (unsigned input = 0; input < 8; ++input) {
+    std::unordered_map<SNLBitNet*, bool> values;
+    std::unordered_set<SNLBitNet*> visiting;
+    for (unsigned bit = 0; bit < 3; ++bit)
+      values[design->getBusTerm(NLName("data"))->getBit(4 - bit)->getNet()] = (input >> bit) & 1;
+    for (unsigned bit = 0; bit < 3; ++bit)
+      EXPECT_EQ(evaluateRTL(design->getBusTerm(NLName("result"))->getBit(bit)->getNet(), values, visiting),
+          bool((input >> bit) & 1));
+  }
+}
+
+TEST_F(VHDLConstructorTest, StdLogicArithAndNumericStdUnsignedAreDistinct) {
+  const std::string source = R"(
+library ieee;
+use ieee.std_logic_1164.all;
+use ieee.std_logic_arith.unsigned;
+use ieee.numeric_std.to_integer;
+entity distinct_unsigned is
+  port (data : in unsigned(2 downto 0); result : out natural range 0 to 7);
+end;
+architecture rtl of distinct_unsigned is begin
+  result <= to_integer(data);
+end;
+)";
+  EXPECT_THROW(VHDLConstructor(library_).construct(source), NLException);
+  const auto pos = source.find("use ieee.numeric_std.to_integer;");
+  ASSERT_NE(pos, std::string::npos);
+  auto ambiguous = source;
+  ambiguous.replace(pos, std::string("use ieee.numeric_std.to_integer;").size(), "use ieee.numeric_std.all;");
+  try {
+    VHDLConstructor(library_).construct(ambiguous);
+    FAIL() << "ambiguous unsigned type accepted";
+  } catch (const NLException& error) {
+    EXPECT_NE(std::string(error.what()).find("ambiguous RTL type: unsigned"), std::string::npos) << error.what();
+  }
+  EXPECT_TRUE(library_->getSNLDesigns().empty());
 }
 
 TEST_F(VHDLConstructorTest, IEEELogicConversionsPreserveValuesBoundsAndUnknownMapping) {

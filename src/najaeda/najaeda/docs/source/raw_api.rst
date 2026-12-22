@@ -1761,8 +1761,8 @@ using the raw API is not required. See :doc:`loading` for matching semantics.
    Static function loops support unlabeled ``exit`` and ``exit when``; labeled
    exits and process-loop exits remain unsupported.
 
-   The loader excludes simulation regions marked by ``pragma``, ``synthesis``,
-   or ``synopsys`` ``translate_off/on`` comments, preserving source locations.
+   The loader excludes simulation regions marked by ``translate_off/on``
+   comments, such as ``-- pragma translate_off``, and preserves source locations.
    Assertion and report statements are ignored, including conditions and
    ``severity failure``; configuration assertions do not validate generics.
    Each load logs the first occurrence of each warning code to the console.
@@ -1848,8 +1848,11 @@ using the raw API is not required. See :doc:`loading` for matching semantics.
    edges and extra Boolean conditions on the guard are rejected.
    Nonnegative constrained integer
    counters, ``std_logic_unsigned`` addition/subtraction and
-   ``conv_integer(std_logic_vector)`` (with ``std_logic_arith`` imported) are
-   supported. Component binding requires a matching visible declaration and
+   ``conv_integer(std_logic_vector)`` (with ``std_logic_arith`` and
+   ``std_logic_unsigned`` imported) are supported. ``std_logic_arith.conv_integer``
+   also accepts static and runtime integers and ``std_logic_arith.unsigned``
+   vectors up to 31 bits.
+   Component binding requires a matching visible declaration and
    supports named or positional ports (including static indices and slices)
    and integer/boolean generic specialization. Boolean defaults and actuals retain
    their type (integers are not implicitly converted), including across logical
