@@ -148,6 +148,13 @@ struct Range {
   }
 };
 
+std::optional<Range> predefinedIntegerBounds(const std::string& name) {
+  if (name == "integer") return Range{INT32_MIN, INT32_MAX, true};
+  if (name == "natural") return Range{0, INT32_MAX, true};
+  if (name == "positive") return Range{1, INT32_MAX, true};
+  return std::nullopt;
+}
+
 struct Shape {
   // One nominal type at each dimension, followed by the scalar element type.
   std::vector<std::string> types;
@@ -342,6 +349,7 @@ class RTLConstructor {
     work_ = scope.work_;
     libraries_ = scope.libraries_;
     imported_ = scope.imported_;
+    selectedBuiltins_ = scope.selectedBuiltins_;
     stdLogic_ = scope.stdLogic_;
     numeric_ = scope.numeric_;
     unsigned_ = scope.unsigned_;
@@ -1167,6 +1175,9 @@ class RTLConstructor {
       const auto level = selection(process.levelSignal, process.levelSelectors);
       if (level.name != clock.name || level.offset != clock.offset || !compatible(level.shape, clock.shape))
         fail("clock event and level must match");
+    } else if (clock.shape.types.front() == "std_logic" &&
+        !logicVisible(process.edgeForm == vhdl::ClockEdgeForm::RisingEdgeCall ? "rising_edge" : "falling_edge")) {
+      fail("logic clock edge function is not visible");
     }
     auto* net = object.value.bits.at(clock.offset);
     if (!sensitivity.bits.contains(net)) fail("clock is absent from process sensitivity");
@@ -1446,10 +1457,16 @@ class RTLConstructor {
     }
   }
 
+  static bool isFieldSelector(const Expr& expression) {
+    // A selector from ".field" has no prefix. A selected expression used
+    // as an array index (for example, "(record_value.field)") has one.
+    return expression.kind == Expr::Kind::Selected && !expression.left;
+  }
+
   static std::pair<std::string, size_t> memoryTarget(const vhdl::Assignment& assignment) {
     auto name = key(assignment.target);
     size_t index = 0;
-    while (index < assignment.indices.size() && assignment.indices[index]->kind == Expr::Kind::Selected)
+    while (index < assignment.indices.size() && isFieldSelector(*assignment.indices[index]))
       name += "." + key(*assignment.indices[index++]);
     return {name, index};
   }
@@ -1782,9 +1799,9 @@ class RTLConstructor {
     auto type = resolveSubtype(declaration.type);
     const auto base = key(type.name);
     const bool integerType = base == "integer" || base == "natural" || base == "positive";
-    const bool vectorType = base == "bit_vector" || ((stdLogic_ || alias) &&
-        (base == "std_logic_vector" || base == "std_ulogic_vector")) ||
-        ((numeric_ || alias) && (base == "signed" || base == "unsigned"));
+    const bool vectorType = base == "bit_vector" || ((base == "std_logic_vector" || base == "std_ulogic_vector") &&
+        (logicVisible(base) || alias)) ||
+        ((base == "signed" || base == "unsigned") && (numericVisible(base) || alias));
     if (type.constraint) {
       if (!integerType && !vectorType && !arrayDeclarations_.contains(base))
         fail("unsupported subtype constraint");
@@ -2461,6 +2478,7 @@ class RTLConstructor {
     };
     if (primitive) {
       childScope.stdLogic_ = stdLogic_ || generatedInterface;
+      childScope.selectedBuiltins_ = selectedBuiltins_;
       childScope.numeric_ = numeric_;
       childScope.unsigned_ = unsigned_;
       childScope.signed_ = signed_;
@@ -2574,7 +2592,7 @@ class RTLConstructor {
       if (!instance.formalIndices.empty()) {
         for (const auto& indexExpr : instance.formalIndices[i]) {
           DiagnosticScope location(indexExpr->span);
-          if (indexExpr->kind != Expr::Kind::Selected && !locallyStaticPortIndex(*indexExpr))
+          if (!isFieldSelector(*indexExpr) && !locallyStaticPortIndex(*indexExpr))
             fail("port formal index requires a locally static integer expression; "
                  "only literals, integer constants, and predefined arithmetic are supported");
           index(formal, *indexExpr);
@@ -2670,72 +2688,170 @@ class RTLConstructor {
     }
   }
 
+  void importPackage(const vhdl::PackageDeclaration& package, const std::string& member) {
+    // Only declarations owned by this package are exported. Its context and
+    // sibling declarations are available while elaborating their values and types.
+    std::map<size_t, std::string> exported;
+    const auto select = [&](const vhdl::Name& name) {
+      const auto id = key(name);
+      if (member == "all" || member == id) exported.emplace(name.span.start.offset, id);
+    };
+    for (const auto& constant : package.constants)
+      for (const auto& name : constant.object.names) select(name);
+    for (const auto& array : package.arrayTypes) select(array.name);
+    for (const auto& record : package.recordTypes) select(record.name);
+    for (const auto& subtype : package.subtypes) select(subtype.name);
+    for (const auto& enumeration : package.enumerationTypes) {
+      select(enumeration.name);
+      for (const auto& literal : enumeration.literals) select(literal);
+    }
+    for (const auto& function : package.functions) select(function.name);
+    for (const auto& component : package.components) select(component.name);
+    if (member != "all" && exported.empty())
+      fail("no declaration in package " + key(package.name) + ": " + member);
+    if (std::all_of(exported.begin(), exported.end(), [&](const auto& entry) {
+          return imported_.contains({&package, entry.second});
+        })) return;
+
+    RTLConstructor scope(design_, entity_, architecture_, syntax_, libraryContext_, {}, build_);
+    scope.work_ = libraryContext_.owner(package.name.span.start.offset);
+    scope.captureIntent_ = captureIntent_;
+    scope.initializationFiles_ = initializationFiles_;
+    scope.zero_ = zero_;
+    scope.one_ = one_;
+    scope.unknown_ = unknown_;
+    scope.highImpedance_ = highImpedance_;
+    scope.context(package.context);
+    for (const auto& function : package.functions) {
+      const auto name = key(function.name);
+      if (scope.integers_.contains(name) || scope.booleans_.contains(name) ||
+          (scope.objects_.contains(name) && !scope.enumLiterals_.contains(name)) ||
+          !scope.functions_.emplace(name, FunctionBinding{&package, &function}).second)
+        fail("ambiguous or overloaded package function: " + name);
+    }
+    scope.declarations(package.arrayTypes, package.constants, package.recordTypes, {},
+        package.enumerationTypes, {}, package.subtypes);
+    for (const auto& component : package.components)
+      if (!scope.components_.emplace(key(component.name), &component).second) fail("ambiguous component");
+    zero_ = scope.zero_;
+    one_ = scope.one_;
+    unknown_ = scope.unknown_;
+    highImpedance_ = scope.highImpedance_;
+    intentNominalTypes_.insert(scope.intentNominalTypes_.begin(), scope.intentNominalTypes_.end());
+    intentRecordFields_.insert(scope.intentRecordFields_.begin(), scope.intentRecordFields_.end());
+
+    for (const auto& [offset, name] : exported) {
+      if (!imported_.insert({&package, name}).second) continue;
+      std::vector<Value> literals;
+      if (const auto found = scope.enumLiterals_.find(name); found != scope.enumLiterals_.end())
+        for (const auto& value : found->second)
+          if (std::any_of(package.enumerationTypes.begin(), package.enumerationTypes.end(),
+                [&](const auto& type) { return value.shape.enumeration == &type; }))
+            literals.push_back(value);
+      const auto function = scope.functions_.find(name);
+      const bool ownFunction = function != scope.functions_.end() && function->second.first == &package;
+      const auto copy = [&]<typename Map>(Map RTLConstructor::* field) {
+        const auto& from = scope.*field;
+        if (const auto found = from.find(name); found != from.end())
+          (this->*field).insert(*found);
+      };
+      if (integers_.contains(name) || booleans_.contains(name) || strings_.contains(name) ||
+          reals_.contains(name) || subtypes_.contains(name) || arrayDeclarations_.contains(name) ||
+          integerTables_.contains(name) || records_.contains(name) || enumerations_.contains(name) ||
+          (functions_.contains(name) && (literals.empty() || ownFunction)) ||
+          (objects_.contains(name) && !(enumLiterals_.contains(name) && (!literals.empty() || ownFunction))))
+        fail("ambiguous package declaration: " + name);
+      if (!literals.empty()) {
+        auto& candidates = enumLiterals_[name];
+        candidates.insert(candidates.end(), literals.begin(), literals.end());
+        objects_.emplace(name, Object{literals.front(), false, false, false, true});
+      } else if (!ownFunction) copy(&RTLConstructor::objects_);
+      copy(&RTLConstructor::integers_);
+      copy(&RTLConstructor::booleans_);
+      copy(&RTLConstructor::strings_);
+      copy(&RTLConstructor::locallyStaticIntegers_);
+      copy(&RTLConstructor::integerTables_);
+      copy(&RTLConstructor::subtypes_);
+      copy(&RTLConstructor::records_);
+      copy(&RTLConstructor::recordOffsets_);
+      copy(&RTLConstructor::arrays_);
+      copy(&RTLConstructor::arrayTypeOffsets_);
+      copy(&RTLConstructor::arrayTypeRanges_);
+      copy(&RTLConstructor::arrayDeclarations_);
+      copy(&RTLConstructor::enumerations_);
+      if (ownFunction) functions_.insert(*function);
+      if (const auto component = scope.components_.find(name); component != scope.components_.end())
+        if (!components_.insert(*component).second) fail("ambiguous component");
+      if (const auto intent = scope.intentBindings_.find(name); intent != scope.intentBindings_.end()) {
+        intentBindings_[name] = intent->second;
+        intentDeclarations_.push_back(intent->second);
+      }
+    }
+  }
+
+  bool logicVisible(const std::string& name) const {
+    return stdLogic_ || selectedBuiltins_.contains({"std_logic_1164", name});
+  }
+
+  bool numericVisible(const std::string& name) const {
+    return numeric_ || selectedBuiltins_.contains({"numeric_std", name});
+  }
+
+  bool arithVisible(const std::string& name) const {
+    return arith_ || selectedBuiltins_.contains({"std_logic_arith", name});
+  }
+
   void context(const vhdl::ContextClause& clauses) {
     for (const auto& library : clauses.libraries)
       for (const auto& name : library.names) libraries_.insert(key(name));
     for (const auto& use : clauses.uses) {
       DiagnosticScope location(use.span);
-      if (use.selectedName.size() == 3 && key(use.selectedName[0]) != "ieee" &&
-          key(use.selectedName[0]) != "std" &&
-          key(use.selectedName[2]) == "all") {
-        const auto name = key(use.selectedName[1]);
-        const auto libraryName = key(use.selectedName[0]);
-        if (!libraries_.contains(libraryName)) fail("library is not visible: " + libraryName);
-        auto* targetLibrary = libraryContext_.resolve(work_, libraryName);
-        if (!imported_.insert({targetLibrary, name}).second) continue;
-        const vhdl::PackageDeclaration* package = nullptr;
-        for (const auto& candidate : syntax_.packages)
-          if (!candidate.body && key(candidate.name) == name &&
-              libraryContext_.owner(candidate.name.span.start.offset) == targetLibrary) package = &candidate;
-        if (!package) fail("missing package: " + name);
-        const auto callerLibraries = libraries_;
-        const bool callerLogic = stdLogic_, callerUnsigned = unsigned_, callerArith = arith_, callerNumeric = numeric_, callerSigned = signed_, callerTextio = textio_;
-        auto* callerWork = work_;
-        work_ = targetLibrary;
-        libraries_ = {"std", "work"};
-        context(package->context);
-        for (const auto& function : package->functions) {
-          const auto name = key(function.name);
-          if (integers_.contains(name) || booleans_.contains(name) ||
-              (objects_.contains(name) && !enumLiterals_.contains(name)) ||
-              !functions_.emplace(name, FunctionBinding{package, &function}).second)
-            fail("ambiguous or overloaded package function: " + name);
-        }
-        declarations(package->arrayTypes, package->constants, package->recordTypes, {}, package->enumerationTypes, {}, package->subtypes);
-        for (const auto& component : package->components)
-          if (!components_.emplace(key(component.name), &component).second) fail("ambiguous component");
-        work_ = callerWork;
-        libraries_ = callerLibraries;
-        stdLogic_ = callerLogic;
-        unsigned_ = callerUnsigned;
-        arith_ = callerArith;
-        numeric_ = callerNumeric;
-        signed_ = callerSigned; textio_ = callerTextio;
+      if (use.selectedName.size() != 3) fail("unsupported RTL package visibility");
+      const auto library = key(use.selectedName[0]);
+      const auto package = key(use.selectedName[1]);
+      const auto member = key(use.selectedName[2]);
+      if (!libraries_.contains(library)) {
+        if (library == "ieee") fail("unsupported RTL package visibility");
+        fail("library is not visible: " + library);
+      }
+      if (library != "ieee" && library != "std") {
+        auto* target = libraryContext_.resolve(work_, library);
+        const auto found = std::find_if(syntax_.packages.begin(), syntax_.packages.end(), [&](const auto& candidate) {
+          return !candidate.body && key(candidate.name) == package &&
+              libraryContext_.owner(candidate.name.span.start.offset) == target;
+        });
+        if (found == syntax_.packages.end()) fail("missing package: " + package);
+        importPackage(*found, member);
         continue;
       }
-      if (use.selectedName.size() == 3 && key(use.selectedName[0]) == "std" &&
-          key(use.selectedName[1]) == "standard" && key(use.selectedName[2]) == "all") continue;
-      if (use.selectedName.size() == 3 && key(use.selectedName[0]) == "std" &&
-          key(use.selectedName[1]) == "textio" && key(use.selectedName[2]) == "all") textio_ = true;
-      // These standard packages are commonly imported by RTL that also has
-      // simulation branches. Visibility alone requires no hardware; live file
-      // operations or calls still need an explicitly supported implementation.
-      if (use.selectedName.size() == 3 && key(use.selectedName[0]) == "std" &&
-          ((key(use.selectedName[1]) == "textio" && key(use.selectedName[2]) == "all") ||
-           (key(use.selectedName[1]) == "env" && (key(use.selectedName[2]) == "all" ||
-            key(use.selectedName[2]) == "stop" || key(use.selectedName[2]) == "finish")))) continue;
-      if (use.selectedName.size() != 3 || key(use.selectedName[0]) != "ieee" ||
-          key(use.selectedName[2]) != "all" || !libraries_.contains("ieee"))
-        fail("unsupported RTL package visibility");
-      const auto package = key(use.selectedName[1]);
+      if (library == "std") {
+        if (package == "textio" && member == "all") textio_ = true;
+        else if (!(package == "standard" && member == "all") &&
+            !(package == "env" && (member == "all" || member == "stop" || member == "finish")))
+          fail("unsupported RTL package visibility");
+        continue;
+      }
+      if (member != "all") {
+        static const std::map<std::string, std::set<std::string>> supported{
+          {"std_logic_1164", {"std_logic", "std_ulogic", "std_logic_vector", "std_ulogic_vector",
+              "to_bit", "to_bitvector", "to_stdulogic", "to_stdlogicvector", "to_stdulogicvector", "is_x",
+              "rising_edge", "falling_edge"}},
+          {"numeric_std", {"signed", "unsigned", "to_signed", "to_unsigned", "to_integer", "std_match",
+              "resize", "shift_left", "shift_right", "rotate_left", "rotate_right"}},
+          {"std_logic_arith", {"conv_integer", "conv_std_logic_vector"}}
+        };
+        const auto provider = supported.find(package);
+        if (provider == supported.end() || !provider->second.contains(member))
+          fail("unsupported IEEE package declaration: " + package + "." + member);
+        selectedBuiltins_.emplace(package, member);
+        continue;
+      }
       if (package == "std_logic_1164") stdLogic_ = true;
       else if (package == "std_logic_unsigned") unsigned_ = true;
       else if (package == "std_logic_signed") signed_ = true;
       else if (package == "std_logic_arith") arith_ = true;
       else if (package == "numeric_std") numeric_ = true;
-      else if (package == "math_real") {
-        // An unused import is legal; real-valued operations remain diagnosed.
-      } else fail("unsupported IEEE package: " + package);
+      else if (package != "math_real") fail("unsupported IEEE package: " + package);
     }
   }
 
@@ -2759,6 +2875,7 @@ class RTLConstructor {
     std::map<std::string, const vhdl::ArrayTypeDeclaration*> arrayTypes;
     bool logic = false, numeric = false, arith = false, unsignedLogic = false, signedLogic = false;
     bool textio = false;
+    std::set<std::pair<std::string, std::string>> selectedBuiltins;
     std::map<std::string, std::string> strings;
   };
   struct StaticScope {
@@ -2923,6 +3040,30 @@ class RTLConstructor {
     return selected.shape.ranges.front();
   }
 
+  std::optional<Range> predefinedIntegerAttributeBounds(const Expr& prefix, const StaticScope* scope) const {
+    if (prefix.kind != Expr::Kind::Name) return std::nullopt;
+    const auto name = key(prefix);
+    const auto bounds = predefinedIntegerBounds(name);
+    if (!bounds) return std::nullopt;
+    if (scope) {
+      if (scope->values.contains(name) || scope->variableAliases.contains(name) ||
+          staticArray(name, scope) || staticArrayType(name, *scope) || scope->subtypes.contains(name) ||
+          (scope->environment && (scope->environment->values.contains(name) ||
+              scope->environment->constants.contains(name) || scope->environment->subtypes.contains(name))))
+        return std::nullopt;
+      if (scope->package) {
+        for (const auto& constant : scope->package->constants)
+          for (const auto& declared : constant.object.names)
+            if (key(declared) == name) return std::nullopt;
+      }
+    } else if (objects_.contains(name) || integerTables_.contains(name) || integers_.contains(name) ||
+        booleans_.contains(name) || strings_.contains(name) || reals_.contains(name) || aliases_.contains(name)) {
+      return std::nullopt;
+    }
+    if (staticFunction(name, scope).second) return std::nullopt;
+    return bounds;
+  }
+
   StaticScalar attributeScalar(const Expr& expression, StaticScope* scope = nullptr) {
     const auto* attribute = arrayAttribute(expression);
     const auto name = key(*attribute);
@@ -2939,7 +3080,13 @@ class RTLConstructor {
     }
     if (name != "left" && name != "right" && name != "low" && name != "high" &&
         name != "length" && name != "ascending") fail("unsupported scalar array attribute: " + name);
-    const auto bounds = attributeRange(expression, scope);
+    const auto scalarBounds = predefinedIntegerAttributeBounds(*attribute->left, scope);
+    if (scalarBounds) {
+      DiagnosticScope location(expression.span);
+      if (expression.kind == Expr::Kind::Indexed) fail("scalar type attribute does not take a dimension");
+      if (name == "length") fail("scalar types do not have a length attribute");
+    }
+    const auto bounds = scalarBounds ? *scalarBounds : attributeRange(expression, scope);
     if (name == "length") return {int64_t(bounds.size()), false};
     if (name == "ascending") return {bounds.ascending, true};
     if (bounds.indexEnumeration) fail("enumeration-valued array attributes are not supported");
@@ -2973,6 +3120,7 @@ class RTLConstructor {
     for (const auto& [id, object] : objects_) if (object.constant) environment.constants.emplace(id, object);
     environment.strings = strings_;
     environment.textio = textio_;
+    environment.selectedBuiltins = selectedBuiltins_;
     environment.logic = stdLogic_;
     environment.numeric = numeric_;
     environment.arith = arith_;
@@ -3739,6 +3887,7 @@ class RTLConstructor {
       }
       frame.strings_ = environment.strings;
       frame.textio_ = environment.textio;
+      frame.selectedBuiltins_ = environment.selectedBuiltins;
       frame.stdLogic_ = environment.logic;
       frame.numeric_ = environment.numeric;
       frame.arith_ = environment.arith;
@@ -4467,8 +4616,9 @@ class RTLConstructor {
     const auto type = resolveSubtype(original);
     DiagnosticScope location(type.name.span);
     auto name = key(type.name);
-    if ((stdLogic_ || alias) && name == "std_ulogic") name = "std_logic";
-    if ((stdLogic_ || alias) && name == "std_ulogic_vector") name = "std_logic_vector";
+    const bool visibleLogic = logicVisible(name) || alias;
+    if (visibleLogic && name == "std_ulogic") name = "std_logic";
+    if (visibleLogic && name == "std_ulogic_vector") name = "std_logic_vector";
     if (const auto* enumeration = enumerationType(name)) {
       if (type.constraint) fail("enumeration subtype constraints are not supported");
       if (enumeration != &standardCharacter() &&
@@ -4497,9 +4647,8 @@ class RTLConstructor {
       } else if (type.constraint) fail("reconstraining an array type is not supported");
       return result;
     }
-    if (name == "integer" || name == "natural" || name == "positive") {
-      const auto bounds = type.constraint ? range(*type.constraint) :
-          Range{name == "integer" ? INT32_MIN : name == "positive" ? 1 : 0, INT32_MAX, true};
+    if (const auto baseBounds = predefinedIntegerBounds(name)) {
+      const auto bounds = type.constraint ? range(*type.constraint) : *baseBounds;
       if (!bounds.ascending || bounds.left < INT32_MIN || bounds.right < bounds.left || bounds.right > INT32_MAX)
         fail("unsupported hardware integer range");
       size_t width = 1;
@@ -4509,12 +4658,12 @@ class RTLConstructor {
       result.integerLeft = static_cast<int32_t>(bounds.left);
       return result;
     }
-    if (name == "boolean" || name == "bit" || ((stdLogic_ || alias) && name == "std_logic")) {
+    if (name == "boolean" || name == "bit" || (visibleLogic && name == "std_logic")) {
       if (type.constraint) fail("scalar type cannot have a range");
       return {{name}, {}};
     }
-    if (name == "bit_vector" || ((stdLogic_ || alias) && name == "std_logic_vector") ||
-        ((numeric_ || alias) && (name == "unsigned" || name == "signed"))) {
+    if (name == "bit_vector" || (visibleLogic && name == "std_logic_vector") ||
+        ((name == "unsigned" || name == "signed") && (numericVisible(name) || alias))) {
       if (!type.constraint) fail("vector requires a constraint");
       return {{name, name == "bit_vector" ? "bit" : "std_logic"}, {range(*type.constraint)}};
     }
@@ -4615,7 +4764,7 @@ class RTLConstructor {
   }
 
   void index(Selection& selected, const Expr& expression) {
-    if (expression.kind == Expr::Kind::Selected && !expression.left) {
+    if (isFieldSelector(expression)) {
       field(selected, key(expression));
       return;
     }
@@ -5377,7 +5526,7 @@ class RTLConstructor {
   }
 
   Value standardMatch(const Expr& call, const State& state) {
-    if (!numeric_ || objects_.contains("std_match") || integers_.contains("std_match"))
+    if (!numericVisible("std_match") || objects_.contains("std_match") || integers_.contains("std_match"))
       fail("unsupported or invisible std_match function");
     if (call.elements.size() != 2) fail("std_match requires two arguments");
     const Expr* arguments[2]{};
@@ -5439,9 +5588,43 @@ class RTLConstructor {
         name == "to_stdlogicvector" || name == "to_stdulogicvector";
   }
 
+  Value synopsysLogicVector(const Expr& call, const State& state) {
+    const auto name = key(*call.left);
+    if (!arithVisible(name) || objects_.contains(name) || integers_.contains(name) ||
+        booleans_.contains(name) || strings_.contains(name) || subtypes_.contains(name))
+      fail("unsupported or invisible function: " + name);
+    if (call.elements.size() != 2) fail("conv_std_logic_vector requires ARG and SIZE");
+    const Expr* arguments[2]{};
+    bool named = false;
+    for (size_t i = 0; i < call.elements.size(); ++i) {
+      const auto* actual = call.elements[i].get();
+      auto position = i;
+      if (actual->kind == Expr::Kind::Association) {
+        named = true;
+        const auto formal = key(*actual->left);
+        if (formal == "arg") position = 0;
+        else if (formal == "size") position = 1;
+        else fail("invalid conv_std_logic_vector formal: " + formal);
+        actual = actual->right.get();
+      } else if (named) fail("positional conv_std_logic_vector argument follows a named argument");
+      if (arguments[position]) fail("duplicate conv_std_logic_vector argument");
+      arguments[position] = actual;
+    }
+    const auto width = integer(*arguments[1]);
+    if (width < 1 || width > 65536) fail("conv_std_logic_vector requires a supported positive size");
+    const auto& argument = *arguments[0];
+    if (isStatic(argument)) {
+      const auto value = integer(argument);
+      if (value < INT32_MIN || value > INT32_MAX) fail("conv_std_logic_vector argument exceeds integer range");
+    }
+    const auto value = expression(argument, state);
+    if (!value.shape.integerWidth) fail("conv_std_logic_vector requires an integer argument");
+    return {vectorShape(width), integerBits(value, width)};
+  }
+
   Value logicConversion(const Expr& call, const State& state) {
     const auto name = key(*call.left);
-    if (!stdLogic_ || objects_.contains(name) || integers_.contains(name) || booleans_.contains(name) ||
+    if (!logicVisible(name) || objects_.contains(name) || integers_.contains(name) || booleans_.contains(name) ||
         strings_.contains(name) || subtypes_.contains(name)) fail("unsupported or invisible logic conversion: " + name);
     const bool toBit = name == "to_bit" || name == "to_bitvector";
     const bool vector = name != "to_bit" && name != "to_stdulogic";
@@ -5585,7 +5768,7 @@ class RTLConstructor {
     } else if ((expr.kind == Expr::Kind::Indexed || expr.kind == Expr::Kind::Call) &&
         expr.left->kind == Expr::Kind::Name && key(*expr.left) == "is_x" &&
         !functions_.contains("is_x")) {
-      if (!stdLogic_ || objects_.contains("is_x") || integers_.contains("is_x") || booleans_.contains("is_x"))
+      if (!logicVisible("is_x") || objects_.contains("is_x") || integers_.contains("is_x") || booleans_.contains("is_x"))
         fail("unsupported or invisible is_x function");
       const Expr* argument = expr.kind == Expr::Kind::Indexed ? expr.right.get() : nullptr;
       if (expr.kind == Expr::Kind::Call) {
@@ -5710,13 +5893,15 @@ class RTLConstructor {
     } else if (expr.kind == Expr::Kind::Call) {
       if (expr.left->kind == Expr::Kind::Name && key(*expr.left) == "std_match") {
         value = standardMatch(expr, state);
+      } else if (expr.left->kind == Expr::Kind::Name && key(*expr.left) == "conv_std_logic_vector") {
+        value = synopsysLogicVector(expr, state);
       } else if (expr.left->kind == Expr::Kind::Name && key(*expr.left) == "sel_suv_f" &&
           expr.elements.size() == 3) {
         const auto condition = scalar(*expr.elements[0]);
         if (!condition.boolean) fail("sel_suv_f condition must be boolean");
         value = expression(*expr.elements[condition.value ? 1 : 2], state, expected, usedWidth);
       } else if (expr.left->kind == Expr::Kind::Name && key(*expr.left) == "resize" &&
-          numeric_ && expr.elements.size() == 2) {
+          numericVisible(key(*expr.left)) && expr.elements.size() == 2) {
         if (objects_.contains("resize") || integers_.contains("resize") ||
             functions_.contains("resize")) fail("shadowed resize function");
         const auto width = integer(*expr.elements[1]);
@@ -5739,7 +5924,7 @@ class RTLConstructor {
             std::fill(value.bits.begin(), value.bits.begin() + width - demand, sign);
           value.bits.front() = sign;
         } else value.bits = resize(std::move(operand.bits), width);
-      } else if (expr.left->kind == Expr::Kind::Name && numeric_ && expr.elements.size() == 2 &&
+      } else if (expr.left->kind == Expr::Kind::Name && numericVisible(key(*expr.left)) && expr.elements.size() == 2 &&
           (key(*expr.left) == "shift_left" || key(*expr.left) == "shift_right" ||
            key(*expr.left) == "rotate_left" || key(*expr.left) == "rotate_right")) {
         const auto name = key(*expr.left);
@@ -5792,7 +5977,7 @@ class RTLConstructor {
         value.shape.ranges.front() = {int64_t(width-1), 0, false};
         value.shape.dynamicBounds = false;
       } else if (expr.left->kind == Expr::Kind::Name && key(*expr.left) == "to_signed" &&
-          numeric_ && expr.elements.size() == 2) {
+          numericVisible(key(*expr.left)) && expr.elements.size() == 2) {
         if (objects_.contains("to_signed") || integers_.contains("to_signed") || functions_.contains("to_signed"))
           fail("shadowed to_signed function");
         const auto argument = integer(*expr.elements[0]);
@@ -5804,7 +5989,7 @@ class RTLConstructor {
         for (size_t i = width; i; --i)
           value.bits.push_back(constant(i > 64 ? argument < 0 : ((uint64_t(argument) >> (i-1)) & 1)));
       } else if (expr.left->kind != Expr::Kind::Name || key(*expr.left) != "to_unsigned" ||
-          !numeric_ || expr.elements.size() != 2)
+          !numericVisible("to_unsigned") || expr.elements.size() != 2)
         fail("unsupported or invisible function call");
       else {
       if (objects_.contains("to_unsigned") || integers_.contains("to_unsigned") ||
@@ -5829,7 +6014,7 @@ class RTLConstructor {
       if (expr.left->kind == Expr::Kind::Name &&
           (key(*expr.left) == "conv_integer" || key(*expr.left) == "to_integer")) {
         const bool numeric = key(*expr.left) == "to_integer";
-        if (numeric ? !numeric_ : (!unsigned_ || !arith_))
+        if (numeric ? !numericVisible("to_integer") : (!unsigned_ || !arithVisible("conv_integer")))
           fail(numeric ? "to_integer requires numeric_std" :
               "conv_integer requires std_logic_arith and std_logic_unsigned");
         value = expression(*expr.right, state);
@@ -6418,7 +6603,7 @@ class RTLConstructor {
       return;
     }
     const bool dynamic = std::any_of(assignment.indices.begin(), assignment.indices.end(), [&](const auto& index) {
-      return index->kind != Expr::Kind::Range && index->kind != Expr::Kind::Selected && !isStaticIndex(*index);
+      return index->kind != Expr::Kind::Range && !isFieldSelector(*index) && !isStaticIndex(*index);
     });
     if (dynamic) {
       const auto root = selection(key(assignment.target));
@@ -6496,7 +6681,8 @@ class RTLConstructor {
       }
       std::vector<std::pair<Selection, SNLBitNet*>> targets{{root, constant(true)}};
       for (const auto& indexExpression : assignment.indices) {
-        if (indexExpression->kind == Expr::Kind::Selected || indexExpression->kind == Expr::Kind::Range || isStaticIndex(*indexExpression)) {
+        if (isFieldSelector(*indexExpression) || indexExpression->kind == Expr::Kind::Range ||
+            isStaticIndex(*indexExpression)) {
           for (auto& [selected, guard] : targets) index(selected, *indexExpression);
           continue;
         }
@@ -7493,7 +7679,8 @@ class RTLConstructor {
   std::vector<SNLHDLParameter> specializationParameters_;
   std::function<GenericValue(const std::string&, const Shape*, const vhdl::ArrayTypeDeclaration*)> genericActual_;
   std::function<SNLDesign*(NLLibrary*, const std::string&, const GenericValues&)> build_;
-  std::set<std::pair<NLLibrary*, std::string>> imported_;
+  std::set<std::pair<const vhdl::PackageDeclaration*, std::string>> imported_;
+  std::set<std::pair<std::string, std::string>> selectedBuiltins_;
   std::map<std::string, const vhdl::EntityDeclaration*> components_;
   bool unsigned_ = false, arith_ = false, numeric_ = false, signed_ = false;
   std::map<std::string, IntegerTable> integerTables_;
@@ -7566,7 +7753,8 @@ bool requiresVHDLRTL(const vhdl::DesignFile& syntax) {
   if (!syntax.packages.empty()) return true;
   const auto rtlContext = [](const vhdl::ContextClause& context) {
     return std::any_of(context.uses.begin(), context.uses.end(), [](const auto& use) {
-      return use.selectedName.size() == 3 && (key(use.selectedName[0]) != "ieee" ||
+      return use.selectedName.size() == 3 && (key(use.selectedName[2]) != "all" ||
+          key(use.selectedName[0]) != "ieee" ||
           key(use.selectedName[1]) == "std_logic_signed" ||
           key(use.selectedName[1]) == "std_logic_unsigned" ||
           key(use.selectedName[1]) == "std_logic_arith");

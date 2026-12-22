@@ -5,6 +5,42 @@ SPDX-License-Identifier: Apache-2.0
 
 # SystemVerilog External Regress
 
+## OpenTitan Earl Grey
+
+`opentitan_regress.py` pins one OpenTitan revision and generates the
+`chip_earlgrey_asic` synthesis file list with fusesoc 2.4.5 and edalize 0.6.3
+(`fusesoc run --target=syn --tool=vcs --setup`). The generated sources, the
+command file and the upstream `LICENSE` are cached as a self-contained package
+whose SHA-256 manifest is checked on every use. The sources are fetched at run
+time; nothing from OpenTitan is committed here.
+
+- `--stage chip` loads the complete chip with the synthesis view. It fails
+  unless the load succeeds, the Naja warnings match `CHIP_WARNINGS` exactly, and
+  constant X never reaches a cell (constant Z is allowed only in the pad models
+  listed in `ALLOWED_Z_DESIGNS`).
+- `--stage blocks` co-simulates each IP block in `BLOCKS` with its default
+  parameters: the original RTL and the Naja dump are built as two Verilator
+  models and driven with the same deterministic stimulus (legal, malformed and
+  integrity-corrupted TL-UL requests on 109-bit `tl*_i` ports, random inputs,
+  periodic reset pulses). Every output is compared on every cycle. Naja
+  elaborates with `VERILATOR` defined so both sides see the same source.
+  `REFERENCE_DEVIATIONS` masks output bits where Verilator 5.052 itself
+  deviates from the language semantics, each with its reason; `EXCLUDED`
+  lists blocks the generated testbench cannot drive yet.
+
+Pull requests run the chip stage and the `SMOKE` blocks; the nightly run shards
+all blocks over six jobs. Locally, with fusesoc 2.4.5 and Verilator 5.052 on
+`PATH`:
+
+```bash
+python3 regress/sv/opentitan_regress.py --najaeda-path build/test/najaeda \
+  --stage all --block uart --block kmac
+```
+
+`--all-blocks`, `--shard INDEX/COUNT`, `--cycles` and `--seed` widen or split
+the run; `--archive`/`--package` reuse a prepared package. When advancing
+`REVISION`, rerun all blocks and update the baselines in the same change.
+
 ## Serial Link upstream functional validation (local experiment)
 
 See [the local results and reset-lowering finding](SERIAL_LINK_SIMULATION.md):

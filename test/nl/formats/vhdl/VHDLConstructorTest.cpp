@@ -4180,6 +4180,75 @@ end;
   for (auto* bit : design->getBusTerm(NLName("y"))->getBits()) EXPECT_TRUE(assignSource(bit->getNet())->isConstant1());
 }
 
+TEST_F(VHDLConstructorTest, PredefinedIntegerBoundsInStaticFunction) {
+  auto* design = VHDLConstructor(library_).construct(R"(
+package bounds is
+  function width(limit : positive) return positive;
+end;
+package body bounds is
+  function width(limit : positive) return positive is
+  begin
+    if boolean(integer'ascending and integer'left = integer'low and
+        integer'right = integer'high and natural'low = 0 and positive'left = 1 and
+        natural'high = positive'right and positive'high = 2147483647 and
+        integer'low = -2147483648) then
+      return positive'high - limit;
+    end if;
+    return 1;
+  end;
+end;
+use work.bounds.all;
+entity sized is port(y : out bit_vector(width(2147483642) - 1 downto natural'low)); end;
+architecture rtl of sized is begin y <= (others => '0'); end;
+)");
+  ASSERT_NE(design, nullptr);
+  const auto* output = design->getBusTerm(NLName("y"));
+  ASSERT_NE(output, nullptr);
+  EXPECT_EQ(output->getWidth(), 5u);
+}
+
+TEST_F(VHDLConstructorTest, RejectsInvalidPredefinedIntegerAttributes) {
+  for (const auto* attribute : {"integer'high(1)", "natural'length"}) {
+    SCOPED_TRACE(attribute);
+    EXPECT_THROW(VHDLConstructor(library_).construct(std::string(R"(
+entity invalid is port(y : out bit); end;
+architecture rtl of invalid is
+  function bound return integer is begin return )") + attribute + R"(; end;
+  constant size : integer := bound;
+begin y <= '0'; end;
+)"), NLException);
+    EXPECT_TRUE(library_->getSNLDesigns().empty());
+  }
+}
+
+TEST_F(VHDLConstructorTest, StaticArrayParameterShadowsPredefinedIntegerType) {
+  auto* design = VHDLConstructor(library_).construct(R"(
+entity shadowed is port(y : out bit); end;
+architecture rtl of shadowed is
+  type numbers is array(2 to 4) of integer;
+  constant data : numbers := (3, 5, 7);
+  function last_index(integer : numbers) return natural is
+  begin return integer'high(1); end;
+  constant last : natural := last_index(data);
+begin y <= '1' when last = 4 else '0'; end;
+)");
+  ASSERT_NE(design, nullptr);
+  EXPECT_TRUE(assignSource(design->getScalarTerm(NLName("y"))->getNet())->isConstant1());
+}
+
+TEST_F(VHDLConstructorTest, ArrayObjectShadowsPredefinedIntegerType) {
+  auto* design = VHDLConstructor(library_).construct(R"(
+entity shadowed is port(y : out bit); end;
+architecture rtl of shadowed is
+  constant positive : bit_vector(2 to 4) := "101";
+  constant last : integer := positive'high(1);
+  constant count : integer := positive'length;
+begin y <= '1' when last = 4 and count = 3 else '0'; end;
+)");
+  ASSERT_NE(design, nullptr);
+  EXPECT_TRUE(assignSource(design->getScalarTerm(NLName("y"))->getNet())->isConstant1());
+}
+
 TEST_F(VHDLConstructorTest, StaticBooleanConversionsPreserveShortCircuitEvaluation) {
   for (const auto& [expression, expected] : std::vector<std::pair<std::string, bool>>{
       {"false and boolean((1 / 0) = 0)", false},
@@ -6344,7 +6413,7 @@ TEST_F(VHDLConstructorTest, ImportedPackageWorkAndBodyUseDefiningLibrary) {
     VHDLConstructor(library).construct(std::string(
         "package dimensions is constant width : positive := ") + width + "; end;");
     VHDLConstructor(library).construct(std::string(R"(
-use work.dimensions.all;
+use work.dimensions.width;
 package sizes is
   constant size : positive := width;
   function size_f(n : natural) return natural;
@@ -6355,7 +6424,7 @@ end;
 )");
   }
   auto* top = VHDLConstructor(library_).construct(R"(
-library cells; use cells.sizes.all;
+library cells; use cells.sizes.size, cells.sizes.size_f;
 entity top is port(a : in bit_vector(size-1 downto 0);
 y : out bit_vector(size_f(0)-1 downto 0)); end;
 architecture rtl of top is begin y <= a; end;
@@ -8289,6 +8358,55 @@ end;
   }
 }
 
+TEST_F(VHDLConstructorTest, RecordFieldsIndexVariableAndSignalTargets) {
+  auto* design = VHDLConstructor(library_).construct(R"(
+library ieee; use ieee.numeric_std.all;
+entity field_indices is port(address : in unsigned(1 downto 0); data : in bit;
+  variable_result, signal_result : out bit_vector(3 downto 0)); end;
+architecture rtl of field_indices is
+  type index_t is record position : integer range 0 to 3; end record;
+  type vector_t is record
+    bits : bit_vector(3 downto 0);
+    position : integer range 0 to 3;
+  end record;
+  type lane_t is record flag, spare : bit; end record;
+  type lanes_t is array(0 to 3) of lane_t;
+  signal selector : index_t;
+  signal lanes : lanes_t;
+begin
+  selector.position <= to_integer(address);
+  process(all)
+    variable buffer_value : vector_t;
+  begin
+    buffer_value.bits := "1010";
+    buffer_value.position := 3 - to_integer(address);
+    buffer_value.bits(buffer_value.position) := data;
+    variable_result <= buffer_value.bits;
+
+    lanes <= (others => (flag => '0', spare => '1'));
+    lanes(selector.position).flag <= data;
+  end process;
+  signal_result <= lanes(3).flag & lanes(2).flag & lanes(1).flag & lanes(0).flag;
+end;
+)");
+  for (unsigned address = 0; address < 4; ++address) {
+    for (bool data : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << "address=" << address << " data=" << data);
+      std::unordered_map<SNLBitNet*, bool> values;
+      std::unordered_set<SNLBitNet*> visiting;
+      values[design->getScalarTerm(NLName("data"))->getNet()] = data;
+      for (unsigned bit = 0; bit < 2; ++bit)
+        values[design->getBusTerm(NLName("address"))->getBit(bit)->getNet()] = (address >> bit) & 1;
+      for (unsigned bit = 0; bit < 4; ++bit) {
+        const auto variableBit = design->getBusTerm(NLName("variable_result"))->getBit(bit)->getNet();
+        const auto signalBit = design->getBusTerm(NLName("signal_result"))->getBit(bit)->getNet();
+        EXPECT_EQ(evaluateRTL(variableBit, values, visiting), bit == 3 - address ? data : bool((0b1010 >> bit) & 1));
+        EXPECT_EQ(evaluateRTL(signalBit, values, visiting), bit == address && data);
+      }
+    }
+  }
+}
+
 TEST_F(VHDLConstructorTest, PowerOfTwoModuloPreservesNegativeDividendSemantics) {
   auto* design = VHDLConstructor(library_).construct(R"(
 library ieee; use ieee.std_logic_1164.all; use ieee.numeric_std.all;
@@ -9616,6 +9734,78 @@ entity duplicate_constants is port(y : out bit); end;
 architecture rtl of duplicate_constants is constant value : natural := 1; constant value : natural := 2;
 begin y <= '0'; end;
 )"), NLException);
+}
+
+TEST_F(VHDLConstructorTest, SelectedPackageUsePreservesDeclarationScope) {
+  const std::string package = R"(
+package source_values is
+  constant base : natural := 2;
+  constant width : natural := base + 1;
+  subtype word is bit_vector(width - 1 downto 0);
+  constant pattern, other : word := "110";
+end;
+)";
+  const auto source = [&](const std::string& member, const std::string& value) {
+    return package + "use work.source_values.WIDTH, work.source_values." + member + ";\n"
+        "entity selected_values is port(y : out bit_vector(width-1 downto 0)); end;\n"
+        "architecture rtl of selected_values is begin y <= " + value + "; end;";
+  };
+  EXPECT_THROW(VHDLConstructor(library_).construct(source("missing", "\"000\"")), NLException);
+  EXPECT_THROW(VHDLConstructor(library_).construct(source("pattern", "other")), NLException);
+  EXPECT_TRUE(library_->getSNLDesigns().empty());
+  auto* design = VHDLConstructor(library_).construct(source("pattern", "pattern"));
+  std::unordered_map<SNLBitNet*, bool> values;
+  std::unordered_set<SNLBitNet*> visiting;
+  for (unsigned bit = 0; bit < 3; ++bit)
+    EXPECT_EQ(evaluateRTL(design->getBusTerm(NLName("y"))->getBit(bit)->getNet(), values, visiting), bit != 0);
+}
+
+TEST_F(VHDLConstructorTest, SelectedIEEEUseExposesOnlyNamedDeclarations) {
+  const auto source = [](const std::string& imports, const std::string& value) {
+    return "library ieee; " + imports + "\n"
+        "entity selected_ieee is port(y : out std_logic_vector(5 downto 0)); end;\n"
+        "architecture rtl of selected_ieee is begin y <= " + value + "; end;";
+  };
+  const std::string logicType = "use ieee.std_logic_1164.std_logic_vector; ";
+  const std::string conversion = "use ieee.std_logic_arith.conv_std_logic_vector; ";
+  EXPECT_THROW(VHDLConstructor(library_).construct(source(logicType, "conv_std_logic_vector(3, 6)")), NLException);
+  EXPECT_THROW(VHDLConstructor(library_).construct(source(conversion, "conv_std_logic_vector(3, 6)")), NLException);
+  EXPECT_THROW(VHDLConstructor(library_).construct(source(logicType + conversion,
+      "to_stdlogicvector(bit_vector'(\"011101\"))")), NLException);
+  auto* design = VHDLConstructor(library_).construct(source(logicType + conversion, "conv_std_logic_vector(-3, 6)"));
+  std::unordered_map<SNLBitNet*, bool> values;
+  std::unordered_set<SNLBitNet*> visiting;
+  for (unsigned bit = 0; bit < 6; ++bit)
+    EXPECT_EQ(evaluateRTL(design->getBusTerm(NLName("y"))->getBit(bit)->getNet(), values, visiting), bit != 1);
+}
+
+TEST_F(VHDLConstructorTest, SynopsysLogicVectorConversionResizesRuntimeIntegers) {
+  auto* design = VHDLConstructor(library_).construct(R"(
+library ieee;
+use ieee.std_logic_1164.all;
+use ieee.std_logic_arith.all;
+entity resized is
+  port (a : in integer range -4 to 7;
+        narrow : out std_logic_vector(1 downto 0);
+        wide : out std_logic_vector(5 downto 0));
+end;
+architecture rtl of resized is
+begin
+  narrow <= conv_std_logic_vector(a, 2);
+  wide <= conv_std_logic_vector(size => 6, arg => a);
+end;
+)");
+  for (int input = -4; input <= 7; ++input) {
+    std::unordered_map<SNLBitNet*, bool> values;
+    std::unordered_set<SNLBitNet*> visiting;
+    for (unsigned bit = 0; bit < 32; ++bit)
+      values[design->getBusTerm(NLName("a"))->getBit(bit)->getNet()] = (uint32_t(input) >> bit) & 1;
+    for (const auto* name : {"narrow", "wide"}) {
+      auto* output = design->getBusTerm(NLName(name));
+      for (unsigned bit = 0; bit < output->getWidth(); ++bit)
+        EXPECT_EQ(evaluateRTL(output->getBit(bit)->getNet(), values, visiting), bool((uint32_t(input) >> bit) & 1));
+    }
+  }
 }
 
 TEST_F(VHDLConstructorTest, IEEELogicConversionsPreserveValuesBoundsAndUnknownMapping) {
