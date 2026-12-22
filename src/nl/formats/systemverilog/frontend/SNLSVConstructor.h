@@ -13,6 +13,7 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "NajaPrivateProperty.h"
@@ -20,6 +21,7 @@
 namespace slang::ast {
 class Compilation;
 class Expression;
+class Statement;
 class Symbol;
 }
 
@@ -60,6 +62,21 @@ class SNLSVLiveASTLink {
       const auto found = bindingByOperand_.find(&operand);
       return found == bindingByOperand_.end() ? nullptr : &found->second;
     }
+    // The assertion statement behind a formal property: the statement, the
+    // statement of the block that calls the function it stands in, if any,
+    // and for one turn of the loops around it the values of their variables.
+    struct Assertion {
+      const slang::ast::Statement* statement {nullptr};
+      const slang::ast::Statement* caller {nullptr};
+      std::vector<std::pair<const slang::ast::Symbol*, int64_t>> loopValues {};
+    };
+    void bindAssertion(const NLObject* object, const Assertion& assertion) {
+      assertionByObject_[object] = assertion;
+    }
+    const Assertion* getAssertion(const NLObject* object) const {
+      const auto found = assertionByObject_.find(object);
+      return found == assertionByObject_.end() ? nullptr : &found->second;
+    }
     slang::ast::Compilation* getCompilation() const { return compilation_.get(); }
 
     std::unique_ptr<slang::driver::Driver> driver_ {};
@@ -71,6 +88,7 @@ class SNLSVLiveASTLink {
     std::unordered_map<const NLObject*, const slang::ast::Symbol*> symbolByObject_ {};
     std::unordered_map<const slang::ast::Symbol*, Objects> objectsBySymbol_ {};
     std::unordered_map<const slang::ast::Expression*, std::string> bindingByOperand_ {};
+    std::unordered_map<const NLObject*, Assertion> assertionByObject_ {};
 };
 
 /// \brief Owns an SNLSVLiveASTLink as a private property of the NLDB it was

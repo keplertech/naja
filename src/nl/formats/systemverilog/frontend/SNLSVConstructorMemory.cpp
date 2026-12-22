@@ -833,6 +833,20 @@ bool SNLSVConstructorImpl::lowerNonStateVariableInitializer(
       "ignored_variable_declaration_init_combinational",
       "ignoring constant variable declaration initializer on a fully combinational destination",
       getSourceRange(variable));
+  } else if (variable.flags.has(slang::ast::VariableFlags::CheckerFreeVariable)) {
+    // IEEE 1800-2017, 17.7 and F.3.4.6: a free variable of a checker that is
+    // never assigned has its initial value in the first time step only and
+    // any value in every later one. A constant would hold it forever, and the
+    // netlist has no source of a free value to put behind a choice on the
+    // first step, so a variable that something reads is refused.
+    if (std::any_of(bits.begin(), bits.end(),
+                    [](auto* bit) { return !bit->getComponents().empty(); })) {
+      reportUnsupportedError(
+        "Unsupported checker variable '" + std::string(variable.name) +
+          "': a `rand` variable with an initial value and no assignment "
+          "(the value holds in the first time step only, then the variable is free)",
+        getSourceRange(variable));
+    }
   } else {
     for (size_t bit = 0; bit < bits.size(); ++bit) {
       const auto type = (*digits)[bit] == '0' ? SNLNet::Type::Assign0 :

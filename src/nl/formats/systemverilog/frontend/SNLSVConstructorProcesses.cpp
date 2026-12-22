@@ -188,6 +188,68 @@ void SNLSVConstructorImpl::connectUpperFormalReferences() {
   }
 }
 
+namespace {
+
+// The turns of the `for` loops around a statement, outermost first, when the
+// loops run on constants: for each turn the values of the loop variables.
+// Nothing when a loop is not of that kind, or beyond 4096 turns.
+using LoopValues = std::vector<std::pair<const Symbol*, int64_t>>;
+std::optional<std::vector<LoopValues>> constantLoopTurns(
+  const std::vector<const Statement*>& around,
+  const Symbol& block) {
+  constexpr size_t maxTurns = 4096;
+  std::vector<LoopValues> turns;
+  slang::ast::EvalContext context(block);
+  context.pushEmptyFrame();
+  const std::function<bool(size_t, const LoopValues&)> walk =
+    [&](size_t index, const LoopValues& outer) {
+      while (index < around.size() && around[index]->kind != slang::ast::StatementKind::ForLoop) {
+        switch (around[index]->kind) {
+          case slang::ast::StatementKind::RepeatLoop:
+          case slang::ast::StatementKind::ForeachLoop:
+          case slang::ast::StatementKind::WhileLoop:
+          case slang::ast::StatementKind::DoWhileLoop:
+          case slang::ast::StatementKind::ForeverLoop:
+            return false;
+          default:
+            ++index;
+        }
+      }
+      if (index == around.size()) {
+        turns.push_back(outer);
+        return turns.size() <= maxTurns;
+      }
+      const auto& loop = around[index]->as<slang::ast::ForLoopStatement>();
+      if (loop.loopVars.empty() || !loop.initializers.empty() || !loop.stopExpr) return false;
+      for (const auto* variable : loop.loopVars) {
+        const auto* initializer = variable->getInitializer();
+        auto value = initializer ? initializer->eval(context) : slang::ConstantValue();
+        if (!value.isInteger()) return false;
+        context.createLocal(variable, std::move(value));
+      }
+      for (size_t turn = 0;; ++turn) {
+        const auto more = loop.stopExpr->eval(context);
+        if (more.bad() || turn > maxTurns) return false;
+        if (!more.isTrue()) return true;
+        auto inner = outer;
+        for (const auto* variable : loop.loopVars) {
+          const auto* value = context.findLocal(variable);
+          const auto number = value && value->isInteger()
+            ? value->integer().as<int64_t>() : std::optional<int64_t>();
+          if (!number) return false;
+          inner.emplace_back(variable, *number);
+        }
+        if (!walk(index + 1, inner)) return false;
+        for (const auto* step : loop.steps)
+          if (step->eval(context).bad()) return false;
+      }
+    };
+  if (!walk(0, {})) return std::nullopt;
+  return turns;
+}
+
+}  // namespace
+
 void SNLSVConstructorImpl::createFormalProperties(SNLDesign* design, const InstanceBodySymbol& body) {
   using P = NLDB0::FormalProperty;
   auto* sourceManager = compilation_->getSourceManager();
@@ -208,21 +270,23 @@ void SNLSVConstructorImpl::createFormalProperties(SNLDesign* design, const Insta
     printer.setExpandMacros(expandMacros).setSquashNewlines(false).setIncludeSource(false);
     return printer.print(syntax).str();
   };
+  // The assertions of functions that a block reaches through a call.
+  std::unordered_set<const Statement*> reached;
   auto collect = [&](const Symbol& symbol) {
     if (symbol.kind != SymbolKind::ProceduralBlock) return;
     const auto& block = symbol.as<slang::ast::ProceduralBlockSymbol>();
-    ConcurrentAssertionVisitor statements;
-    statements.visit(block.getBody());
+    const bool initial = block.procedureKind == slang::ast::ProceduralBlockKind::Initial;
+    const bool final = block.procedureKind == slang::ast::ProceduralBlockKind::Final;
     // An immediate assertion is captured like a concurrent one, with the
     // references of its condition, of the conditions of the statements around
     // it and of the event control of its block. The reader of the property
-    // gives it its meaning.
-    ImmediateAssertionVisitor immediates;
-    if (options_.preserveAssertions &&
-        block.procedureKind != slang::ast::ProceduralBlockKind::Initial &&
-        block.procedureKind != slang::ast::ProceduralBlockKind::Final)
-      immediates.visit(block.getBody());
-    const auto capture = [&](const auto* assertion, const std::vector<const Statement*>& around) {
+    // gives it its meaning. One of a function is captured at each statement
+    // that calls the function from a block that runs with the design.
+    AssertionSiteVisitor found;
+    found.functions = options_.preserveAssertions && !initial && !final;
+    found.visit(block.getBody());
+    const auto capture = [&](const auto* assertion, const AssertionSiteVisitor::Site& site) {
+      const auto& around = site.around;
       constexpr bool immediate = std::is_same_v<
           std::remove_cvref_t<decltype(*assertion)>, slang::ast::ImmediateAssertionStatement>;
       if (!options_.preserveAssertions) {
@@ -248,18 +312,25 @@ void SNLSVConstructorImpl::createFormalProperties(SNLDesign* design, const Insta
         reportUnsupportedError("Cannot capture concurrent assertion: " + reason,
             getSourceRange(*assertion));
       };
-      if ((!immediate && !block.isFromAssertion) || !assertion->syntax) {
-        refuse(immediate ? "it has no source text"
-                         : "only module-level concurrent assertions have source-context capture");
-        return;
+      if (!assertion->syntax) {
+        refuse("it has no source text"); // LCOV_EXCL_LINE
+        return; // LCOV_EXCL_LINE
       }
       P property;
       property.sourceFormat = "systemverilog";
       switch (assertion->assertionKind) {
         case slang::ast::AssertionKind::Assert: property.kind = P::Kind::Assert; break;
-        case slang::ast::AssertionKind::Assume: property.kind = P::Kind::Assume; break;
-        case slang::ast::AssertionKind::CoverProperty: property.kind = P::Kind::Cover; break;
-        default: refuse("only assert, assume and cover property are captured"); return;
+        // A restriction limits the traces of a proof like an assumption
+        // (IEEE 1800-2017, 16.14.4).
+        case slang::ast::AssertionKind::Assume:
+        case slang::ast::AssertionKind::Restrict: property.kind = P::Kind::Assume; break;
+        // A cover of a sequence is reached by any match of it (16.14.3).
+        case slang::ast::AssertionKind::CoverProperty:
+        case slang::ast::AssertionKind::CoverSequence: property.kind = P::Kind::Cover; break;
+        default:
+          refuse("an expect statement waits in its procedure for the end of its property, "
+                 "which is not captured");
+          return;
       }
       using Syntax = std::conditional_t<immediate,
           slang::syntax::ImmediateAssertionStatementSyntax,
@@ -307,6 +378,15 @@ void SNLSVConstructorImpl::createFormalProperties(SNLDesign* design, const Insta
           if (member.kind == SymbolKind::Parameter) declaration(member);
         if (&scope->asSymbol() == &body) break;
       }
+      // In a concurrent assertion the variable of a loop around it is the
+      // constant of one turn (IEEE 1800-2017, 16.14.6.1): it has no net.
+      std::unordered_set<const Symbol*> loopVariables;
+      if constexpr (!immediate) {
+        for (const auto* statement : around)
+          if (statement->kind == slang::ast::StatementKind::ForLoop)
+            for (const auto* variable : statement->template as<slang::ast::ForLoopStatement>().loopVars)
+              loopVariables.insert(variable);
+      }
       FormalSourceVisitor visitor;
       visitor.declaration = declaration;
       visitor.unsupported = fail;
@@ -320,7 +400,7 @@ void SNLSVConstructorImpl::createFormalProperties(SNLDesign* design, const Insta
         if (value.kind == SymbolKind::Parameter || value.kind == SymbolKind::EnumValue) {
           declaration(value); return;
         }
-        if (value.kind == SymbolKind::LocalAssertionVar) return;
+        if (value.kind == SymbolKind::LocalAssertionVar || loopVariables.contains(&value)) return;
         // An argument or a variable of a called function is not a signal.
         for (const auto* scope = value.getParentScope(); scope;
              scope = scope->asSymbol().getParentScope()) {
@@ -328,6 +408,39 @@ void SNLSVConstructorImpl::createFormalProperties(SNLDesign* design, const Insta
           if (scope->asSymbol().kind == SymbolKind::InstanceBody) break;
         }
         if (!references.insert(&value).second) return;
+        if (value.kind == SymbolKind::ClockVar) {
+          // A signal read through a clocking block. With the default input
+          // skew, what the block samples at its event is what a property on
+          // that event samples (IEEE 1800-2017, 14.13 and 16.5.1): the bits
+          // of the signal, bound under the name the property reads.
+          const auto& sampled = value.as<slang::ast::ClockVarSymbol>();
+          const auto& clocking =
+            sampled.getParentScope()->asSymbol().as<slang::ast::ClockingBlockSymbol>();
+          visitor.clocking(clocking);
+          const auto skew = sampled.inputSkew.hasValue()
+            ? sampled.inputSkew : clocking.getDefaultInputSkew();
+          const auto* signal = sampled.getInitializer();
+          const auto width = value.getType().isIntegral() ? value.getType().getBitWidth() : 0;
+          std::vector<SNLBitNet*> bits;
+          if (skew.edge != slang::ast::EdgeKind::None ||
+              (skew.delay && skew.delay->kind != slang::ast::TimingControlKind::OneStepDelay)) {
+            fail("signal of a clocking block with another input skew than #1step: " +
+                 std::string(value.name));
+            return;
+          }
+          if (!signal || !width || !resolveExpressionBits(design, *signal, width, bits) ||
+              bits.size() != width) {
+            fail("signal of a clocking block cannot be bound: " + std::string(value.name));
+            return;
+          }
+          auto name = value.getHierarchicalPath();
+          const auto prefix = body.getHierarchicalPath() + ".";
+          if (name.starts_with(prefix)) name.erase(0, prefix.size());
+          property.bindings.push_back({name, specializationType(value.getType()), data.size(),
+              bits.size(), value.getType().isSigned(), value.getType().isFourState()});
+          data.insert(data.end(), bits.begin(), bits.end());
+          return;
+        }
         if ((value.kind != SymbolKind::Net && value.kind != SymbolKind::Variable) ||
             !value.getType().isIntegral()) {
           fail("reference cannot be bound to a local packed net: " + std::string(value.name)); return;
@@ -405,9 +518,9 @@ void SNLSVConstructorImpl::createFormalProperties(SNLDesign* design, const Insta
         if (liveASTLink_) liveASTLink_->bindOperand(expr, name);
         return true;
       };
-      if constexpr (immediate) {
-        // No default clocking or disable condition applies: the block gives
-        // the clock, and the statements around the assertion its conditions.
+      // The block gives the clock, and the statements around the assertion
+      // its conditions.
+      const auto context = [&]() {
         if (block.getBody().kind == slang::ast::StatementKind::Timed)
           visitor.visit(block.getBody().template as<slang::ast::TimedStatement>().timing);
         for (const auto* statement : around) {
@@ -421,8 +534,21 @@ void SNLSVConstructorImpl::createFormalProperties(SNLDesign* design, const Insta
               for (const auto* expression : item.expressions) visitor.visit(*expression);
           }
         }
-        visitor.visit(assertion->cond);
+      };
+      if constexpr (immediate) {
+        // No default clocking or disable condition applies.
+        context();
+        // An assertion of a function reads what the calling statement reads,
+        // through the functions it calls.
+        if (site.caller)
+          for (const auto* root : site.roots) visitor.visit(*root);
+        else
+          visitor.visit(assertion->cond);
       } else {
+      // An assertion inside procedural code can take its clock from the
+      // block and is checked under the conditions that lead to it (IEEE
+      // 1800-2017, 16.14.6).
+      if (!block.isFromAssertion) context();
       // Preserve inherited contexts as text and connect their signal references.
       if (const auto* clocking = compilation_->getDefaultClocking(*block.getParentScope())) {
         if (clocking->kind == SymbolKind::ClockingBlock)
@@ -440,25 +566,65 @@ void SNLSVConstructorImpl::createFormalProperties(SNLDesign* design, const Insta
       }
       if (data.empty()) data.push_back(static_cast<SNLBitNet*>(getConstNet(design, false)));
       auto* model = NLDB0::getOrCreateFormalProperty(data.size());
-      NLName name;
-      if (syntax.label) {
-        auto label = std::string(syntax.label->name.valueText());
-        if (isInsideGenerateScope(block))
-          label = sanitizeName(block.getParentScope()->asSymbol().getHierarchicalPath() + "." + label);
-        name = NLName(label);
-        // Two blocks may hold a statement of the same label.
-        if (immediate && design->getInstance(name)) name = NLName();
+      // A concurrent assertion in a loop is one assertion for each turn,
+      // named after the values of the loop variables.
+      std::vector<LoopValues> turns {{}};
+      if constexpr (!immediate) {
+        if (auto counted = constantLoopTurns(around, block)) turns = std::move(*counted);
       }
-      auto* instance = SNLInstance::create(design, model, name);
-      NLDB0::setFormalProperty(instance, property);
-      connectInstanceTermBits(instance, NLDB0::getFormalPropertyData(model), data);
-      annotateSourceInfo(instance, getSourceRange(*assertion));
-      bindLiveASTLink(instance, block);
+      for (const auto& turn : turns) {
+        NLName name;
+        if (syntax.label) {
+          auto label = std::string(syntax.label->name.valueText());
+          for (const auto& [variable, value] : turn) label += "_" + std::to_string(value);
+          if (isInsideGenerateScope(block) ||
+              block.getParentScope()->asSymbol().kind == SymbolKind::CheckerInstanceBody)
+            label = sanitizeName(block.getParentScope()->asSymbol().getHierarchicalPath() + "." + label);
+          name = NLName(label);
+          // Two blocks may hold a statement of the same label, and so may two
+          // calls of one function.
+          for (size_t next = 1; site.caller && design->getInstance(name); ++next)
+            name = NLName(label + "_" + std::to_string(next));
+          if (design->getInstance(name)) name = NLName();
+        }
+        auto* instance = SNLInstance::create(design, model, name);
+        NLDB0::setFormalProperty(instance, property);
+        connectInstanceTermBits(instance, NLDB0::getFormalPropertyData(model), data);
+        // An assertion of a function stands where the function is called.
+        annotateSourceInfo(instance,
+            site.caller ? getSourceRange(*site.caller) : getSourceRange(*assertion));
+        bindLiveASTLink(instance, block);
+        if (liveASTLink_) liveASTLink_->bindAssertion(instance, {assertion, site.caller, turn});
+      }
     };
-    for (const auto* assertion : statements.assertions) capture(assertion, {});
-    for (const auto& site : immediates.sites) capture(site.assertion, site.around);
+    for (const auto& site : found.sites) {
+      if (site.concurrent) capture(site.concurrent, site);
+      // An initial block keeps the assertions that its evaluation at load
+      // time left to the run.
+      else if (options_.preserveAssertions &&
+               (!initial || runtimeInitialAssertions_.contains(site.immediate))) {
+        capture(site.immediate, site);
+        if (site.caller) reached.insert(site.immediate);
+      }
+    }
   };
   visitElaboratedNonGenerateMembers(body, collect);
+  if (!options_.preserveAssertions) return;
+  // An assertion of a function or a task of the module that no block reaches
+  // is not checked: it is named, not left out in silence.
+  auto unreached = [&](const Symbol& symbol) {
+    if (symbol.kind != SymbolKind::Subroutine) return;
+    symbol.as<slang::ast::SubroutineSymbol>().getBody().visit(slang::ast::makeVisitor(
+      [&](auto& visitor, const slang::ast::ImmediateAssertionStatement& assertion) {
+        if (!reached.contains(&assertion))
+          reportUnsupportedWarning("incomplete_immediate_assertion",
+              "immediate assertion is not captured: no statement of a procedural block calls `" +
+                std::string(symbol.name) + "`",
+              getSourceRange(assertion));
+        visitor.visitDefault(assertion);
+      }));
+  };
+  visitElaboratedNonGenerateMembers(body, unreached);
 }
 
 // Runs an initial block that checks constants with variables of its own, which
@@ -2166,6 +2332,10 @@ void SNLSVConstructorImpl::createContinuousAssigns(SNLDesign* design, const Inst
             visitScope(*entry);
           }
         }
+        continue;
+      }
+      if (sym.kind == SymbolKind::CheckerInstance && options_.preserveAssertions) {
+        visitScope(sym.as<slang::ast::CheckerInstanceSymbol>().body);
         continue;
       }
       std::optional<slang::ast::NamedValueExpression> netInitializerLhs;

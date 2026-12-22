@@ -158,9 +158,23 @@ bool SNLSVConstructorImpl::isIgnorableSequentialStatementTree(const Statement& s
   }
   if (current->kind == slang::ast::StatementKind::List) {
     const auto& list = current->as<slang::ast::StatementList>().list;
+    // The variables of a `for` header are declared next to their loop.
+    std::vector<const slang::ast::ValueSymbol*> loopVariables;
+    for (const auto* item : list) {
+      if (item && item->kind == slang::ast::StatementKind::ForLoop) {
+        const auto& loop = item->as<slang::ast::ForLoopStatement>();
+        loopVariables.insert(loopVariables.end(), loop.loopVars.begin(), loop.loopVars.end());
+      }
+    }
     for (const auto* item : list) {
       if (!item) {
         continue; // LCOV_EXCL_LINE
+      }
+      if (item->kind == slang::ast::StatementKind::VariableDeclaration &&
+          std::find(loopVariables.begin(), loopVariables.end(),
+                    &item->as<slang::ast::VariableDeclStatement>().symbol) !=
+            loopVariables.end()) {
+        continue;
       }
       if (!isIgnorableSequentialStatementTree(*item)) {
         return false;
@@ -179,6 +193,23 @@ bool SNLSVConstructorImpl::isIgnorableSequentialStatementTree(const Statement& s
   if (current->kind == slang::ast::StatementKind::VariableDeclaration) {
     const auto& declStmt = current->as<slang::ast::VariableDeclStatement>();
     return declStmt.symbol.getInitializer() == nullptr;
+  }
+  if (current->kind == slang::ast::StatementKind::ForLoop) {
+    // A loop over variables of its own header whose body only holds
+    // assertions: it writes nothing of the design.
+    const auto& loop = current->as<slang::ast::ForLoopStatement>();
+    bool local = !loop.loopVars.empty();
+    for (const auto* step : loop.steps) {
+      step->visit(slang::ast::makeVisitor(
+        [&](auto& visitor, const slang::ast::NamedValueExpression& named) {
+          local = local && std::find(loop.loopVars.begin(), loop.loopVars.end(),
+                                     &named.symbol) != loop.loopVars.end();
+          visitor.visitDefault(named);
+        },
+        [&](auto&, const slang::ast::HierarchicalValueExpression&) { local = false; },
+        [&](auto&, const slang::ast::CallExpression&) { local = false; }));
+    }
+    return local && isIgnorableSequentialStatementTree(loop.body);
   }
   if (current->kind == slang::ast::StatementKind::Case) {
     const auto& caseStmt = current->as<slang::ast::CaseStatement>();
@@ -290,6 +321,9 @@ bool SNLSVConstructorImpl::analyzeConfigurationInitialStatement(
   std::string& failureReason) {
   const Statement* current = unwrapStatement(stmt);
   if (!current || current->kind == slang::ast::StatementKind::Empty) return true;
+  // Kept as a formal property, whose reader says whether it can be checked.
+  if (current->kind == slang::ast::StatementKind::ConcurrentAssertion &&
+      options_.preserveAssertions) return true;
   if (current->kind == slang::ast::StatementKind::List) {
     for (const auto* item : current->as<slang::ast::StatementList>().list) {
       if (item && !analyzeConfigurationInitialStatement(
@@ -326,6 +360,14 @@ bool SNLSVConstructorImpl::analyzeConfigurationInitialStatement(
           "discarding non-structural conditional in configuration-check initial block",
           getSourceRange(*current));
         return true;
+      }
+      if (options_.preserveAssertions) {
+        // Either branch may run: the assertions of both are kept, each with
+        // the condition that leads to it.
+        return analyzeConfigurationInitialStatement(
+                 conditional.ifTrue, evaluatedIterations, failureReason) &&
+               (!conditional.ifFalse || analyzeConfigurationInitialStatement(
+                 *conditional.ifFalse, evaluatedIterations, failureReason));
       }
       failureReason = "configuration condition is not statically decidable";
       return false;
@@ -384,13 +426,21 @@ bool SNLSVConstructorImpl::analyzeConfigurationInitialStatement(
   if (current->kind == slang::ast::StatementKind::ImmediateAssertion) {
     const auto& assertion =
       current->as<slang::ast::ImmediateAssertionStatement>();
-    if (assertion.assertionKind != slang::ast::AssertionKind::Assert ||
-        assertion.isDeferred || assertion.isFinal) {
+    int64_t conditionValue = 0;
+    const bool plain = assertion.assertionKind == slang::ast::AssertionKind::Assert &&
+                       !assertion.isDeferred && !assertion.isFinal;
+    if (options_.preserveAssertions &&
+        (!plain || !evaluateConfigurationConstant(assertion.cond, conditionValue))) {
+      // A check of the start of the design: it is captured as a formal
+      // property, and its action blocks say nothing to a proof.
+      runtimeInitialAssertions_.insert(current);
+      return true;
+    }
+    if (!plain) {
       failureReason =
         "unsupported immediate assertion kind in configuration-check initial block";
       return false;
     }
-    int64_t conditionValue = 0;
     if (!evaluateConfigurationConstant(assertion.cond, conditionValue)) {
       const bool passActionIsNonStructural =
         !assertion.ifTrue ||
@@ -1045,7 +1095,7 @@ const slang::ast::TimedStatement* SNLSVConstructorImpl::findTimedStatement(const
     return nullptr; // LCOV_EXCL_LINE
   }
   if (current->kind == slang::ast::StatementKind::Timed) {
-    return &current->as<slang::ast::TimedStatement>();
+    return resolveEventControl(current->as<slang::ast::TimedStatement>());
   }
   if (current->kind == slang::ast::StatementKind::List) {
     const auto& list = current->as<slang::ast::StatementList>().list;
@@ -1074,7 +1124,7 @@ const slang::ast::TimedStatement* SNLSVConstructorImpl::findTimedStatement(const
       break;
     }
     if (!unsupportedStatement) {
-      return timedStatement;
+      return timedStatement ? resolveEventControl(*timedStatement) : nullptr;
     }
     std::ostringstream reason;
     reason << "Unsupported statement list while extracting sequential timing control"
@@ -1100,6 +1150,70 @@ const slang::ast::TimedStatement* SNLSVConstructorImpl::findTimedStatement(const
     reason.str(),
     getSourceRange(*current));
   return nullptr;
+}
+
+const slang::ast::TimedStatement* SNLSVConstructorImpl::resolveEventControl(
+  const slang::ast::TimedStatement& timed) {
+  const auto [resolved, isNew] = resolvedEventControls_.emplace(&timed, &timed);
+  if (!isNew) {
+    return resolved->second;
+  }
+  // IEEE 1800-2017, 14.13: a block that waits for the name of a clocking
+  // block runs once the registers of the clocking event have their new
+  // values. A register on the clocking event reads the values before it, so
+  // the name is refused rather than built as that event.
+  const auto refuseClockingBlockName = [this](const slang::ast::SignalEventControl& event) {
+    if (event.expr.kind != slang::ast::ExpressionKind::ArbitrarySymbol ||
+        event.expr.as<slang::ast::ArbitrarySymbolExpression>().symbol->kind !=
+          SymbolKind::ClockingBlock) {
+      return false;
+    }
+    reportUnsupportedError(
+      "Unsupported event control: the name of a clocking block (the block reads "
+      "the values after the clocking event, IEEE 1800-2017 14.13)",
+      getSourceRange(event));
+    return true;
+  };
+  const auto& timing = timed.timing;
+  if (timing.kind == slang::ast::TimingControlKind::SignalEvent) {
+    const auto& event = timing.as<slang::ast::SignalEventControl>();
+    if (!refuseClockingBlockName(event) && event.iffCondition &&
+        (event.edge == slang::ast::EdgeKind::PosEdge ||
+         event.edge == slang::ast::EdgeKind::NegEdge)) {
+      // IEEE 1800-2017, 9.4.2.3: the event counts only when the condition is
+      // true, so the statement runs under it like under an `if`, and what it
+      // assigns keeps its value at the other edges.
+      const auto* condition =
+        resolvedEventControlNodes_.emplace<slang::ast::ConditionalStatement::Condition>(
+          slang::ast::ConditionalStatement::Condition{event.iffCondition});
+      const auto* body = resolvedEventControlNodes_.emplace<slang::ast::ConditionalStatement>(
+        std::span<const slang::ast::ConditionalStatement::Condition>(condition, 1),
+        slang::ast::UniquePriorityCheck::None,
+        timed.stmt,
+        nullptr,
+        timed.stmt.sourceRange);
+      resolved->second = resolvedEventControlNodes_.emplace<slang::ast::TimedStatement>(
+        timing, *body, timed.sourceRange);
+    }
+  } else if (timing.kind == slang::ast::TimingControlKind::EventList) {
+    for (const auto* item : timing.as<slang::ast::EventListControl>().events) {
+      if (!item || item->kind != slang::ast::TimingControlKind::SignalEvent) {
+        continue; // LCOV_EXCL_LINE
+      }
+      const auto& event = item->as<slang::ast::SignalEventControl>();
+      // In a list the condition belongs to its own event only (IEEE
+      // 1800-2017, 9.4.2.3): it is not built from the one clock and one
+      // asynchronous control of a list, so the list is refused rather than
+      // built without it.
+      if (!refuseClockingBlockName(event) && event.iffCondition) {
+        reportUnsupportedError(
+          "Unsupported event list: an event with `iff` beside other events "
+          "(the condition would hold for that event only)",
+          getSourceRange(*item));
+      }
+    }
+  }
+  return resolved->second;
 }
 
 bool SNLSVConstructorImpl::extractAssignment(const Statement& stmt, const Expression*& lhs, AssignAction& action) const {

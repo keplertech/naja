@@ -253,6 +253,7 @@ void SNLSVConstructorImpl::construct(const SNLSVConstructor::Paths& paths) {
   diagnosticsReportFinalized_ = false;
   warnedUninferredMemorySymbols_.clear();
   handledInitialBlocks_.clear();
+  resolvedEventControls_.clear();
   readMemoryImages_.clear();
   readValueSymbols_.reset();
   loweredNetInitializers_.clear();
@@ -1382,6 +1383,10 @@ void SNLSVConstructorImpl::createNets(SNLDesign* design, const InstanceBodySymbo
         }
         continue;
       }
+      if (sym.kind == SymbolKind::CheckerInstance && options_.preserveAssertions) {
+        visitScope(sym.as<slang::ast::CheckerInstanceSymbol>().body);
+        continue;
+      }
       if (sym.kind != SymbolKind::Net && sym.kind != SymbolKind::Variable) {
         continue;
       }
@@ -1538,6 +1543,10 @@ void SNLSVConstructorImpl::createInstances(SNLDesign* design, const InstanceBody
             visitScope(*entry);
           }
         }
+        continue;
+      }
+      if (sym.kind == SymbolKind::CheckerInstance && options_.preserveAssertions) {
+        visitScope(sym.as<slang::ast::CheckerInstanceSymbol>().body);
         continue;
       }
       if (sym.kind == SymbolKind::InstanceArray) {

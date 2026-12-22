@@ -95,6 +95,7 @@
 #include "slang/ast/statements/LoopStatements.h"
 #include "slang/ast/statements/MiscStatements.h"
 #include "slang/ast/symbols/BlockSymbols.h"
+#include "slang/ast/symbols/CheckerSymbols.h"
 #include "slang/ast/symbols/CompilationUnitSymbols.h"
 #include "slang/ast/symbols/InstanceSymbols.h"
 #include "slang/ast/symbols/MemberSymbols.h"
@@ -976,6 +977,14 @@ class SNLSVConstructorImpl {
               visitElaboratedNonGenerateMembers(*entry, visitor);
             }
           }
+          continue;
+        }
+        // The body of a checker instance is elaborated in place, like a
+        // generate block: its variables, procedures and assertions become
+        // those of the module that holds the instance.
+        if (sym.kind == SymbolKind::CheckerInstance && options_.preserveAssertions) {
+          visitElaboratedNonGenerateMembers(
+            sym.as<slang::ast::CheckerInstanceSymbol>().body, visitor);
           continue;
         }
         visitor(sym);
@@ -2610,6 +2619,11 @@ class SNLSVConstructorImpl {
       const std::unordered_set<const slang::ast::ValueSymbol*>* ignoredSymbols = nullptr) const;
 
     const slang::ast::TimedStatement* findTimedStatement(const Statement& stmt);
+    // The timed statement as IEEE 1800-2017 reads its event control: an edge
+    // with `iff` runs the statement only when the condition is true
+    // (9.4.2.3). The name of a clocking block is refused (14.13).
+    const slang::ast::TimedStatement* resolveEventControl(
+      const slang::ast::TimedStatement& timed);
 
     bool extractAssignment(const Statement& stmt, const Expression*& lhs, AssignAction& action) const;
 
@@ -3638,36 +3652,76 @@ class SNLSVConstructorImpl {
       const char* extraControl1TermName = nullptr,
       const Symbol* astSymbol = nullptr);
 
-    struct ConcurrentAssertionVisitor {
-      std::vector<const slang::ast::ConcurrentAssertionStatement*> assertions;
-      template<typename T> void visit(const T& stmt) {
-        if constexpr (std::is_same_v<T, Statement>) stmt.visit(*this);
-        else if constexpr (std::is_same_v<T, slang::ast::ConcurrentAssertionStatement>)
-          assertions.push_back(&stmt);
-        else if constexpr (requires { stmt.visitStmts(*this); }) stmt.visitStmts(*this);
-      }
-    };
-
-    // Immediate assertions of a procedural block, each with the statements
-    // around it: their conditions decide whether it is reached.
-    struct ImmediateAssertionVisitor {
+    // The assertion statements of a procedural block, in the order of the
+    // block, each with the statements around it: their conditions decide
+    // whether it is reached. With `functions`, an immediate assertion of a
+    // function comes once for each statement of the block that calls the
+    // function: `caller`, with the expressions of that statement in `roots`.
+    struct AssertionSiteVisitor {
       struct Site {
-        const slang::ast::ImmediateAssertionStatement* assertion {nullptr};
+        const slang::ast::ImmediateAssertionStatement* immediate {nullptr};
+        const slang::ast::ConcurrentAssertionStatement* concurrent {nullptr};
+        const Statement* caller {nullptr};
+        std::vector<const Expression*> roots;
         std::vector<const Statement*> around;
+      };
+      // The expressions that a statement holds itself.
+      struct Roots {
+        std::vector<const Expression*> found;
+        template<typename T> void visit(const T& node) {
+          if constexpr (std::is_base_of_v<Expression, T>) found.push_back(&node);
+        }
       };
       std::vector<Site> sites;
       std::vector<const Statement*> around;
+      bool functions {false};
       template<typename T> void visit(const T& stmt) {
         if constexpr (std::is_same_v<T, Statement>) stmt.visit(*this);
         else {
           if constexpr (std::is_same_v<T, slang::ast::ImmediateAssertionStatement>)
-            sites.push_back({&stmt, around});
+            sites.push_back({&stmt, nullptr, nullptr, {}, around});
+          if constexpr (std::is_same_v<T, slang::ast::ConcurrentAssertionStatement>)
+            sites.push_back({nullptr, &stmt, nullptr, {}, around});
+          else if constexpr (requires(Roots& roots) { stmt.visitExprs(roots); }) {
+            if (functions) called(stmt);
+          }
           if constexpr (requires { stmt.visitStmts(*this); }) {
             around.push_back(&stmt);
             stmt.visitStmts(*this);
             around.pop_back();
           }
         }
+      }
+      // The immediate assertions of the functions that `stmt` calls, and of
+      // those that they call, in the order of their statements.
+      template<typename T> void called(const T& stmt) {
+        Roots roots;
+        stmt.visitExprs(roots);
+        std::vector<const slang::ast::ImmediateAssertionStatement*> held;
+        std::unordered_set<const slang::ast::SubroutineSymbol*> seen;
+        std::function<void(const slang::ast::CallExpression&)> follow =
+          [&](const slang::ast::CallExpression& call) {
+            if (call.isSystemCall() || call.subroutine.index() != 0) return;
+            const auto* callee = std::get<0>(call.subroutine);
+            if (!seen.insert(callee).second) return;
+            callee->getBody().visit(slang::ast::makeVisitor(
+              [&](auto& visitor, const slang::ast::ImmediateAssertionStatement& inner) {
+                held.push_back(&inner);
+                visitor.visitDefault(inner);
+              },
+              [&](auto& visitor, const slang::ast::CallExpression& inner) {
+                follow(inner);
+                visitor.visitDefault(inner);
+              }));
+          };
+        for (const auto* root : roots.found)
+          root->visit(slang::ast::makeVisitor(
+            [&](auto& visitor, const slang::ast::CallExpression& call) {
+              follow(call);
+              visitor.visitDefault(call);
+            }));
+        for (const auto* inner : held)
+          sites.push_back({inner, nullptr, &stmt, roots.found, around});
       }
     };
 
@@ -3848,6 +3902,13 @@ class SNLSVConstructorImpl {
       inferredMemorySequentialBlocks_ {};
     std::unordered_set<const slang::ast::ValueSymbol*> warnedUninferredMemorySymbols_ {};
     std::unordered_set<const slang::ast::ProceduralBlockSymbol*> handledInitialBlocks_ {};
+    // The answers of resolveEventControl(), and the statements it builds.
+    std::unordered_map<const slang::ast::TimedStatement*, const slang::ast::TimedStatement*>
+      resolvedEventControls_ {};
+    slang::BumpAllocator resolvedEventControlNodes_ {};
+    // The immediate assertions of initial blocks that are not decided at load
+    // time: with preserveAssertions they are captured as formal properties.
+    std::unordered_set<const Statement*> runtimeInitialAssertions_ {};
     std::unordered_map<const slang::ast::CallExpression*, ReadMemoryImage> readMemoryImages_ {};
     std::optional<std::unordered_set<const slang::ast::ValueSymbol*>> readValueSymbols_ {};
     std::unordered_map<SNLBitNet*, DFFInitBit> dffInitDigitByOutputBit_ {};

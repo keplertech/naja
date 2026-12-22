@@ -1147,10 +1147,20 @@ bool SNLSVConstructorImpl::isIgnorableLoweringCoverageMember(const Symbol& sym) 
     case SymbolKind::Sequence:
     case SymbolKind::Property:
     case SymbolKind::ElabSystemTask:
+    // The uses of a `let` are already expanded where they stand.
+    case SymbolKind::LetDecl:
       return true;
+    // A checker is elaborated where it is instantiated, with the arguments
+    // of the instance in the place of its ports.
+    case SymbolKind::Checker:
+    case SymbolKind::AssertionPort:
+      return options_.preserveAssertions;
     case SymbolKind::ClockingBlock:
-      // An event-only block is assertion context, not executable RTL.
-      return sym.as<slang::ast::ClockingBlockSymbol>().members().empty();
+      // An event-only block is assertion context, not executable RTL. So are
+      // the signals of a block when assertions are kept: a property reads
+      // them through the block.
+      return options_.preserveAssertions ||
+             sym.as<slang::ast::ClockingBlockSymbol>().members().empty();
     default:
       return false;
   }
@@ -1221,6 +1231,46 @@ void SNLSVConstructorImpl::validateLoweringCoverage(
             LoweringCoverageScope::GenerateBody);
         }
       }
+      continue;
+    }
+
+    if (sym.kind == SymbolKind::InstanceArray) {
+      // An array of checker instances is not elaborated: it is refused
+      // rather than left out.
+      const Symbol* element = &sym;
+      while (element && element->kind == SymbolKind::InstanceArray) {
+        const auto& elements = element->as<slang::ast::InstanceArraySymbol>().elements;
+        element = elements.empty() ? nullptr : elements.front();
+      }
+      if (element && element->kind == SymbolKind::CheckerInstance) {
+        reportUnsupportedError("Unsupported checker '" +
+            std::string(element->as<slang::ast::CheckerInstanceSymbol>().body.checker.name) +
+            "' in module '" + moduleName + "': an array of instances", getSourceRange(sym));
+        continue;
+      }
+    }
+
+    if (sym.kind == SymbolKind::CheckerInstance && options_.preserveAssertions) {
+      const auto& checker = sym.as<slang::ast::CheckerInstanceSymbol>().body;
+      // What the elaboration in place does not give its meaning to.
+      for (const auto& member : checker.members()) {
+        const char* refused = nullptr;
+        if (member.kind == SymbolKind::Variable &&
+            member.as<slang::ast::VariableSymbol>().flags.has(
+              slang::ast::VariableFlags::CheckerFreeVariable) &&
+            member.as<slang::ast::VariableSymbol>().flags.has(slang::ast::VariableFlags::Const))
+          refused = "a `rand const` variable, a free value that never changes";
+        else if (member.kind == SymbolKind::ProceduralBlock &&
+                 member.as<slang::ast::ProceduralBlockSymbol>().procedureKind ==
+                   slang::ast::ProceduralBlockKind::AlwaysLatch)
+          refused = "an always_latch procedure";
+        else if (member.kind == SymbolKind::FormalArgument)
+          refused = "an output port";
+        if (refused)
+          reportUnsupportedError("Unsupported checker '" + std::string(checker.checker.name) +
+              "' in module '" + moduleName + "': " + refused, getSourceRange(member));
+      }
+      validateLoweringCoverage(design, checker, moduleName, LoweringCoverageScope::GenerateBody);
       continue;
     }
 

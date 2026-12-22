@@ -34326,14 +34326,440 @@ TEST_F(SNLSVConstructorTestSimple, parseSequentialTimingMissingUnsupported) {
 }
 
 TEST_F(SNLSVConstructorTestSimple, parseSequentialConcurrentAssertionActivationUnsupported) {
+  // `always assert property (...)` was refused: it is now kept as a formal
+  // property, like the same assertion written as a module item.
   SNLSVConstructor constructor(library_);
   SNLSVConstructor::ConstructOptions options;
   options.preserveAssertions = true;
   std::filesystem::path benchmarksPath(SNL_SV_BENCHMARKS_PATH);
-  expectUnsupportedConstruct(constructor,
+  constructor.construct(
     benchmarksPath / "seq_concurrent_assertion_ignored" /
-    "seq_concurrent_assertion_ignored.sv",
-    {"Cannot capture concurrent assertion", "only module-level"}, options);
+    "seq_concurrent_assertion_ignored.sv", options);
+  auto* top = library_->getSNLDesign(NLName("seq_concurrent_assertion_ignored"));
+  ASSERT_NE(nullptr, top);
+  size_t count = 0;
+  for (auto* instance : top->getInstances()) {
+    if (!NLDB0::isFormalProperty(instance->getModel())) continue;
+    ++count;
+    const auto property = NLDB0::getFormalProperty(instance);
+    EXPECT_EQ(NLDB0::FormalProperty::Kind::Assert, property.kind);
+    EXPECT_EQ("@(posedge clk) d |-> d", property.text);
+  }
+  EXPECT_EQ(1u, count);
+}
+
+TEST_F(SNLSVConstructorTestSimple, FormalPropertiesFromProceduralCodeAndFunctions) {
+  const auto source = writeSVTestFile("formal_procedural_assertions", R"(
+module top(input logic clk, rst, a, b, input logic [3:0] data, output logic q, r, w);
+  let both(x, y) = x & y;
+  clocking cb @(posedge clk);
+    input a;
+    input #2 b;
+  endclocking
+  function automatic logic same(input logic x, input logic y);
+    in_fn: assert (x == y || !x);
+    return x == y;
+  endfunction
+  function automatic logic unused(input logic x);
+    not_called: assert (x);
+    return x;
+  endfunction
+  always_ff @(posedge clk) begin
+    if (rst) q <= 1'b0;
+    else begin
+      q <= a;
+      if (b) in_block: assert property (a |=> q);
+      r <= same(a, b);
+    end
+    for (int i = 0; i < 2; i++)
+      for (int j = 3; j >= 2; j--)
+        turn: assert property (data[i] |-> data[j]);
+    for (int i = 0; i < data; i++)
+      bound: assert property (data[0]);
+  end
+  always_comb begin
+    w = 1'b0;
+    if (same(b, a)) w = 1'b1;
+  end
+  always @(posedge clk)
+    for (int i = 0; i < 2; i++)
+      alone: assert property (data[i] |-> data[i]);
+  limit: restrict property (@(posedge clk) both(a, b) |-> q);
+  seen: cover sequence (@(posedge clk) a ##1 b);
+  sampled: assert property (@(cb) cb.a |=> q);
+  skewed: assert property (@(cb) cb.b |-> q);
+  initial begin
+    at_start: assert (!q);
+    if (a) at_start_if: assume (b);
+    fixed: assert (1'b1);
+  end
+  final at_end: assert (q);
+endmodule
+)");
+  using P = NLDB0::FormalProperty;
+  SNLSVConstructor::ConstructOptions options;
+  options.preserveAssertions = true;
+  options.keepASTLink = true;
+  options.diagnosticsReportPath = source.parent_path() / "diagnostics.log";
+  SNLSVConstructor constructor(library_);
+  constructor.construct(source, options);
+  auto* top = library_->getSNLDesign(NLName("top"));
+  ASSERT_NE(nullptr, top);
+  const auto* link = SNLSVLiveASTLinkRegistry::get(library_->getDB());
+  ASSERT_NE(nullptr, link);
+  const auto boundNets = [&](SNLInstance* check) {
+    std::set<SNLBitNet*> nets;
+    const auto* data = NLDB0::getFormalPropertyData(check->getModel());
+    for (const auto& binding : NLDB0::getFormalProperty(check).bindings)
+      for (size_t bit = 0; bit < binding.width; ++bit)
+        nets.insert(check->getInstTerm(data->getBit(binding.offset + bit))->getNet());
+    return nets;
+  };
+  const auto scalar = [&](const char* name) -> SNLBitNet* { return top->getScalarNet(NLName(name)); };
+  const auto named = [&](const char* name) {
+    auto* instance = top->getInstance(NLName(name));
+    EXPECT_NE(nullptr, instance) << name;
+    return instance;
+  };
+
+  // A concurrent assertion of a block: its text, with the event control of
+  // the block and the conditions around it bound next to what it reads.
+  auto* check = named("in_block");
+  ASSERT_NE(nullptr, check);
+  auto property = NLDB0::getFormalProperty(check);
+  EXPECT_EQ(P::Kind::Assert, property.kind);
+  EXPECT_EQ("a |=> q", property.text);
+  auto nets = boundNets(check);
+  for (const char* name : {"clk", "rst", "a", "b", "q"}) EXPECT_TRUE(nets.contains(scalar(name))) << name;
+  const auto* assertion = link->getAssertion(check);
+  ASSERT_NE(nullptr, assertion);
+  EXPECT_NE(nullptr, assertion->statement);
+  EXPECT_EQ(nullptr, assertion->caller);
+  EXPECT_TRUE(assertion->loopValues.empty());
+
+  // One property for each turn of the loops around an assertion, with the
+  // values of the loop variables; one alone when a bound is not a constant.
+  const std::pair<const char*, std::pair<int64_t, int64_t>> turns[] = {
+      {"turn_0_3", {0, 3}}, {"turn_0_2", {0, 2}}, {"turn_1_3", {1, 3}}, {"turn_1_2", {1, 2}}};
+  for (const auto& [name, values] : turns) {
+    check = named(name);
+    ASSERT_NE(nullptr, check);
+    assertion = link->getAssertion(check);
+    ASSERT_NE(nullptr, assertion);
+    ASSERT_EQ(2u, assertion->loopValues.size()) << name;
+    EXPECT_EQ(values.first, assertion->loopValues[0].second) << name;
+    EXPECT_EQ(values.second, assertion->loopValues[1].second) << name;
+    EXPECT_TRUE(boundNets(check).contains(top->getBusNet(NLName("data"))->getBit(3)));
+  }
+  check = named("bound");
+  ASSERT_NE(nullptr, check);
+  EXPECT_TRUE(link->getAssertion(check)->loopValues.empty());
+  // A block that only holds a loop of assertions builds nothing else.
+  EXPECT_NE(nullptr, top->getInstance(NLName("alone_0")));
+  EXPECT_NE(nullptr, top->getInstance(NLName("alone_1")));
+
+  // A restriction is an assumption and a cover of a sequence is a cover; the
+  // statement text keeps the keyword. A `let` is expanded where it is used.
+  check = named("limit");
+  ASSERT_NE(nullptr, check);
+  property = NLDB0::getFormalProperty(check);
+  EXPECT_EQ(P::Kind::Assume, property.kind);
+  EXPECT_NE(std::string::npos, property.statementText.find("restrict property"));
+  nets = boundNets(check);
+  for (const char* name : {"clk", "a", "b", "q"}) EXPECT_TRUE(nets.contains(scalar(name))) << name;
+  check = named("seen");
+  ASSERT_NE(nullptr, check);
+  property = NLDB0::getFormalProperty(check);
+  EXPECT_EQ(P::Kind::Cover, property.kind);
+  EXPECT_NE(std::string::npos, property.statementText.find("cover sequence"));
+
+  // An assertion of a function: one property for each statement of a block
+  // that calls the function, with what that statement reads.
+  check = named("in_fn");
+  ASSERT_NE(nullptr, check);
+  property = NLDB0::getFormalProperty(check);
+  EXPECT_EQ(P::Kind::Assert, property.kind);
+  EXPECT_EQ("x == y || !x", property.text);
+  nets = boundNets(check);
+  for (const char* name : {"clk", "rst", "a", "b"}) EXPECT_TRUE(nets.contains(scalar(name))) << name;
+  assertion = link->getAssertion(check);
+  ASSERT_NE(nullptr, assertion);
+  EXPECT_NE(nullptr, assertion->caller);
+  check = named("in_fn_1");
+  ASSERT_NE(nullptr, check);
+  nets = boundNets(check);
+  EXPECT_FALSE(nets.contains(scalar("clk")));
+  EXPECT_TRUE(nets.contains(scalar("a")));
+  EXPECT_NE(link->getAssertion(check)->caller, assertion->caller);
+  EXPECT_EQ(link->getAssertion(check)->statement, assertion->statement);
+  EXPECT_EQ(nullptr, top->getInstance(NLName("not_called")));
+
+  // A signal read through a clocking block is bound under that name to the
+  // signal itself; one with another input skew than #1step is not bound.
+  check = named("sampled");
+  ASSERT_NE(nullptr, check);
+  property = NLDB0::getFormalProperty(check);
+  const auto sampled = std::find_if(property.bindings.begin(), property.bindings.end(),
+      [](const auto& binding) { return binding.name == "cb.a"; });
+  ASSERT_NE(property.bindings.end(), sampled);
+  EXPECT_EQ(scalar("a"), check->getInstTerm(NLDB0::getFormalPropertyData(check->getModel())
+      ->getBit(sampled->offset))->getNet());
+  check = named("skewed");
+  ASSERT_NE(nullptr, check);
+  property = NLDB0::getFormalProperty(check);
+  EXPECT_TRUE(std::none_of(property.bindings.begin(), property.bindings.end(),
+      [](const auto& binding) { return binding.name == "cb.b"; }));
+
+  // An initial block keeps the assertions that are not decided at load
+  // time, and a final block keeps its own.
+  check = named("at_start");
+  ASSERT_NE(nullptr, check);
+  EXPECT_TRUE(boundNets(check).contains(scalar("q")));
+  check = named("at_start_if");
+  ASSERT_NE(nullptr, check);
+  EXPECT_EQ(P::Kind::Assume, NLDB0::getFormalProperty(check).kind);
+  nets = boundNets(check);
+  EXPECT_TRUE(nets.contains(scalar("a")));
+  EXPECT_TRUE(nets.contains(scalar("b")));
+  EXPECT_EQ(nullptr, top->getInstance(NLName("fixed")));
+  EXPECT_NE(nullptr, top->getInstance(NLName("at_end")));
+
+  const auto report = readTextFile(*options.diagnosticsReportPath);
+  EXPECT_NE(std::string::npos, report.find(
+      "signal of a clocking block with another input skew than #1step: b"));
+  EXPECT_NE(std::string::npos, report.find(
+      "immediate assertion is not captured: no statement of a procedural block calls `unused`"));
+
+  // An expect statement is refused, by its name.
+  const auto waiting = writeSVTestFile("formal_expect", R"(
+module top(input logic clk, a, output logic q);
+  always_ff @(posedge clk) q <= a;
+  initial begin
+    @(posedge clk);
+    expect (@(posedge clk) a |=> q);
+  end
+endmodule
+)");
+  auto* otherLibrary = NLLibrary::create(library_->getDB(), NLName("EXPECT"));
+  SNLSVConstructor refusing(otherLibrary);
+  SNLSVConstructor::ConstructOptions kept;
+  kept.preserveAssertions = true;
+  expectUnsupportedConstruct(refusing, waiting,
+      {"Cannot capture concurrent assertion", "an expect statement"}, kept);
+}
+
+TEST_F(SNLSVConstructorTestSimple, FormalPropertiesFromCheckerInstances) {
+  const std::string text = R"(
+checker follows(logic x, logic y, event clock);
+  logic seen = 1'b0;
+  rand bit pick;
+  always_ff @clock seen <= seen | x;
+  a_follow: assert property (@clock x |=> y);
+  a_seen: assert property (@clock pick && x |=> seen);
+endchecker
+module top(input logic clk, a, output logic q);
+  always_ff @(posedge clk) q <= a;
+  follows u_one(a, q, posedge clk);
+  for (genvar g = 0; g < 1; g++) begin : lane
+    follows u_two(q, a, posedge clk);
+  end
+endmodule
+)";
+  const auto source = writeSVTestFile("formal_checkers", text);
+  SNLSVConstructor::ConstructOptions options;
+  options.preserveAssertions = true;
+  SNLSVConstructor constructor(library_);
+  constructor.construct(source, options);
+  auto* top = library_->getSNLDesign(NLName("top"));
+  ASSERT_NE(nullptr, top);
+  // The body of each instance is built in the module: its variables are nets
+  // of the module and its assertions are properties of the module, all named
+  // after the instance. The arguments stand where the ports are read.
+  for (const std::string instance : {"top_u_one_", "top_lane_0_u_two_"}) {
+    EXPECT_NE(nullptr, top->getNet(NLName(instance + "seen"))) << instance;
+    auto* pick = top->getScalarNet(NLName(instance + "pick"));
+    ASSERT_NE(nullptr, pick) << instance;
+    // A free variable has no driver: it is an input of a proof.
+    for (auto* component : pick->getComponents()) {
+      auto* instTerm = dynamic_cast<SNLInstTerm*>(component);
+      ASSERT_NE(nullptr, instTerm);
+      EXPECT_TRUE(NLDB0::isFormalProperty(instTerm->getInstance()->getModel()));
+    }
+    auto* check = top->getInstance(NLName(instance + "a_follow"));
+    ASSERT_NE(nullptr, check) << instance;
+    const auto property = NLDB0::getFormalProperty(check);
+    EXPECT_EQ("@clock x |=> y", property.text);
+    std::set<std::string> bound;
+    for (const auto& binding : property.bindings) bound.insert(binding.name);
+    EXPECT_EQ((std::set<std::string>{"clk", "a", "q"}), bound);
+    EXPECT_NE(nullptr, top->getInstance(NLName(instance + "a_seen")));
+  }
+
+  // Without assertions kept a checker instance is not elaborated.
+  auto* plainLibrary = NLLibrary::create(library_->getDB(), NLName("PLAIN"));
+  SNLSVConstructor plain(plainLibrary);
+  expectUnsupportedConstruct(plain, source, {"Unsupported elaborated member", "CheckerInstance"});
+
+  // What has no model is refused by its name.
+  const std::pair<const char*, const char*> refused[] = {
+      {"rand bit pick;", "rand const bit pick;"},
+      {"logic seen = 1'b0;", "logic seen = 1'b0; always_latch if (x) seen = 1'b1;"},
+      {"event clock);", "event clock, output logic o);"},
+      {"follows u_one(a, q, posedge clk);", "follows u_one [1:0] (a, q, posedge clk);"}};
+  const char* const reasons[] = {"a `rand const` variable", "an always_latch procedure", "an output port",
+                                 "an array of instances"};
+  for (size_t i = 0; i < std::size(refused); ++i) {
+    std::string changed = text;
+    const auto position = changed.find(refused[i].first);
+    ASSERT_NE(std::string::npos, position);
+    changed.replace(position, std::string(refused[i].first).size(), refused[i].second);
+    if (i == 2) {
+      // Each instance gives the new port a net.
+      const std::string end = "posedge clk);";
+      for (auto at = changed.find(end); at != std::string::npos; at = changed.find(end, at + 1))
+        changed.replace(at, end.size(), "posedge clk, spare); ");
+      changed.insert(changed.find("  always_ff @(posedge clk) q <= a;"), "  logic spare;\n");
+    }
+    auto* library = NLLibrary::create(library_->getDB(), NLName("REFUSED" + std::to_string(i)));
+    SNLSVConstructor refusing(library);
+    expectUnsupportedConstruct(refusing,
+        writeSVTestFile("formal_checkers_refused_" + std::to_string(i), changed),
+        {"Unsupported checker 'follows' in module 'top'", reasons[i]}, options);
+  }
+}
+
+TEST_F(SNLSVConstructorTestSimple, SequentialEventControlWithIffOrClockingBlock) {
+  // An edge with `iff` runs its block only when the condition is true (IEEE
+  // 1800-2017, 9.4.2.3): the block is built like the same block on the edge
+  // alone, with its statement under an `if` on the condition.
+  const std::pair<const char*, const char*> blocks[] = {
+      {"always_ff @(posedge clk iff en) q <= a;", "always_ff @(posedge clk) if (en) q <= a;"},
+      {"always @(negedge clk iff b == 2'd1) d <= a;", "always @(negedge clk) if (b == 2'd1) d <= a;"}};
+  const std::string head = R"(
+module top(input logic clk, en, rst, a, input logic [1:0] b, output logic q, d);
+  clocking cb @(posedge clk); endclocking
+  clocking cb2 @(cb); endclocking
+  if (1) begin : g
+    clocking cb @(posedge clk); endclocking
+  end
+)";
+  std::string text = head;
+  std::string same = head;
+  for (const auto& [written, meant] : blocks) {
+    text += std::string("  ") + written + "\n";
+    same += std::string("  ") + meant + "\n";
+  }
+  SNLSVConstructor constructor(library_);
+  constructor.construct(writeSVTestFile("seq_event_iff", text + "endmodule\n"));
+  auto* top = library_->getSNLDesign(NLName("top"));
+  ASSERT_NE(nullptr, top);
+  auto* otherLibrary = NLLibrary::create(library_->getDB(), NLName("SAME"));
+  SNLSVConstructor(otherLibrary).construct(
+      writeSVTestFile("seq_event_iff_same", same + "endmodule\n"));
+  auto* meant = otherLibrary->getSNLDesign(NLName("top"));
+  ASSERT_NE(nullptr, meant);
+
+  // The same primitives, each with the same nets on its pins.
+  const auto shape = [](const SNLDesign* design) {
+    std::multiset<std::string> instances;
+    for (auto* instance : design->getInstances()) {
+      std::string pins = instance->getModel()->getName().getString();
+      for (auto* pin : instance->getInstTerms()) {
+        const auto* net = pin->getNet();
+        pins += " " + pin->getBitTerm()->getString() + "=" +
+                (net == nullptr ? "-" : net->isUnnamed() ? "*" : net->getString());
+      }
+      instances.insert(pins);
+    }
+    return instances;
+  };
+  EXPECT_EQ(shape(meant), shape(top));
+
+  // The register of `q` takes `a` when `en` is 1 at the edge and keeps its
+  // value otherwise.
+  const auto scalar = [&](const char* name) -> SNLBitNet* { return top->getScalarNet(NLName(name)); };
+  auto* next = dynamic_cast<SNLBitNet*>(getDFFDataForOutputBit(top, scalar("q")));
+  ASSERT_NE(nullptr, next);
+  size_t choices = 0;
+  for (auto* pin : next->getInstTerms()) {
+    auto* model = pin->getInstance()->getModel();
+    if (pin->getDirection() != SNLTerm::Direction::Output || !NLDB0::isMux2(model)) continue;
+    ++choices;
+    const auto on = [&](SNLBitTerm* term) { return pin->getInstance()->getInstTerm(term)->getNet(); };
+    EXPECT_EQ(scalar("en"), on(NLDB0::getMux2Select(model)));
+    EXPECT_EQ(scalar("q"), on(NLDB0::getMux2InputA(model)->getBit(0)));
+    EXPECT_EQ(scalar("a"), on(NLDB0::getMux2InputB(model)->getBit(0)));
+  }
+  EXPECT_EQ(1u, choices);
+
+  // In a list the condition belongs to its own event: the list is refused,
+  // not built without the condition. A block that waits for the name of a
+  // clocking block reads the values after the clocking event (IEEE
+  // 1800-2017, 14.13): it is refused, not built as a register on that event.
+  const char* list = "Unsupported event list: an event with `iff` beside other events";
+  const char* name = "Unsupported event control: the name of a clocking block";
+  const std::pair<const char*, const char*> refused[] = {
+      {"always_ff @(posedge clk iff en or posedge rst) if (rst) q <= 1'b0; else q <= a;", list},
+      {"always @(cb) q <= a;", name},
+      {"always @(cb iff en) q <= a;", name},
+      {"always @(cb2) q <= a;", name},
+      {"always @(g.cb) q <= a;", name},
+      {"always @(cb or posedge rst) if (rst) q <= 1'b0; else q <= a;", name},
+      {"always @(cb or b) q <= a;", name}};
+  for (size_t i = 0; i < std::size(refused); ++i) {
+    auto* library = NLLibrary::create(library_->getDB(), NLName("REFUSED" + std::to_string(i)));
+    SNLSVConstructor refusing(library);
+    expectUnsupportedConstruct(refusing,
+        writeSVTestFile("seq_event_refused_" + std::to_string(i),
+                        head + "  " + refused[i].first + "\nendmodule\n"),
+        {refused[i].second});
+  }
+}
+
+TEST_F(SNLSVConstructorTestSimple, FreeCheckerVariableWithInitialValue) {
+  // A free variable of a checker with an initial value that nothing assigns
+  // has that value in the first time step only and is free afterwards (IEEE
+  // 1800-2017, 17.7 and F.3.4.6): it is refused, not built as a constant.
+  const std::string text = R"(
+checker chk(logic b, event clk);
+  rand bit a = 1'b0;
+  p1: assert property (@clk a |-> b);
+endchecker
+module top(input logic clk, b);
+  chk u(b, posedge clk);
+endmodule
+)";
+  SNLSVConstructor::ConstructOptions options;
+  options.preserveAssertions = true;
+  SNLSVConstructor refusing(library_);
+  expectUnsupportedConstruct(refusing, writeSVTestFile("formal_checker_free_initial", text),
+      {"Unsupported checker variable 'a'",
+       "a `rand` variable with an initial value and no assignment"}, options);
+
+  // One that a procedure assigns is a register that starts at the value, one
+  // without an initial value is free in every step, and one that nothing
+  // reads builds nothing.
+  std::string kept = text;
+  const std::string declaration = "rand bit a = 1'b0;";
+  kept.replace(kept.find(declaration), declaration.size(),
+      "rand bit a = 1'b0; rand bit c; rand bit d = 1'b1;\n"
+      "  always_ff @clk a <= !a;\n"
+      "  p2: assert property (@clk c |-> b);");
+  auto* library = NLLibrary::create(library_->getDB(), NLName("KEPT"));
+  SNLSVConstructor(library).construct(writeSVTestFile("formal_checker_free_kept", kept), options);
+  auto* top = library->getSNLDesign(NLName("top"));
+  ASSERT_NE(nullptr, top);
+  const auto driven = [&](const char* name) {
+    auto* net = top->getScalarNet(NLName(name));
+    EXPECT_NE(nullptr, net) << name;
+    if (net == nullptr) return false;
+    for (auto* pin : net->getInstTerms())
+      if (pin->getDirection() == SNLTerm::Direction::Output) return true;
+    return false;
+  };
+  EXPECT_TRUE(driven("top_u_a"));
+  EXPECT_FALSE(driven("top_u_c"));
+  EXPECT_FALSE(driven("top_u_d"));
 }
 
 TEST_F(SNLSVConstructorTestSimple, FormalPropertiesFromSystemVerilog) {
