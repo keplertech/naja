@@ -1315,6 +1315,7 @@ class RTLConstructor {
     MemoryRead read;
     SNLBitNet* clock;
     NLDB0::MemoryReadMode mode;
+    bool readWhenIdle;
     std::string readInitial;
   };
   struct SharedMemory {
@@ -1368,17 +1369,66 @@ class RTLConstructor {
 
   bool lowerSharedMemoryPort(const vhdl::ClockedProcess& process) {
     if (sharedMemories_.empty() || process.combinational || process.asynchronousReset ||
-        !process.sampledEdges.empty() || !process.assignments.empty() || !process.variables.empty() ||
+        !process.sampledEdges.empty() || !process.variables.empty() ||
         !process.constants.empty() || !process.arrayTypes.empty() || !process.recordTypes.empty() ||
-        !process.enumerationTypes.empty() || !process.subtypes.empty() || !process.functions.empty() ||
-        process.statements.size() != 2) return false;
-    const auto& first = process.statements.front();
-    const bool writeFirst = first.kind == Statement::Kind::If ||
-        (first.kind == Statement::Kind::Assignment && first.assignment.kind == vhdl::AssignmentKind::Variable);
-    const auto& read = process.statements[writeFirst ? 1 : 0];
-    const auto* write = &process.statements[writeFirst ? 0 : 1];
-    if (read.kind != Statement::Kind::Assignment) return false;
-    const auto& result = read.assignment;
+        !process.enumerationTypes.empty() || !process.subtypes.empty() || !process.functions.empty()) return false;
+    const vhdl::Assignment* read;
+    const vhdl::Assignment* write;
+    Expr simpleEnable;
+    const Expr* enable = nullptr;
+    bool readWhenIdle = false;
+    auto mode = NLDB0::MemoryReadMode::ReadFirst;
+    // The simple clocked parser stores a scalar equality's then branch in resetAssignments.
+    const bool simple = process.sensitivityList.empty();
+    if (simple) {
+      if (!process.resetSignal || process.enableSignal || process.resetAssignments.size() != 1 ||
+          process.assignments.size() != 1) return false;
+      write = &process.resetAssignments.front();
+      read = &process.assignments.front();
+      const auto& signal = *process.resetSignal;
+      simpleEnable.kind = Expr::Kind::Binary;
+      simpleEnable.text = "=";
+      simpleEnable.span = signal.span;
+      simpleEnable.left = std::make_unique<Expr>();
+      simpleEnable.left->kind = Expr::Kind::Name;
+      simpleEnable.left->text = signal.spelling;
+      simpleEnable.left->canonical = key(signal);
+      simpleEnable.left->span = signal.span;
+      simpleEnable.right = std::make_unique<Expr>();
+      simpleEnable.right->kind = Expr::Kind::CharacterLiteral;
+      simpleEnable.right->text = process.resetLevel;
+      simpleEnable.right->span = signal.span;
+      enable = &simpleEnable;
+      readWhenIdle = true;
+    } else {
+      if (!process.assignments.empty() || process.statements.empty()) return false;
+      const auto& first = process.statements.front();
+      const Statement* readStatement;
+      const Statement* writeStatement;
+      if (process.statements.size() == 1 && first.kind == Statement::Kind::If &&
+          first.statements.size() == 1 && first.alternative.size() == 1) {
+        readWhenIdle = true;
+        readStatement = &first.alternative.front();
+        writeStatement = &first.statements.front();
+        enable = first.condition.get();
+      } else if (process.statements.size() == 2) {
+        const bool writeFirst = first.kind == Statement::Kind::If ||
+            (first.kind == Statement::Kind::Assignment && first.assignment.kind == vhdl::AssignmentKind::Variable);
+        readStatement = &process.statements[writeFirst ? 1 : 0];
+        writeStatement = &process.statements[writeFirst ? 0 : 1];
+        if (writeFirst) mode = NLDB0::MemoryReadMode::WriteFirst;
+        if (writeStatement->kind == Statement::Kind::If && writeStatement->statements.size() == 1 &&
+            writeStatement->alternative.empty()) {
+          enable = writeStatement->condition.get();
+          writeStatement = &writeStatement->statements.front();
+        }
+      } else return false;
+      if (readStatement->kind != Statement::Kind::Assignment || writeStatement->kind != Statement::Kind::Assignment)
+        return false;
+      read = &readStatement->assignment;
+      write = &writeStatement->assignment;
+    }
+    const auto& result = *read;
     if (result.kind != vhdl::AssignmentKind::Signal || result.selector || !result.value ||
         result.value->kind != Expr::Kind::Indexed || result.value->left->kind != Expr::Kind::Name)
       return false;
@@ -1387,16 +1437,11 @@ class RTLConstructor {
     if (found == sharedMemories_.end()) return false;
     DiagnosticScope location(process.span);
     auto& memory = found->second;
-    const Expr* enable = nullptr;
-    if (write->kind == Statement::Kind::If && write->statements.size() == 1 && write->alternative.empty()) {
-      enable = write->condition.get();
-      write = &write->statements.front();
-    }
-    const auto& update = write->assignment;
-    if (write->kind != Statement::Kind::Assignment || update.kind != vhdl::AssignmentKind::Variable ||
+    const auto& update = *write;
+    if (update.kind != vhdl::AssignmentKind::Variable ||
         key(update.target) != name || update.indices.size() != 1 || !update.value || update.selector)
-      fail("shared RAM port requires one whole-word write and one unconditional read in the same process");
-    if (process.level != "'1'" || process.sensitivityList.size() != 1)
+      fail("shared RAM port requires one whole-word write and one read, either unconditional or in the write guard's else branch");
+    if (process.level != "'1'" || (!simple && process.sensitivityList.size() != 1))
       fail("shared RAM port requires a rising-edge process with one sensitivity entry");
     auto* clock = processClock(process, processSensitivity(process));
     const State state;
@@ -1436,8 +1481,7 @@ class RTLConstructor {
     memory.ports.push_back({
         address(*update.indices.front()), expression(*update.value, state, &memory.word).bits,
         enable ? conditionValue(expression(*enable, state)).bits.front() : constant(true),
-        {address(*result.value->right), std::move(data)}, clock,
-        writeFirst ? NLDB0::MemoryReadMode::WriteFirst : NLDB0::MemoryReadMode::ReadFirst, std::move(readInitial)});
+        {address(*result.value->right), std::move(data)}, clock, mode, readWhenIdle, std::move(readInitial)});
     return true;
   }
 
@@ -1452,8 +1496,11 @@ class RTLConstructor {
       signature.abits = memory.ports.front().writeAddress.size();
       signature.readPorts = signature.writePorts = memory.ports.size();
       signature.independentWriteClocks = true;
-      for (size_t port = 0; port < memory.ports.size(); ++port)
-        signature.readConfigs.push_back({.clocked = true, .mode = memory.ports[port].mode, .writeClockPort = port});
+      for (size_t port = 0; port < memory.ports.size(); ++port) {
+        const auto& access = memory.ports[port];
+        signature.readConfigs.push_back({.clocked = true, .enabled = access.readWhenIdle, .mode = access.mode,
+            .enableActiveLow = access.readWhenIdle, .writeClockPort = port});
+      }
       auto* instance = createMemoryInstance(name, signature, memory.initial);
       auto* model = instance->getModel();
       const Bits writeMask(signature.width, constant(true));
@@ -1462,6 +1509,9 @@ class RTLConstructor {
         const auto& access = memory.ports[port];
         connectMemory(instance, model->getBusTerm(NLName("WCLK")), {access.clock}, port);
         connectMemory(instance, NLDB0::getMemoryWriteEnable(model), {access.writeEnable}, port);
+        // The VHDL else branch reads only when this port is not writing, even at a different address.
+        if (access.readWhenIdle)
+          connectMemory(instance, model->getBusTerm(NLName("REN")), {access.writeEnable}, port);
         connectMemory(instance, NLDB0::getMemoryWriteAddress(model), access.writeAddress, port * signature.abits);
         connectMemory(instance, NLDB0::getMemoryReadAddress(model), access.read.address, port * signature.abits);
         connectMemory(instance, NLDB0::getMemoryWriteData(model), access.writeData, port * signature.width);

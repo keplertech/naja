@@ -2375,12 +2375,28 @@ end;
 """)
 
     def test_vhdl_shared_variable_ram(self):
-        self.check_determinism("vhd", """
+        self.check_vhdl_shared_variable_ram(
+            "if e(0) = '1' then storage(to_integer(a)) := d; end if;\n"
+            "      q <= storage(to_integer(a));",
+            "r <= storage(to_integer(b));\n"
+            "      if store = '1' then storage(to_integer(b)) := f; end if;",
+        )
+
+    def test_vhdl_shared_variable_ram_no_change(self):
+        self.check_vhdl_shared_variable_ram(
+            "if e(0) = '1' then storage(to_integer(a)) := d;\n"
+            "      else q <= storage(to_integer(b)); end if;",
+            "if store = '1' then storage(to_integer(b)) := f;\n"
+            "      else r <= storage(to_integer(b)); end if;",
+        )
+
+    def check_vhdl_shared_variable_ram(self, first_port, second_port):
+        self.check_determinism("vhd", f"""
 library ieee;
 use ieee.std_logic_1164.all;
 use ieee.numeric_std.all;
 entity top is port (
-  c0, c1 : in std_logic;
+  c0, c1, store : in std_logic;
   e : in std_logic_vector(1 downto 0);
   a, b : in unsigned(1 downto 0);
   d, f : in std_logic_vector(2 downto 0);
@@ -2392,14 +2408,12 @@ architecture rtl of top is
 begin
   process(c0) begin
     if rising_edge(c0) then
-      if e(0) = '1' then storage(to_integer(a)) := d; end if;
-      q <= storage(to_integer(a));
+      {first_port}
     end if;
   end process;
   process(c1) begin
     if rising_edge(c1) then
-      r <= storage(to_integer(b));
-      if e(1) = '1' then storage(to_integer(b)) := f; end if;
+      {second_port}
     end if;
   end process;
 end;
