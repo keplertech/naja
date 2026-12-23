@@ -3786,6 +3786,79 @@ end architecture;
   }
 }
 
+TEST_F(VHDLConstructorTest, SharedMemoryExceedsArrayExpansionLimits) {
+  for (const bool dualPort : {false, true}) {
+    SCOPED_TRACE(dualPort);
+    auto* design = VHDLConstructor(library_).construct(std::string(R"(
+library ieee;
+use ieee.std_logic_1164.all;
+use ieee.numeric_std.all;
+entity buffer_test is
+  port (c0, c1, store : in std_logic;
+        a, b : in unsigned(16 downto 0);
+        d : in std_logic_vector(1 downto 0);
+        q, r : out std_logic_vector(1 downto 0));
+end;
+architecture rtl of buffer_test is
+  type entries is array (131071 downto 0) of std_logic_vector(1 downto 0);
+  shared variable buffer_data : entries)") + (dualPort ? " := (others => (others => '0'))" : "") + R"(;
+begin
+  process(c0) begin
+    if rising_edge(c0) then
+      if store = '1' then
+        buffer_data(to_integer(a)) := d;
+)" + (dualPort ? R"(
+      else
+        q <= buffer_data(to_integer(b));
+      end if;
+    end if;
+  end process;
+  process(c1) begin
+    if rising_edge(c1) then
+      if store = '1' then
+        buffer_data(to_integer(b)) := d;
+      else
+        r <= buffer_data(to_integer(a));
+      end if;
+    end if;
+  end process;
+)" : R"(
+      end if;
+      q <= buffer_data(to_integer(a));
+    end if;
+  end process;
+  r <= d;
+)") + "end;");
+    const SNLInstance* memory = nullptr;
+    for (auto* instance : design->getInstances()) {
+      if (!NLDB0::isMemory(instance->getModel())) continue;
+      ASSERT_EQ(memory, nullptr);
+      memory = instance;
+    }
+    ASSERT_NE(memory, nullptr);
+    const auto signature = NLDB0::getMemorySignature(memory);
+    EXPECT_EQ(signature.depth, 131072u);
+    EXPECT_EQ(signature.width, 2u);
+    EXPECT_EQ(signature.abits, 17u);
+    EXPECT_EQ(signature.writePorts, dualPort ? 2u : 1u);
+    ASSERT_EQ(signature.readConfigs.size(), signature.writePorts);
+    EXPECT_EQ(signature.readConfigs[0].mode,
+        dualPort ? NLDB0::MemoryReadMode::ReadFirst : NLDB0::MemoryReadMode::WriteFirst);
+    EXPECT_EQ(signature.readConfigs[0].enabled, dualPort);
+    EXPECT_EQ(signature.readConfigs[0].enableActiveLow, dualPort);
+    auto* highAddress = design->getBusTerm(NLName("a"))->getBit(16)->getNet();
+    EXPECT_EQ(memory->getInstTerm(NLDB0::getMemoryWriteAddress(memory->getModel())->getBit(16))->getNet(),
+        highAddress);
+    const auto* initial = memory->getInstParameter(NLName("INIT"));
+    if (dualPort) {
+      ASSERT_NE(initial, nullptr);
+      EXPECT_EQ(initial->getValue(), "1'b0");
+    } else EXPECT_EQ(initial, nullptr);
+    EXPECT_LT(design->getNets().size(), 512u);
+    design->destroy();
+  }
+}
+
 TEST_F(VHDLConstructorTest, InferredMemoryBoundsWordOrderAndReadPorts) {
   for (const auto& [bounds, low, high, width] :
        std::vector<std::tuple<std::string, unsigned, unsigned, unsigned>>{
