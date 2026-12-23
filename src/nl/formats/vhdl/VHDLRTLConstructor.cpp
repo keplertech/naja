@@ -6120,40 +6120,37 @@ class RTLConstructor {
         }
         value.shape.ranges.front() = {int64_t(width-1), 0, false};
         value.shape.dynamicBounds = false;
-      } else if (expr.left->kind == Expr::Kind::Name && key(*expr.left) == "to_signed" &&
-          numericVisible(key(*expr.left)) && expr.elements.size() == 2) {
-        if (objects_.contains("to_signed") || integers_.contains("to_signed") || functions_.contains("to_signed"))
-          fail("shadowed to_signed function");
-        const auto argument = integer(*expr.elements[0]);
+      } else if (expr.left->kind == Expr::Kind::Name && numericVisible(key(*expr.left)) &&
+          expr.elements.size() == 2 && (key(*expr.left) == "to_signed" || key(*expr.left) == "to_unsigned")) {
+        const auto name = key(*expr.left);
+        const bool signedResult = name == "to_signed";
+        if (objects_.contains(name) || integers_.contains(name) || functions_.contains(name) ||
+            arrayDeclarations_.contains(name) || integerTables_.contains(name))
+          fail("shadowed " + name + " function");
         const auto width = integer(*expr.elements[1]);
-        if (argument < INT32_MIN || argument > INT32_MAX || width < 1 || width > 65536)
-          fail("to_signed requires a static integer argument and a supported positive size");
+        if (width < 1 || width > 65536) fail(name + " requires a supported positive size");
         value.shape = vectorShape(width);
-        value.shape.types.front() = "signed";
-        for (size_t i = width; i; --i)
-          value.bits.push_back(constant(i > 64 ? argument < 0 : ((uint64_t(argument) >> (i-1)) & 1)));
-      } else if (expr.left->kind != Expr::Kind::Name || key(*expr.left) != "to_unsigned" ||
-          !numericVisible("to_unsigned") || expr.elements.size() != 2)
-        fail("unsupported or invisible function call");
-      else {
-      if (objects_.contains("to_unsigned") || integers_.contains("to_unsigned") ||
-          arrayDeclarations_.contains("to_unsigned") || integerTables_.contains("to_unsigned"))
-        fail("shadowed to_unsigned function");
-      const auto width = integer(*expr.elements[1]);
-      if (width < 1 || width > 65536) fail("to_unsigned requires a supported positive size");
-      auto type = vectorShape(width);
-      type.types.front() = "unsigned";
-      if (isStatic(*expr.elements[0])) {
-        const auto argument = integer(*expr.elements[0]);
-        if (argument < 0 || argument > INT32_MAX) fail("to_unsigned requires a natural argument");
-        value = number(argument, type);
-      } else {
-        auto argument = expression(*expr.elements[0], state);
-        if (!argument.shape.integerWidth || argument.shape.signedInteger)
-          fail("dynamic to_unsigned requires a nonnegative integer subtype");
-        value = {type, resize(std::move(argument.bits), width)};
-      }
-      }
+        value.shape.types.front() = signedResult ? "signed" : "unsigned";
+        if (isStatic(*expr.elements[0])) {
+          const auto argument = integer(*expr.elements[0]);
+          if (signedResult && (argument < INT32_MIN || argument > INT32_MAX))
+            fail("to_signed argument exceeds integer range");
+          if (!signedResult && (argument < 0 || argument > INT32_MAX))
+            fail("to_unsigned requires a natural argument");
+          for (size_t i = width; i; --i)
+            value.bits.push_back(constant(i > 64 ? argument < 0 : ((uint64_t(argument) >> (i-1)) & 1)));
+        } else {
+          const auto argument = expression(*expr.elements[0], state);
+          if (!argument.shape.integerWidth) fail(name + " requires an integer argument");
+          value.bits = integerBits(argument, width);
+          if (!signedResult && argument.shape.signedInteger) {
+            auto* sign = argument.bits.front();
+            // A negative actual violates the NATURAL formal's constraint.
+            if (constantValue(sign) != false)
+              value.bits = mux(sign, Bits(width, logicLiteral('X', {{"std_logic"}, {}})), value.bits);
+          }
+        }
+      } else fail("unsupported or invisible function call");
     } else if (expr.kind == Expr::Kind::Indexed) {
       if (expr.left->kind == Expr::Kind::Name && key(*expr.left) == "to_integer") {
         if (!numericVisible("to_integer")) fail("to_integer requires numeric_std");

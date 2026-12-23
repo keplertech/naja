@@ -1889,7 +1889,10 @@ using the raw API is not required. See :doc:`loading` for matching semantics.
    Hardware operates on legal subtype/index values; simulation bounds checks
    and nine-valued initialization are not implemented. Unsupported nonbinary literals,
    conflicting drivers, unsupported package bodies, and unsupported operations
-   are rejected. ``numeric_std.unsigned`` and ``numeric_std.signed`` vector addition, subtraction,
+   are rejected. ``numeric_std.to_signed`` and ``numeric_std.to_unsigned`` accept
+   runtime integers and require a static positive size. A negative runtime
+   argument to ``to_unsigned`` produces X bits in the synthesized netlist.
+   ``numeric_std.unsigned`` and ``numeric_std.signed`` vector addition, subtraction,
    multiplication, equality/inequality, ordering comparisons and concatenation are supported, including
    mixed operand widths for arithmetic and comparisons. Multiplication produces
    the sum of operand widths; addition/subtraction produce their maximum width.

@@ -2732,6 +2732,20 @@ end;
     def test_vhdl(self):
         self.check_determinism("vhd", VHDL)
 
+    def test_vhdl_runtime_numeric_conversions(self):
+        source = """
+library ieee; use ieee.std_logic_1164.all; use ieee.numeric_std.all;
+entity top is
+  port(code : in unsigned(2 downto 0); offset_value : in integer range -6 to 5;
+       index_bits : out unsigned(3 downto 0); offset_bits : out signed(33 downto 0));
+end;
+architecture rtl of top is begin
+  index_bits <= to_unsigned(to_integer(code) - 2, index_bits'length);
+  offset_bits <= to_signed(offset_value, offset_bits'length);
+end;
+"""
+        self.check_determinism("vhd", source)
+
 
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "--worker":

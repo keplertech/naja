@@ -2792,6 +2792,78 @@ TEST_F(VHDLConstructorTest, NumericVectorIntegerArithmeticOverloads) {
   }
 }
 
+TEST_F(VHDLConstructorTest, ToUnsignedAcceptsRuntimeInteger) {
+  auto* design = VHDLConstructor(library_).construct(R"(
+library ieee; use ieee.std_logic_1164.all; use ieee.numeric_std.all;
+entity encode_index is
+  port(code : in unsigned(2 downto 0); encoded : out unsigned(5 downto 0);
+       narrow : out unsigned(1 downto 0));
+end;
+architecture rtl of encode_index is begin
+  process(all)
+    variable index_value : integer;
+  begin
+    index_value := to_integer(code) + 1;
+    encoded <= to_unsigned(index_value, encoded'length);
+  end process;
+  narrow <= to_unsigned(to_integer(code) - 2, narrow'length);
+end;
+)");
+  for (unsigned input = 0; input < 8; ++input) {
+    std::unordered_map<SNLBitNet*, bool> values;
+    std::unordered_set<SNLBitNet*> visiting;
+    for (unsigned bit = 0; bit < 3; ++bit)
+      values[design->getBusTerm(NLName("code"))->getBit(bit)->getNet()] = (input >> bit) & 1;
+    for (unsigned bit = 0; bit < 6; ++bit)
+      EXPECT_EQ(evaluateRTL(design->getBusTerm(NLName("encoded"))->getBit(bit)->getNet(), values, visiting),
+          bool(((input + 1) >> bit) & 1));
+    if (input >= 2) for (unsigned bit = 0; bit < 2; ++bit)
+      EXPECT_EQ(evaluateRTL(design->getBusTerm(NLName("narrow"))->getBit(bit)->getNet(), values, visiting),
+          bool(((input - 2) >> bit) & 1));
+  }
+  bool guarded = false;
+  for (auto* instance : design->getInstances()) if (NLDB0::isMux2(instance->getModel()))
+    for (auto* input : NLDB0::getMux2InputB(instance->getModel())->getBits())
+      guarded |= instance->getInstTerm(input)->getNet()->isConstantX();
+  EXPECT_TRUE(guarded);
+}
+
+TEST_F(VHDLConstructorTest, ToSignedResizesRuntimeInteger) {
+  auto* design = VHDLConstructor(library_).construct(R"(
+library ieee; use ieee.std_logic_1164.all; use ieee.numeric_std.all;
+entity encode_offset is
+  port(offset_value : in integer range -6 to 5; code : in integer range 0 to 7;
+       wide : out signed(35 downto 0); narrow : out signed(2 downto 0);
+       nonnegative : out signed(4 downto 0));
+end;
+architecture rtl of encode_offset is begin
+  wide <= to_signed(offset_value, wide'length);
+  narrow <= to_signed(offset_value, narrow'length);
+  nonnegative <= to_signed(code, nonnegative'length);
+end;
+)");
+  auto* offset = design->getBusTerm(NLName("offset_value"));
+  auto* code = design->getBusTerm(NLName("code"));
+  for (int input = -6; input <= 5; ++input) {
+    SCOPED_TRACE(input);
+    std::unordered_map<SNLBitNet*, bool> values;
+    std::unordered_set<SNLBitNet*> visiting;
+    const auto encoded = uint64_t(input);
+    const auto nonnegative = unsigned(input + 6) % 8;
+    for (unsigned bit = 0; bit < offset->getWidth(); ++bit)
+      values[offset->getBit(bit)->getNet()] = (encoded >> bit) & 1;
+    for (unsigned bit = 0; bit < code->getWidth(); ++bit)
+      values[code->getBit(bit)->getNet()] = (nonnegative >> bit) & 1;
+    for (const auto* name : {"wide", "narrow", "nonnegative"}) {
+      auto* output = design->getBusTerm(NLName(name));
+      const auto expected = std::string_view(name) == "nonnegative" ? nonnegative : encoded;
+      for (unsigned bit = 0; bit < output->getWidth(); ++bit)
+        EXPECT_EQ(evaluateRTL(output->getBit(bit)->getNet(), values, visiting), bool((expected >> bit) & 1))
+            << name << " bit " << bit;
+    }
+  }
+}
+
 TEST_F(VHDLConstructorTest, NarrowIntegerMultiplicationPreservesScalarConstants) {
   for (const unsigned limit : {1u, 3u}) for (const unsigned stride : {6u, 10u}) {
     SCOPED_TRACE(std::to_string(limit) + ':' + std::to_string(stride));
