@@ -225,7 +225,8 @@ jobs:
     needs: [plan, build-naja, build-verilator]
     runs-on: ubuntu-24.04
     name: opentitan-blocks-${{ matrix.name }}
-    timeout-minutes: 120
+    # Room for BLOCK_TIMEOUTS (rom_ctrl's netlist build) plus the rest of a shard.
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.shards) }}
