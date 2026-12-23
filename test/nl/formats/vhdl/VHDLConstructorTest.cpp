@@ -7923,6 +7923,82 @@ TEST_F(VHDLConstructorTest, ProcedureSignalAssignmentsCheckIntegerSubtypes) {
   }
 }
 
+TEST_F(VHDLConstructorTest, ProcedureVariableParametersAcceptDifferentIntegerSubtypes) {
+  auto* design = VHDLConstructor(library_).construct(R"(
+library ieee;
+use ieee.std_logic_1164.all;
+use ieee.numeric_std.all;
+entity example is
+  port(data : in unsigned(2 downto 0); signed_result : out integer;
+       ranged_result : out natural range 0 to 4);
+end;
+architecture rtl of example is
+  subtype small_t is natural range 0 to 4;
+  procedure store(variable target : out natural; value : in unsigned) is
+  begin target := to_integer(value); end procedure;
+  procedure adjust(variable target : inout integer) is
+  begin
+    target := target - 3;
+    target := target + 1;
+  end procedure;
+begin
+  process(all)
+    variable wide : integer;
+    variable narrow : small_t;
+  begin
+    store(wide, data);
+    store(narrow, data);
+    adjust(narrow);
+    signed_result <= wide;
+    ranged_result <= narrow;
+  end process;
+end;
+)");
+  auto* data = design->getBusTerm(NLName("data"));
+  auto* wide = design->getBusTerm(NLName("signed_result"));
+  auto* narrow = design->getBusTerm(NLName("ranged_result"));
+  ASSERT_EQ(wide->getWidth(), 32u);
+  ASSERT_EQ(narrow->getWidth(), 3u);
+  for (unsigned pattern = 0; pattern < 8; ++pattern) {
+    SCOPED_TRACE(pattern);
+    std::unordered_map<SNLBitNet*, bool> values;
+    std::unordered_set<SNLBitNet*> visiting;
+    for (unsigned bit = 0; bit < data->getWidth(); ++bit)
+      values[data->getBit(bit)->getNet()] = (pattern >> bit) & 1;
+    for (unsigned bit = 0; bit < wide->getWidth(); ++bit)
+      EXPECT_EQ(evaluateRTL(wide->getBit(bit)->getNet(), values, visiting), bool((pattern >> bit) & 1));
+    if (pattern >= 2 && pattern <= 4) {
+      for (unsigned bit = 0; bit < narrow->getWidth(); ++bit)
+        EXPECT_EQ(evaluateRTL(narrow->getBit(bit)->getNet(), values, visiting), bool(((pattern - 2) >> bit) & 1));
+    } else {
+      EXPECT_THROW(evaluateRTL(narrow->getBit(0)->getNet(), values, visiting), std::runtime_error);
+    }
+  }
+}
+
+TEST_F(VHDLConstructorTest, ProcedureVariableAssignmentsCheckIntegerSubtypes) {
+  struct TestCase {
+    std::string actual, formal, mode, initial, assignment, diagnostic;
+  };
+  for (const auto& test : std::vector<TestCase>{
+      {"integer", "natural", "inout", "v := -1;", "null;", "variable parameter subtype"},
+      {"integer", "natural", "out", "", "target := -1;", "variable parameter subtype"},
+      {"natural range 0 to 4", "natural range 0 to 7", "out", "", "target := 5;", "variable actual subtype"}}) {
+    SCOPED_TRACE(test.actual + " / " + test.formal);
+    const auto source = "entity example is port(y : out integer); end; "
+        "architecture rtl of example is procedure store(variable target : " + test.mode + " " + test.formal + ") is "
+        "begin " + test.assignment + " end procedure; begin process(y) variable v : " + test.actual + "; "
+        "begin " + test.initial + " store(v); y <= v; end process; end;";
+    try {
+      VHDLConstructor(library_).construct(source);
+      FAIL() << "accepted an out-of-range value";
+    } catch (const NLException& error) {
+      EXPECT_NE(std::string(error.what()).find(test.diagnostic), std::string::npos) << error.what();
+    }
+    EXPECT_TRUE(library_->getSNLDesigns().empty());
+  }
+}
+
 TEST_F(VHDLConstructorTest, ProcedureSignalAssignmentsPreservePendingAndCurrentValues) {
   auto* design = VHDLConstructor(library_).construct(R"(
 entity example is port(clk, en, a : in bit; q, previous : out bit); end;

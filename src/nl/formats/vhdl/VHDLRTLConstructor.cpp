@@ -4170,16 +4170,24 @@ class RTLConstructor {
           fail("string function arguments require a static initializer and unconstrained mode in");
         texts[i] = evaluator.stringValue(*argument);
       } else if (formal.mode != vhdl::PortMode::In) {
+        DiagnosticScope location(argument->span);
         if (!updatedState || !actuals[i]) fail("procedure output requires a variable actual");
         const auto selected = selection(*argument);
         if (!objects_.at(selected.name).variable) fail("procedure output requires a variable actual");
         outputs.emplace(i, selected);
         const auto type = frame.functionShape(formal.type, &selected.shape);
-        if (!compatible(type, selected.shape) || type.size() != selected.shape.size())
+        const bool scalarInteger = type.integerWidth && type.ranges.empty() && selected.shape.ranges.empty();
+        if (!compatible(type, selected.shape) || (!scalarInteger && type.size() != selected.shape.size()))
           fail("procedure argument type or length mismatch");
+        if (formal.mode == vhdl::PortMode::Out) {
+          values[i] = Value{type, Bits(type.size(), nullptr)};
+          continue;
+        }
         const auto& source = callerState.variables.at(selected.name);
-        Bits bits = formal.mode == vhdl::PortMode::Out ? Bits(type.size(), nullptr) :
-            Bits(source.begin() + selected.offset, source.begin() + selected.offset + selected.shape.size());
+        Bits bits(source.begin() + selected.offset, source.begin() + selected.offset + selected.shape.size());
+        if (scalarInteger)
+          bits = convertIntegerParameter({selected.shape, std::move(bits)}, type,
+              "integer copy-in violates the variable parameter subtype");
         values[i] = Value{type, std::move(bits)};
       } else if (frame.scalarFunctionType(formal.type) && evaluator.isStatic(*argument))
         scalars[i] = evaluator.scalar(*argument);
@@ -4258,7 +4266,7 @@ class RTLConstructor {
             const auto& written = callerState.written.at(actual);
             if (type.integerWidth && type.ranges.empty() &&
                 (type.integerLeft != shape.integerLeft || type.integerRight != shape.integerRight))
-              frame.signalIntegerTargets_.emplace(name, Range{
+              frame.integerParameterTargets_.emplace(name, Range{
                   std::max(type.integerLeft, shape.integerLeft),
                   std::min(type.integerRight, shape.integerRight), true});
             state.scheduled[name] = Bits(pending.begin() + offset, pending.begin() + offset + shape.size());
@@ -4266,6 +4274,9 @@ class RTLConstructor {
           }
           frame.objects_.insert_or_assign(name, Object{std::move(value), formal->mode == vhdl::PortMode::In});
         } else if (formal->mode != vhdl::PortMode::In) {
+          if (type.integerWidth && type.ranges.empty() &&
+              (type.integerLeft != INT32_MIN || type.integerRight != INT32_MAX))
+            frame.integerParameterTargets_.emplace(name, Range{type.integerLeft, type.integerRight, true});
           state.variables[name] = value.bits;
           frame.objects_.insert_or_assign(name, Object{std::move(value), false, false, true});
         } else frame.objects_.insert_or_assign(name, Object{std::move(value), true});
@@ -4384,13 +4395,22 @@ class RTLConstructor {
           std::copy(written.begin(), written.end(), actualWritten.begin() + output.offset);
           continue;
         }
-        const auto& bits = state.variables.at(name);
+        auto bits = std::move(state.variables.at(name));
         if (std::any_of(bits.begin(), bits.end(), [](auto* bit) { return !bit; }))
           fail("procedure output is not definitely assigned");
+        // Variables use the formal subtype in the body. The actual's subtype
+        // applies only to the value copied back when the procedure returns.
+        const auto& type = frame.objects_.at(name).value.shape;
+        if (type.integerWidth && type.ranges.empty()) {
+          DiagnosticScope location(actuals[position]->span);
+          bits = convertIntegerParameter({type, std::move(bits)}, output.shape,
+              "integer copy-back violates the variable actual subtype");
+        }
         auto& actual = updatedState->variables.at(output.name);
         std::copy(bits.begin(), bits.end(), actual.begin() + output.offset);
         if (updatedState->variableChoices.contains(output.name))
-          for (size_t i = 0; i < bits.size(); ++i) updatedState->variableChoices.at(output.name)[output.offset+i].reset();
+          for (size_t i = 0; i < bits.size(); ++i)
+            updatedState->variableChoices.at(output.name)[output.offset+i].reset();
       }
       return {};
     }
@@ -6851,40 +6871,57 @@ class RTLConstructor {
     for (size_t i = 0; i < value.bits.size(); ++i) drive(object.value.bits[target.offset + i], value.bits[i]);
   }
 
-  Value signalIntegerAssignment(const Expr& expr, const State& state, const Shape& target, const Range& bounds) {
-    const auto check = [&](int64_t value) {
-      if (value < bounds.left || value > bounds.right)
-        fail("integer assignment violates the signal parameter or actual subtype");
-    };
+  Value integerParameterAssignment(const Expr& expr, const State& state, const Shape& target, const Range& bounds,
+      const char* diagnostic) {
     if (isStatic(expr)) {
       const auto value = scalar(expr);
-      if (value.boolean) fail("integer signal assignment requires an integer value");
-      check(value.value);
+      if (value.boolean) fail("integer parameter assignment requires an integer value");
+      if (value.value < bounds.left || value.value > bounds.right) fail(diagnostic);
       return number(value.value, target);
     }
     // Keep the entire integer value through expression lowering, including
     // both branches of a conditional, until the subtype check is applied.
-    const Shape integerType{{"integer"}, {}, 32, {}, nullptr, {}, true};
-    const auto value = expression(expr, state, &integerType);
-    const auto width = integerType.integerWidth;
+    return {target, checkedIntegerParameterBits(expression(expr, state, &parameterIntegerType()).bits,
+        target, bounds, diagnostic)};
+  }
+
+  static const Shape& parameterIntegerType() {
+    static const Shape type{{"integer"}, {}, 32, {}, nullptr, {}, true, false, INT32_MIN};
+    return type;
+  }
+
+  Bits convertIntegerParameter(const Value& value, const Shape& target, const char* diagnostic) {
+    if (value.shape.integerLeft >= target.integerLeft && value.shape.integerRight <= target.integerRight)
+      return integerBits(value, target.integerWidth);
+    if (std::any_of(value.bits.begin(), value.bits.end(), [](auto* bit) { return !bit; }))
+      fail("integer copy-in requires an initialized variable actual");
+    const Range bounds{target.integerLeft, target.integerRight, true};
+    return checkedIntegerParameterBits(integerBits(value, parameterIntegerType().integerWidth),
+        target, bounds, diagnostic);
+  }
+
+  Bits checkedIntegerParameterBits(const Bits& value, const Shape& target, const Range& bounds,
+      const char* diagnostic) {
+    const auto& integerType = parameterIntegerType();
+    const auto width = value.size();
     int64_t minimum = 0, maximum = 0;
     for (size_t i = 0; i < width; ++i) {
       const int64_t weight = (i == 0 ? -1 : 1) * (int64_t{1} << (width - 1 - i));
-      const auto bit = constantValue(value.bits[i]);
+      const auto bit = constantValue(value[i]);
       minimum += bit.value_or(weight < 0) ? weight : 0;
       maximum += bit.value_or(weight > 0) ? weight : 0;
     }
-    if (minimum == maximum) check(minimum);
-    auto bits = integerBits(value, target.integerWidth);
-    if (minimum >= bounds.left && maximum <= bounds.right) return {target, std::move(bits)};
+    if (minimum == maximum && (minimum < bounds.left || maximum > bounds.right)) fail(diagnostic);
+    auto bits = resize(value, target.integerWidth);
+    if (minimum >= bounds.left && maximum <= bounds.right) return bits;
     // A runtime subtype failure has no integer result. Preserve that as
     // unknown in the netlist instead of wrapping to an in-range value.
     auto* valid = constant(bounds.left <= bounds.right);
     if (minimum < bounds.left)
-      valid = gate("and", valid, compareBits(value.bits, number(bounds.left, integerType).bits, ">=", true));
+      valid = gate("and", valid, compareBits(value, number(bounds.left, integerType).bits, ">=", true));
     if (maximum > bounds.right)
-      valid = gate("and", valid, compareBits(value.bits, number(bounds.right, integerType).bits, "<=", true));
-    return {target, mux(valid, bits, Bits(bits.size(), logicLiteral('X', {{"std_logic"}, {}})))};
+      valid = gate("and", valid, compareBits(value, number(bounds.right, integerType).bits, "<=", true));
+    return mux(valid, bits, Bits(bits.size(), logicLiteral('X', {{"std_logic"}, {}})));
   }
 
   void assign(const vhdl::Assignment& assignment, State& state) {
@@ -7050,9 +7087,11 @@ class RTLConstructor {
     const auto& object = objects_.at(target.name);
     if (object.input || object.constant || object.variable != (assignment.kind == vhdl::AssignmentKind::Variable))
       fail("assignment operator does not match a writable object");
-    const auto bounds = signalIntegerTargets_.find(target.name);
-    const auto value = bounds == signalIntegerTargets_.end() ? expression(*assignment.value, state, &target.shape) :
-        signalIntegerAssignment(*assignment.value, state, target.shape, bounds->second);
+    const auto bounds = integerParameterTargets_.find(target.name);
+    const auto value = bounds == integerParameterTargets_.end() ? expression(*assignment.value, state, &target.shape) :
+        integerParameterAssignment(*assignment.value, state, target.shape, bounds->second, object.variable ?
+            "integer assignment violates the variable parameter subtype" :
+            "integer assignment violates the signal parameter or actual subtype");
     auto& bits = object.variable ? state.variables.at(target.name) : state.scheduled.at(target.name);
     for (size_t i = 0; i < value.bits.size(); ++i) {
       bits[target.offset + i] = value.bits[i];
@@ -8027,7 +8066,7 @@ class RTLConstructor {
   std::map<std::string, size_t> arrayTypeOffsets_;
   std::map<std::string, Range> arrayTypeRanges_;
   std::map<std::string, Object> objects_;
-  std::map<std::string, Range> signalIntegerTargets_;
+  std::map<std::string, Range> integerParameterTargets_;
   std::map<std::string, std::vector<Value>> enumLiterals_;
   std::string objectPrefix_;
   std::vector<std::pair<std::string, Object>> generatedObjects_;
