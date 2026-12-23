@@ -15,7 +15,7 @@ from enum import Enum
 from typing import Union, List, Iterator, Optional, Dict
 from dataclasses import dataclass, replace
 
-from najaeda import naja
+from najaeda import naja, operations
 
 logger = logging.getLogger(__name__)
 
@@ -1574,6 +1574,20 @@ class Instance:
         :rtype: int
         """
         return sum(1 for _ in self.__get_snl_model().getInstances())
+
+    def count_leaf_instances(self, *, exclude_assigns: bool = True) -> int:
+        """Count descendant leaf occurrences, excluding assigns by default."""
+        return operations.count_leaf_instances(
+            self.__get_snl_model(), exclude_assigns=exclude_assigns
+        )
+
+    def count_leaf_instances_by_model(
+        self, *, exclude_assigns: bool = True
+    ) -> dict[tuple[int, int, int], int]:
+        """Count descendant leaf occurrences by (database, library, design) ID."""
+        return operations.count_leaf_instances_by_model(
+            self.__get_snl_model(), exclude_assigns=exclude_assigns
+        )
 
     def get_nets(self):
         """Iterate over all scalar nets and bus nets.
