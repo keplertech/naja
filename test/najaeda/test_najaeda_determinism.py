@@ -2601,6 +2601,24 @@ begin
 end;
 """)
 
+    def test_vhdl_integer_variable_parameter_subtypes(self):
+        self.check_determinism("vhd", """
+entity top is port(a : in integer range -4 to 7; y : out natural range 0 to 4); end;
+architecture rtl of top is
+  procedure copy_value(variable destination : out natural; source : in integer) is
+  begin
+    destination := source;
+  end procedure;
+begin
+  process(all)
+    variable result : natural range 0 to 4;
+  begin
+    copy_value(result, a);
+    y <= result;
+  end process;
+end;
+""")
+
     def test_vhdl_block_scopes(self):
         self.check_determinism("vhd", """
 entity top is port(a : in bit_vector(2 downto 0); y : out bit_vector(2 downto 0)); end;
