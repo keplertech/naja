@@ -1928,6 +1928,10 @@ using the raw API is not required. See :doc:`loading` for matching semantics.
    Unsigned operations require natural operands. Scalar arithmetic converts the
    integer to the vector width, giving that width for addition/subtraction and
    twice that width for multiplication. Comparisons retain the full integer value.
+   The separate ``std_logic_arith.signed`` and ``std_logic_arith.unsigned``
+   types support addition and subtraction with vectors, integers and
+   ``std_ulogic`` scalars. A mixed signed/unsigned vector operation reserves
+   an extra sign bit for the unsigned operand before selecting the result width.
    ``std_logic``/``std_ulogic`` literals preserve ``X`` and ``Z`` as SNL constant
    nets in scalar/vector assignments, aggregates, constants, input port actuals,
    mux inputs, and register data. All nine logic literals are accepted, including

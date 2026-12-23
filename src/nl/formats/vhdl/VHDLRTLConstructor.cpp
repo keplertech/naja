@@ -75,9 +75,14 @@ using Bits = std::vector<SNLBitNet*>;
 constexpr size_t maximumHardwareBits = 1 << 20;
 constexpr size_t maximumDeclaredSize = std::min<uint64_t>(SIZE_MAX, INT64_MAX);
 constexpr auto arithUnsigned = "std_logic_arith.unsigned";
+constexpr auto arithSigned = "std_logic_arith.signed";
+
+bool arithVectorType(const std::string& name) {
+  return name == arithUnsigned || name == arithSigned;
+}
 
 bool numericVectorType(const std::string& name) {
-  return name == "unsigned" || name == "signed" || name == arithUnsigned;
+  return name == "unsigned" || name == "signed" || arithVectorType(name);
 }
 
 bool logicVectorType(const std::string& name) {
@@ -1884,14 +1889,14 @@ class RTLConstructor {
     const bool alias = subtypes_.contains(key(declaration.type.name));
     auto type = resolveSubtype(declaration.type);
     auto base = key(type.name);
-    if (base == "unsigned" && !alias && arithUnsignedVisible()) {
-      base = arithUnsigned;
+    if (!alias) base = resolvedNumericType(base);
+    if (arithVectorType(base)) {
       type.name.canonical = base;
     }
     const bool integerType = base == "integer" || base == "natural" || base == "positive";
     const bool vectorType = base == "bit_vector" || ((base == "std_logic_vector" || base == "std_ulogic_vector") &&
         (logicVisible(base) || alias)) ||
-        base == arithUnsigned || (numericVectorType(base) && (numericVisible(base) || alias));
+        arithVectorType(base) || (numericVectorType(base) && (numericVisible(base) || alias));
     if (type.constraint) {
       if (!integerType && !vectorType && !arrayDeclarations_.contains(base))
         fail("unsupported subtype constraint");
@@ -2955,10 +2960,10 @@ class RTLConstructor {
     return arith_ || selectedBuiltins_.contains({"std_logic_arith", name});
   }
 
-  bool arithUnsignedVisible() const {
-    if (!arithVisible("unsigned")) return false;
-    if (numericVisible("unsigned")) fail("ambiguous RTL type: unsigned");
-    return true;
+  std::string resolvedNumericType(const std::string& name) const {
+    if ((name != "unsigned" && name != "signed") || !arithVisible(name)) return name;
+    if (numericVisible(name)) fail("ambiguous RTL type: " + name);
+    return name == "unsigned" ? arithUnsigned : arithSigned;
   }
 
   void context(const vhdl::ContextClause& clauses) {
@@ -2998,7 +3003,7 @@ class RTLConstructor {
               "rising_edge", "falling_edge"}},
           {"numeric_std", {"signed", "unsigned", "to_signed", "to_unsigned", "to_integer", "std_match",
               "resize", "shift_left", "shift_right", "rotate_left", "rotate_right"}},
-          {"std_logic_arith", {"conv_integer", "conv_std_logic_vector", "unsigned"}}
+          {"std_logic_arith", {"conv_integer", "conv_std_logic_vector", "unsigned", "signed"}}
         };
         const auto provider = supported.find(package);
         if (provider == supported.end() || !provider->second.contains(member))
@@ -4922,9 +4927,9 @@ class RTLConstructor {
       if (type.constraint) fail("scalar type cannot have a range");
       return {{name}, {}};
     }
-    if (name == "unsigned" && !alias && arithUnsignedVisible()) name = arithUnsigned;
+    if (!alias) name = resolvedNumericType(name);
     if (name == "bit_vector" || (visibleLogic && name == "std_logic_vector") ||
-        name == arithUnsigned || (numericVectorType(name) && (numericVisible(name) || alias))) {
+        arithVectorType(name) || (numericVectorType(name) && (numericVisible(name) || alias))) {
       if (!type.constraint) fail("vector requires a constraint");
       return {{name, name == "bit_vector" ? "bit" : "std_logic"}, {range(*type.constraint)}};
     }
@@ -5435,6 +5440,45 @@ class RTLConstructor {
     if (!width) fail("empty vector");
     return {{scalar == "bit" ? "bit_vector" : "std_logic_vector", scalar},
             {{int64_t(width - 1), 0, false}}};
+  }
+
+  Value stdLogicArith(Value left, Value right, const std::optional<int64_t>& leftInteger,
+      const std::optional<int64_t>& rightInteger, ArithmeticKind kind, const Shape* expected,
+      size_t usedWidth) {
+    if (!arith_) fail("std_logic_arith operators are not visible");
+    const auto& leftType = left.shape.types.front();
+    const auto& rightType = right.shape.types.front();
+    const bool leftVector = arithVectorType(leftType);
+    const bool rightVector = arithVectorType(rightType);
+    const bool signedResult = leftType == arithSigned || rightType == arithSigned;
+    const auto vectorWidth = [&](const Value& operand, bool vector) {
+      if (!vector) {
+        if (!operand.shape.integerWidth && operand.shape.types != std::vector<std::string>{"std_logic"})
+          fail("std_logic_arith requires signed, unsigned, integer or std_ulogic operands");
+        return size_t(0);
+      }
+      if (operand.bits.empty()) fail("null std_logic_arith vector operand");
+      // A mixed-sign overload returns signed and reserves a sign bit for the unsigned value.
+      return operand.bits.size() + size_t(signedResult && operand.shape.types.front() == arithUnsigned);
+    };
+    const auto width = std::max(vectorWidth(left, leftVector), vectorWidth(right, rightVector));
+    auto result = vectorShape(width);
+    if (!expected || expected->types.front() != "std_logic_vector")
+      result.types.front() = signedResult ? arithSigned : arithUnsigned;
+    if (expected && !compatible(result, *expected)) fail("assignment or expression type/length mismatch");
+    const auto hardwareWidth = std::min(width, usedWidth);
+    const auto operandBits = [&](Value& operand, const std::optional<int64_t>& literal) {
+      if (literal) {
+        if (*literal < INT32_MIN || *literal > INT32_MAX)
+          fail("std_logic_arith operand exceeds the supported integer range");
+        operand = number(*literal, Shape{{"integer"}, {}, 32, {}, nullptr, {}, true});
+      }
+      if (operand.shape.types.front() == arithSigned) operand.shape.signedInteger = true;
+      return integerBits(operand, hardwareWidth);
+    };
+    const auto leftBits = operandBits(left, leftInteger);
+    const auto rightBits = operandBits(right, rightInteger);
+    return {std::move(result), resize(arithmeticBits(leftBits, rightBits, kind), width)};
   }
   std::shared_ptr<VariableChoice> variableChoice(const State& state, const std::string& name, size_t position) {
     if (const auto found = state.variableChoices.find(name); found != state.variableChoices.end() && found->second[position])
@@ -6540,9 +6584,10 @@ class RTLConstructor {
         }
       } else {
         const bool numericOperation = (numeric_ || signed_) && (arithmetic || expr.text == "*" || comparison);
+        const bool legacyArithmetic = arith_ && arithmetic;
         const auto operandDemand = comparison && usedWidth ? maximumHardwareBits : usedWidth;
         const auto staticIntegerOperand = [&](const Expr& operand) -> std::optional<int64_t> {
-          if (!numeric_ || !numericOperation || !isStatic(operand)) return std::nullopt;
+          if (!(legacyArithmetic || (numeric_ && numericOperation)) || !isStatic(operand)) return std::nullopt;
           const auto value = scalar(operand);
           return value.boolean ? std::nullopt : std::optional<int64_t>{value.value};
         };
@@ -6566,7 +6611,8 @@ class RTLConstructor {
         if (leftContext) *leftContext = aggregateContext(*expr.left, *leftContext);
         auto left = leftInteger ? Value{Shape{{"integer"}, {}, 32}, {}} :
             expression(*expr.left, state, leftContext ? &*leftContext :
-                numericOperation || comparison ? nullptr : expected, operandDemand);
+                numericOperation || comparison || legacyArithmetic ? nullptr : expected, operandDemand);
+        const bool leftArith = arithmetic && arithVectorType(left.shape.types.front());
         const bool leftNumeric = numeric_ &&
             (left.shape.types.front() == "unsigned" || left.shape.types.front() == "signed");
         const bool leftSigned = left.shape.types.front() == "signed" ||
@@ -6576,10 +6622,25 @@ class RTLConstructor {
         std::optional<Shape> rightContext;
         if (comparison && (expr.right->kind == Expr::Kind::Aggregate || expr.right->kind == Expr::Kind::Others))
           rightContext = aggregateContext(*expr.right, left.shape);
+        if (leftArith && (expr.left->kind == Expr::Kind::Aggregate ||
+            rightLiteral || expr.right->kind == Expr::Kind::Aggregate))
+          fail("std_logic_arith vector literals require an explicit type");
         auto right = rightInteger ? Value{Shape{{"integer"}, {}, 32}, {}} : expression(*expr.right, state,
-            rightContext ? &*rightContext : ((leftNumeric || leftSigned) && !rightLiteral) ||
+            rightContext ? &*rightContext : ((leftNumeric || leftSigned || leftArith) && !rightLiteral) ||
             ((arithmetic || numericOperation || comparison) && (left.shape.integerWidth ||
-                (numeric_ && left.shape.types == std::vector<std::string>{"std_logic"}))) ? nullptr : &left.shape, operandDemand);
+                ((numeric_ || legacyArithmetic) && left.shape.types == std::vector<std::string>{"std_logic"}))) ?
+                nullptr : &left.shape, operandDemand);
+        const auto checkBinaryOperands = [&] {
+          const auto nonbinary = [](SNLBitNet* bit) { return bit->isConstantX() || bit->isConstantZ(); };
+          if (std::any_of(left.bits.begin(), left.bits.end(), nonbinary) ||
+              std::any_of(right.bits.begin(), right.bits.end(), nonbinary))
+            fail("explicit X/Z operands in arithmetic and comparisons are unsupported");
+        };
+        if (leftArith || (arithmetic && arithVectorType(right.shape.types.front()))) {
+          checkBinaryOperands();
+          return stdLogicArith(std::move(left), std::move(right), leftInteger, rightInteger,
+              expr.text == "-" ? ArithmeticKind::Subtract : ArithmeticKind::Add, expected, usedWidth);
+        }
         const bool rightNumeric = numeric_ &&
             (right.shape.types.front() == "unsigned" || right.shape.types.front() == "signed");
         if (leftNumeric && right.shape.integerWidth)
@@ -6606,12 +6667,7 @@ class RTLConstructor {
         const bool logicEquality = comparison && !ordering && !left.shape.integerWidth &&
             left.shape.types.back() == "std_logic" &&
             (left.shape.types.front() == "std_logic" || left.shape.types.front() == "std_logic_vector");
-        if (arithmetic || (comparison && !logicEquality) || expr.text == "*") {
-          const auto nonbinary = [](SNLBitNet* bit) { return bit->isConstantX() || bit->isConstantZ(); };
-          if (std::any_of(left.bits.begin(), left.bits.end(), nonbinary) ||
-              std::any_of(right.bits.begin(), right.bits.end(), nonbinary))
-            fail("explicit X/Z operands in arithmetic and comparisons are unsupported");
-        }
+        if (arithmetic || (comparison && !logicEquality) || expr.text == "*") checkBinaryOperands();
         const auto arithmeticKind = expr.text == "*" ? ArithmeticKind::Multiply :
             expr.text == "-" ? ArithmeticKind::Subtract : ArithmeticKind::Add;
         const bool unsignedOperands = numeric_ && left.shape.types.front() == "unsigned";
