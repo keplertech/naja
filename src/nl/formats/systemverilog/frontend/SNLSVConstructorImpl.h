@@ -802,6 +802,7 @@ class SNLSVConstructorImpl {
       std::unordered_map<const slang::ast::Expression*, size_t> readPortBySelectorExpr {};
       std::unordered_map<int32_t, size_t> readPortByConstantSelectorIndex {};
       std::optional<slang::SourceRange> sourceRange {};
+      bool readOnly {false};
       bool hasInitialValue {false};
       std::optional<std::string> initialDigits {};
       bool lowered {false};
@@ -1463,7 +1464,8 @@ class SNLSVConstructorImpl {
 
     void collectInitialAssignmentRoots(
       const Statement& stmt,
-      std::unordered_set<const slang::ast::ValueSymbol*>& roots) const;
+      std::unordered_set<const slang::ast::ValueSymbol*>& roots,
+      std::unordered_set<const slang::ast::ValueSymbol*>* readMemoryRoots = nullptr) const;
 
     bool getForLoopInitializerExpression(
       const slang::ast::ForLoopStatement& loop,
@@ -1507,7 +1509,7 @@ class SNLSVConstructorImpl {
 
     void prepareInferredMemories(SNLDesign* design);
 
-    SNLBitNet* getIndependentMemoryAddressValidBit(
+    SNLBitNet* getMemoryAddressFitsBit(
       SNLDesign* design, const Expression& selector, size_t addressWidth);
 
     InferredMemoryReadPort* getOrCreateInferredMemoryReadPort(

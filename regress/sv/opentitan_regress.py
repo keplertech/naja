@@ -47,7 +47,10 @@ DEFAULT_OUTPUT = ROOT / "build/opentitan-regress"
 # Naja elaboration warnings expected when loading the complete chip, by code.
 # OTBN's bignum register file is written from one always_ff per word, so it is
 # not a memory naja_mem can represent.
-CHIP_WARNINGS = {"uninferred_memory_generic_sequential_lowering": 1}
+CHIP_WARNINGS = {
+    "uninferred_memory_generic_sequential_lowering": 1,
+    "uninitialized_read_only_memory": 1,
+}
 # Constant Z bits legitimately model tristate pads; X bits must never reach a cell.
 ALLOWED_Z_DESIGNS = re.compile(r"^(prim_pad_wrapper(__\w+)?|ast_part_secondary)$")
 
@@ -211,10 +214,6 @@ REFERENCE_DEVIATIONS = {
                                   "reads past the 128-bit word: Verilator wraps the index, "
                                   "the LRM gives X")},
 }
-# Per-block lower bounds on the per-command timeout, in seconds. rom_ctrl's
-# netlist model reads its ROM array bit by bit in one large function: building
-# it takes about 10 minutes locally and over 30 on a hosted runner.
-BLOCK_TIMEOUTS = {"rom_ctrl": 5400}
 TL_WIDTH = 109  # $bits(tlul_pkg::tl_h2d_t), checked by the testbench
 VERILATOR_FLAGS = ["--binary", "--timing", "-Wno-fatal", "-Wno-lint", "-Wno-style",
                    "-Wno-MULTIDRIVEN", "-Wno-UNOPTFLAT", "--x-assign", "0", "--x-initial", "0"]
@@ -689,7 +688,6 @@ def run_block(package, block, artifacts, najaeda_path, timeout, cycles, seed, jo
     reset_artifacts(artifacts, ("diagnostics.log", "netlist.v", "naja_primitives.v", "ports.json",
                                 "design-stats.json", "load.log", "summary.json", "rtl", "naja",
                                 "rtl.f", "naja.f"))
-    timeout = max(timeout, BLOCK_TIMEOUTS.get(block, 0))
     record = dict(stage="blocks", top=block, cycles=cycles, seed=seed, timeout=timeout)
     (artifacts / "rtl.f").write_text(absolute_filelist(package))
     # Verilator defines VERILATOR; give Naja the same preprocessed source.

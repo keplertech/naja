@@ -1836,7 +1836,7 @@ void SNLSVConstructorImpl::createSequentialLogic(SNLDesign* design, const Instan
     std::unordered_set<const slang::ast::ValueSymbol*> roots;
     collectInitialAssignmentRoots(block->getBody(), roots);
     for (const auto* root : symbolsInDeclarationOrder(roots)) {
-      if (!root->getType().isUnpackedArray() ||
+      if (!root->getType().isUnpackedArray() || isLoweredInferredMemorySymbol(*root) ||
           std::find(initialArrays.begin(), initialArrays.end(), root) != initialArrays.end()) continue;
       initialArrays.push_back(root);
     }

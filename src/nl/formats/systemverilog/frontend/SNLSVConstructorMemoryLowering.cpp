@@ -8,9 +8,10 @@ namespace naja::NL::svconstructor {
 
 void SNLSVConstructorImpl::prepareInferredMemories(SNLDesign* design) {
   for (auto& memory : inferredMemories_) {
-    memory.lowered = false;
+    memory.lowered = memory.readOnly;
   }
   for (auto& memory : inferredMemories_) {
+    if (memory.readOnly) continue;
     auto* previousLoweringMemory = activeInferredMemoryLowering_;
     activeInferredMemoryLowering_ = &memory;
     const auto loweringScope = slang::ScopeGuard([&]() {
@@ -61,7 +62,7 @@ void SNLSVConstructorImpl::prepareInferredMemories(SNLDesign* design) {
   }
 }
 
-SNLBitNet* SNLSVConstructorImpl::getIndependentMemoryAddressValidBit(
+SNLBitNet* SNLSVConstructorImpl::getMemoryAddressFitsBit(
   SNLDesign* design, const Expression& selector, size_t addressWidth) {
   const auto width = getIntegralExpressionBitWidth(selector);
   std::vector<SNLBitNet*> bits;
@@ -112,20 +113,26 @@ SNLSVConstructorImpl::InferredMemoryReadPort* SNLSVConstructorImpl::getOrCreateI
   if (hasConstantSelector) {
     auto* const0 = static_cast<SNLBitNet*>(getConstNet(design, false));
     auto* const1 = static_cast<SNLBitNet*>(getConstNet(design, true));
+    const auto address = memory.readOnly &&
+        (constantSelectorIndex < 0 || static_cast<size_t>(constantSelectorIndex) >= memory.signature.depth)
+      ? uint64_t{1} << (memory.signature.abits - 1)
+      : static_cast<uint64_t>(static_cast<uint32_t>(constantSelectorIndex));
     selectorBits.reserve(memory.signature.abits);
     for (size_t bitIndex = 0; bitIndex < memory.signature.abits; ++bitIndex) {
-      const bool one =
-        ((static_cast<uint64_t>(static_cast<uint32_t>(constantSelectorIndex)) >> bitIndex) &
-         1ULL) != 0ULL;
+      const bool one = ((address >> bitIndex) & 1ULL) != 0ULL;
       selectorBits.push_back(one ? const1 : const0);
     }
-  } else if (!resolveExpressionBits(
-               design,
-               *selectorExpr,
-               memory.signature.abits,
-               selectorBits) ||
-             selectorBits.size() != memory.signature.abits) { // LCOV_EXCL_LINE
-    return nullptr; // LCOV_EXCL_LINE
+  } else {
+    const auto indexWidth = memory.signature.abits - (memory.readOnly ? 1 : 0);
+    if (!resolveExpressionBits(design, *selectorExpr, indexWidth, selectorBits) ||
+        selectorBits.size() != indexWidth) {
+      return nullptr; // LCOV_EXCL_LINE
+    }
+    if (memory.readOnly) {
+      auto* fits = getMemoryAddressFitsBit(design, *selectorExpr, indexWidth);
+      if (!fits) return nullptr;
+      selectorBits.push_back(negateCondition(design, fits, sourceRange));
+    }
   }
   connectBusNetBits(design, addrNet, selectorBits, sourceRange);
 
@@ -202,12 +209,12 @@ bool SNLSVConstructorImpl::tryResolveInferredMemoryReadBits(
   }
   auto readBits = collectBits(port->dataNet);
   if (memory.signature.independentWriteClocks) {
-    auto* valid = getIndependentMemoryAddressValidBit(
+    auto* valid = getMemoryAddressFitsBit(
       design, elementExpr.selector(), memory.signature.abits);
     if (!valid) return false;
-    auto* const0 = static_cast<SNLBitNet*>(getConstNet(design, false));
     auto* const1 = static_cast<SNLBitNet*>(getConstNet(design, true));
     if (valid != const1) {
+      auto* const0 = static_cast<SNLBitNet*>(getConstNet(design, false));
       for (auto*& bit : readBits) {
         auto* gated = SNLScalarNet::create(design);
         createMux2Instance(design, valid, const0, bit, gated, getSourceRange(expr));
@@ -1214,7 +1221,7 @@ bool SNLSVConstructorImpl::lowerInferredMemoryCombinationalBlock(
           }
         }
         if (memory.signature.independentWriteClocks) {
-          auto* valid = getIndependentMemoryAddressValidBit(
+          auto* valid = getMemoryAddressFitsBit(
             design, *writeAction.selectorExpr, memory.signature.abits);
           if (!valid) {
             failureReason = "unable to resolve full independent memory write address";
@@ -1507,7 +1514,17 @@ void SNLSVConstructorImpl::finalizeInferredMemories(SNLDesign* design) {
 
     NLDB0::MemorySignature signature = memory.signature;
     signature.readPorts = std::max<size_t>(1, memory.readPorts.size());
-    signature.writePorts = std::max<size_t>(1, memory.writePorts.size());
+    if (memory.readOnly) {
+      if (memory.readPorts.empty()) continue;
+      if (!memory.hasInitialValue) {
+        reportWarning("uninitialized_read_only_memory",
+          "Read-only memory '" + std::string(memory.stateSymbol->name) +
+            "' has no initialization; its contents are undefined",
+          getSourceRange(*memory.stateSymbol));
+      }
+    } else {
+      signature.writePorts = std::max<size_t>(1, memory.writePorts.size());
+    }
     auto* model = NLDB0::getOrCreateMemory(signature);
     if (!model) {
       throw SNLSVInternalError("Failed to create inferred memory model"); // LCOV_EXCL_LINE
@@ -1556,42 +1573,44 @@ void SNLSVConstructorImpl::finalizeInferredMemories(SNLDesign* design) {
         : encodeInitBits(memory.initBits));
     }
 
-    auto* clkTerm = model->getScalarTerm(NLName("CLK"));
-    auto* rstTerm = model->getScalarTerm(NLName("RST"));
-    if (!clkTerm || !rstTerm) {
-      throw SNLSVInternalError("Failed to resolve inferred memory scalar ports"); // LCOV_EXCL_LINE
-    }
-    auto* clkNet = getSingleBitNet(resolveExpressionNet(design, *memory.clockExpr));
-    if (!clkNet) {
-      throw SNLSVInternalError("Failed to resolve inferred memory clock net"); // LCOV_EXCL_LINE
-    }
-    inst->setTermNet(clkTerm, signature.independentWriteClocks
-      ? static_cast<SNLBitNet*>(getConstNet(design, false)) : clkNet);
-
-    SNLBitNet* rstNet = static_cast<SNLBitNet*>(getConstNet(design, false));
-    if (memory.resetSignalExpr) {
-      const bool asyncReset = signature.resetMode == NLDB0::MemoryResetMode::AsyncLow ||
-                              signature.resetMode == NLDB0::MemoryResetMode::AsyncHigh;
-      auto* resolved = asyncReset
-        ? resolveAsyncResetEventNet(design, *memory.resetSignalExpr)
-        : getSingleBitNet(resolveExpressionNet(design, *memory.resetSignalExpr));
-      if (resolved) {
-        rstNet = resolved;
-      } else if (asyncReset) {
-        reportUnsupportedError(
-          "Unable to resolve inferred memory asynchronous reset net",
-          getSourceRange(*memory.resetSignalExpr));
-        continue;
+    if (signature.writePorts) {
+      auto* clkTerm = model->getScalarTerm(NLName("CLK"));
+      auto* rstTerm = model->getScalarTerm(NLName("RST"));
+      if (!clkTerm || !rstTerm) {
+        throw SNLSVInternalError("Failed to resolve inferred memory scalar ports"); // LCOV_EXCL_LINE
       }
+      auto* clkNet = getSingleBitNet(resolveExpressionNet(design, *memory.clockExpr));
+      if (!clkNet) {
+        throw SNLSVInternalError("Failed to resolve inferred memory clock net"); // LCOV_EXCL_LINE
+      }
+      inst->setTermNet(clkTerm, signature.independentWriteClocks
+        ? static_cast<SNLBitNet*>(getConstNet(design, false)) : clkNet);
+
+      SNLBitNet* rstNet = static_cast<SNLBitNet*>(getConstNet(design, false));
+      if (memory.resetSignalExpr) {
+        const bool asyncReset = signature.resetMode == NLDB0::MemoryResetMode::AsyncLow ||
+                                signature.resetMode == NLDB0::MemoryResetMode::AsyncHigh;
+        auto* resolved = asyncReset
+          ? resolveAsyncResetEventNet(design, *memory.resetSignalExpr)
+          : getSingleBitNet(resolveExpressionNet(design, *memory.resetSignalExpr));
+        if (resolved) {
+          rstNet = resolved;
+        } else if (asyncReset) {
+          reportUnsupportedError(
+            "Unable to resolve inferred memory asynchronous reset net",
+            getSourceRange(*memory.resetSignalExpr));
+          continue;
+        }
+      }
+      inst->setTermNet(rstTerm, rstNet);
     }
-    inst->setTermNet(rstTerm, rstNet);
 
     auto* raddrTerm = model->getBusTerm(NLName("RADDR"));
     auto* rdataTerm = model->getBusTerm(NLName("RDATA"));
     auto* waddrTerm = model->getBusTerm(NLName("WADDR"));
     auto* wdataTerm = model->getBusTerm(NLName("WDATA"));
     auto* weTerm = model->getBusTerm(NLName("WE"));
-    if (!raddrTerm || !rdataTerm || !waddrTerm || !wdataTerm || !weTerm) {
+    if (!raddrTerm || !rdataTerm || (signature.writePorts && (!waddrTerm || !wdataTerm || !weTerm))) {
       throw SNLSVInternalError("Failed to resolve inferred memory bus ports"); // LCOV_EXCL_LINE
     }
 
