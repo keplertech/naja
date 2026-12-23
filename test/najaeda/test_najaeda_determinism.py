@@ -2388,9 +2388,25 @@ end;
             "      else q <= storage(to_integer(b)); end if;",
             "if store = '1' then storage(to_integer(b)) := f;\n"
             "      else r <= storage(to_integer(b)); end if;",
+            address_width=17, initial=" := (others => (others => '0'))",
         )
 
-    def check_vhdl_shared_variable_ram(self, first_port, second_port):
+    def test_vhdl_large_single_port_shared_variable_ram(self):
+        self.check_vhdl_shared_variable_ram(
+            "if e(0) = '1' then storage(to_integer(a)) := d; end if;\n"
+            "      q <= storage(to_integer(a));",
+            None, address_width=17, initial="",
+        )
+
+    def check_vhdl_shared_variable_ram(self, first_port, second_port, *, address_width=2,
+                                       initial=' := (0 => "101", others => "010")'):
+        second_process = f"""
+  process(c1) begin
+    if rising_edge(c1) then
+      {second_port}
+    end if;
+  end process;
+""" if second_port else "  r <= f;"
         self.check_determinism("vhd", f"""
 library ieee;
 use ieee.std_logic_1164.all;
@@ -2398,24 +2414,20 @@ use ieee.numeric_std.all;
 entity top is port (
   c0, c1, store : in std_logic;
   e : in std_logic_vector(1 downto 0);
-  a, b : in unsigned(1 downto 0);
+  a, b : in unsigned({address_width - 1} downto 0);
   d, f : in std_logic_vector(2 downto 0);
   q, r : out std_logic_vector(2 downto 0));
 end;
 architecture rtl of top is
-  type words is array (3 downto 0) of std_logic_vector(2 downto 0);
-  shared variable storage : words := (0 => "101", others => "010");
+  type words is array ({(1 << address_width) - 1} downto 0) of std_logic_vector(2 downto 0);
+  shared variable storage : words{initial};
 begin
   process(c0) begin
     if rising_edge(c0) then
       {first_port}
     end if;
   end process;
-  process(c1) begin
-    if rising_edge(c1) then
-      {second_port}
-    end if;
-  end process;
+{second_process}
 end;
 """)
 

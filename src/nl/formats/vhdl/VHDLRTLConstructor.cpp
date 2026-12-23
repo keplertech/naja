@@ -1347,24 +1347,41 @@ class RTLConstructor {
     return bit->isConstant0() ? '0' : bit->isConstant1() ? '1' : bit->isConstantX() ? 'x' : 'z';
   }
 
+  std::string sharedMemoryInitial(const Expr* expr, const Shape& type, const Shape& word) {
+    if (!expr) return type.types.back() == "bit" ? "1'b0" : "";
+    if (expr->kind != Expr::Kind::Others)
+      return memoryInitial(type.ranges.front(), word.size(), initializer(*expr, type).bits);
+
+    // An others aggregate supplies one word. Evaluate it once, without
+    // expanding the array into a vector of net pointers.
+    const auto value = initializer(*expr->left, word);
+    std::string digits;
+    for (auto* bit : value.bits) digits += initialDigit(bit);
+    const auto size = type.declaredSize();
+    if (digits.find_first_not_of('0') == std::string::npos) return "1'b0";
+    auto initial = std::to_string(size) + "'b";
+    if ((digits.front() == 'x' || digits.front() == 'z') &&
+        digits.find_first_not_of(digits.front()) == std::string::npos) return initial + digits.front();
+    initial.reserve(initial.size() + size);
+    for (size_t address = 0; address < type.ranges.front().length(); ++address) initial += digits;
+    return compactMemoryInitial(initial);
+  }
+
   void addSharedMemory(const vhdl::VariableDeclaration& variable) {
     const auto type = shape(variable.type);
     if (type.ranges.empty() || !arrays_.contains(type.types.front()) || type.ranges.size() > 2 ||
-        !type.fields.empty() || type.ranges.front().indexEnumeration || !type.size() ||
+        !type.fields.empty() || type.ranges.front().indexEnumeration || !type.declaredSize() ||
         (type.types.back() != "bit" && type.types.back() != "std_logic" && type.types.back() != "std_ulogic") ||
         std::min(type.ranges.front().left, type.ranges.front().right) < 0 ||
         std::max(type.ranges.front().left, type.ranges.front().right) > INT32_MAX)
       fail("architecture shared variables require a nonempty logic array for RAM inference");
     const auto bounds = type.ranges.front();
-    auto word = type;
-    word.ranges.erase(word.ranges.begin());
-    word.removeOuterType();
-    Bits initial;
-    if (variable.initializer) initial = initializer(*variable.initializer, type).bits;
-    else if (type.types.back() == "bit") initial = Bits(type.size(), constant(false));
+    const auto word = type.element();
+    word.size(); // A word still has to fit in the elaborated netlist.
+    const auto initial = sharedMemoryInitial(variable.initializer.get(), type, word);
     for (const auto& name : variable.names) {
       objectIntent(name, variable.type, type, "variable");
-      sharedMemories_.emplace(key(name), SharedMemory{name, bounds, word, memoryInitial(bounds, word.size(), initial), {}});
+      sharedMemories_.emplace(key(name), SharedMemory{name, bounds, word, initial, {}});
     }
   }
 
@@ -1449,7 +1466,7 @@ class RTLConstructor {
     const auto address = [&](const Expr& index) {
       const auto low = std::min(memory.bounds.left, memory.bounds.right);
       const auto high = std::max(memory.bounds.left, memory.bounds.right);
-      const auto width = std::max<size_t>(1, std::bit_width(memory.bounds.size() - 1));
+      const auto width = std::max<size_t>(1, std::bit_width(memory.bounds.length() - 1));
       if (isStaticIndex(index)) {
         const auto value = arrayIndex(index, memory.bounds);
         memory.bounds.position(value);
@@ -1489,10 +1506,10 @@ class RTLConstructor {
   void finalizeSharedMemories() {
     for (const auto& [name, memory] : sharedMemories_) {
       DiagnosticScope location(memory.declaration.span);
-      if (memory.ports.size() != 2)
-        fail("architecture shared variable requires two clocked RAM ports: " + name);
+      if (memory.ports.empty() || memory.ports.size() > 2)
+        fail("architecture shared variable requires one or two clocked RAM ports: " + name);
       NLDB0::MemorySignature signature;
-      signature.depth = memory.bounds.size();
+      signature.depth = memory.bounds.length();
       signature.width = memory.word.size();
       signature.abits = memory.ports.front().writeAddress.size();
       signature.readPorts = signature.writePorts = memory.ports.size();
@@ -1522,7 +1539,7 @@ class RTLConstructor {
       }
       SNLInstParameter::create(instance, model->getParameter(NLName("RD_INIT")),
           NLDB0::formatBitVectorValue(readInitial.size(), readInitial));
-      libraryContext_.warn("multi_clock_memory_collision",
+      if (memory.ports.size() == 2) libraryContext_.warn("multi_clock_memory_collision",
           "Shared RAM '" + memory.declaration.spelling +
           "' has unspecified results when different ports access the same address on coincident edges and either port writes.",
           memory.declaration.span);
