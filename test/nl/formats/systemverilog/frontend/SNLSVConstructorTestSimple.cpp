@@ -45536,11 +45536,12 @@ TEST_F(SNLSVConstructorTestSimple, readMemoryFilesFourStateAndAddressRecords) {
     for (const bool descending : {false, true}) {
       auto* testLibrary = NLLibrary::create(library_->getDB(), NLName("ROM_" + std::to_string(caseIndex++)));
       const auto path = writeSVTestFile("read_memory_file", std::string(R"(
-module file_rom(input [2:0] address, output wire [7:0] result);
+module file_rom(input signed [4:0] address, output wire [7:0] result, invalid_word);
   reg [7:0] table_data [0:4];
   localparam string FILENAME = "image.mem";
   initial $readmem)") + (binary ? "b" : "h") +
         "(FILENAME, table_data" + (descending ? ", 3, 1" : "") + R"();
+  assign invalid_word = table_data[33];
   assign result = table_data[address];
 endmodule
 )");
@@ -45560,9 +45561,31 @@ endmodule
         binary ? "// binary image\n@1 1010_0101 /* comment\ncontinued */ @2 z @3 xxxxzzzz @1 10110110\n" :
                  "// hexadecimal image\n@1 a5 /* comment\ncontinued */ @2 z @3 xz @1 b6\n");
       SNLSVConstructor constructor(testLibrary);
-      ASSERT_NO_THROW(constructor.construct(path));
+      SNLSVConstructor::ConstructOptions options;
+      options.diagnosticsReportPath = directory / "diagnostics.txt";
+      ASSERT_NO_THROW(constructor.construct(path, options));
       auto* top = testLibrary->getSNLDesign(NLName("file_rom"));
       ASSERT_NE(nullptr, top);
+      if (!twoState) {
+        EXPECT_EQ(nullptr, top->getNet(NLName("table_data")));
+        SNLInstance* rom = nullptr;
+        for (auto* instance : top->getInstances()) {
+          if (NLDB0::isMemory(instance->getModel())) rom = instance;
+          EXPECT_FALSE(NLDB0::isTableSelect(instance->getModel()));
+        }
+        ASSERT_NE(nullptr, rom);
+        EXPECT_EQ(0u, NLDB0::getMemorySignature(rom).writePorts);
+        ASSERT_NE(nullptr, rom->getInstParameter(NLName("INIT_ENABLE")));
+        EXPECT_EQ("1", rom->getInstParameter(NLName("INIT_ENABLE"))->getValue());
+        if (!binary && !descending) {
+          ASSERT_NE(nullptr, rom->getInstParameter(NLName("INIT")));
+          EXPECT_EQ("40'bxxxxxxxxxxxxzzzz0000zzzz10110110xxxxxxxx",
+            rom->getInstParameter(NLName("INIT"))->getValue());
+        }
+        const auto report = readTextFile(*options.diagnosticsReportPath);
+        EXPECT_NE(std::string::npos, report.find("lowered_readmem_memory_init"));
+        EXPECT_EQ(std::string::npos, report.find("lowered_initial_register_init"));
+      }
       SNLVRLDumper dumper;
       dumper.setTopFileName("netlist.v");
       dumper.dumpDesign(top, directory);
@@ -45571,22 +45594,31 @@ endmodule
       // Icarus does not support a typed string localparam.
       reference.replace(reference.find("localparam string"), std::string("localparam string").size(), "localparam");
       std::ofstream(directory / "reference.sv") << reference;
-      std::ofstream(directory / "tb.sv") << R"(module tb;
-  reg [2:0] address;
-  wire [7:0] result, expected;
+      std::ofstream(directory / "tb.sv") << "module tb;\n  localparam LIMIT = "
+        << (twoState ? 5 : 32) << ";\n" << R"(
+  reg signed [4:0] address;
+  wire [7:0] result, expected, invalid_word;
   file_rom dut(.*);
   reference_rom ref_dut(.address(address), .result(expected));
   integer i;
   initial begin
-    for(i=0; i<5; i=i+1) begin
+    for(i=0; i<LIMIT; i=i+1) begin
       address=i; #1;
       if(result !== expected) $fatal(1,"ROM mismatch at %d: %b %b",i,result,expected);
     end
+    if (LIMIT == 32 && invalid_word !== 8'bx) $fatal(1,"invalid constant address");
     $finish;
   end
 endmodule
 )";
       const auto quote = [](const std::filesystem::path& file) { return "\"" + file.string() + "\""; };
+      if (!twoState && !binary && !descending &&
+          std::system("command -v verilator >/dev/null 2>&1") == 0) {
+        const auto lint = "verilator --lint-only --sv --top-module file_rom --Mdir " +
+          quote(directory / "obj_dir") + " " + quote(directory / "netlist.v") + " " +
+          quote(directory / "naja_primitives.v");
+        EXPECT_EQ(0, std::system(lint.c_str()));
+      }
       const auto executable = directory / "simulation.vvp";
       const auto compile = "iverilog -g2012 -s tb -o " + quote(executable) + " " +
         quote(directory / "tb.sv") + " " + quote(directory / "reference.sv") + " " +
@@ -45608,6 +45640,35 @@ endmodule
 )");
   SNLSVConstructor constructor(library_);
   EXPECT_NO_THROW(constructor.construct(path));
+}
+
+TEST_F(SNLSVConstructorTestSimple, readOnlyMemoryWithoutInitialization) {
+  const auto path = writeSVTestFile("uninitialized_rom", R"(
+module top(input logic clk, enable, input logic [9:0] address, output logic [10:0] result);
+  logic [10:0] storage [1024];
+  always_ff @(posedge clk) if (enable) result <= storage[address];
+endmodule
+)");
+  SNLSVConstructor::ConstructOptions options;
+  options.diagnosticsReportPath = path.parent_path() / "diagnostics.txt";
+  SNLSVConstructor constructor(library_);
+  ASSERT_NO_THROW(constructor.construct(path, options));
+  auto* top = library_->getSNLDesign(NLName("top"));
+  ASSERT_NE(nullptr, top);
+  EXPECT_EQ(nullptr, top->getNet(NLName("storage")));
+  SNLInstance* rom = nullptr;
+  for (auto* instance : top->getInstances()) {
+    EXPECT_FALSE(NLDB0::isTableSelect(instance->getModel()));
+    if (NLDB0::isMemory(instance->getModel())) rom = instance;
+  }
+  ASSERT_NE(nullptr, rom);
+  const auto signature = NLDB0::getMemorySignature(rom);
+  EXPECT_EQ(1024u, signature.depth);
+  EXPECT_EQ(0u, signature.writePorts);
+  EXPECT_EQ("0", rom->getModel()->getParameter(NLName("INIT_ENABLE"))->getValue());
+  EXPECT_EQ(nullptr, rom->getInstParameter(NLName("INIT_ENABLE")));
+  EXPECT_NE(std::string::npos, readTextFile(*options.diagnosticsReportPath).find(
+    "uninitialized_read_only_memory"));
 }
 
 TEST_F(SNLSVConstructorTestSimple, malformedReadMemoryFilesRejected) {

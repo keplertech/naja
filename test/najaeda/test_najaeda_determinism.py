@@ -1237,6 +1237,19 @@ module top(input [2:0] a, output logic [3:0] y, z,
 endmodule
 """)
 
+    def test_systemverilog_read_only_memories(self):
+        self.check_determinism("sv", """
+module top(input logic clk, enable, input logic signed [4:0] address,
+           output logic [5:0] loaded, uninitialized);
+  logic [5:0] image [4:0];
+  logic [5:0] empty [5];
+  localparam string IMAGE = "__DATA_DIRECTORY__/image.mem";
+  initial if (IMAGE != "") $readmemh(IMAGE, image);
+  always_ff @(posedge clk) if (enable) loaded <= image[address];
+  assign uninitialized = empty[address];
+endmodule
+""", {"image.mem": "@0 26 @2 x4 @4 1z\n"})
+
     def test_systemverilog_initialized_reset_arrays(self):
         self.check_determinism("sv", """
 module top(input clk, reset, we, input [1:0] address, input [4:0] data,

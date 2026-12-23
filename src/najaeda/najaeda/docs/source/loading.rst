@@ -437,6 +437,13 @@ directory first, then the directory containing the call, then the frontend's
 include directories (including ``-I`` paths from file lists). Missing files emit
 ``readmem_file_not_found`` and leave the memory at its language-defined default. Invalid digits,
 out-of-range addresses and excess words are errors identifying the file and line.
+The SystemVerilog loader infers a read-only ``naja_mem`` for zero-based fixed
+arrays of four-state integral words with no writes, including arrays loaded only
+by ``$readmemh`` or ``$readmemb``. The primitive has ``WR_PORTS=0``. A loaded
+file image is embedded in ``INIT`` with ``INIT_ENABLE=1`` and reported as
+``lowered_readmem_memory_init``. When there is no
+image, ``INIT_ENABLE`` remains disabled and ``uninitialized_read_only_memory``
+reports that the contents are undefined. Out-of-range ROM reads return ``X``.
 Initialized ROMs, inferred RAMs without reset, and arrays lowered to registers
 preserve their initialization values. Arrays with both explicit initialization
 and whole-array reset lower to registers, preserving independent initial and

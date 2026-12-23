@@ -610,6 +610,7 @@ bool SNLSVConstructorImpl::analyzeDFFInitialBlock(
   std::string& failureReason) {
   std::vector<std::pair<SNLBitNet*, DFFInitBit>> pendingInitBits;
   std::unordered_set<SNLBitNet*> seenLHSBits;
+  bool initializedRegister = false;
   auto analyzeAssignment = [&](const Expression& lhs, const AssignAction& action) -> bool {
     const slang::ast::ValueSymbol* rootSymbol = nullptr;
     if (!tryGetRootValueSymbolReference(lhs, rootSymbol) || !rootSymbol ||
@@ -649,11 +650,14 @@ bool SNLSVConstructorImpl::analyzeDFFInitialBlock(
       pendingInitBits.emplace_back(
         lhsBits[bit], DFFInitBit{(*digits)[bit], &block, nullptr, false});
     }
+    initializedRegister = true;
     return true;
   };
   bool sawReadMemory = false;
+  bool loadedReadMemory = false;
   const auto analyzeReadMemory = [&](const ReadMemoryImage& image) {
     sawReadMemory = true;
+    loadedReadMemory |= !image.words.empty();
     auto* net = getLoweredValueSymbolNet(design, *image.symbol);
     if (!net) return false;
     const auto bits = collectBits(net);
@@ -682,10 +686,16 @@ bool SNLSVConstructorImpl::analyzeDFFInitialBlock(
   for (const auto& [bit, init] : pendingInitBits) {
     dffInitDigitByOutputBit_.emplace(bit, init);
   }
-  reportUnsupportedWarning(
-    "lowered_initial_register_init",
-    "lowering constant initial register assignment as DFF INIT metadata",
-    getSourceRange(block));
+  if (loadedReadMemory) {
+    reportWarning("lowered_readmem_memory_init", "Lowering readmem array initialization",
+      getSourceRange(block));
+  }
+  if (initializedRegister) {
+    reportUnsupportedWarning(
+      "lowered_initial_register_init",
+      "lowering constant initial register assignment as DFF INIT metadata",
+      getSourceRange(block));
+  }
   return true;
 }
 
@@ -3091,19 +3101,20 @@ const Statement* SNLSVConstructorImpl::getOnlyInitialStatement(
 
 void SNLSVConstructorImpl::collectInitialAssignmentRoots(
   const Statement& stmt,
-  std::unordered_set<const slang::ast::ValueSymbol*>& roots) const {
+  std::unordered_set<const slang::ast::ValueSymbol*>& roots,
+  std::unordered_set<const slang::ast::ValueSymbol*>* readMemoryRoots) const {
   const Statement* current = unwrapStatement(stmt);
   if (!current) return; // LCOV_EXCL_LINE
   if (current->kind == slang::ast::StatementKind::List) {
     for (const auto* item : current->as<slang::ast::StatementList>().list) {
-      if (item) collectInitialAssignmentRoots(*item, roots);
+      if (item) collectInitialAssignmentRoots(*item, roots, readMemoryRoots);
     }
     return;
   }
   if (current->kind == slang::ast::StatementKind::ForLoop ||
       current->kind == slang::ast::StatementKind::ForeachLoop) {
     collectInitialAssignmentRoots(
-      getStaticLoopBody(*current), roots);
+      getStaticLoopBody(*current), roots, readMemoryRoots);
     return;
   }
   if (current->kind == slang::ast::StatementKind::Conditional) {
@@ -3112,18 +3123,20 @@ void SNLSVConstructorImpl::collectInitialAssignmentRoots(
     if (conditional.conditions.size() == 1 && conditional.conditions[0].expr &&
         evaluateConfigurationConstant(*conditional.conditions[0].expr, value)) {
       const auto* selected = value ? &conditional.ifTrue : conditional.ifFalse;
-      if (selected) collectInitialAssignmentRoots(*selected, roots);
+      if (selected) collectInitialAssignmentRoots(*selected, roots, readMemoryRoots);
       return;
     }
-    collectInitialAssignmentRoots(conditional.ifTrue, roots);
-    if (conditional.ifFalse) collectInitialAssignmentRoots(*conditional.ifFalse, roots);
+    collectInitialAssignmentRoots(conditional.ifTrue, roots, readMemoryRoots);
+    if (conditional.ifFalse) collectInitialAssignmentRoots(*conditional.ifFalse, roots, readMemoryRoots);
     return;
   }
   if (const auto* call = getReadMemoryCall(*current)) {
     const auto arguments = call->arguments();
     const slang::ast::ValueSymbol* root = nullptr;
     const auto* target = arguments.size() < 2 ? nullptr : stripConnectionLValueArgConversions(*arguments[1], true);
-    if (target && tryGetValueSymbolReference(*target, root) && root) roots.insert(root);
+    if (target && tryGetValueSymbolReference(*target, root) && root) {
+      (readMemoryRoots ? *readMemoryRoots : roots).insert(root);
+    }
     return;
   }
   const Expression* lhs = nullptr;
@@ -3393,12 +3406,12 @@ void SNLSVConstructorImpl::mergeInitialMemoryBlocks(
       std::vector<bool> initBits;
       std::string failureReason;
       bool hasInitWrites = true;
+      bool sawReadMemory = false;
       bool valid = analyzeUniformInitialMemoryFill(block->getBody(), memory, initBits, failureReason);
       if (!valid) {
         initBits.assign(memory.signature.width * memory.signature.depth, false);
         std::vector<bool> assigned(initBits.size(), false);
         std::string digits(initBits.size(), 'x');
-        bool sawReadMemory = false;
         const auto readMemory = [&](const ReadMemoryImage& image) {
           if (image.symbol != stateSymbol) return true;
           sawReadMemory = true;
@@ -3472,6 +3485,11 @@ void SNLSVConstructorImpl::mergeInitialMemoryBlocks(
         memory.initBits = std::move(initBits);
         memory.hasInitialValue = true;
         memory.sourceRange = getSourceRange(*block);
+        if (sawReadMemory) {
+          reportWarning("lowered_readmem_memory_init",
+            "Lowering readmem initialization as INIT for memory '" + std::string(stateSymbol->name) + "'",
+            getSourceRange(*block));
+        }
       }
     }
     if (allInferred) handledInitialBlocks_.insert(block);
@@ -3751,12 +3769,41 @@ void SNLSVConstructorImpl::inferMemories(
   // registers when an explicit initializer must be preserved independently
   // of a whole-array reset, including sparse and four-state file images.
   std::unordered_set<const slang::ast::ValueSymbol*> initializedSymbols;
+  std::unordered_set<const slang::ast::ValueSymbol*> readMemorySymbols;
   for (const auto* block : initialBlocks) {
-    collectInitialAssignmentRoots(block->getBody(), initializedSymbols);
+    collectInitialAssignmentRoots(block->getBody(), initializedSymbols, &readMemorySymbols);
   }
+
+  auto collectReadOnlyMemory = [&](const Symbol& symbol) {
+    if (symbol.kind != SymbolKind::Variable) return;
+    const auto& variable = symbol.as<slang::ast::VariableSymbol>();
+    InferredMemory memory;
+    if (variable.getInitializer() || initializedSymbols.contains(&variable) ||
+        writerCensus.contains(&variable) || inferredMemoryByStateSymbol_.contains(&variable) ||
+        !getSupportedMemorySignature(variable.getType(), memory.signature)) return;
+    const auto& type = variable.getType().getCanonicalType();
+    const auto& word = type.getArrayElementType()->getCanonicalType();
+    const auto bounds = type.getFixedRange();
+    if (!word.isIntegral() || !word.isFourState() || std::min(bounds.left, bounds.right) != 0) return;
+    const auto drivers = getDriverAnalysis().getDrivers(variable);
+    if (std::any_of(drivers.begin(), drivers.end(), [&](const auto* driver) {
+          return driver->source != slang::analysis::DriverSource::Initial ||
+                 !readMemorySymbols.contains(&variable);
+        })) return;
+
+    memory.stateSymbol = &variable;
+    memory.sourceRange = getSourceRange(variable);
+    memory.readOnly = true;
+    // Reserve a high address bit for negative and overflowing SV selectors.
+    // The ROM reports X on that address through its ordinary bounds check.
+    ++memory.signature.abits;
+    inferredMemories_.push_back(std::move(memory));
+  };
+  visitElaboratedNonGenerateMembers(body, collectReadOnlyMemory);
+
   std::erase_if(inferredMemories_, [&](const InferredMemory& memory) {
     const auto* symbol = memory.stateSymbol;
-    const bool hasInitializer = initializedSymbols.contains(symbol) ||
+    const bool hasInitializer = initializedSymbols.contains(symbol) || readMemorySymbols.contains(symbol) ||
       (symbol->kind == SymbolKind::Variable &&
        symbol->as<slang::ast::VariableSymbol>().getInitializer());
     if (memory.signature.resetMode == NLDB0::MemoryResetMode::None || !hasInitializer) {

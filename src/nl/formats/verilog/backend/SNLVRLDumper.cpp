@@ -6,6 +6,7 @@
 
 #include <cassert>
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cctype>
 #include <cstdlib>
@@ -3179,11 +3180,15 @@ void SNLVRLDumper::dumpSpecializedMemoryModels(std::ostream& o) {
     }
     if (!s.readConfigs.empty())
       o << "  localparam [" << s.width*s.readPorts-1 << ":0] READ_INIT=RD_INIT, READ_RESET=RD_RESET_VALUE;\n";
+    const auto readIndexBits = std::min(s.abits, std::max<size_t>(1, std::bit_width(s.depth - 1)));
     for (size_t p = 0; p < s.readPorts; ++p) {
       const auto config = s.readConfigs.empty() ? NLDB0::MemoryReadConfig{} : s.readConfigs[p];
       const auto addr = slice("RADDR", p, s.abits);
       const auto data = slice("RDATA", p, s.width);
-      const auto read = "(" + inRange(addr) + ") ? mem[" + addr + "] : " +
+      // Check the full address before dropping bits that the array index cannot use.
+      const auto index = "RADDR[" + std::to_string(p * s.abits) + " +: " +
+        std::to_string(readIndexBits) + "]";
+      const auto read = "(" + inRange(addr) + ") ? mem[" + index + "] : " +
         std::to_string(s.width) + (s.writePorts ? "'b0" : "'bx");
       if (!config.clocked) { o << "  always @* " << data << " = " << read << ";\n"; continue; }
       o << "  generate if (" << slice("READ_INIT", p, s.width) << " !== {" << s.width

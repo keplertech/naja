@@ -11606,9 +11606,14 @@ endmodule
   auto top = library_->getSNLDesign(
     NLName("qd_memory_inference_ignorable_sequential_candidate_fallback"));
   ASSERT_NE(top, nullptr);
+  size_t memories = 0;
   for (auto inst : top->getInstances()) {
-    EXPECT_FALSE(NLDB0::isMemory(inst->getModel()));
+    if (NLDB0::isMemory(inst->getModel())) {
+      ++memories;
+      EXPECT_EQ(0u, NLDB0::getMemorySignature(inst).writePorts);
+    }
   }
+  EXPECT_EQ(1u, memories);
 }
 
 TEST_F(
