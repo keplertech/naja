@@ -45612,6 +45612,13 @@ endmodule
 endmodule
 )";
       const auto quote = [](const std::filesystem::path& file) { return "\"" + file.string() + "\""; };
+      if (!twoState && !binary && !descending &&
+          std::system("command -v verilator >/dev/null 2>&1") == 0) {
+        const auto lint = "verilator --lint-only --sv --top-module file_rom --Mdir " +
+          quote(directory / "obj_dir") + " " + quote(directory / "netlist.v") + " " +
+          quote(directory / "naja_primitives.v");
+        EXPECT_EQ(0, std::system(lint.c_str()));
+      }
       const auto executable = directory / "simulation.vvp";
       const auto compile = "iverilog -g2012 -s tb -o " + quote(executable) + " " +
         quote(directory / "tb.sv") + " " + quote(directory / "reference.sv") + " " +
