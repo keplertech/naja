@@ -2574,6 +2574,19 @@ begin
 end;
 """)
 
+    def test_vhdl_integer_signal_parameter_subtypes(self):
+        self.check_determinism("vhd", """
+entity top is port(a : in integer range -4 to 7; y : out natural range 0 to 4); end;
+architecture rtl of top is
+  procedure copy_value(signal source : in integer; signal destination : out natural) is
+  begin
+    destination <= source;
+  end procedure;
+begin
+  copy_value(a, y);
+end;
+""")
+
     def test_vhdl_block_scopes(self):
         self.check_determinism("vhd", """
 entity top is port(a : in bit_vector(2 downto 0); y : out bit_vector(2 downto 0)); end;

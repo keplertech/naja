@@ -186,6 +186,7 @@ struct Shape {
   bool signedInteger = false;
   bool dynamicBounds = false;
   int32_t integerLeft = 0;
+  int32_t integerRight = INT32_MAX;
   void removeOuterType() {
     types.erase(types.begin());
     if (!declarations.empty()) declarations.erase(declarations.begin());
@@ -4044,8 +4045,10 @@ class RTLConstructor {
         if (std::any_of(bits.begin(), bits.end(), [&](auto* bit) { return memoryStorageBits_.contains(bit); }))
           fail("inferred memories cannot be signal actuals");
         const auto type = frame.functionShape(formal.type, &selected.shape);
-        if (!compatible(type, selected.shape) || type.size() != selected.shape.size() ||
-            (type.integerWidth && type.signedInteger != selected.shape.signedInteger))
+        const bool scalarInteger = type.integerWidth && type.ranges.empty() && selected.shape.ranges.empty();
+        if (!compatible(type, selected.shape) ||
+            (!scalarInteger && (type.size() != selected.shape.size() ||
+                (type.integerWidth && type.signedInteger != selected.shape.signedInteger))))
           fail("signal parameter type or length mismatch");
         if (formal.mode != vhdl::PortMode::Out && implicitSensitivity)
           implicitSensitivity->bits.insert(bits.begin(), bits.end());
@@ -4054,7 +4057,9 @@ class RTLConstructor {
             fail("procedure output requires a writable signal actual");
           outputs.emplace(i, selected);
         }
-        values[i] = Value{type, std::move(bits)};
+        // A scalar integer signal formal denotes the actual signal. Keep its
+        // encoding for current reads and pending writes, even through nested calls.
+        values[i] = Value{scalarInteger ? selected.shape : type, std::move(bits)};
       } else if (key(frame.resolveSubtype(formal.type).name) == "string") {
         if (!initializerContext_ || formal.mode != vhdl::PortMode::In || formal.type.constraint)
           fail("string function arguments require a static initializer and unconstrained mode in");
@@ -4136,7 +4141,7 @@ class RTLConstructor {
         auto value = *values[i];
         const auto type = frame.functionShape(formal->type, &value.shape);
         if (!compatible(type, value.shape)) fail("function argument type or length mismatch");
-        value.shape = type;
+        if (formal->objectClass != vhdl::InterfaceClass::Signal) value.shape = type;
         frame.integers_.erase(name);
         frame.booleans_.erase(name);
         if (formal->objectClass == vhdl::InterfaceClass::Signal) {
@@ -4146,6 +4151,11 @@ class RTLConstructor {
             const auto& [actual, shape, offset] = output->second;
             const auto& pending = callerState.scheduled.at(actual);
             const auto& written = callerState.written.at(actual);
+            if (type.integerWidth && type.ranges.empty() &&
+                (type.integerLeft != shape.integerLeft || type.integerRight != shape.integerRight))
+              frame.signalIntegerTargets_.emplace(name, Range{
+                  std::max(type.integerLeft, shape.integerLeft),
+                  std::min(type.integerRight, shape.integerRight), true});
             state.scheduled[name] = Bits(pending.begin() + offset, pending.begin() + offset + shape.size());
             state.written[name] = std::vector<bool>(written.begin() + offset, written.begin() + offset + shape.size());
           }
@@ -4763,6 +4773,7 @@ class RTLConstructor {
       Shape result{{"integer"}, {}, bounds.left < 0 ? 32 : width};
       result.signedInteger = bounds.left < 0;
       result.integerLeft = static_cast<int32_t>(bounds.left);
+      result.integerRight = static_cast<int32_t>(bounds.right);
       return result;
     }
     if (name == "boolean" || name == "bit" || (visibleLogic && name == "std_logic")) {
@@ -6736,6 +6747,42 @@ class RTLConstructor {
     for (size_t i = 0; i < value.bits.size(); ++i) drive(object.value.bits[target.offset + i], value.bits[i]);
   }
 
+  Value signalIntegerAssignment(const Expr& expr, const State& state, const Shape& target, const Range& bounds) {
+    const auto check = [&](int64_t value) {
+      if (value < bounds.left || value > bounds.right)
+        fail("integer assignment violates the signal parameter or actual subtype");
+    };
+    if (isStatic(expr)) {
+      const auto value = scalar(expr);
+      if (value.boolean) fail("integer signal assignment requires an integer value");
+      check(value.value);
+      return number(value.value, target);
+    }
+    // Keep the entire integer value through expression lowering, including
+    // both branches of a conditional, until the subtype check is applied.
+    const Shape integerType{{"integer"}, {}, 32, {}, nullptr, {}, true};
+    const auto value = expression(expr, state, &integerType);
+    const auto width = integerType.integerWidth;
+    int64_t minimum = 0, maximum = 0;
+    for (size_t i = 0; i < width; ++i) {
+      const int64_t weight = (i == 0 ? -1 : 1) * (int64_t{1} << (width - 1 - i));
+      const auto bit = constantValue(value.bits[i]);
+      minimum += bit.value_or(weight < 0) ? weight : 0;
+      maximum += bit.value_or(weight > 0) ? weight : 0;
+    }
+    if (minimum == maximum) check(minimum);
+    auto bits = integerBits(value, target.integerWidth);
+    if (minimum >= bounds.left && maximum <= bounds.right) return {target, std::move(bits)};
+    // A runtime subtype failure has no integer result. Preserve that as
+    // unknown in the netlist instead of wrapping to an in-range value.
+    auto* valid = constant(bounds.left <= bounds.right);
+    if (minimum < bounds.left)
+      valid = gate("and", valid, compareBits(value.bits, number(bounds.left, integerType).bits, ">=", true));
+    if (maximum > bounds.right)
+      valid = gate("and", valid, compareBits(value.bits, number(bounds.right, integerType).bits, "<=", true));
+    return {target, mux(valid, bits, Bits(bits.size(), logicLiteral('X', {{"std_logic"}, {}})))};
+  }
+
   void assign(const vhdl::Assignment& assignment, State& state) {
     if (libraryContext_.progress) libraryContext_.progress->checkpoint(entity_.name.spelling);
     DiagnosticScope location(assignment.span);
@@ -6899,7 +6946,9 @@ class RTLConstructor {
     const auto& object = objects_.at(target.name);
     if (object.input || object.constant || object.variable != (assignment.kind == vhdl::AssignmentKind::Variable))
       fail("assignment operator does not match a writable object");
-    const auto value = expression(*assignment.value, state, &target.shape);
+    const auto bounds = signalIntegerTargets_.find(target.name);
+    const auto value = bounds == signalIntegerTargets_.end() ? expression(*assignment.value, state, &target.shape) :
+        signalIntegerAssignment(*assignment.value, state, target.shape, bounds->second);
     auto& bits = object.variable ? state.variables.at(target.name) : state.scheduled.at(target.name);
     for (size_t i = 0; i < value.bits.size(); ++i) {
       bits[target.offset + i] = value.bits[i];
@@ -7874,6 +7923,7 @@ class RTLConstructor {
   std::map<std::string, size_t> arrayTypeOffsets_;
   std::map<std::string, Range> arrayTypeRanges_;
   std::map<std::string, Object> objects_;
+  std::map<std::string, Range> signalIntegerTargets_;
   std::map<std::string, std::vector<Value>> enumLiterals_;
   std::string objectPrefix_;
   std::vector<std::pair<std::string, Object>> generatedObjects_;
