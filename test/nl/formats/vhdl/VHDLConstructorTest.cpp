@@ -3717,6 +3717,75 @@ TEST_F(VHDLConstructorTest, InferredMemoryReadBeforeWriteAndEnableCycles) {
   }
 }
 
+TEST_F(VHDLConstructorTest, InferredMemoryExceedsArrayExpansionLimits) {
+  auto* design = VHDLConstructor(library_).construct(R"(
+library ieee;
+use ieee.std_logic_1164.all;
+use ieee.numeric_std.all;
+entity storage is
+  generic (address_width : positive := 18);
+  port (clock, enable : in std_logic;
+        address : in unsigned(address_width - 1 downto 0);
+        data_in : in std_logic_vector(8 downto 0);
+        data_out : out std_logic_vector(8 downto 0));
+end entity;
+architecture rtl of storage is
+  type entries is array (2**address_width - 1 downto 0) of std_logic_vector(8 downto 0);
+  subtype entry_index is natural range 0 to entries'length - 1;
+  signal rows : entries;
+begin
+  process(clock)
+    variable index_value : entry_index;
+  begin
+    if rising_edge(clock) then
+      index_value := to_integer(address);
+      if enable = '1' then
+        rows(index_value) <= data_in;
+      end if;
+      data_out <= rows(index_value);
+    end if;
+  end process;
+end architecture;
+)");
+  const SNLInstance* memory = nullptr;
+  for (auto* instance : design->getInstances()) {
+    if (!NLDB0::isMemory(instance->getModel())) continue;
+    ASSERT_EQ(memory, nullptr);
+    memory = instance;
+  }
+  ASSERT_NE(memory, nullptr);
+  const auto signature = NLDB0::getMemorySignature(memory);
+  EXPECT_EQ(signature.depth, 262144u);
+  EXPECT_EQ(signature.width, 9u);
+  EXPECT_EQ(signature.abits, 18u);
+  EXPECT_EQ(signature.readPorts, 1u);
+  EXPECT_EQ(signature.writePorts, 1u);
+  EXPECT_LT(design->getNets().size(), 512u);
+  auto* highestAddressBit = design->getBusTerm(NLName("address"))->getBit(17)->getNet();
+  for (auto* term : {NLDB0::getMemoryReadAddress(memory->getModel()),
+                    NLDB0::getMemoryWriteAddress(memory->getModel())})
+    EXPECT_EQ(memory->getInstTerm(term->getBit(17))->getNet(), highestAddressBit);
+}
+
+TEST_F(VHDLConstructorTest, LargeArrayWithoutMemoryInferenceRetainsExpansionLimit) {
+  try {
+    VHDLConstructor(library_).construct(R"(
+entity storage is port (data_in : in bit; data_out : out bit); end entity;
+architecture rtl of storage is
+  type entries is array (0 to 65536) of bit;
+  signal rows : entries;
+begin
+  rows(0) <= data_in;
+  data_out <= rows(0);
+end architecture;
+)");
+    FAIL() << "expected an array expansion diagnostic";
+  } catch (const NLException& error) {
+    EXPECT_NE(std::string(error.what()).find("array range exceeds static elaboration limit"),
+              std::string::npos);
+  }
+}
+
 TEST_F(VHDLConstructorTest, InferredMemoryBoundsWordOrderAndReadPorts) {
   for (const auto& [bounds, low, high, width] :
        std::vector<std::tuple<std::string, unsigned, unsigned, unsigned>>{
@@ -8272,7 +8341,9 @@ begin y <= a; end;
   }
   EXPECT_THROW(VHDLConstructor(library_).construct(R"(
 entity invalid is port(y : out bit); end;
-architecture rtl of invalid is type table_t is array(0 to 256) of bit_vector(4095 downto 0);
+architecture rtl of invalid is
+  type table_t is array(0 to 256) of bit_vector(4095 downto 0);
+  signal unused_cells : table_t;
 begin y <= '0'; end;
 )"), NLException);
 }

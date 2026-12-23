@@ -73,6 +73,7 @@ using Expr = vhdl::Expression;
 using Statement = vhdl::SequentialStatement;
 using Bits = std::vector<SNLBitNet*>;
 constexpr size_t maximumHardwareBits = 1 << 20;
+constexpr size_t maximumDeclaredSize = std::min<uint64_t>(SIZE_MAX, INT64_MAX);
 constexpr auto arithUnsigned = "std_logic_arith.unsigned";
 
 bool numericVectorType(const std::string& name) {
@@ -145,11 +146,17 @@ struct Range {
   int64_t right;
   bool ascending;
   const vhdl::EnumerationTypeDeclaration* indexEnumeration = nullptr;
-  size_t size() const {
+  // Bounds queries and memory depth use the declared length without expanding it.
+  size_t length() const {
     if (ascending ? left > right : left < right) return 0;
     const auto width = ascending ? int128_t(right) - left + 1 : int128_t(left) - right + 1;
-    if (width > 65536) fail("array range exceeds static elaboration limit");
+    if (width > maximumDeclaredSize) fail("array range length is not representable");
     return static_cast<size_t>(width);
+  }
+  size_t size() const {
+    const auto width = length();
+    if (width > 65536) fail("array range exceeds static elaboration limit");
+    return width;
   }
   size_t position(int64_t index) const {
     if (ascending ? index < left || index > right : index > left || index < right)
@@ -183,22 +190,33 @@ struct Shape {
     types.erase(types.begin());
     if (!declarations.empty()) declarations.erase(declarations.begin());
   }
-  size_t size() const {
+  Shape element() const {
+    auto result = *this;
+    result.ranges.erase(result.ranges.begin());
+    result.removeOuterType();
+    return result;
+  }
+  size_t size() const { return size(true); }
+  size_t declaredSize() const { return size(false); }
+
+ private:
+  size_t size(bool expanded) const {
     if (integerWidth) return integerWidth;
+    const auto limit = expanded ? maximumHardwareBits : maximumDeclaredSize;
     size_t size = 1;
     if (enumeration) while ((size_t(1) << size) < enumeration->literals.size()) ++size;
     if (!fields.empty()) {
       size = 0;
       for (const auto& field : fields) {
-        const auto width = field.second->size();
-        if (size > maximumHardwareBits - width) fail("oversized hardware record");
+        const auto width = field.second->size(expanded);
+        if (size > limit - width) fail("oversized hardware record");
         size += width;
       }
     }
     for (const auto& range : ranges) {
-      const auto width = range.size();
+      const auto width = expanded ? range.size() : range.length();
       if (!width) return 0;
-      if (size > maximumHardwareBits / width) fail("oversized hardware array");
+      if (size > limit / width) fail("oversized hardware array");
       size *= width;
     }
     return size;
@@ -216,7 +234,7 @@ bool compatible(const Shape& a, const Shape& b) {
   for (size_t i = 0; i < a.fields.size(); ++i)
     if (a.fields[i].first != b.fields[i].first || !compatible(*a.fields[i].second, *b.fields[i].second)) return false;
   for (size_t i = 0; i < a.ranges.size(); ++i)
-    if (a.ranges[i].size() != b.ranges[i].size() ||
+    if (a.ranges[i].length() != b.ranges[i].length() ||
         a.ranges[i].indexEnumeration != b.ranges[i].indexEnumeration) return false;
   return true;
 }
@@ -983,12 +1001,12 @@ class RTLConstructor {
       return definition == intentNominalTypes_.end() ?
           Intent(intentDeclaration(enumeration->name, "type")) : definition->second;
     };
-    IntentDict result{{"status", "available"}, {"width", int64_t(type.size())},
+    IntentDict result{{"status", "available"}, {"width", int64_t(type.declaredSize())},
         {"name", type.types.empty() ? std::string{} : type.types.front()}};
     IntentList ranges;
     for (const auto& range : type.ranges) {
       IntentDict bounds{{"left", range.left}, {"right", range.right},
-          {"direction", range.ascending ? "to" : "downto"}, {"length", int64_t(range.size())},
+          {"direction", range.ascending ? "to" : "downto"}, {"length", int64_t(range.length())},
           {"index_kind", range.indexEnumeration ? "enumeration" : "integer"}};
       if (range.indexEnumeration) bounds["index_type"] = enumerationIntent(range.indexEnumeration);
       ranges.emplace_back(std::move(bounds));
@@ -996,10 +1014,7 @@ class RTLConstructor {
     result["ranges"] = std::move(ranges);
     if (!type.ranges.empty()) {
       result["kind"] = "array";
-      auto element = type;
-      element.ranges.erase(element.ranges.begin());
-      element.removeOuterType();
-      result["element_type"] = shapeIntent(element);
+      result["element_type"] = shapeIntent(type.element());
     } else if (type.enumeration) {
       result["kind"] = "enumeration";
       result["declaration"] = enumerationIntent(type.enumeration);
@@ -1521,7 +1536,7 @@ class RTLConstructor {
       if ((names && !names->contains(name)) || memories_.contains(name)) continue;
       const auto& type = object.value.shape;
       if (object.input || object.output || object.variable || object.constant ||
-          !type.fields.empty() || type.ranges.empty() || !type.size() || type.ranges.front().indexEnumeration || type.ranges.size() > 2 ||
+          !type.fields.empty() || type.ranges.empty() || !type.declaredSize() || type.ranges.front().indexEnumeration || type.ranges.size() > 2 ||
           !arrays_.contains(type.types.front()) ||
           std::min(type.ranges.front().left, type.ranges.front().right) < 0 ||
           std::max(type.ranges.front().left, type.ranges.front().right) > INT32_MAX ||
@@ -1604,11 +1619,9 @@ class RTLConstructor {
       if (!supported || writes != 1) continue;
       Memory memory;
       memory.process = owner;
-      memory.signature.depth = type.ranges.front().size();
-      memory.signature.width = type.size() / memory.signature.depth;
-      memory.signature.abits = 1;
-      while ((size_t(1) << memory.signature.abits) < memory.signature.depth)
-        ++memory.signature.abits;
+      memory.signature.depth = type.ranges.front().length();
+      memory.signature.width = type.element().size();
+      memory.signature.abits = std::max<size_t>(1, std::bit_width(memory.signature.depth - 1));
       memory.signature.writePorts = 1;
       memory.signature.independentWriteClocks = masked;
       Bits initial;
@@ -1668,13 +1681,12 @@ class RTLConstructor {
     if (sensitivity_) for (auto* bit : objects_.at(name).value.bits)
       if (!sensitivity_->bits.contains(bit))
         fail("process sensitivity omits a memory read: " + name);
-    auto element = objects_.at(name).value.shape;
-    if (isStatic(index)) element.ranges.front().position(integer(index));
+    const auto& type = objects_.at(name).value.shape;
+    if (isStatic(index)) type.ranges.front().position(integer(index));
     auto addressValue = expression(index, state);
     if (!addressValue.shape.integerWidth) fail("array index must have integer type");
     auto [address, valid] = memoryAddress(name, std::move(addressValue.bits));
-    element.ranges.erase(element.ranges.begin());
-    element.removeOuterType();
+    auto element = type.element();
     auto& memory = memories_.at(name);
     // Reuse a port for identical resolved addresses (including constant words).
     for (const auto& read : memory.reads)
@@ -1874,7 +1886,7 @@ class RTLConstructor {
     element.types.insert(element.types.begin(), name);
     element.declarations.insert(element.declarations.begin(), &declaration);
     element.ranges.insert(element.ranges.begin(), bounds);
-    if (!declaration.indexSubtype) element.size();
+    if (!declaration.indexSubtype) element.declaredSize();
     arrays_.emplace(name, std::move(element));
     arrayTypeOffsets_.emplace(name, declaration.span.start.offset);
     if (retainingIntent()) {
@@ -3150,7 +3162,7 @@ class RTLConstructor {
       if (name == "length") fail("scalar types do not have a length attribute");
     }
     const auto bounds = scalarBounds ? *scalarBounds : attributeRange(expression, scope);
-    if (name == "length") return {int64_t(bounds.size()), false};
+    if (name == "length") return {int64_t(bounds.length()), false};
     if (name == "ascending") return {bounds.ascending, true};
     if (bounds.indexEnumeration) fail("enumeration-valued array attributes are not supported");
     if (name == "left") return {bounds.left, false};
@@ -4774,7 +4786,7 @@ class RTLConstructor {
     if (reals_.contains(id) || strings_.contains(id) || functions_.contains(id) || booleans_.contains(id) || objects_.contains(id) || integers_.contains(id) || (enumerations_.contains(id) || records_.contains(id)) || arrayDeclarations_.contains(id) || integerTables_.contains(id))
       fail("duplicate or shadowing object: " + id);
     Bits bits;
-    const auto size = type.size();
+    const auto size = deferred ? type.declaredSize() : type.size();
     // A null internal array has a type and bounds, but no physical nets.
     if (direction && !size) fail("null RTL ports are unsupported");
     if (deferred) {} // Inference materializes only arrays that require registers.
@@ -6733,9 +6745,7 @@ class RTLConstructor {
     if (memories_.contains(memoryName)) {
       const auto& name = memoryName;
       auto& write = state.memoryWrites.at(name);
-      auto element = objects_.at(name).value.shape;
-      element.ranges.erase(element.ranges.begin());
-      element.removeOuterType();
+      auto element = objects_.at(name).value.shape.element();
       auto address = expression(*assignment.indices[firstIndex], state);
       if (!address.shape.integerWidth) fail("array index must be integer");
       auto [bits, valid] = memoryAddress(name, std::move(address.bits));
