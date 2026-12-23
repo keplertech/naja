@@ -4,10 +4,12 @@
 import argparse
 import json
 from pathlib import Path
+import subprocess
 import sys
 import tarfile
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import opentitan_regress as ot
@@ -206,6 +208,15 @@ class OpenTitanRegressTest(unittest.TestCase):
         for block, ports in ot.QUIET_OUTPUTS.items():
             self.assertIn(block, ot.BLOCKS)
             self.assertEqual(sorted(set(ports)), list(ports))
+
+    def test_verilate_timeout_is_a_failure(self):
+        def expire(command, timeout, **kwargs):
+            raise subprocess.TimeoutExpired(command, timeout)
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch.object(ot, "run_command", side_effect=expire):
+            self.assertIsNone(ot.verilate(Path(directory), [], "module tb; endmodule\n", 7, 1))
+            self.assertIn("killed after the 7 s timeout", (Path(directory) / "build.log").read_text())
+        self.assertTrue(set(ot.BLOCK_TIMEOUTS) <= set(ot.BLOCKS))
 
     def test_shard_argument(self):
         self.assertEqual((1, 4), ot.parse_shard("1/4"))

@@ -211,6 +211,10 @@ REFERENCE_DEVIATIONS = {
                                   "reads past the 128-bit word: Verilator wraps the index, "
                                   "the LRM gives X")},
 }
+# Per-block lower bounds on the per-command timeout, in seconds. rom_ctrl's
+# netlist model reads its ROM array bit by bit in one large function: building
+# it takes about 10 minutes locally and over 30 on a hosted runner.
+BLOCK_TIMEOUTS = {"rom_ctrl": 5400}
 TL_WIDTH = 109  # $bits(tlul_pkg::tl_h2d_t), checked by the testbench
 VERILATOR_FLAGS = ["--binary", "--timing", "-Wno-fatal", "-Wno-lint", "-Wno-style",
                    "-Wno-MULTIDRIVEN", "-Wno-UNOPTFLAT", "--x-assign", "0", "--x-initial", "0"]
@@ -622,13 +626,14 @@ def verilate(directory, sources, bench, timeout, jobs):
     (directory / "tb.sv").write_text(bench)
     command = ["verilator", *VERILATOR_FLAGS, "-j", str(jobs), "--top-module", "tb",
                "-Mdir", str(directory / "obj"), "-o", "sim", *sources, str(directory / "tb.sv")]
-    with (directory / "build.log").open("w") as log:
-        if run_command(command, timeout, stdout=log, stderr=subprocess.STDOUT).returncode:
-            return None
-    with (directory / "sim.log").open("w") as log:
-        if run_command([str(directory / "obj" / "sim")], timeout, stdout=log,
-                       stderr=subprocess.STDOUT).returncode:
-            return None
+    for name, step in (("build.log", command), ("sim.log", [str(directory / "obj" / "sim")])):
+        with (directory / name).open("w") as log:
+            try:
+                if run_command(step, timeout, stdout=log, stderr=subprocess.STDOUT).returncode:
+                    return None
+            except subprocess.TimeoutExpired:
+                log.write(f"\nopentitan_regress: killed after the {timeout} s timeout\n")
+                return None
     return sample_lines((directory / "sim.log").read_text())
 
 
@@ -684,7 +689,8 @@ def run_block(package, block, artifacts, najaeda_path, timeout, cycles, seed, jo
     reset_artifacts(artifacts, ("diagnostics.log", "netlist.v", "naja_primitives.v", "ports.json",
                                 "design-stats.json", "load.log", "summary.json", "rtl", "naja",
                                 "rtl.f", "naja.f"))
-    record = dict(stage="blocks", top=block, cycles=cycles, seed=seed)
+    timeout = max(timeout, BLOCK_TIMEOUTS.get(block, 0))
+    record = dict(stage="blocks", top=block, cycles=cycles, seed=seed, timeout=timeout)
     (artifacts / "rtl.f").write_text(absolute_filelist(package))
     # Verilator defines VERILATOR; give Naja the same preprocessed source.
     (artifacts / "naja.f").write_text(absolute_filelist(package, defines=("VERILATOR",)))
