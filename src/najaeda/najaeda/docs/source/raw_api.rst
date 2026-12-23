@@ -80,6 +80,33 @@ Callers of the former snake_case spellings must switch to these names; those spe
 Dictionary keys returned by raw functions retain their
 existing spellings.
 
+.. _native-python-operations:
+
+Python operations on native objects
+-----------------------------------
+
+``najaeda.operations`` provides Python operations on native objects from
+``najaeda.naja``. Use it when your code already holds a native object and
+should supply its own starting design.
+
+.. code-block:: python
+
+   from najaeda import netlist, operations
+
+   # Starting from an SNLDesign:
+   total = operations.count_leaf_instances(design)
+   by_model = operations.count_leaf_instances_by_model(design)
+
+   # Starting from the current project's top occurrence:
+   total = netlist.get_top().count_leaf_instances()
+
+Both functions take an ``SNLDesign`` and accept the keyword
+``exclude_assigns`` (default ``True``). They count descendant primitive and
+black-box occurrences, excluding the starting design. The histogram uses
+``(database_id, library_id, design_id)`` keys. Recursive hierarchies raise
+``ValueError``. For code using ``netlist.Instance``, the methods in :doc:`api`
+use the same counting implementation.
+
 Case-insensitive name lookup
 ----------------------------
 

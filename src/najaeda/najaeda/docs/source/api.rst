@@ -19,6 +19,24 @@ supported subset. ``Instance.dump_gate_level_verilog`` and ``GateLevelVerilogDum
 structural netlists, including after RTL elaboration; they do not reconstruct
 the original behavioral RTL. See :doc:`loading`.
 
+Instance counts
+---------------
+
+``Instance.count_child_instances()`` counts immediate children.
+``Instance.count_leaf_instances(*, exclude_assigns=True)`` counts descendant
+leaf occurrences across the hierarchy. A leaf is a primitive or black box.
+A shared model contributes once for each occurrence, and the starting instance
+is excluded. Set ``exclude_assigns=False`` to include assign primitives.
+Use ``Instance.get_leaf_children()`` when you need the occurrences themselves.
+
+``Instance.count_leaf_instances_by_model(*, exclude_assigns=True)`` returns the
+same counts grouped by ``(database_id, library_id, design_id)``, matching
+``Instance.get_model_id()``. Same-named models in different libraries or
+databases have separate entries. Both methods traverse shared models once per
+call without constructing descendant paths and raise ``ValueError`` for a
+recursive model hierarchy. If you already have an ``SNLDesign``, use
+:ref:`native-python-operations`.
+
 Content identity
 ----------------
 
