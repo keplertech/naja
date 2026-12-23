@@ -2646,10 +2646,13 @@ architecture rtl of leaf is begin
   end generate;
 end;
 use work.settings.all;
-entity top is port(a : in bit_vector(2 downto 0); y, z : out bit_vector(1 downto 0)); end;
+entity top is
+  port(a : in bit_vector(2 downto 0); y, z : out bit_vector(1 downto 0); w : out bit_vector(4 to 4));
+end;
 architecture rtl of top is begin
   u: entity work.leaf port map(a, y);
   v: entity work.leaf generic map(shifted) port map(a, z);
+  w_i: entity work.leaf generic map(items => (4 => base(2))) port map(a, w);
 end;
 """)
 

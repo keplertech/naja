@@ -733,7 +733,7 @@ class RTLConstructor {
     const auto value = [&] {
       if (!openArray) return expression(actual, State{}, expected);
       if (actual.kind == Expr::Kind::Aggregate || actual.kind == Expr::Kind::Others) {
-        effective.ranges.front() = positionalArrayBounds(actual, *openArray, effective.ranges.front().indexEnumeration);
+        effective.ranges.front() = genericArrayAggregateBounds(actual, *openArray, effective);
         return expression(actual, State{}, &effective);
       }
       auto actualValue = expression(actual, State{});
@@ -2093,6 +2093,64 @@ class RTLConstructor {
     return positionalArrayBounds(value, lower, upper, enumeration);
   }
 
+  static bool othersChoice(const Expr& choice) {
+    return choice.kind == Expr::Kind::Name && key(choice) == "others";
+  }
+
+  static void forEachAggregateChoice(const Expr& choice, const auto& apply) {
+    if (choice.kind == Expr::Kind::Aggregate)
+      for (const auto& index : choice.elements) apply(*index);
+    else apply(choice);
+  }
+
+  bool arrayAggregateSlice(const Expr& rhs, const State& state, const Shape& target) {
+    if (target.ranges.size() != 1 || rhs.kind == Expr::Kind::CharacterLiteral) return false;
+    if (rhs.kind == Expr::Kind::Aggregate || rhs.kind == Expr::Kind::Others ||
+        rhs.kind == Expr::Kind::StringLiteral || rhs.kind == Expr::Kind::BitStringLiteral) return true;
+    return !expression(rhs, state, nullptr, 0).shape.ranges.empty();
+  }
+
+  Range genericArrayAggregateBounds(const Expr& aggregate, const vhdl::ArrayTypeDeclaration& array,
+                                    const Shape& target) {
+    if (aggregate.kind == Expr::Kind::Others) fail("others requires explicit array bounds");
+    const auto* enumeration = target.ranges.front().indexEnumeration;
+    const bool named = std::any_of(aggregate.elements.begin(), aggregate.elements.end(),
+        [](const auto& item) { return item->kind == Expr::Kind::Association; });
+    if (!named) return positionalArrayBounds(aggregate, array, enumeration);
+
+    const auto domain = enumeration ? Range{0, int64_t(enumeration->literals.size()) - 1, true, enumeration} :
+        predefinedIntegerBounds(key(*array.indexSubtype)).value();
+    int64_t low = domain.right, high = domain.left;
+    std::optional<bool> rangeDirection;
+    bool mixedDirections = false, hasSlice = false;
+    for (const auto& item : aggregate.elements) {
+      DiagnosticScope location(item->span);
+      if (item->kind != Expr::Kind::Association)
+        fail("named and positional associations cannot be mixed in array aggregates");
+      const auto& choice = *item->left;
+      forEachAggregateChoice(choice, [&](const Expr& index) {
+        if (othersChoice(index)) fail("others requires explicit array bounds");
+        const auto selected = sliceRange(index, domain);
+        if (selected) {
+          if (!selected->length()) fail("composite generic requires non-null static bounds");
+          if (rangeDirection && *rangeDirection != selected->ascending) mixedDirections = true;
+          rangeDirection = selected->ascending;
+          if (choice.kind != Expr::Kind::Aggregate && arrayAggregateSlice(*item->right, State{}, target))
+            hasSlice = true;
+        }
+        const auto first = selected ? selected->left : arrayIndex(index, domain);
+        const auto last = selected ? selected->right : first;
+        low = std::min({low, first, last});
+        high = std::max({high, first, last});
+      });
+    }
+    if (low < domain.left || high > domain.right) fail("array bounds violate the index subtype");
+    if (hasSlice && mixedDirections) fail("array aggregate slice choices must have the same direction");
+    // Element associations use the index subtype's direction. A slice association uses its choice's direction.
+    const bool ascending = !hasSlice || *rangeDirection;
+    return {ascending ? low : high, ascending ? high : low, ascending, enumeration};
+  }
+
   Range constantBounds(const vhdl::ArrayTypeDeclaration& array,
                        const vhdl::TypeMark& type, const Expr& value, StaticScope* scope = nullptr) {
     if (!array.indexSubtype) {
@@ -2146,7 +2204,7 @@ class RTLConstructor {
       }
       named = true;
       const auto& choice = *item->left;
-      if (choice.kind == Expr::Kind::Name && key(choice) == "others") {
+      if (othersChoice(choice)) {
         others = true;
         for (auto& actual : actuals) if (!actual) actual = item->right.get();
         continue;
@@ -2156,18 +2214,15 @@ class RTLConstructor {
         return scope ? staticInteger(index, scope) : arrayIndex(index, bounds);
       };
       const auto apply = [&](const Expr& index) {
-        if (index.kind == Expr::Kind::Range || arrayAttribute(index)) {
-          Range selected = arrayAttribute(index) ? attributeRange(index, scope) :
-              Range{indexValue(*index.left), indexValue(*index.right), index.text == "to"};
-          bounds.position(selected.left);
-          bounds.position(selected.right);
-          for (size_t i = 0; i < selected.size(); ++i)
-            place(bounds.position(selected.ascending ? selected.left + i : selected.left - i), item->right.get());
+        if (const auto selected = sliceRange(index, bounds, scope)) {
+          bounds.position(selected->left);
+          bounds.position(selected->right);
+          for (size_t i = 0; i < selected->size(); ++i)
+            place(bounds.position(selected->ascending ? selected->left + int64_t(i) : selected->left - int64_t(i)),
+                item->right.get());
         } else place(bounds.position(indexValue(index)), item->right.get());
       };
-      if (choice.kind == Expr::Kind::Aggregate)
-        for (const auto& index : choice.elements) apply(*index);
-      else apply(choice);
+      forEachAggregateChoice(choice, apply);
     }
     if (std::find(actuals.begin(), actuals.end(), nullptr) != actuals.end())
       fail("array aggregate does not cover every element");
@@ -4859,13 +4914,17 @@ class RTLConstructor {
     }
     fail("no record field: " + name);
   }
-  std::optional<Range> sliceRange(const Expr& expression, const Range& original) {
-    if (expression.kind == Expr::Kind::Range)
-      return Range{arrayIndex(*expression.left, original), arrayIndex(*expression.right, original),
+  std::optional<Range> sliceRange(const Expr& expression, const Range& original, StaticScope* scope = nullptr) {
+    if (expression.kind == Expr::Kind::Range) {
+      const auto index = [&](const Expr& value) {
+        return scope ? staticInteger(value, scope) : arrayIndex(value, original);
+      };
+      return Range{index(*expression.left), index(*expression.right),
           expression.text == "to", original.indexEnumeration};
+    }
     const auto* attribute = arrayAttribute(expression);
     if (!attribute || (key(*attribute) != "range" && key(*attribute) != "reverse_range")) return std::nullopt;
-    auto bounds = attributeRange(expression);
+    auto bounds = attributeRange(expression, scope);
     if (bounds.indexEnumeration != original.indexEnumeration) fail("slice index type mismatch");
     if (key(*attribute) == "reverse_range") { std::swap(bounds.left, bounds.right); bounds.ascending = !bounds.ascending; }
     return bounds;
@@ -6214,18 +6273,13 @@ class RTLConstructor {
       if (expected->ranges.size() == 1) for (const auto& item : expr.elements) {
         if (item->kind != Expr::Kind::Association) continue;
         const auto& choice = *item->left;
-        if (choice.kind != Expr::Kind::Range && !arrayAttribute(choice)) continue;
+        const auto selected = sliceRange(choice, expected->ranges.front());
+        if (!selected) continue;
         const auto& rhs = *item->right;
-        if (rhs.kind == Expr::Kind::CharacterLiteral) continue;
-        const bool contextual = rhs.kind == Expr::Kind::StringLiteral || rhs.kind == Expr::Kind::BitStringLiteral ||
-            rhs.kind == Expr::Kind::Aggregate || rhs.kind == Expr::Kind::Others;
-        if (!contextual && expression(rhs, state, nullptr, 0).shape.ranges.empty()) continue;
-        const auto& bounds = expected->ranges.front();
-        const auto selected = arrayAttribute(choice) ? attributeRange(choice) :
-            Range{arrayIndex(*choice.left, bounds), arrayIndex(*choice.right, bounds), choice.text == "to"};
+        if (!arrayAggregateSlice(rhs, state, *expected)) continue;
         auto context = *expected;
-        context.ranges.front() = selected;
-        slices.emplace(&rhs, std::make_pair(selected, expression(rhs, state, &context).bits));
+        context.ranges.front() = *selected;
+        slices.emplace(&rhs, std::make_pair(*selected, expression(rhs, state, &context).bits));
       }
       std::map<const Expr*, Bits> parts;
       const auto actuals = arrayAggregateElements(expr, expected->ranges.front());
