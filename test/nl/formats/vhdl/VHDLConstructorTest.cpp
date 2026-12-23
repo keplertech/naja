@@ -7853,6 +7853,76 @@ end;
   }
 }
 
+TEST_F(VHDLConstructorTest, ProcedureSignalParametersAcceptDifferentIntegerSubtypes) {
+  auto* design = VHDLConstructor(library_).construct(R"(
+library ieee;
+use ieee.std_logic_1164.all;
+use ieee.numeric_std.all;
+entity example is
+  port(data : in std_logic_vector(2 downto 0); sample : in integer range -4 to 7;
+       result : out natural range 0 to 4; negative : out bit);
+end;
+architecture rtl of example is
+  subtype small_t is natural range 0 to 1;
+  procedure store(signal target : out natural; value : in natural) is
+  begin target <= value; end procedure;
+  procedure route(signal target : out integer; signal incoming : in std_logic_vector) is
+  begin store(target, to_integer(unsigned(incoming))); end procedure;
+  procedure inspect(signal incoming : in small_t; signal flag : out bit) is
+  begin
+    if incoming < 0 then flag <= '1'; else flag <= '0'; end if;
+  end procedure;
+begin
+  route(result, data);
+  inspect(sample, negative);
+end;
+)");
+  auto* data = design->getBusTerm(NLName("data"));
+  auto* sample = design->getBusTerm(NLName("sample"));
+  auto* result = design->getBusTerm(NLName("result"));
+  auto* negative = design->getScalarTerm(NLName("negative"));
+  ASSERT_EQ(result->getWidth(), 3u);
+  for (int input = -4; input <= 7; ++input) {
+    for (unsigned pattern = 0; pattern <= 4; ++pattern) {
+      std::unordered_map<SNLBitNet*, bool> values;
+      std::unordered_set<SNLBitNet*> visiting;
+      for (unsigned bit = 0; bit < sample->getWidth(); ++bit)
+        values[sample->getBit(bit)->getNet()] = (static_cast<unsigned>(input) >> bit) & 1;
+      for (unsigned bit = 0; bit < result->getWidth(); ++bit)
+        values[data->getBit(bit)->getNet()] = (pattern >> bit) & 1;
+      EXPECT_EQ(evaluateRTL(negative->getNet(), values, visiting), input < 0);
+      for (unsigned bit = 0; bit < result->getWidth(); ++bit)
+        EXPECT_EQ(evaluateRTL(result->getBit(bit)->getNet(), values, visiting), bool((pattern >> bit) & 1));
+    }
+  }
+  // The binary evaluator cannot assign a value to the unknown mux arm.
+  for (unsigned pattern = 5; pattern < 8; ++pattern) {
+    std::unordered_map<SNLBitNet*, bool> values;
+    for (unsigned bit = 0; bit < data->getWidth(); ++bit)
+      values[data->getBit(bit)->getNet()] = (pattern >> bit) & 1;
+    std::unordered_set<SNLBitNet*> visiting;
+    EXPECT_THROW(evaluateRTL(result->getBit(0)->getNet(), values, visiting), std::runtime_error);
+  }
+}
+
+TEST_F(VHDLConstructorTest, ProcedureSignalAssignmentsCheckIntegerSubtypes) {
+  for (const auto& [actual, formal] : std::vector<std::pair<std::string, std::string>>{
+      {"natural range 0 to 3", "natural"}, {"natural", "natural range 0 to 3"}}) {
+    SCOPED_TRACE(actual + " / " + formal);
+    const auto source = "entity example is port(y : out " + actual + "); end; "
+        "architecture rtl of example is procedure store(signal target : out " + formal + ") is "
+        "begin target <= 5; end procedure; begin store(y); end;";
+    try {
+      VHDLConstructor(library_).construct(source);
+      FAIL() << "accepted an out-of-range signal assignment";
+    } catch (const NLException& error) {
+      EXPECT_NE(std::string(error.what()).find("integer assignment violates the signal parameter or actual subtype"),
+          std::string::npos) << error.what();
+    }
+    EXPECT_TRUE(library_->getSNLDesigns().empty());
+  }
+}
+
 TEST_F(VHDLConstructorTest, ProcedureSignalAssignmentsPreservePendingAndCurrentValues) {
   auto* design = VHDLConstructor(library_).construct(R"(
 entity example is port(clk, en, a : in bit; q, previous : out bit); end;
