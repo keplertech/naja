@@ -1211,6 +1211,9 @@ Unconstrained array formals, including arrays of records, take their static
 bounds and direction from the actual at each call. A positional aggregate
 passed directly to an unconstrained user-defined array input takes its lower
 bound from the array's index subtype.
+Unconstrained logic-vector constants in architectures and processes take their
+bounds and direction from the initializer. String and bit-string literals use
+ascending bounds starting at zero. These declarations require a static value.
 Procedures can initialize local unconstrained logic-vector constants from
 vector values and local scalar constants from runtime integer or boolean
 expressions.
