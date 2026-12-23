@@ -1440,12 +1440,13 @@ as required integer generics.
 VHDL generics also accept constrained logic vectors and supported static
 records and user-defined arrays, including arrays of records. An unconstrained
 array generic takes its bounds and direction from its actual or default.
-A positional aggregate derives bounds from the index subtype. Use a typed
-constant with explicit bounds for a named aggregate passed to an unconstrained
-formal. A constrained formal uses its declared bounds and binds values by
-position. During elaboration, array attributes can size ports or set generate
-ranges, and record fields can supply constant operands. Null composite generic
-values and runtime actuals are rejected.
+A positional aggregate derives bounds from the index subtype. A named aggregate
+derives its bounds from its explicit choices, including for a single element.
+An aggregate containing ``others`` requires a constrained context. A constrained
+formal uses its declared bounds and binds values by position. During elaboration,
+array attributes can size ports or set generate ranges, and record fields can
+supply constant operands. Null composite generic values and runtime actuals are
+rejected.
 
 Default component binding resolves each component generic from the instance's
 actual or, when omitted, its component declaration default. Those values bind to

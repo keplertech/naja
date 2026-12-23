@@ -6841,6 +6841,92 @@ end;
   }
 }
 
+TEST_F(VHDLConstructorTest, NamedArrayGenericAggregatesPreserveBoundsAndValues) {
+  auto* top = VHDLConstructor(library_).construct(R"(
+package config is
+  type entry_t is record
+    enabled : bit;
+  end record;
+  type entries_t is array (positive range <>) of entry_t;
+  constant presets : entries_t(1 to 2) := ((enabled => '0'), (enabled => '1'));
+end;
+use work.config.all;
+entity leaf is
+  generic (entries : entries_t := (8 => (enabled => '1')));
+  port (y : out bit_vector(entries'range));
+end;
+architecture rtl of leaf is begin
+  g: for i in entries'range generate
+    y(i) <= entries(i).enabled;
+  end generate;
+end;
+use work.config.all;
+entity top is
+  port (single_y, default_y : out bit_vector(8 to 8); multiple_y : out bit_vector(3 to 7);
+        slice_y : out bit_vector(9 downto 8));
+end;
+architecture rtl of top is
+  constant first : positive := 3;
+begin
+  default_i: entity work.leaf port map(default_y);
+  single_i: entity work.leaf generic map(entries => (8 => presets(2))) port map(single_y);
+  multiple_i: entity work.leaf
+    generic map(entries => (7 | first => presets(2), 6 downto 4 => presets(1)))
+    port map(multiple_y);
+  slice_i: entity work.leaf generic map(entries => (9 downto 8 => presets)) port map(slice_y);
+end;
+)", "top");
+  ASSERT_NE(top->getInstance(NLName("default_i")), nullptr);
+  ASSERT_NE(top->getInstance(NLName("single_i")), nullptr);
+  EXPECT_EQ(top->getInstance(NLName("default_i"))->getModel(),
+            top->getInstance(NLName("single_i"))->getModel());
+  for (const auto& [instance, left, right, bits] : {
+      std::tuple{"single_i", 8, 8, "1"}, std::tuple{"multiple_i", 3, 7, "10001"},
+      std::tuple{"slice_i", 9, 8, "01"}}) {
+    const auto* occurrence = top->getInstance(NLName(instance));
+    ASSERT_NE(occurrence, nullptr);
+    const auto* y = occurrence->getModel()->getBusTerm(NLName("y"));
+    ASSERT_NE(y, nullptr);
+    EXPECT_EQ(y->getMSB(), left);
+    EXPECT_EQ(y->getLSB(), right);
+    for (size_t position = 0; bits[position]; ++position) {
+      const auto i = left <= right ? left + int(position) : left - int(position);
+      ASSERT_NE(y->getBit(i), nullptr);
+      std::unordered_map<SNLBitNet*, bool> values;
+      std::unordered_set<SNLBitNet*> visiting;
+      EXPECT_EQ(evaluateRTL(y->getBit(i)->getNet(), values, visiting), bits[position] == '1');
+    }
+  }
+}
+
+TEST_F(VHDLConstructorTest, RejectsInvalidNamedArrayGenericAggregates) {
+  for (const auto& [actual, diagnostic] : {
+      std::pair{"(others => '0')", "others requires explicit array bounds"},
+      std::pair{"(1 => '0', others => '1')", "others requires explicit array bounds"},
+      std::pair{"(0 => '1')", "array bounds violate the index subtype"},
+      std::pair{"(1 => '0', 3 => '1')", "array aggregate does not cover every element"},
+      std::pair{"(1 to 2 => '0', 2 => '1')", "overlapping array aggregate choices"}}) {
+    SCOPED_TRACE(actual);
+    const auto source = std::string(R"(
+package config is type bits_t is array (positive range <>) of bit; end;
+use work.config.all;
+entity leaf is generic(bits : bits_t); port(y : out bit); end;
+architecture rtl of leaf is begin y <= bits(bits'left); end;
+entity top is port(y : out bit); end;
+architecture rtl of top is begin
+  u: entity work.leaf generic map(bits => )") + actual + R"() port map(y);
+end;
+)";
+    try {
+      VHDLConstructor(library_).construct(source, "top");
+      FAIL() << "expected invalid array generic aggregate rejection";
+    } catch (const NLException& error) {
+      EXPECT_NE(std::string(error.what()).find(diagnostic), std::string::npos) << error.what();
+    }
+    EXPECT_TRUE(library_->getSNLDesigns().empty());
+  }
+}
+
 TEST_F(VHDLConstructorTest, RejectsInvalidCompositeGenericActuals) {
   for (const auto& [actual, diagnostic] : {
       std::pair{"different", "assignment or expression type/length mismatch"},
