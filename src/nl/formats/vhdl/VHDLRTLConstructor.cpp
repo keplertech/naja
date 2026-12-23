@@ -3264,6 +3264,8 @@ class RTLConstructor {
     }
     const auto selected = selection(prefix);
     if (selected.shape.ranges.empty()) fail("array attribute prefix must denote an array");
+    if (selected.shape.dynamicBounds && key(*attribute) != "length")
+      fail("array attribute requires static bounds");
     return selected.shape.ranges.front();
   }
 
@@ -3776,14 +3778,17 @@ class RTLConstructor {
 
   Value mergeRuntimeResults(SNLBitNet* condition, const Value& yes, const Value& no) {
     if (!compatible(yes.shape, no.shape)) fail("function return branch type mismatch");
+    if (const auto selected = constantValue(condition)) return *selected ? yes : no;
+    auto shape = yes.shape;
+    shape.dynamicBounds |= no.shape.dynamicBounds;
+    // Both branches have the same size, so the mux can preserve array positions.
+    // A consumer that needs index values must first apply a constrained subtype.
     for (size_t i = 0; i < yes.shape.ranges.size(); ++i) {
       const auto& a = yes.shape.ranges[i];
       const auto& b = no.shape.ranges[i];
       if (a.left != b.left || a.right != b.right || a.ascending != b.ascending)
-        fail("runtime-dependent function return bounds are unsupported");
+        shape.dynamicBounds = true;
     }
-    auto shape = yes.shape;
-    shape.dynamicBounds |= no.shape.dynamicBounds;
     return {shape, mux(condition, yes.bits, no.bits)};
   }
 
@@ -6156,7 +6161,10 @@ class RTLConstructor {
             (source == "std_logic_vector" || numericVectorType(source));
         if (value.shape.ranges.size() != 1 || (!logicVector && value.shape.types != target.types) ||
             !value.shape.declarations.empty()) fail("unsupported vector conversion operand");
-        if (!resolved.constraint) target.ranges = value.shape.ranges;
+        if (!resolved.constraint) {
+          target.ranges = value.shape.ranges;
+          target.dynamicBounds = value.shape.dynamicBounds;
+        }
         if (target.size() != value.bits.size()) fail("vector conversion length mismatch");
         value.shape = std::move(target);
       } else {
@@ -6370,6 +6378,7 @@ class RTLConstructor {
       } else if (expr.left->kind != Expr::Kind::Name &&
           (expr.right->kind == Expr::Kind::Range || isStaticIndex(*expr.right))) {
         const auto prefix = expression(*expr.left, state, nullptr, 0);
+        if (prefix.shape.dynamicBounds) fail("indexing runtime-dependent array bounds is unsupported");
         if (prefix.shape.ranges.empty()) fail("expression selection requires an array");
         const auto bounds = prefix.shape.ranges.front();
         if (!bounds.size()) fail("cannot index a null array");

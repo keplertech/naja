@@ -4420,17 +4420,23 @@ end;
   }
 }
 
-TEST_F(VHDLConstructorTest, RejectsRuntimeDependentFunctionReturnBounds) {
-  EXPECT_THROW(VHDLConstructor(library_).construct(R"(
+TEST_F(VHDLConstructorTest, RejectsIndexingRuntimeDependentFunctionReturnBounds) {
+  try {
+    VHDLConstructor(library_).construct(R"(
 entity invalid is port(a : in bit_vector(2 downto 0); b : in bit_vector(4 to 6);
-  choice : in bit; y : out bit_vector(2 downto 0)); end;
+  choice : in bit; y : out bit); end;
 architecture rtl of invalid is
   function pick(left, right : bit_vector; choice : bit) return bit_vector is
   begin
     if choice = '1' then return left; else return right; end if;
   end;
-begin y <= pick(a, b, choice); end;
-)"), NLException);
+begin y <= pick(a, b, choice)(0); end;
+)");
+    FAIL() << "expected a runtime-dependent bounds diagnostic";
+  } catch (const NLException& error) {
+    EXPECT_NE(std::string(error.what()).find(
+        "indexing runtime-dependent array bounds is unsupported"), std::string::npos);
+  }
   EXPECT_TRUE(library_->getSNLDesigns().empty());
 }
 
@@ -7850,6 +7856,44 @@ end;
     auto* source = assignSource(y->getBit(5 - i)->getNet());
     ASSERT_TRUE(source->isConstant());
     EXPECT_EQ(source->isConstant1(), expected[i] == '1');
+  }
+}
+
+TEST_F(VHDLConstructorTest, UnconstrainedFunctionReturnsMergeByPosition) {
+  const std::string source = R"(
+library ieee; use ieee.std_logic_1164.all;
+entity return_bounds is
+  port(choose : in bit; a : in std_logic_vector(5 downto 3); y : out std_logic_vector(2 to 4));
+end;
+architecture rtl of return_bounds is
+  function choose_word(flag : bit; data : std_logic_vector) return std_logic_vector is
+  begin
+    if flag = '1' then return data; else return "011"; end if;
+  end;
+  function inspect(data : std_logic_vector) return std_logic_vector is
+  begin return data(data'left to data'right); end;
+begin
+)";
+  auto* design = VHDLConstructor(library_).construct(source + "y <= choose_word(choose, a); end;");
+  for (const bool choose : {false, true}) {
+    std::unordered_map<SNLBitNet*, bool> values{
+        {design->getScalarTerm(NLName("choose"))->getNet(), choose}};
+    std::unordered_set<SNLBitNet*> visiting;
+    for (int i = 0; i < 3; ++i)
+      values[design->getBusTerm(NLName("a"))->getBit(5 - i)->getNet()] = i == 0;
+    for (int i = 0; i < 3; ++i) {
+      auto* output = design->getBusTerm(NLName("y"))->getBit(2 + i)->getNet();
+      EXPECT_EQ(evaluateRTL(output, values, visiting), choose ? i == 0 : i != 0);
+    }
+  }
+  design->destroy();
+  try {
+    VHDLConstructor(library_).construct(
+        source + "y <= inspect(std_logic_vector(choose_word(choose, a))); end;");
+    FAIL() << "expected a runtime-dependent bounds diagnostic";
+  } catch (const NLException& error) {
+    EXPECT_NE(std::string(error.what()).find(
+        "runtime-dependent unconstrained function argument bounds are unsupported"), std::string::npos);
   }
 }
 

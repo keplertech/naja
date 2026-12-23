@@ -2526,14 +2526,19 @@ end;
 
     def test_vhdl_unconstrained_constants(self):
         self.check_determinism("vhd", """
-entity top is port(a : in bit_vector(4 downto 2); y : out bit_vector(4 downto 2)); end;
+entity top is port(a : in bit_vector(4 downto 2); select_input : in bit;
+  y : out bit_vector(4 downto 2)); end;
 architecture rtl of top is
   constant pattern : bit_vector := "10110";
+  function choose_word(flag : bit; data : bit_vector) return bit_vector is
+  begin
+    if flag = '1' then return data; else return pattern(1 to 3); end if;
+  end;
 begin
   process(all)
     constant mask : bit_vector := pattern(1 to 3);
   begin
-    y <= a xor mask;
+    y <= choose_word(select_input, a) xor mask;
   end process;
 end;
 """)
