@@ -77,12 +77,14 @@ class OpenTitanRegressTest(unittest.TestCase):
                 ot.validate_package(package)
 
     def test_chip_warnings_must_match_the_baseline_exactly(self):
-        code, = ot.CHIP_WARNINGS
-        report = SUCCESS + diagnostic("slang", "slang_diagnostic") + diagnostic("naja_elaboration", code)
+        prefix = SUCCESS + diagnostic("slang", "slang_diagnostic")
+        warnings = [diagnostic("naja_elaboration", code)
+                    for code, count in ot.CHIP_WARNINGS.items() for _ in range(count)]
+        report = prefix + "".join(warnings)
         self.assertEqual([], ot.diagnostics_problems(ot.parse_diagnostics(report), ot.CHIP_WARNINGS))
-        for changed in (SUCCESS + diagnostic("slang", "slang_diagnostic"),
-                        report + diagnostic("naja_elaboration", code),
-                        report + diagnostic("naja_elaboration", "new_warning")):
+        missing = [prefix + "".join(warnings[:i] + warnings[i + 1:]) for i in range(len(warnings))]
+        additional = [report + warning for warning in warnings]
+        for changed in (*missing, *additional, report + diagnostic("naja_elaboration", "new_warning")):
             with self.subTest(report=changed):
                 problems = ot.diagnostics_problems(ot.parse_diagnostics(changed), ot.CHIP_WARNINGS)
                 self.assertTrue(any("baseline" in problem for problem in problems), problems)
@@ -210,13 +212,13 @@ class OpenTitanRegressTest(unittest.TestCase):
             self.assertEqual(sorted(set(ports)), list(ports))
 
     def test_verilate_timeout_is_a_failure(self):
-        def expire(command, timeout, **kwargs):
-            raise subprocess.TimeoutExpired(command, timeout)
-        with tempfile.TemporaryDirectory() as directory, \
-                mock.patch.object(ot, "run_command", side_effect=expire):
-            self.assertIsNone(ot.verilate(Path(directory), [], "module tb; endmodule\n", 7, 1))
-            self.assertIn("killed after the 7 s timeout", (Path(directory) / "build.log").read_text())
-        self.assertTrue(set(ot.BLOCK_TIMEOUTS) <= set(ot.BLOCKS))
+        for step, log_name in enumerate(("build.log", "sim.log")):
+            results = [subprocess.CompletedProcess([], 0)] * step + [subprocess.TimeoutExpired([], 7)]
+            with self.subTest(log=log_name), tempfile.TemporaryDirectory() as directory, \
+                    mock.patch.object(ot, "run_command", side_effect=results) as run:
+                self.assertIsNone(ot.verilate(Path(directory), [], "module tb; endmodule\n", 7, 1))
+                self.assertEqual([7] * (step + 1), [call.args[1] for call in run.call_args_list])
+                self.assertIn("killed after the 7 s timeout", (Path(directory) / log_name).read_text())
 
     def test_shard_argument(self):
         self.assertEqual((1, 4), ot.parse_shard("1/4"))

@@ -31,8 +31,8 @@ time; nothing from OpenTitan is committed here.
   `TL_WINDOWS` adds register windows above the default 4 KiB address range to
   the random requests. Inout ports are left undriven and compared like outputs.
   `EXCLUDED` lists blocks the generated testbench cannot drive yet (none
-  currently). `BLOCK_TIMEOUTS` raises the per-command timeout for slow
-  blocks; a load, build or simulation that times out fails its block only.
+  currently). `--timeout` sets the limit for each load, build, and simulation
+  command. A timeout fails only the affected block.
 - A matching trace only means something for outputs that move, so each block
   also records how many bits of each output toggle in the RTL trace.
   `QUIET_OUTPUTS` is the baseline of outputs that never toggle at the default
