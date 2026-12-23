@@ -1337,9 +1337,11 @@ VHDL-2008 signal semantics, including pre-edge register values.
 An architecture-level shared variable can infer a true dual-port RAM from
 the legacy synthesis idiom for unprotected shared arrays. Each of the two
 rising-edge processes writes one whole word, optionally under an enable
-condition, and unconditionally reads one word into a signal. A read after
-the variable assignment sees the new word on a same-port address match.
-A read before the assignment sees the old word. The two ports keep their own
+condition, and reads one word into a signal. An unconditional read after the
+variable assignment sees the new word on a same-port address match. An
+unconditional read before the assignment sees the old word. A read in the
+write guard's ``else`` branch holds its previous output on any write by that
+port, even when the read and write addresses differ. The two ports keep their own
 clocks, and static array initialization is preserved. Addresses must be
 provably within the array bounds. The ``multi_clock_memory_collision`` warning
 identifies that results are unspecified when coincident edges access the same

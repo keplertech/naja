@@ -4,6 +4,8 @@
 
 from pathlib import Path
 import re
+import shutil
+import subprocess
 import tempfile
 import unittest
 
@@ -116,6 +118,72 @@ architecture rtl of inverter is begin y <= not a; end;
         self.assertEqual(2, top.count_terms())
         self.assertEqual(1, top.count_input_terms())
         self.assertEqual(1, top.count_output_terms())
+
+    @unittest.skipUnless(shutil.which("iverilog") and shutil.which("vvp"),
+                         "Icarus Verilog is required for RAM simulation")
+    def test_shared_variable_ram_holds_outputs_on_writes(self):
+        source = """
+library ieee;
+use ieee.std_logic_1164.all;
+use ieee.numeric_std.all;
+entity top is port(c0, c1, store0, store1 : in std_logic;
+  a, b : in unsigned(0 downto 0); d0, d1 : in bit_vector(1 downto 0);
+  q0, q1 : out bit_vector(1 downto 0)); end;
+architecture rtl of top is
+  type words is array (0 to 1) of bit_vector(1 downto 0);
+  shared variable buffer_mem : words := ("01", "10");
+begin
+  process(c0) begin
+    if rising_edge(c0) then
+      if store0 = '1' then buffer_mem(to_integer(a)) := d0;
+      else q0 <= buffer_mem(to_integer(b)); end if;
+    end if;
+  end process;
+  process(c1) begin
+    if rising_edge(c1) then
+      if store1 = '1' then buffer_mem(to_integer(b)) := d1;
+      else q1 <= buffer_mem(to_integer(b)); end if;
+    end if;
+  end process;
+end;
+"""
+        bench = """
+module tb;
+  reg c0 = 0, c1 = 0, store0 = 0, store1 = 0, a = 0, b = 0;
+  reg [1:0] d0 = 3, d1 = 0;
+  wire [1:0] q0, q1;
+  top dut(c0, c1, store0, store1, a, b, d0, d1, q0, q1);
+  task tick0; begin #1 c0 = 1; #1 c0 = 0; end endtask
+  task tick1; begin #1 c1 = 1; #1 c1 = 0; end endtask
+  initial begin
+    tick0; tick1;
+    if ({q0, q1} !== 4'b0101) $fatal(1, "initial words");
+    store0 = 1; b = 1; tick0;
+    if ({q0, q1} !== 4'b0101) $fatal(1, "hold on different-address write");
+    store1 = 1; tick1;
+    if ({q0, q1} !== 4'b0101) $fatal(1, "hold on same-address write");
+    store0 = 0; tick0;
+    if ({q0, q1} !== 4'b0001) $fatal(1, "read back port 1 write");
+    store1 = 0; b = 0; tick1;
+    if ({q0, q1} !== 4'b0011) $fatal(1, "read back port 0 write");
+    $finish;
+  end
+endmodule
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            path = directory / "input.vhd"
+            path.write_text(source, encoding="utf-8")
+            top = netlist.load_vhdl(path, diagnostics_report_path=None)
+            dump = directory / "design.v"
+            top.dump_gate_level_verilog(str(dump))
+            tb = directory / "tb.v"
+            tb.write_text(bench, encoding="utf-8")
+            simulator = directory / "simulation"
+            sources = [dump, tb, *directory.glob("naja_primitives.v")]
+            subprocess.run(["iverilog", "-g2012", "-s", "tb", "-o", simulator, *sources], check=True)
+            result = subprocess.run(["vvp", simulator], text=True, capture_output=True)
+            self.assertEqual(0, result.returncode, result.stdout + result.stderr)
 
     def test_source_references_across_libraries_and_snapshot(self):
         leaf_source = """\
