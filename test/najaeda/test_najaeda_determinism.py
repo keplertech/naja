@@ -2805,6 +2805,21 @@ end;
     def test_vhdl(self):
         self.check_determinism("vhd", VHDL)
 
+    def test_vhdl_std_logic_arith(self):
+        source = """
+library ieee; use ieee.std_logic_1164.all; use ieee.std_logic_arith.all;
+entity top is
+  port (word_in : in std_logic_vector(3 to 5); delta : in signed(1 downto 0);
+        offset_value : in integer range -2 to 2;
+        mixed : out std_logic_vector(3 downto 0); sum : out unsigned(2 downto 0));
+end;
+architecture rtl of top is begin
+  mixed <= delta - unsigned(word_in);
+  sum <= (unsigned(word_in) + offset_value) - 1;
+end;
+"""
+        self.check_determinism("vhd", source)
+
     def test_vhdl_runtime_numeric_conversions(self):
         source = """
 library ieee; use ieee.std_logic_1164.all; use ieee.numeric_std.all;
