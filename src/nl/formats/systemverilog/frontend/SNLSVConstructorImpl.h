@@ -1210,6 +1210,7 @@ class SNLSVConstructorImpl {
         int64_t value = 0;
         if (conditional.conditions.size() != 1 || !conditional.conditions[0].expr ||
             !evaluateConfigurationConstant(*conditional.conditions[0].expr, value)) {
+          if (discardPrintOnlyInitialConditional(conditional)) return true;
           failureReason = "initialization condition is not statically decidable";
           return false;
         }
@@ -1243,7 +1244,9 @@ class SNLSVConstructorImpl {
         if (skipInferredMemories && inferredMemoryByStateSymbol_.contains(image->symbol)) return true;
         return readMemory && readMemory(*image);
       }
-      if (isNonStructuralConfigurationAssertionAction(*current)) {
+      if (isNonStructuralConfigurationAssertionAction(*current) ||
+          (current->kind == slang::ast::StatementKind::ExpressionStatement &&
+           getAbsentPlusargCall(current->as<slang::ast::ExpressionStatement>().expr))) {
         size_t evaluatedIterations = 0;
         return analyzeConfigurationInitialStatement(*current, evaluatedIterations, failureReason);
       }
@@ -2595,12 +2598,20 @@ class SNLSVConstructorImpl {
       const Expression& expr,
       int64_t& value) const;
 
-    bool isNonStructuralConfigurationAssertionAction(const Statement& stmt) const;
+    const slang::ast::CallExpression* getAbsentPlusargCall(const Expression& expr) const;
+
+    bool isNonStructuralConfigurationAssertionAction(const Statement& stmt, bool printOnly = false);
+
+    bool discardPrintOnlyInitialConditional(const slang::ast::ConditionalStatement& conditional);
 
     bool analyzeConfigurationInitialStatement(
       const Statement& stmt,
       size_t& evaluatedIterations,
       std::string& failureReason);
+
+    bool evaluateInitialSelfCheck(
+      const slang::ast::ProceduralBlockSymbol& block,
+      const std::unordered_set<const ValueSymbol*>& targets);
 
     struct CombinationalSubtreeSummary {
       std::unordered_set<const slang::ast::ValueSymbol*> affectedSymbols {};
@@ -2647,6 +2658,30 @@ class SNLSVConstructorImpl {
       const std::unordered_set<const slang::ast::ValueSymbol*>* ignoredSymbols = nullptr) const;
 
     const slang::ast::TimedStatement* findTimedStatement(const Statement& stmt);
+
+    const slang::ast::TimedStatement* lowerGuardedTiming(const slang::ast::TimedStatement& timed);
+
+    struct GuardedTiming {
+      std::optional<slang::ast::UnbasedUnsizedIntegerLiteral> foldedCondition;
+      slang::ast::ConditionalStatement::Condition condition;
+      slang::ast::SignalEventControl event;
+      slang::ast::ConditionalStatement body;
+      slang::ast::TimedStatement timed;
+
+      GuardedTiming(const slang::ast::TimedStatement& original,
+                    const slang::ast::SignalEventControl& source,
+                    const slang::ast::Type& bitType,
+                    std::optional<bool> constantTruth)
+        : foldedCondition(constantTruth
+            ? std::optional<slang::ast::UnbasedUnsizedIntegerLiteral>(std::in_place,
+                bitType, slang::logic_t(*constantTruth), source.iffCondition->sourceRange)
+            : std::nullopt),
+          condition{foldedCondition ? &*foldedCondition : source.iffCondition},
+          event(source.edge, source.expr, nullptr, source.sourceRange),
+          body(std::span(&condition, 1), slang::ast::UniquePriorityCheck::None,
+               original.stmt, nullptr, original.stmt.sourceRange),
+          timed(event, body, original.sourceRange) {}
+    };
 
     bool extractAssignment(const Statement& stmt, const Expression*& lhs, AssignAction& action) const;
 
@@ -2748,6 +2783,11 @@ class SNLSVConstructorImpl {
       const slang::ast::ForLoopStatement& loop, bool inputFormalsOnly) const;
 
     bool statementWritesLoopIndex(const Statement& loopBody, const ValueSymbol& index) const;
+
+    bool unrollMultiVariableForLoop(
+      const slang::ast::ForLoopStatement& loop,
+      const std::function<bool()>& bodyCallback,
+      std::string& failureReason) const;
 
     bool evaluateForLoopStepRHS(
       const Expression& rhsExpr,
@@ -3752,8 +3792,18 @@ class SNLSVConstructorImpl {
     struct FormalSourceVisitor {
       std::function<void(const Expression&)> reference;
       std::function<void(const Symbol&)> declaration;
-      std::function<void(const std::string&)> unsupported;
+      std::function<void(const slang::ast::CallExpression&)> call;
+      std::function<void(const Expression&)> write;
+      std::function<void(const slang::ast::ClockingBlockSymbol&)> clocking;
+      std::unordered_set<const slang::ast::ClockingBlockSymbol*> clockingBlocks;
       std::unordered_set<const slang::ast::AssertionInstanceExpression*> expanded;
+
+      void visitClocking(const slang::ast::ClockingBlockSymbol& clocking) {
+        if (!clockingBlocks.insert(&clocking).second) return;
+        declaration(clocking);
+        visit(clocking.getEvent());
+      }
+
       template<typename T> void visit(const T& node) {
         if constexpr (std::is_same_v<T, Expression> || std::is_same_v<T, Statement> ||
             std::is_same_v<T, TimingControl> || std::is_same_v<T, slang::ast::AssertionExpr>) {
@@ -3774,9 +3824,31 @@ class SNLSVConstructorImpl {
             }
           }
           if constexpr (std::is_same_v<T, slang::ast::CallExpression>) {
-            if (!node.isSystemCall()) {
-              unsupported("non-system calls require subroutine-context capture");
+            if (node.isSystemCall()) {
+              call(node);
+              node.visitExprs(*this);
               return;
+            }
+            node.visitExprs(*this);
+            call(node);
+            return;
+          }
+          if constexpr (std::is_same_v<T, slang::ast::ArbitrarySymbolExpression>) {
+            if (node.symbol->kind == SymbolKind::ClockingBlock) {
+              clocking(node.symbol->template as<slang::ast::ClockingBlockSymbol>());
+            }
+          }
+          if constexpr (std::is_same_v<T, slang::ast::VariableDeclStatement>) {
+            if (const auto* init = node.symbol.getInitializer()) visit(*init);
+          }
+          if constexpr (std::is_same_v<T, slang::ast::AssignmentExpression>) {
+            write(node.left());
+          }
+          if constexpr (std::is_same_v<T, slang::ast::UnaryExpression>) {
+            using Op = slang::ast::UnaryOperator;
+            if (node.op == Op::Preincrement || node.op == Op::Postincrement ||
+                node.op == Op::Predecrement || node.op == Op::Postdecrement) {
+              write(node.operand());
             }
           }
           if constexpr (requires { node.visitExprs(*this); }) node.visitExprs(*this);
@@ -3832,6 +3904,7 @@ class SNLSVConstructorImpl {
       inferredMemorySequentialBlocks_ {};
     std::unordered_set<const slang::ast::ValueSymbol*> warnedUninferredMemorySymbols_ {};
     std::unordered_set<const slang::ast::ProceduralBlockSymbol*> handledInitialBlocks_ {};
+    std::unordered_map<const slang::ast::TimedStatement*, GuardedTiming> guardedTimings_ {};
     std::unordered_map<const slang::ast::CallExpression*, ReadMemoryImage> readMemoryImages_ {};
     std::optional<std::unordered_set<const slang::ast::ValueSymbol*>> readValueSymbols_ {};
     std::optional<std::unordered_map<const slang::ast::ValueSymbol*, const Statement*>>

@@ -457,6 +457,12 @@ Time-delay statement prefixes (``#delay statement``) and intra-assignment delays
 inlined task bodies. Body event controls (``@``), ``wait`` and cycle delays
 remain unsupported. A delay alone does not provide a clock event.
 
+A single ``posedge`` or ``negedge`` event can use a side-effect-free ``iff``
+condition to qualify its state updates. Event lists containing ``iff`` are
+rejected. For startup checks, synthesis evaluates supported plusarg queries
+with no simulation arguments. Blocking constant assignments in one initial
+block update register initialization in source order.
+
 Combinational blocks can mix blocking and nonblocking assignments provided no
 blocking write follows an NBA to overlapping bits on any control-flow path.
 They emit ``nonblocking_assignment_in_combinational_block`` and lower writes in
@@ -854,12 +860,15 @@ not mean Naja can execute or prove them. No monitor registers, truth table,
 sequential-cell model or solver logic is created. A consumer must explicitly
 recognize this opaque source representation and implement its own semantics.
 
-Named declarations and resolved parameters supply useful context, but the
-capture is not a standalone compiled verification program. Procedural assertion
-activation contexts, non-system subroutine bodies, hierarchical signal taps,
-unpacked/dynamic values, and other references without a faithful local packed
-net binding are diagnosed when capture is enabled. Immediate assertions retain
-their previous configuration-check / ignored synthesis handling.
+The capture includes named declarations and resolved parameters. For calls
+to module-local automatic functions with input arguments, it retains the
+function declarations and binds packed signals read by the functions,
+including reads in nested calls. Capture also includes the declarations and
+signal bindings for named and global clocking events within the module.
+Functions that write outside their scope,
+procedural assertion activation contexts, hierarchical signal taps, and
+other references without a faithful local packed net binding are diagnosed
+when capture is enabled.
 
 Labels, source locations, generate scopes and hierarchical instance occurrences
 are retained. NajaIF saves the text and bindings verbatim and reconstructs the

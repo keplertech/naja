@@ -305,12 +305,7 @@ bool SNLSVConstructorImpl::tryResolveExpressionBits(
   slang::ConstantValue compilationEvaluatedConstant;
   const bool isUserDefinedCall =
     stripped->kind == slang::ast::ExpressionKind::Call &&
-    [&]() -> bool {
-      const auto& callExpr =
-        stripped->as<slang::ast::CallExpression>();
-      const auto nm = callExpr.getSubroutineName();
-      return nm.empty() || nm[0] != '$';
-    }();
+    !stripped->as<slang::ast::CallExpression>().isSystemCall();
   if ((!constant || !constant->isInteger()) &&
       compilation_ && !skipMixedLoopRuntimeEval &&
       (!isUserDefinedCall || canEvaluateConstantFunctionCall(

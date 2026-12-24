@@ -3276,7 +3276,8 @@ bool SNLSVConstructorImpl::replayFunctionLoopTransfers(
         std::optional<ForLoopRange> runtimeRange;
         const auto ceiling = loop ? getRuntimeForLoopCeiling(*loop, true) : std::nullopt;
         std::vector<const Expression*> guards;
-        if (loop && loop->stopExpr && isLoopConjunction(stripConversions(*loop->stopExpr))) {
+        if (loop && loop->loopVars.size() <= 1 && loop->stopExpr &&
+            isLoopConjunction(stripConversions(*loop->stopExpr))) {
           // A conjunct can bound the entire loop. Keep every other operand
           // as an ordered test of the current iteration's blocking values.
           const Symbol* index = nullptr;

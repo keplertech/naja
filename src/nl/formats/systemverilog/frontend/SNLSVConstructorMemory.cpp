@@ -608,8 +608,14 @@ bool SNLSVConstructorImpl::analyzeDFFInitialBlock(
   SNLDesign* design,
   const slang::ast::ProceduralBlockSymbol& block,
   std::string& failureReason) {
+  struct InitialWrite {
+    size_t index;
+    size_t statement;
+    bool blocking;
+  };
   std::vector<std::pair<SNLBitNet*, DFFInitBit>> pendingInitBits;
-  std::unordered_set<SNLBitNet*> seenLHSBits;
+  std::unordered_map<SNLBitNet*, InitialWrite> seenLHSBits;
+  size_t statement = 0;
   bool initializedRegister = false;
   auto analyzeAssignment = [&](const Expression& lhs, const AssignAction& action) -> bool {
     const slang::ast::ValueSymbol* rootSymbol = nullptr;
@@ -641,9 +647,18 @@ bool SNLSVConstructorImpl::analyzeDFFInitialBlock(
       // LCOV_EXCL_STOP
     }
 
+    const bool blocking = action.scheduling == ProceduralAssignmentScheduling::Blocking;
+    ++statement;
     for (size_t bit = 0; bit < lhsBits.size(); ++bit) {
-      if (!seenLHSBits.insert(lhsBits[bit]).second ||
-          dffInitDigitByOutputBit_.contains(lhsBits[bit])) {
+      const auto [seen, inserted] = seenLHSBits.try_emplace(
+        lhsBits[bit], InitialWrite{pendingInitBits.size(), statement, blocking});
+      if (!inserted && blocking && seen->second.blocking && seen->second.statement != statement) {
+        // Blocking assignments in this block execute in statement order.
+        pendingInitBits[seen->second.index].second.digit = (*digits)[bit];
+        seen->second.statement = statement;
+        continue;
+      }
+      if (!inserted || dffInitDigitByOutputBit_.contains(lhsBits[bit])) {
         failureReason = "multiple initial register assignments target the same bit";
         return false;
       }
@@ -666,7 +681,8 @@ bool SNLSVConstructorImpl::analyzeDFFInitialBlock(
       const auto offset = static_cast<size_t>(range.translateIndex(index)) * digits.size();
       for (size_t bit = 0; bit < digits.size(); ++bit) {
         auto* target = bits[offset + bit];
-        if (!seenLHSBits.insert(target).second || dffInitDigitByOutputBit_.contains(target)) {
+        if (!seenLHSBits.try_emplace(target, InitialWrite{pendingInitBits.size(), 0, false}).second ||
+            dffInitDigitByOutputBit_.contains(target)) {
           failureReason = "multiple initial register assignments target the same bit";
           return false;
         }
