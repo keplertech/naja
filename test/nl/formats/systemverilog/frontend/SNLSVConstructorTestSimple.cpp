@@ -36282,6 +36282,63 @@ endmodule
   }
 }
 
+TEST_F(SNLSVConstructorTestSimple, parseSequentialVectorBitClocks) {
+  SNLSVConstructor constructor(library_);
+  const auto svPath = writeSVTestFile("seq_vector_bit_clocks", R"(
+module seq_vector_bit_clocks(
+  input logic [2:5] clocks,
+  input logic data, reset_n,
+  output logic rising, falling, resettable
+);
+  wire [9:7] clock_bus = {clocks[2], clocks[3], clocks[4]};
+  always @(posedge clock_bus[8]) rising <= data;
+  always_ff @(negedge clocks[4]) falling <= data;
+  always_ff @(negedge reset_n or posedge clocks[5]) begin
+    if (!reset_n) resettable <= 1'b0;
+    else resettable <= data;
+  end
+endmodule
+)");
+  constructor.construct(svPath);
+
+  auto* top = library_->getSNLDesign(NLName("seq_vector_bit_clocks"));
+  ASSERT_NE(nullptr, top);
+  auto* clockBus = top->getBusNet(NLName("clock_bus"));
+  auto* clocks = top->getBusNet(NLName("clocks"));
+  auto* reset = top->getScalarNet(NLName("reset_n"));
+  ASSERT_NE(nullptr, clockBus);
+  ASSERT_NE(nullptr, clocks);
+  ASSERT_NE(nullptr, reset);
+  ASSERT_EQ(1u, countPrimitiveInstances(top, NLDB0::isDFF));
+  ASSERT_EQ(1u, countPrimitiveInstances(top, NLDB0::isDFFN));
+  ASSERT_EQ(1u, countPrimitiveInstances(top, NLDB0::isDFFRN));
+  for (auto* inst : top->getInstances()) {
+    if (NLDB0::isDFF(inst->getModel())) {
+      EXPECT_EQ(clockBus->getBit(8), inst->getInstTerm(NLDB0::getDFFClock())->getNet());
+    } else if (NLDB0::isDFFN(inst->getModel())) {
+      EXPECT_EQ(clocks->getBit(4), inst->getInstTerm(NLDB0::getDFFNClock())->getNet());
+    } else if (NLDB0::isDFFRN(inst->getModel())) {
+      EXPECT_EQ(clocks->getBit(5), inst->getInstTerm(NLDB0::getDFFRNClock())->getNet());
+      EXPECT_EQ(reset, inst->getInstTerm(NLDB0::getDFFRNResetN())->getNet());
+    }
+  }
+}
+
+TEST_F(SNLSVConstructorTestSimple, parseSequentialDynamicClockBitRejected) {
+  SNLSVConstructor constructor(library_);
+  const auto svPath = writeSVTestFile("seq_dynamic_clock_bit", R"(
+module seq_dynamic_clock_bit(
+  input logic [1:0] clocks,
+  input logic select, data,
+  output logic sampled
+);
+  always @(posedge clocks[select]) sampled <= data;
+endmodule
+)");
+  expectUnsupportedConstruct(
+    constructor, svPath, {"unable to resolve a single-bit clock net"});
+}
+
 TEST_F(SNLSVConstructorTestSimple, parseSequentialUnresolvedExplicitClockRejected) {
   SNLSVConstructor constructor(library_);
   const auto svPath = writeSVTestFile(

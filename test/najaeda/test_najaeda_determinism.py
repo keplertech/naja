@@ -927,6 +927,17 @@ module top(input logic clk, en, input logic [1:0] index, data,
 endmodule
 """)
 
+    def test_systemverilog_vector_bit_clocks(self):
+        self.check_determinism("sv", """
+module top(input logic [3:1] clocks, input logic d, reset,
+           output logic rising, falling);
+  always @(posedge clocks[2]) rising <= d;
+  always_ff @(negedge clocks[3] or posedge reset)
+    if (reset) falling <= 1'b0;
+    else falling <= d;
+endmodule
+""")
+
     def test_systemverilog_packed_member_clock(self):
         self.check_determinism("sv", """
 module top(input logic tick, data_in, reset_n, output logic data_out);

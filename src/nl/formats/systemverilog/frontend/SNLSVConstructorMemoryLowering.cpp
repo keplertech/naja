@@ -1591,7 +1591,7 @@ void SNLSVConstructorImpl::finalizeInferredMemories(SNLDesign* design) {
         const bool asyncReset = signature.resetMode == NLDB0::MemoryResetMode::AsyncLow ||
                                 signature.resetMode == NLDB0::MemoryResetMode::AsyncHigh;
         auto* resolved = asyncReset
-          ? resolveAsyncResetEventNet(design, *memory.resetSignalExpr)
+          ? resolveEdgeEventNet(design, *memory.resetSignalExpr)
           : getSingleBitNet(resolveExpressionNet(design, *memory.resetSignalExpr));
         if (resolved) {
           rstNet = resolved;
