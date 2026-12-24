@@ -36,6 +36,8 @@ jobs:
       run: cmake --build ${{github.workspace}}/build --config ${{env.BUILD_TYPE}} --parallel $(nproc)
 
     - name: Run najaeda tests
+      env:
+        NAJA_DETERMINISM_RUN_SEPARATELY: '1'
       run: ctest --test-dir ${{github.workspace}}/build --parallel $(nproc) -C ${{env.BUILD_TYPE}} -R najaeda --output-on-failure
 
     - name: Install Python dependencies

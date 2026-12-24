@@ -62,8 +62,11 @@ bazel test //test/najaeda:najaeda_determinism_tests --test_output=errors
 ```
 
 Linux and macOS source-build CI explicitly runs the dedicated check for both
-CMake and Bazel. The Linux najaeda workflow also runs weekly with 30 processes
-per fixture. To reproduce that stress check locally:
+CMake and Bazel. CMake CI sets `NAJA_DETERMINISM_RUN_SEPARATELY=1` for general
+unittest discovery when the dedicated check is also scheduled. Standalone
+Python discovery includes determinism by default. The Linux najaeda workflow
+also runs weekly with 30 processes per fixture. To reproduce that stress check
+locally:
 
 ```sh
 NAJA_DETERMINISM_RUNS=30 ctest --test-dir build -L determinism --no-tests=error --output-on-failure

@@ -145,6 +145,9 @@ Requires Python 3.10 or later. Pre-built wheels are published for:
 - macOS Apple Silicon (arm64), macOS 11 or later
 - Windows x86_64
 
+The release matrix includes wheels for free-threaded CPython 3.14 and 3.15 on
+all four platforms. The native extension uses the GIL.
+
 Full documentation: [najaeda.readthedocs.io](https://najaeda.readthedocs.io/en/latest/)
 
 For AI-assisted design exploration, [`naja-scope`](https://github.com/najaeda/naja-scope)

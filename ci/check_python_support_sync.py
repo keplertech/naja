@@ -5,12 +5,13 @@
 
 """Check that Python and wheel support declarations stay synchronized.
 
-``pyproject.toml`` is authoritative for supported Python versions.  The wheel
-workflow is authoritative for binary platforms.  Public documentation repeats
-both for users, so this check makes any drift an actionable CI failure.
+``pyproject.toml`` is authoritative for supported Python versions.
+``ci/wheel-matrix.toml`` defines the release wheel jobs. Public documentation
+repeats both for users. This script also supplies the job matrix to GitHub Actions.
 """
 
 import argparse
+import json
 import re
 import sys
 import tomllib
@@ -19,6 +20,7 @@ from pathlib import Path
 
 
 PYPROJECT = Path("pyproject.toml")
+WHEEL_MATRIX = Path("ci/wheel-matrix.toml")
 WHEEL_WORKFLOW = Path(".github/workflows/wheels.yml")
 DOCUMENTATION = (
     Path("README.md"),
@@ -78,43 +80,19 @@ def load_project_support(root: Path) -> tuple[str, set[str]]:
     return minimum, versions
 
 
-def parse_matrix_entries(root: Path) -> list[dict[str, str]]:
-    lines = (root / WHEEL_WORKFLOW).read_text(encoding="utf-8").splitlines()
-    in_build_wheels = False
-    in_include = False
-    current: dict[str, str] | None = None
-    entries: list[dict[str, str]] = []
+def load_matrix_entries(root: Path, endpoints: bool = False) -> list[dict[str, str]]:
+    with (root / WHEEL_MATRIX).open("rb") as stream:
+        matrix = tomllib.load(stream)
 
-    for line in lines:
-        if line == "  build_wheels:":
-            in_build_wheels = True
-            continue
-        if not in_build_wheels:
-            continue
-        if line.startswith("  ") and not line.startswith("    ") and line != "  build_wheels:":
-            break
-        if line == "        include:":
-            in_include = True
-            continue
-        if not in_include:
-            continue
-        if line == "    steps:":
-            break
-
-        entry_match = re.fullmatch(r"\s+- os:\s*(\S+)\s*", line)
-        if entry_match:
-            if current is not None:
-                entries.append(current)
-            current = {"os": entry_match.group(1).strip("'\"")}
-            continue
-
-        field_match = re.fullmatch(r"\s+(python|platform_id|manylinux_image):\s*(\S+)\s*", line)
-        if current is not None and field_match:
-            current[field_match.group(1)] = field_match.group(2).strip("'\"")
-
-    if current is not None:
-        entries.append(current)
-    return entries
+    versions = matrix["python"]
+    if endpoints:
+        regular = [code for code in versions if code.isdecimal()]
+        if not regular:
+            raise ValueError("The wheel matrix has no regular CPython jobs")
+        oldest = min(regular, key=int)
+        newest = max(regular, key=int)
+        versions = sorted({oldest, newest}, key=int)
+    return [{**platform, "python": code} for platform in matrix["platform"] for code in versions]
 
 
 def documented_support(path: Path) -> tuple[str | None, set[str], str]:
@@ -143,7 +121,7 @@ def check(root: Path) -> list[str]:
             "pyproject.toml must explicitly declare a Markdown package description for PyPI"
         )
     minimum, classifier_versions = load_project_support(root)
-    entries = parse_matrix_entries(root)
+    entries = load_matrix_entries(root)
     workflow_text = (root / WHEEL_WORKFLOW).read_text(encoding="utf-8")
 
     if not classifier_versions:
@@ -307,10 +285,20 @@ def main() -> int:
         default=Path(__file__).resolve().parent.parent,
         help="repository root (defaults to the parent of this script's directory)",
     )
+    parser.add_argument(
+        "--wheel-matrix",
+        choices=("full", "endpoints"),
+        help="emit a GitHub Actions matrix with the full set or the regular CPython endpoints",
+    )
     args = parser.parse_args()
+    root = args.root.resolve()
 
     try:
-        failures = check(args.root.resolve())
+        if args.wheel_matrix:
+            entries = load_matrix_entries(root, endpoints=args.wheel_matrix == "endpoints")
+            print(json.dumps({"include": entries}))
+            return 0
+        failures = check(root)
     except (KeyError, OSError, tomllib.TOMLDecodeError, ValueError) as error:
         print(f"Packaging support consistency check ERROR: {error}", file=sys.stderr)
         return 2
@@ -321,8 +309,8 @@ def main() -> int:
             print(f"  - {failure}", file=sys.stderr)
         return 1
 
-    minimum, versions = load_project_support(args.root.resolve())
-    entries = parse_matrix_entries(args.root.resolve())
+    minimum, versions = load_project_support(root)
+    entries = load_matrix_entries(root)
     platforms = sorted({entry["platform_id"] for entry in entries if "platform_id" in entry})
     print(
         "Python support is synchronized: "

@@ -29,9 +29,8 @@ set_tests_properties(najaeda-python-tests PROPERTIES
   ENVIRONMENT "NAJA_EDIT_BINARY=$<TARGET_FILE:naja_edit>;PYTHONPATH=${CMAKE_CURRENT_BINARY_DIR};VERILOG_BENCHMARKS_PATH=${CMAKE_SOURCE_DIR}/test/nl/formats/verilog/benchmarks;SYSTEMVERILOG_BENCHMARKS_PATH=${CMAKE_SOURCE_DIR}/test/nl/formats/systemverilog/benchmarks;LIBERTY_BENCHMARKS_PATH=${CMAKE_SOURCE_DIR}/test/nl/formats/liberty/benchmarks;NAJA_DB0_AUDIT_BINARY=$<TARGET_FILE:snlCapnPTests>;NAJAEDA_TEST_PATH=${CMAKE_CURRENT_BINARY_DIR};NAJAEDA_SOURCE_TEST_PATH=${CMAKE_CURRENT_SOURCE_DIR}"
 )
 
-# Keep reproducibility visible as a separately selectable CI contract. The same
-# module is also discovered by the ordinary Python suite above. Keep "python"
-# in the name: sanitizer jobs exclude Python tests and their setup fixture.
+# CI sets NAJA_DETERMINISM_RUN_SEPARATELY for discovery when it runs this test.
+# Keep "python" in the name so sanitizer jobs exclude this test and its fixture.
 add_test(NAME najaeda-python-determinism-tests
   COMMAND "${NAJA_PYTHON_EXECUTABLE}" ${CMAKE_CURRENT_SOURCE_DIR}/test_najaeda_determinism.py -v
   WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}

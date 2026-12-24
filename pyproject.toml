@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 [build-system]
-requires = ["scikit-build-core>=0.11.3,<0.12"]
+requires = ["scikit-build-core>=1.2.1,<1.3"]
 build-backend = "scikit_build_core.build"
 
 [project]
@@ -34,11 +34,17 @@ classifiers = [
 [project.optional-dependencies]
 schematic = ["naja-schematic>=0.3.0"]
 
+[tool.scikit-build]
+# Preserve the defaults used by the existing version metadata configuration.
+minimum-version = "0.11.3"
+
 [tool.scikit-build.cmake.define]
 CMAKE_BUILD_TYPE="Release"
 BUILD_NAJA_PYTHON="ON"
 
 [tool.scikit-build.sdist]
+# Keep the root build-* exclusion for this file inside the cpptrace submodule.
+exclude = ["thirdparty/cpptrace/ci/build-in-all-remaining-configs.py"]
 include = [
     "thirdparty/naja-verilog/src/generated/VerilogParser.cpp",
     "thirdparty/naja-verilog/src/generated/VerilogParser.hpp",
