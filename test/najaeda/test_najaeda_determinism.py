@@ -358,6 +358,13 @@ def dump_state(output, timing=False, resets=False, graphs=False, cones=False, pa
     top.getDB().dumpNajaIF(str(output / "snapshot"))
 
 
+def load_external_cells(db, kind, path):
+    db.loadLibertyPrimitives([str(path)])
+    if kind == "vhd_primitive_generics":
+        from test_najaeda_hdl_primitives import add_cell_parameters
+        add_cell_parameters(db.getLibrary("CELL_LIB").getSNLDesign("CELL_A"))
+
+
 def worker(kind, source, output, run):
     # Keep differently sized allocations alive across native elaboration, in
     # addition to fresh-process ASLR and different Python hash seeds.
@@ -382,14 +389,19 @@ def worker(kind, source, output, run):
                         port.setNet(net)
                         for bit in range(width):
                             cell.getInstTerm(term.getBusTermBit(bit)).setNet(net.getBit(bit))
-    elif kind in ("sv_liberty", "vhd_liberty"):
-        db.loadLibertyPrimitives([str(Path(source).with_name("cells.lib"))])
+    elif kind in ("sv_liberty", "vhd_liberty", "vhd_primitive_generics"):
+        load_external_cells(db, kind, Path(source).with_name("cells.lib"))
         if kind == "sv_liberty":
             db.loadSystemVerilog([source], diagnostics_report_path=None)
         else:
             db.loadVHDL(source, top="top", diagnostics_report_path=None)
         top = universe.getTopDesign()
-        assert top.getInstance("u").getModel() == db.getLibrary("CELL_LIB").getSNLDesign("CELL_A")
+        model = top.getInstance("u").getModel()
+        if kind == "vhd_primitive_generics":
+            cell = model.getInstance("edited")
+            assert cell.getInstParameter("PATTERN").getValue() == "4'b1001"
+            model = cell.getModel()
+        assert model == db.getLibrary("CELL_LIB").getSNLDesign("CELL_A")
     elif kind == "liberty_cp":
         db.loadLibertyPrimitives([source])
         top = naja.SNLDesign.create(naja.NLLibrary.create(db, "designs"), "top")
@@ -532,10 +544,10 @@ def worker(kind, source, output, run):
                     assert not instance.getModel().isScalarGate()
     dump_state(output / "original", timing=kind in ("sv_timing", "sv_resets", "liberty_timing"), resets=kind == "sv_resets", graphs=kind == "v_graph", cones=kind == "liberty_cones", partial=kind == "liberty_timing")
     universe.destroy()
-    if kind in ("sv_liberty", "vhd_liberty"):
+    if kind in ("sv_liberty", "vhd_liberty", "vhd_primitive_generics"):
         universe = naja.NLUniverse.create()
         db = naja.NLDB.create(universe)
-        db.loadLibertyPrimitives([str(Path(source).with_name("cells.lib"))])
+        load_external_cells(db, kind, Path(source).with_name("cells.lib"))
     elif kind in ("liberty_cones", "liberty_timing", "liberty_cp"):
         db = naja.NLDB.create(naja.NLUniverse.create())
         db.loadLibertyPrimitives([source])
@@ -751,6 +763,10 @@ library (timing_cells) {
     def test_liberty_vhdl(self):
         from test_najaeda_hdl_primitives import LIBERTY, VHDL_COMPONENT
         self.check_determinism("vhd_liberty", VHDL_COMPONENT, {"cells.lib": LIBERTY})
+
+    def test_vhdl_primitive_generics(self):
+        from test_najaeda_hdl_primitives import LIBERTY, VHDL_PRIMITIVE_GENERICS
+        self.check_determinism("vhd_primitive_generics", VHDL_PRIMITIVE_GENERICS, {"cells.lib": LIBERTY})
 
     def test_canonical_db0_families(self):
         binary = os.environ.get("NAJA_DB0_AUDIT_BINARY")
@@ -2877,9 +2893,9 @@ if __name__ == "__main__":
         worker(*sys.argv[2:])
     elif len(sys.argv) > 1 and sys.argv[1] == "--load-worker":
         from najaeda import naja
-        if len(sys.argv) > 4 and sys.argv[4] in ("sv_liberty", "vhd_liberty"):
+        if len(sys.argv) > 4 and sys.argv[4] in ("sv_liberty", "vhd_liberty", "vhd_primitive_generics"):
             db = naja.NLDB.create(naja.NLUniverse.create())
-            db.loadLibertyPrimitives([str(Path(sys.argv[2]).parents[2] / "cells.lib")])
+            load_external_cells(db, sys.argv[4], Path(sys.argv[2]).parents[2] / "cells.lib")
         elif len(sys.argv) > 4 and sys.argv[4] in ("liberty_cones", "liberty_timing", "liberty_cp"):
             db = naja.NLDB.create(naja.NLUniverse.create())
             db.loadLibertyPrimitives([str(Path(sys.argv[2]).parents[2] / ("source." + sys.argv[4]))])
