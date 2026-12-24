@@ -2662,7 +2662,7 @@ class SNLSVConstructorImpl {
     const slang::ast::TimedStatement* lowerGuardedTiming(const slang::ast::TimedStatement& timed);
 
     struct GuardedTiming {
-      std::optional<slang::ast::UnbasedUnsizedIntegerLiteral> foldedCondition;
+      slang::ast::UnbasedUnsizedIntegerLiteral foldedCondition;
       slang::ast::ConditionalStatement::Condition condition;
       slang::ast::SignalEventControl event;
       slang::ast::ConditionalStatement body;
@@ -2672,11 +2672,9 @@ class SNLSVConstructorImpl {
                     const slang::ast::SignalEventControl& source,
                     const slang::ast::Type& bitType,
                     std::optional<bool> constantTruth)
-        : foldedCondition(constantTruth
-            ? std::optional<slang::ast::UnbasedUnsizedIntegerLiteral>(std::in_place,
-                bitType, slang::logic_t(*constantTruth), source.iffCondition->sourceRange)
-            : std::nullopt),
-          condition{foldedCondition ? &*foldedCondition : source.iffCondition},
+        : foldedCondition(bitType, slang::logic_t(constantTruth.value_or(false)),
+                          source.iffCondition->sourceRange),
+          condition{constantTruth.has_value() ? &foldedCondition : source.iffCondition},
           event(source.edge, source.expr, nullptr, source.sourceRange),
           body(std::span(&condition, 1), slang::ast::UniquePriorityCheck::None,
                original.stmt, nullptr, original.stmt.sourceRange),
