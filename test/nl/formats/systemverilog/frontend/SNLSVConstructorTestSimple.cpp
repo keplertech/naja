@@ -34717,6 +34717,64 @@ module top(input logic clk, en, rst, a, input logic [1:0] b, output logic q, d);
   }
 }
 
+TEST_F(SNLSVConstructorTestSimple, EventControlThatReadsASequenceOrANamedEvent) {
+  // A block that waits for a sequence runs when the sequence ends (IEEE
+  // 1800-2017, 9.4.2.4), and one that waits for a named event when the event
+  // is triggered (15.5.2). Neither is logic or a register.
+  const std::string head = R"(
+package pk;
+  event done;
+  event several [2];
+endpackage
+module below(input logic clk, a, b);
+  sequence inner; @(posedge clk) a ##1 b; endsequence
+endmodule
+module top(input logic clk, rst, a, b, c, output logic q);
+  sequence ends; @(posedge clk) a ##1 b; endsequence
+  let either(x) = x | c;
+  below u(.*);
+)";
+  const char* refused[] = {
+      "always @(ends) q <= a;",
+      "always @(ends) q = a;",
+      "always @(ends or b) q <= a;",
+      "always @(b, ends) q = a;",
+      "always @(ends iff c) q <= a;",
+      "always @(ends or posedge rst) if (rst) q <= 1'b0; else q <= a;",
+      "always_ff @(ends) q <= a;",
+      "always @(u.inner) q <= a;",
+      "always @(ends.triggered) q <= a;",
+      "always @(posedge ends.triggered) q <= a;",
+      "always @(posedge clk iff ends.triggered) q <= a;",
+      "always @(pk::done) q <= a;",
+      "always @(pk::several[1]) q <= a;",
+      "always @(posedge pk::done.triggered) q <= a;"};
+  for (size_t i = 0; i < std::size(refused); ++i) {
+    SCOPED_TRACE(refused[i]);
+    auto* library = NLLibrary::create(library_->getDB(), NLName("REFUSED" + std::to_string(i)));
+    SNLSVConstructor refusing(library);
+    expectUnsupportedConstruct(refusing,
+        writeSVTestFile("event_sequence_refused_" + std::to_string(i),
+                        head + "  " + refused[i] + "\nendmodule\n"),
+        {"Unsupported event control: it reads a sequence or a named event"});
+  }
+
+  // A block that assigns nothing builds nothing, and a `let` is no sequence.
+  const char* kept[] = {
+      "assign q = a; always @(ends) assert (a);",
+      "assign q = a; always @(ends) $display(\"ends\");",
+      "assign q = a; always @(pk::done) begin if (a) assert (b); end",
+      "always @(either(a) or b) q = a | b | c;"};
+  for (size_t i = 0; i < std::size(kept); ++i) {
+    SCOPED_TRACE(kept[i]);
+    auto* library = NLLibrary::create(library_->getDB(), NLName("KEPT" + std::to_string(i)));
+    SNLSVConstructor(library).construct(
+        writeSVTestFile("event_sequence_kept_" + std::to_string(i),
+                        head + "  " + kept[i] + "\nendmodule\n"));
+    EXPECT_NE(nullptr, library->getSNLDesign(NLName("top")));
+  }
+}
+
 TEST_F(SNLSVConstructorTestSimple, FreeCheckerVariableWithInitialValue) {
   // A free variable of a checker with an initial value that nothing assigns
   // has that value in the first time step only and is free afterwards (IEEE

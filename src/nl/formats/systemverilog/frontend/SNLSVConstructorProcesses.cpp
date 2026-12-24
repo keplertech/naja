@@ -277,6 +277,27 @@ void appendBitStream(
   }
 }
 
+// Whether an event control reads a sequence or a named event, itself or its
+// `triggered`. A block that waits for one runs when the sequence ends (IEEE
+// 1800-2017, 9.4.2.4) or when the event is triggered (15.5.2), not when a
+// signal changes.
+bool readsSequenceOrNamedEvent(const slang::ast::TimingControl& timing) {
+  bool found = false;
+  const auto check = [&](const slang::ast::Expression& expr) {
+    found = found || expr.type->isSequenceType() || expr.type->isEvent();
+  };
+  auto visitor = slang::ast::makeVisitor(
+    [&](auto&, const slang::ast::AssertionInstanceExpression& instance) { check(instance); },
+    [&](auto&, const slang::ast::NamedValueExpression& value) { check(value); },
+    [&](auto&, const slang::ast::HierarchicalValueExpression& value) { check(value); },
+    [&](auto& self, const slang::ast::ElementSelectExpression& select) {
+      check(select);
+      self.visitDefault(select);
+    });
+  timing.visit(visitor);
+  return found;
+}
+
 // An unpacked value is bound to an assertion as a whole up to this width.
 constexpr size_t maxUnpackedReferenceWidth = 65536;
 
@@ -1614,6 +1635,17 @@ void SNLSVConstructorImpl::createSequentialLogic(SNLDesign* design, const Instan
       }
     }
     stmt = stmt ? unwrapStatement(*stmt) : nullptr;
+
+    // Neither logic nor a register describes such a block. One that only
+    // holds assertions or messages builds nothing.
+    if (timing && stmt && readsSequenceOrNamedEvent(*timing) &&
+        !isIgnorableSequentialStatementTree(*stmt)) {
+      reportUnsupportedError(
+        "Unsupported event control: it reads a sequence or a named event, which "
+        "no signal of the design stands for (IEEE 1800-2017 9.4.2.4 and 15.5.2)",
+        getSourceRange(*timing));
+      continue;
+    }
 
     if (block.procedureKind == slang::ast::ProceduralBlockKind::Always &&
         timing &&
