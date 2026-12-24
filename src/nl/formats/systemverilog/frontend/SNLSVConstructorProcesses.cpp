@@ -549,6 +549,113 @@ void SNLSVConstructorImpl::createFormalProperties(SNLDesign* design, const Insta
       // block and is checked under the conditions that lead to it (IEEE
       // 1800-2017, 16.14.6).
       if (!block.isFromAssertion) context();
+      // The reader of the property follows what the block runs before the
+      // assertion (IEEE 1800-2017, 16.14.6.1) when the turns of a loop around
+      // the assertion are not constants, or when a condition around it, or a
+      // const cast in it, reads a variable that the block assigns with a
+      // blocking assignment. It then reads what the statements of the block
+      // read as they run: their conditions and what they assign at once.
+      const auto follow = [&]() {
+        bool reads = !constantLoopTurns(around, block);
+        if (!reads) {
+          // What is named on the left side of a blocking assignment.
+          std::unordered_set<const Symbol*> assigned;
+          auto left = slang::ast::makeVisitor(
+            [&](auto&, const slang::ast::NamedValueExpression& value) { assigned.insert(&value.symbol); });
+          block.getBody().visit(slang::ast::makeVisitor(
+            [&](auto& self, const slang::ast::AssignmentExpression& assignment) {
+              if (!assignment.isNonBlocking()) assignment.left().visit(left);
+              self.visitDefault(assignment);
+            },
+            [&](auto& self, const slang::ast::UnaryExpression& unary) {
+              if (slang::ast::OpInfo::isLValue(unary.op)) unary.operand().visit(left);
+              self.visitDefault(unary);
+            }));
+          auto named = slang::ast::makeVisitor(
+            [&](auto&, const slang::ast::NamedValueExpression& value) {
+              reads = reads || (assigned.contains(&value.symbol) && !loopVariables.contains(&value.symbol));
+            });
+          // A variable that lives for one run of the block is kept with the
+          // attempt as the block has left it.
+          auto kept = slang::ast::makeVisitor(
+            [&](auto&, const slang::ast::NamedValueExpression& value) {
+              reads = reads || (value.symbol.kind == SymbolKind::Variable &&
+                  value.symbol.template as<slang::ast::VariableSymbol>().lifetime ==
+                    slang::ast::VariableLifetime::Automatic &&
+                  !loopVariables.contains(&value.symbol));
+            });
+          assertion->propertySpec.visit(kept);
+          for (const auto* statement : around) {
+            if (statement->kind == slang::ast::StatementKind::Conditional) {
+              for (const auto& condition : statement->template as<slang::ast::ConditionalStatement>().conditions)
+                condition.expr->visit(named);
+            } else if (statement->kind == slang::ast::StatementKind::Case) {
+              const auto& choice = statement->template as<slang::ast::CaseStatement>();
+              choice.expr.visit(named);
+              for (const auto& item : choice.items)
+                for (const auto* expression : item.expressions) expression->visit(named);
+            }
+          }
+          auto casts = slang::ast::makeVisitor(
+            [&](auto& self, const slang::ast::ConversionExpression& cast) {
+              if (cast.isConstCast) cast.operand().visit(named);
+              else self.visitDefault(cast);
+            });
+          assertion->propertySpec.visit(casts);
+        }
+        if (!reads) return;
+        block.getBody().visit(slang::ast::makeVisitor(
+          [](auto&, const slang::ast::ConcurrentAssertionStatement&) {},
+          [&](auto& self, const slang::ast::ImmediateAssertionStatement& checked) {
+            visitor.visit(checked.cond);
+            self.visitDefault(checked);
+          },
+          [&](auto&, const slang::ast::VariableDeclStatement& declared) {
+            // A variable that lives for one run of the block has no net.
+            if (declared.symbol.lifetime == slang::ast::VariableLifetime::Automatic)
+              loopVariables.insert(&declared.symbol);
+            if (const auto* initializer = declared.symbol.getInitializer()) visitor.visit(*initializer);
+          },
+          [&](auto& self, const slang::ast::ForLoopStatement& loop) {
+            for (const auto* variable : loop.loopVars) {
+              loopVariables.insert(variable);
+              if (const auto* initializer = variable->getInitializer()) visitor.visit(*initializer);
+            }
+            for (const auto* initializer : loop.initializers) visitor.visit(*initializer);
+            if (loop.stopExpr) visitor.visit(*loop.stopExpr);
+            for (const auto* step : loop.steps) visitor.visit(*step);
+            loop.body.visit(self);
+          },
+          [&](auto& self, const slang::ast::WhileLoopStatement& loop) {
+            visitor.visit(loop.cond);
+            loop.body.visit(self);
+          },
+          [&](auto& self, const slang::ast::DoWhileLoopStatement& loop) {
+            visitor.visit(loop.cond);
+            loop.body.visit(self);
+          },
+          [&](auto& self, const slang::ast::RepeatLoopStatement& loop) {
+            visitor.visit(loop.count);
+            loop.body.visit(self);
+          },
+          [&](auto& self, const slang::ast::ConditionalStatement& conditional) {
+            for (const auto& condition : conditional.conditions) visitor.visit(*condition.expr);
+            self.visitDefault(conditional);
+          },
+          [&](auto& self, const slang::ast::CaseStatement& choice) {
+            visitor.visit(choice.expr);
+            for (const auto& item : choice.items)
+              for (const auto* expression : item.expressions) visitor.visit(*expression);
+            self.visitDefault(choice);
+          },
+          [&](auto&, const slang::ast::ExpressionStatement& statement) {
+            // A nonblocking assignment gives nothing to what runs after it.
+            if (statement.expr.kind != slang::ast::ExpressionKind::Assignment ||
+                !statement.expr.template as<slang::ast::AssignmentExpression>().isNonBlocking())
+              visitor.visit(statement.expr);
+          }));
+      };
+      if (!block.isFromAssertion && !initial) follow();
       // Preserve inherited contexts as text and connect their signal references.
       if (const auto* clocking = compilation_->getDefaultClocking(*block.getParentScope())) {
         if (clocking->kind == SymbolKind::ClockingBlock)
@@ -561,6 +668,29 @@ void SNLSVConstructorImpl::createFormalProperties(SNLDesign* design, const Insta
           property.contextText += "default disable iff (" +
               verbatim(*disable->syntax).value_or(print(*disable->syntax, true)) + ");\n";
         visitor.visit(*disable);
+      }
+      // An inferred value function that is the default value of an argument
+      // of a checker is read where the checker is instantiated (IEEE
+      // 1800-2017, 17.4): the default clocking and the default disable
+      // condition in force there.
+      bool inferred = false;
+      auto calls = slang::ast::makeVisitor(
+        [&](auto& self, const slang::ast::CallExpression& call) {
+          const auto name = call.getSubroutineName();
+          inferred = inferred || name == "$inferred_clock" || name == "$inferred_disable";
+          self.visitDefault(call);
+        });
+      assertion->propertySpec.visit(calls);
+      for (const auto* scope = block.getParentScope(); inferred && scope;
+           scope = scope->asSymbol().getParentScope()) {
+        if (scope->asSymbol().kind != SymbolKind::CheckerInstanceBody) continue;
+        const auto& checker = scope->asSymbol().template as<slang::ast::CheckerInstanceBodySymbol>();
+        if (!checker.parentInstance || checker.isProcedural) continue;
+        const auto* outside = checker.parentInstance->getParentScope();
+        if (const auto* clocking = compilation_->getDefaultClocking(*outside);
+            clocking && clocking->kind == SymbolKind::ClockingBlock)
+          visitor.visit(clocking->template as<slang::ast::ClockingBlockSymbol>().getEvent());
+        if (const auto* disable = compilation_->getDefaultDisable(*outside)) visitor.visit(*disable);
       }
       visitor.visit(*assertion);
       }
