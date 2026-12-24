@@ -126,9 +126,68 @@ void SNLSVConstructorImpl::createFormalProperties(SNLDesign* design, const Insta
       }
       FormalSourceVisitor visitor;
       visitor.declaration = declaration;
-      visitor.unsupported = fail;
+      visitor.clocking = [&](const slang::ast::ClockingBlockSymbol& clocking) {
+        const auto* scope = clocking.getParentScope();
+        if (!scope || scope->getContainingInstance() != &body) {
+          fail("clocking event cannot be bound within this module");
+          return;
+        }
+        visitor.visitClocking(clocking);
+      };
+      const slang::ast::SubroutineSymbol* activeFunction = nullptr;
+      std::unordered_set<const slang::ast::SubroutineSymbol*> activeFunctions;
+      visitor.call = [&](const slang::ast::CallExpression& call) {
+        using namespace slang::ast;
+        if (call.isSystemCall()) {
+          const auto name = call.getSubroutineName();
+          if (name == "$global_clock" || name.ends_with("_gclk")) {
+            const auto& info = std::get<CallExpression::SystemCallInfo>(call.subroutine);
+            const auto* clock = compilation_->getGlobalClockingAndNoteUse(*info.scope);
+            if (!clock || clock->kind != SymbolKind::ClockingBlock) {
+              fail("missing global clocking declaration");
+            } else {
+              visitor.clocking(clock->as<ClockingBlockSymbol>());
+            }
+          }
+          if (activeFunction && (call.hasOutputArgs() || call.getSubroutineKind() != SubroutineKind::Function)) {
+            fail("function context contains a system task or an output argument");
+          }
+          return;
+        }
+        const auto* function = std::get<0>(call.subroutine);
+        if (!function || function->getParentScope() != &body || !function->getSyntax() ||
+            function->subroutineKind != SubroutineKind::Function ||
+            function->defaultLifetime != VariableLifetime::Automatic ||
+            std::ranges::any_of(function->getArguments(), [](const auto* argument) {
+              return argument->direction != ArgumentDirection::In;
+            })) {
+          fail("call requires a module-local automatic function with input arguments");
+          return;
+        }
+        if (declarations.contains(function)) return;
+        if (!activeFunctions.insert(function).second) {
+          fail("recursive function context: " + std::string(function->name));
+          return;
+        }
+        const auto* previous = activeFunction;
+        activeFunction = function;
+        visitor.visit(function->getBody());
+        activeFunction = previous;
+        activeFunctions.erase(function);
+        declaration(*function);
+      };
+      visitor.write = [&](const Expression& lhs) {
+        if (!activeFunction) return;
+        const ValueSymbol* target = nullptr;
+        if (!tryGetRootValueSymbolReference(lhs, target) || !target ||
+            !isSymbolInSubroutineScope(*target, *activeFunction)) {
+          fail("function context writes a non-local value");
+        }
+      };
       visitor.reference = [&](const Expression& expr) {
         const auto& value = expr.as<slang::ast::ValueExpressionBase>().symbol;
+        if (activeFunction && expr.kind == slang::ast::ExpressionKind::NamedValue &&
+            isSymbolInSubroutineScope(value, *activeFunction)) return;
         if (value.kind == SymbolKind::Parameter || value.kind == SymbolKind::EnumValue) {
           declaration(value); return;
         }
@@ -174,9 +233,10 @@ void SNLSVConstructorImpl::createFormalProperties(SNLDesign* design, const Insta
       } else {
       // Preserve inherited contexts as text and connect their signal references.
       if (const auto* clocking = compilation_->getDefaultClocking(*block.getParentScope())) {
-        declaration(*clocking);
         if (clocking->kind == SymbolKind::ClockingBlock)
-          visitor.visit(clocking->as<slang::ast::ClockingBlockSymbol>().getEvent());
+          visitor.clocking(clocking->as<slang::ast::ClockingBlockSymbol>());
+        else
+          declaration(*clocking);
       }
       if (const auto* disable = compilation_->getDefaultDisable(*block.getParentScope())) {
         if (disable->syntax)
@@ -814,14 +874,21 @@ void SNLSVConstructorImpl::createSequentialLogic(SNLDesign* design, const Instan
         handledInitialBlocks_.insert(&block); // LCOV_EXCL_LINE - successful init blocks are handled in the prepass
         continue; // LCOV_EXCL_LINE
       }
+      std::unordered_set<const slang::ast::ValueSymbol*> assignmentRoots;
+      collectInitialAssignmentRoots(block.getBody(), assignmentRoots);
+      if (evaluateInitialSelfCheck(block, assignmentRoots)) {
+        reportUnsupportedWarning(
+          "evaluated_initial_check",
+          "evaluated a constant initial self-check with no externally visible assignments",
+          blockSourceRange);
+        continue;
+      }
       size_t evaluatedIterations = 0;
       std::string initialFailureReason;
       if (!analyzeConfigurationInitialStatement(
             block.getBody(), evaluatedIterations, initialFailureReason)) {
         std::ostringstream reason;
         reason << "Unsupported initial block in module '" << moduleName << "'";
-        std::unordered_set<const slang::ast::ValueSymbol*> assignmentRoots;
-        collectInitialAssignmentRoots(block.getBody(), assignmentRoots);
         if (!assignmentRoots.empty() && !dffInitFailureReason.empty()) {
           reason << ": " << dffInitFailureReason;
         } else if (!initialFailureReason.empty()) {

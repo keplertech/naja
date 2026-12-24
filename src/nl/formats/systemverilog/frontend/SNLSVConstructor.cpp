@@ -251,6 +251,7 @@ void SNLSVConstructorImpl::construct(const SNLSVConstructor::Paths& paths) {
 #endif
 
   driverAnalysis_.reset();
+  guardedTimings_.clear();
   loweredCombinationalBlocks_.clear();
   driver_.reset();
   syntaxTrees_.clear();

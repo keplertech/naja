@@ -856,6 +856,40 @@ module top(
 endmodule
 """)
 
+    def test_systemverilog_formal_function_bindings(self):
+        self.check_determinism("sv_formal", """
+module top(input bit clk, sample_clk, data, mask, enable);
+  global clocking system_event @(posedge clk); endclocking
+  clocking sample_event @(negedge sample_clk); endclocking
+  function automatic bit gate(bit x);
+    return x & enable;
+  endfunction
+  function automatic bit predicate(bit x);
+    bit masked = x ^ mask;
+    return gate(masked);
+  endfunction
+  check: assert property (@(sample_event) predicate(data) && $past_gclk(data));
+endmodule
+""")
+
+    def test_systemverilog_static_loop_with_two_controls(self):
+        self.check_determinism("sv", """
+module top(input logic [3:0] data, output logic [1:0] result);
+  always_comb
+    for (int i = 0, j = 3; i < 2; ++i, j -= 2)
+      result[i] = data[j] ^ data[j - 1];
+endmodule
+""")
+
+    def test_systemverilog_guarded_clock_events(self):
+        self.check_determinism("sv", """
+module top(input logic clk, enable, input logic [1:0] data,
+           output logic [1:0] rising, falling);
+  always_ff @(posedge clk iff enable) rising <= data;
+  always_ff @(negedge clk iff !enable) falling <= data;
+endmodule
+""")
+
     def test_systemverilog_exhaustive_case_empty_default(self):
         self.check_determinism("sv", """
 module top(input bit [1:0] select, input logic [2:0] data, output logic [2:0] y);
