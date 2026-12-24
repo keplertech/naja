@@ -3858,6 +3858,15 @@ class SNLSVConstructorImpl {
 
     void createFormalProperties(SNLDesign* design, const InstanceBodySymbol& body);
 
+    // The declarations of the unpacked values that are read by their path
+    // anywhere in the design, the same for all instances of a module.
+    const std::unordered_set<const slang::syntax::SyntaxNode*>& getUnpackedValuesReadByPath();
+    std::optional<std::unordered_set<const slang::syntax::SyntaxNode*>> unpackedValuesReadByPath_ {};
+
+    // Gives an inferred memory that an assertion reads as a whole its flat
+    // net, which finalizeInferredMemories() connects to every element.
+    void createInferredMemoryNet(SNLDesign* design, const slang::ast::ValueSymbol& symbol);
+
     // The bits of a signal that an assertion of `design` reads. A signal of an
     // instance below comes up through one output port per level, and a signal
     // of a module above comes down through one input port per level. `byPath`

@@ -35220,9 +35220,9 @@ endmodule
   ASSERT_NE(nullptr, top);
   auto* check = top->getInstance(NLName("check"));
   ASSERT_NE(nullptr, check);
-  // The index is part of the operand; the second use of the same text gets
-  // a name of its own.
-  EXPECT_EQ((std::set<std::string>{"clk", "d", "(store[sel])", "(pair.low)", "(store[sel]) #2"}),
+  // The index is bound next to the operand; the second use of the same text
+  // gets a name of its own.
+  EXPECT_EQ((std::set<std::string>{"clk", "d", "sel", "(store[sel])", "(pair.low)", "(store[sel]) #2"}),
       formalBindingNames(check));
   for (const auto& binding : NLDB0::getFormalProperty(check).bindings)
     if (binding.name.front() == '(') {
@@ -35237,15 +35237,10 @@ endmodule
 
 TEST_F(SNLSVConstructorTestSimple, FormalPropertyWithAnOperandThatCannotBeBoundIsKept) {
   const auto source = writeSVTestFile("formal_incomplete_capture", R"(
-module top(input bit clk, a, input bit [3:0] d);
-  bit [3:0] first [2];
-  bit [3:0] second [2];
-  assign first[0] = d;
-  assign first[1] = d;
-  assign second[0] = d;
-  assign second[1] = d;
+module top(input bit clk, a, input bit [31:0] first [2048], input bit [31:0] second [2049]);
   good: assert property (@(posedge clk) a |=> $past(a));
-  whole: assert property (@(posedge clk) !a || !(first != second));
+  largest: assert property (@(posedge clk) !a || first == first);
+  whole: assert property (@(posedge clk) !a || second == second);
 endmodule
 )");
   SNLSVConstructor::ConstructOptions options;
@@ -35260,9 +35255,96 @@ endmodule
   auto* whole = top->getInstance(NLName("whole"));
   ASSERT_NE(nullptr, whole);
   EXPECT_EQ((std::set<std::string>{"clk", "a"}), formalBindingNames(whole));
+  auto* largest = top->getInstance(NLName("largest"));
+  ASSERT_NE(nullptr, largest);
+  EXPECT_EQ((std::set<std::string>{"clk", "a", "first"}), formalBindingNames(largest));
   const auto report = readTextFile(*options.diagnosticsReportPath);
   EXPECT_NE(std::string::npos, report.find("incomplete_concurrent_assertion"));
-  EXPECT_NE(std::string::npos, report.find("reference cannot be bound to a local packed net: first"));
+  EXPECT_NE(std::string::npos, report.find("reference cannot be bound to a local net: second"));
+}
+
+TEST_F(SNLSVConstructorTestSimple, FormalPropertyBindsUnpackedValuesAsTheirBitStream) {
+  const auto source = writeSVTestFile("formal_unpacked_values", R"(
+typedef struct { bit [1:0] low; bit flag; } pair_t;
+interface lanes_if; bit [1:0] lane [2]; modport seen(input lane); endinterface
+module reader(lanes_if.seen p, input bit clk);
+  through: assert property (@(posedge clk) p.lane == p.lane);
+endmodule
+module leaf(input bit clk, sel, input bit [1:0] d);
+  bit [1:0] kept [2];
+  always_ff @(posedge clk) kept[sel] <= d;
+endmodule
+module top(input bit clk, sel, input bit [2:0] at, input bit [1:0] d, e, input bit f, g);
+  bit [1:0] store [2];
+  pair_t pairs [2];
+  lanes_if lanes();
+  assign store[0] = d;
+  assign store[1] = e;
+  assign pairs[0].low = d;
+  assign pairs[0].flag = f;
+  assign pairs[1].low = e;
+  assign pairs[1].flag = g;
+  assign lanes.lane[0] = d;
+  assign lanes.lane[1] = e;
+  leaf u_leaf(.clk(clk), .sel(sel), .d(d));
+  reader u_reader(.p(lanes), .clk(clk));
+  arrays: assert property (@(posedge clk) sel |-> $stable(store));
+  members: assert property (@(posedge clk) sel |-> $stable(pairs));
+  index: assert property (@(posedge clk) store[at] == d);
+  outside: assert property (@(posedge clk) store[5] == d);
+  below: assert property (@(posedge clk) u_leaf.kept == store);
+  summed: assert property (@(posedge clk) store.sum() with (item) == d);
+endmodule
+)");
+  SNLSVConstructor::ConstructOptions options;
+  options.preserveAssertions = true;
+  options.diagnosticsReportPath = source.parent_path() / "diagnostics.log";
+  SNLSVConstructor constructor(library_);
+  constructor.construct(source, options);
+  auto* top = library_->getSNLDesign(NLName("top"));
+  ASSERT_NE(nullptr, top);
+  // The bits of a binding, least significant first.
+  const auto boundBits = [](SNLInstance* check, const std::string& name) {
+    std::vector<SNLNet*> nets;
+    const auto* data = NLDB0::getFormalPropertyData(check->getModel());
+    for (const auto& binding : NLDB0::getFormalProperty(check).bindings)
+      for (size_t bit = 0; binding.name == name && bit < binding.width; ++bit)
+        nets.push_back(check->getInstTerm(
+            data->getBit(static_cast<NLID::Bit>(binding.offset + bit)))->getNet());
+    return nets;
+  };
+  // The place in the net of the value of each bound bit. The net has the
+  // first member of a structure in its low bits, the binding in its high ones.
+  const auto expectPlaces = [&](const char* label, const char* name,
+                                const std::vector<NLID::Bit>& places) {
+    auto* check = top->getInstance(NLName(label));
+    auto* net = top->getBusNet(NLName(name));
+    ASSERT_NE(nullptr, check) << label;
+    ASSERT_NE(nullptr, net) << name;
+    const auto bits = boundBits(check, name);
+    ASSERT_EQ(places.size(), bits.size()) << label;
+    for (size_t bit = 0; bit < places.size(); ++bit)
+      EXPECT_EQ(net->getBit(places[bit]), bits[bit]) << label << " " << bit;
+  };
+  expectPlaces("arrays", "store", {0, 1, 2, 3});
+  expectPlaces("members", "pairs", {2, 0, 1, 5, 3, 4});
+  // An index that is a signal is bound next to the element, and an element
+  // that a constant puts outside is left to the reader of the property.
+  EXPECT_EQ((std::set<std::string>{"clk", "at", "d", "(store[at])"}),
+      formalBindingNames(top->getInstance(NLName("index"))));
+  EXPECT_EQ((std::set<std::string>{"clk", "store", "d"}),
+      formalBindingNames(top->getInstance(NLName("outside"))));
+  // A memory of another module, and the iterator of an array method.
+  EXPECT_EQ((std::set<std::string>{"clk", "u_leaf.kept", "store"}),
+      formalBindingNames(top->getInstance(NLName("below"))));
+  EXPECT_EQ((std::set<std::string>{"clk", "store", "d"}),
+      formalBindingNames(top->getInstance(NLName("summed"))));
+  // A signal of an interface port.
+  auto* reader = library_->getSNLDesign(NLName("reader"));
+  ASSERT_NE(nullptr, reader);
+  EXPECT_EQ((std::set<std::string>{"clk", "top.lanes.seen.lane"}),
+      formalBindingNames(reader->getInstance(NLName("through"))));
+  EXPECT_EQ(std::string::npos, readTextFile(*options.diagnosticsReportPath).find("incomplete_concurrent_assertion"));
 }
 
 TEST_F(SNLSVConstructorTestSimple, StartupBlockAskingForSimulatorArgumentsIsDiscarded) {

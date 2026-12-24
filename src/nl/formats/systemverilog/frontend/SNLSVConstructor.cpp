@@ -256,6 +256,7 @@ void SNLSVConstructorImpl::construct(const SNLSVConstructor::Paths& paths) {
   resolvedEventControls_.clear();
   readMemoryImages_.clear();
   readValueSymbols_.reset();
+  unpackedValuesReadByPath_.reset();
   loweredNetInitializers_.clear();
   loweredVariableInitializers_.clear();
   inlinedCallNets_.clear();
@@ -1003,6 +1004,15 @@ SNLDesign* SNLSVConstructorImpl::buildDesign(const InstanceBodySymbol& body, boo
 #endif
     createSequentialLogic(design, body);
     createFormalProperties(design, body);
+    // An assertion of another module can read a memory of this one by its
+    // path (IEEE 1800-2017, 23.6), once the ports of the memory are made.
+    if (options_.preserveAssertions) {
+      for (const auto& memory : inferredMemories_) {
+        if (memory.lowered && memory.stateSymbol && memory.stateSymbol->getSyntax() &&
+            getUnpackedValuesReadByPath().contains(memory.stateSymbol->getSyntax()))
+          createInferredMemoryNet(design, *memory.stateSymbol);
+      }
+    }
   }
 #ifdef NAJA_ENABLE_SV_CONSTRUCTOR_PERF_REPORT
   maybeWriteSVPerfReportSnapshot();

@@ -47,7 +47,9 @@ std::vector<SNLBitNet*> SNLSVConstructorImpl::getFormalReferenceBits(
     return net ? collectBits(net) : std::vector<SNLBitNet*>();
   };
   if (!below) {
-    if (!byPath) return bitsIn(design);
+    // A signal of an interface port is the one of the interface with that name
+    // (IEEE 1800-2017, 25.5.4). It has its net beside the port.
+    if (!byPath || value.kind == SymbolKind::ModportPort) return bitsIn(design);
     // The closest module above that holds the signal or the instance it is in.
     size_t levels = 1;
     for (const auto* instance = body.parentInstance; instance; ++levels) {
@@ -167,8 +169,9 @@ void SNLSVConstructorImpl::connectUpperFormalReferences() {
         instance->getInstTerm(reference.ports[bit])->setNet(bits[bit]);
     }
   }
-  // An assertion that reads a signal without a net loses the binding of it,
-  // and its reader reports that it cannot be checked.
+  // An assertion that reads a signal without a net loses the name of its
+  // binding, and its reader reports that it cannot be checked. The binding
+  // stays: the others are found by their place.
   for (const auto& reference : upperFormalReferences_) {
     if (!missing.contains(reference.bits.front())) continue;
     reportUnsupportedWarning("incomplete_concurrent_assertion",
@@ -178,11 +181,11 @@ void SNLSVConstructorImpl::connectUpperFormalReferences() {
       if (!NLDB0::isFormalProperty(instance->getModel())) continue;
       auto property = NLDB0::getFormalProperty(instance);
       const auto* data = NLDB0::getFormalPropertyData(instance->getModel());
-      std::erase_if(property.bindings, [&](const auto& binding) {
+      for (auto& binding : property.bindings) {
         auto* net = instance->getInstTerm(
             data->getBit(static_cast<NLID::Bit>(binding.offset)))->getNet();
-        return missing.contains(static_cast<SNLBitNet*>(net));
-      });
+        if (missing.contains(static_cast<SNLBitNet*>(net))) binding.name += " (no net)";
+      }
       NLDB0::setFormalProperty(instance, property);
     }
   }
@@ -248,7 +251,67 @@ std::optional<std::vector<LoopValues>> constantLoopTurns(
   return turns;
 }
 
+// Appends the bits of a value in the order of its bit stream (IEEE 1800-2017,
+// 6.24.3), least significant bit first: the first element of an array and the
+// first member of a structure are the most significant. The net of an unpacked
+// structure has its first member at the least significant end instead.
+void appendBitStream(
+  const Type& type,
+  std::span<SNLBitNet* const> bits,
+  std::vector<SNLBitNet*>& stream) {
+  const auto& canonical = type.getCanonicalType();
+  if (canonical.kind == SymbolKind::UnpackedStructType) {
+    const auto& fields = canonical.as<slang::ast::UnpackedStructType>().fields;
+    for (auto field = fields.rbegin(); field != fields.rend(); ++field) {
+      const auto width = getRepresentableTypeBitWidth((*field)->getType()).value_or(0);
+      appendBitStream((*field)->getType(), bits.last(width), stream);
+      bits = bits.first(bits.size() - width);
+    }
+  } else if (canonical.isUnpackedArray()) {
+    const auto& element = *canonical.getArrayElementType();
+    const auto width = getRepresentableTypeBitWidth(element).value_or(0);
+    for (; width != 0 && bits.size() >= width; bits = bits.subspan(width))
+      appendBitStream(element, bits.first(width), stream);
+  } else {
+    stream.insert(stream.end(), bits.begin(), bits.end());
+  }
+}
+
+// An unpacked value is bound to an assertion as a whole up to this width.
+constexpr size_t maxUnpackedReferenceWidth = 65536;
+
+// The width of a value that an assertion can be bound to: a packed one, or an
+// unpacked one of a fixed size with packed elements and members only.
+size_t getReferenceWidth(const Type& type) {
+  if (type.isIntegral()) return type.getBitWidth();
+  const auto width = getRepresentableTypeBitWidth(type).value_or(0);
+  return width <= maxUnpackedReferenceWidth ? width : 0;
+}
+
 }  // namespace
+
+const std::unordered_set<const slang::syntax::SyntaxNode*>&
+SNLSVConstructorImpl::getUnpackedValuesReadByPath() {
+  if (!unpackedValuesReadByPath_) {
+    unpackedValuesReadByPath_.emplace();
+    compilation_->getRoot().visit(slang::ast::makeVisitor(
+      [&](auto&, const slang::ast::HierarchicalValueExpression& value) {
+        if (!value.symbol.getType().isIntegral() && value.symbol.getSyntax())
+          unpackedValuesReadByPath_->insert(value.symbol.getSyntax());
+      }));
+  }
+  return *unpackedValuesReadByPath_;
+}
+
+void SNLSVConstructorImpl::createInferredMemoryNet(
+  SNLDesign* design,
+  const slang::ast::ValueSymbol& symbol) {
+  if (!inferredMemoryByStateSymbol_.contains(&symbol) ||
+      !getReferenceWidth(symbol.getType()) || getLoweredValueSymbolNet(design, symbol)) return;
+  auto* net = getOrCreateNet(design, getLoweredSymbolName(symbol), symbol.getType());
+  setLoweredValueSymbolNet(design, symbol, net);
+  annotateSourceInfo(net, getSourceRange(symbol), true);
+}
 
 void SNLSVConstructorImpl::createFormalProperties(SNLDesign* design, const InstanceBodySymbol& body) {
   using P = NLDB0::FormalProperty;
@@ -417,7 +480,11 @@ void SNLSVConstructorImpl::createFormalProperties(SNLDesign* design, const Insta
         if (value.kind == SymbolKind::Parameter || value.kind == SymbolKind::EnumValue) {
           declaration(value); return;
         }
-        if (value.kind == SymbolKind::LocalAssertionVar || loopVariables.contains(&value)) return;
+        // The name of a pattern and the iterator of an array method have the
+        // value that they are given as the expression is read (IEEE 1800-2017,
+        // 12.6 and 7.12).
+        if (value.kind == SymbolKind::LocalAssertionVar || value.kind == SymbolKind::PatternVar ||
+            value.kind == SymbolKind::Iterator || loopVariables.contains(&value)) return;
         // An argument or a variable of a called function is not a signal.
         for (const auto* scope = value.getParentScope(); scope;
              scope = scope->asSymbol().getParentScope()) {
@@ -437,7 +504,7 @@ void SNLSVConstructorImpl::createFormalProperties(SNLDesign* design, const Insta
           const auto skew = sampled.inputSkew.hasValue()
             ? sampled.inputSkew : clocking.getDefaultInputSkew();
           const auto* signal = sampled.getInitializer();
-          const auto width = value.getType().isIntegral() ? value.getType().getBitWidth() : 0;
+          const auto width = getReferenceWidth(value.getType());
           std::vector<SNLBitNet*> bits;
           if (skew.edge != slang::ast::EdgeKind::None ||
               (skew.delay && skew.delay->kind != slang::ast::TimingControlKind::OneStepDelay)) {
@@ -445,6 +512,8 @@ void SNLSVConstructorImpl::createFormalProperties(SNLDesign* design, const Insta
                  std::string(value.name));
             return;
           }
+          if (signal && slang::ast::ValueExpressionBase::isKind(signal->kind))
+            createInferredMemoryNet(design, signal->as<slang::ast::ValueExpressionBase>().symbol);
           if (!signal || !width || !resolveExpressionBits(design, *signal, width, bits) ||
               bits.size() != width) {
             fail("signal of a clocking block cannot be bound: " + std::string(value.name));
@@ -455,20 +524,22 @@ void SNLSVConstructorImpl::createFormalProperties(SNLDesign* design, const Insta
           if (name.starts_with(prefix)) name.erase(0, prefix.size());
           property.bindings.push_back({name, specializationType(value.getType()), data.size(),
               bits.size(), value.getType().isSigned(), value.getType().isFourState()});
-          data.insert(data.end(), bits.begin(), bits.end());
+          appendBitStream(value.getType(), bits, data);
           return;
         }
         // An output of a checker is a variable of the checker.
         const bool checkerOutput = value.kind == SymbolKind::FormalArgument &&
           value.getParentScope()->asSymbol().kind == SymbolKind::CheckerInstanceBody;
-        if ((value.kind != SymbolKind::Net && value.kind != SymbolKind::Variable && !checkerOutput) ||
-            !value.getType().isIntegral()) {
-          fail("reference cannot be bound to a local packed net: " + std::string(value.name)); return;
+        const auto width = getReferenceWidth(value.getType());
+        if ((value.kind != SymbolKind::Net && value.kind != SymbolKind::Variable &&
+             value.kind != SymbolKind::ModportPort && !checkerOutput) || !width) {
+          fail("reference cannot be bound to a local net: " + std::string(value.name)); return;
         }
+        createInferredMemoryNet(design, value);
         auto bits = getFormalReferenceBits(design, body, value,
             expr.kind == slang::ast::ExpressionKind::HierarchicalValue);
         if (bits.empty()) { fail("missing net for " + std::string(value.name)); return; }
-        if (bits.size() != value.getType().getBitWidth()) {
+        if (bits.size() != width) {
           fail("net width differs from source symbol " + std::string(value.name)); return;
         }
         auto name = value.getHierarchicalPath();
@@ -477,7 +548,7 @@ void SNLSVConstructorImpl::createFormalProperties(SNLDesign* design, const Insta
         if (name.empty()) name = std::string(value.name);
         property.bindings.push_back({name, specializationType(value.getType()), data.size(),
             bits.size(), value.getType().isSigned(), value.getType().isFourState()});
-        data.insert(data.end(), bits.begin(), bits.end());
+        appendBitStream(value.getType(), bits, data);
       };
       std::unordered_map<std::string, const Expression*> operands;
       visitor.operand = [&](const Expression& expr) {
@@ -504,6 +575,28 @@ void SNLSVConstructorImpl::createFormalProperties(SNLDesign* design, const Insta
             elsewhere.push_back(&named.symbol);
           },
           [&](auto&, const slang::ast::CallExpression&) { plain = false; }));
+        // The indices that are not constant are bound too: the reader of the
+        // property tells where one is outside its array (IEEE 1800-2017,
+        // 7.4.6). An element that a constant puts there has no net.
+        std::vector<const Expression*> indices;
+        for (const auto* part = &expr; plain;) {
+          if (part->kind == slang::ast::ExpressionKind::MemberAccess) {
+            part = &part->as<slang::ast::MemberAccessExpression>().value();
+          } else if (part->kind == slang::ast::ExpressionKind::ElementSelect) {
+            const auto& select = part->as<slang::ast::ElementSelectExpression>();
+            int32_t index = 0;
+            slang::ast::EvalContext evalContext(body);
+            if (!getConstantInt32(select.selector(), index)) {
+              // A constant that is no number is no index either.
+              if (select.selector().eval(evalContext)) plain = false;
+              indices.push_back(&select.selector());
+            } else if (select.value().type->hasFixedRange() &&
+                       !select.value().type->getFixedRange().containsPoint(index)) {
+              plain = false;
+            }
+            part = &select.value();
+          } else break;
+        }
         if (!plain) return false;
         // The select is made here, from the bits of the signal elsewhere.
         ProceduralReplayEnv known;
@@ -536,6 +629,7 @@ void SNLSVConstructorImpl::createFormalProperties(SNLDesign* design, const Insta
             bits.size(), expr.type->isSigned(), expr.type->isFourState()});
         data.insert(data.end(), bits.begin(), bits.end());
         if (liveASTLink_) liveASTLink_->bindOperand(expr, name);
+        for (const auto* index : indices) visitor.visit(*index);
         return true;
       };
       // The block gives the clock, and the statements around the assertion
