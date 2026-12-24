@@ -37,14 +37,58 @@ jobs:
     - name: Build Naja Release tree
       run: cmake --build ${{github.workspace}}/build --config ${{env.BUILD_TYPE}} --parallel $(nproc)
 
-    - name: Check netlist determinism
+    - name: Stress-test netlist determinism
+      if: github.event_name == 'schedule'
       env:
-        NAJA_DETERMINISM_RUNS: ${{ github.event_name == 'schedule' && '30' || '5' }}
+        NAJA_DETERMINISM_RUNS: '30'
       run: ctest --test-dir build -L determinism --no-tests=error --output-on-failure
 
     - name: Run Naja test suite
-      working-directory: ${{github.workspace}}/build
-      run: ctest --parallel $(nproc) -VV -C ${{env.BUILD_TYPE}}
+      working-directory: ${{ github.workspace }}/build
+      env:
+        NAJA_DETERMINISM_RUN_SEPARATELY: '1'
+      run: |
+        ctest_filters=()
+        if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
+          ctest_filters=(-LE determinism)
+        fi
+        ctest --parallel "$(nproc)" -VV -C "$BUILD_TYPE" --no-tests=error "${ctest_filters[@]}"
+
+    - name: Run najaeda examples
+      if: github.event_name != 'schedule'
+      working-directory: ${{ github.workspace }}/src/najaeda/examples
+      env:
+        PYTHONPATH: ${{ github.workspace }}/build/test/najaeda
+      run: python3 run_regress.py
+
+    - name: Install Naja Release tree
+      if: github.event_name != 'schedule'
+      run: cmake --install build --config "$BUILD_TYPE"
+
+    - name: Run installed C++ snippet
+      if: github.event_name != 'schedule'
+      env:
+        LD_LIBRARY_PATH: ${{ env.NAJA_INSTALL }}/lib
+      run: |
+        snippet="$RUNNER_TEMP/naja-cpp-snippet"
+        cp -R src/app_snippet "$snippet"
+        cmake -S "$snippet" -B "$snippet/build" -DCMAKE_BUILD_TYPE="$BUILD_TYPE"
+        cmake --build "$snippet/build" --config "$BUILD_TYPE" --parallel "$(nproc)"
+        cd "$snippet/build/src"
+        ./naja_app
+
+    - name: Run installed Python snippet
+      if: github.event_name != 'schedule'
+      env:
+        LD_LIBRARY_PATH: ${{ env.NAJA_INSTALL }}/lib
+        PYTHONPATH: ${{ env.NAJA_INSTALL }}/lib/python
+      run: |
+        snippet="$RUNNER_TEMP/naja-python-snippet"
+        mkdir -p "$snippet"
+        cp src/nl/snippets/python/naja_snippet.py "$snippet/"
+        cd "$snippet"
+        python3 naja_snippet.py
+
     - name: Install Python test dependencies
       run: |
         python -m pip install --upgrade pip
@@ -56,6 +100,7 @@ jobs:
     - name: Run najaeda tests with coverage
       working-directory: ${{github.workspace}}/test/najaeda
       env:
+        NAJA_DETERMINISM_RUN_SEPARATELY: '1'
         PYTHONPATH: ${{github.workspace}}/build/test/najaeda
         NAJA_DB0_AUDIT_BINARY: ${{github.workspace}}/build/test/nl/snl/serialization/capnp/snlCapnPTests
         LIBERTY_BENCHMARKS_PATH: ${{github.workspace}}/test/nl/formats/liberty/benchmarks
