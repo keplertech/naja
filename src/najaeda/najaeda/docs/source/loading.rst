@@ -1874,9 +1874,24 @@ Component declarations can use the frontend's supported bit or logic types.
 Named SystemVerilog connections work without HDL stubs. Positional connections
 require an explicit port-only HDL declaration. VHDL positional component maps
 use the component declaration's order. Interface mismatches, behavioral HDL
-collisions, unsupported primitive parameters/generics and unsupported bundle
-interfaces are errors. Library declarations synthesized for elaboration never
+collisions and unsupported bundle interfaces are errors.
+Library declarations synthesized for elaboration never
 become inferred top modules.
+
+For a VHDL primitive instance, a component or entity generic declaration
+provides the type and default for each generic. Static actuals and effective
+HDL defaults are stored on the instance as parameters. Each generic must
+match a parameter declared by the primitive, using the same case rules as
+ports. Named maps can also supply values directly when there is no HDL generic
+declaration. In that case, the matching parameter determines the kind of
+value expected, and a binary actual must supply its own width. Omitted
+parameters with no corresponding HDL declaration keep their primitive defaults.
+
+Logic values are stored as sized binary literals such as ``4'b1001`` or
+``1'b1``, with vector bits in declaration order. Integers use decimal text,
+declared real generics use real-literal text, strings store their contents,
+and booleans use ``TRUE`` or ``FALSE``. Unsupported types, nonstatic
+actuals, and unknown or ambiguous parameter names are errors.
 
 The same workflows are available from the command line:
 

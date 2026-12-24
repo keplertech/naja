@@ -43,6 +43,35 @@ VHDL_DIRECT = VHDL_HEADER.replace('entity top', 'library cell_lib;\nentity top')
 architecture rtl of top is begin
   u: entity CELL_LIB.cell_a port map(a => a, y => y);
 end;'''
+VHDL_PRIMITIVE_GENERICS = '''library ieee; use ieee.std_logic_1164.all;
+entity wrapper is
+  generic (code : bit_vector(4 to 7));
+  port (a : in std_logic; y, z : out std_logic);
+end;
+architecture rtl of wrapper is
+  component cell_a
+    generic (pattern : bit_vector(3 downto 0) := "0010";
+             flag : bit := '1'; depth : integer := -2;
+             label_text : string := "plain"; active : boolean := true);
+    port (a : in std_logic; y : out std_logic);
+  end component;
+begin
+  edited: cell_a generic map (code, '0', 6 - 1, "a" & """b", AcTiVe => false) port map (a, y);
+  defaults: cell_a port map (a, z);
+end;
+library ieee; use ieee.std_logic_1164.all;
+entity top is port (a : in std_logic; y, z : out std_logic); end;
+architecture rtl of top is begin
+  u: entity work.wrapper generic map (code => x"9") port map (a, y, z);
+end;'''
+
+
+def add_cell_parameters(model):
+    naja.SNLParameter.createBinary(model, 'PATTERN', 4, 0)
+    naja.SNLParameter.createBinary(model, 'FLAG', 1, 0)
+    naja.SNLParameter.createDecimal(model, 'DEPTH', 0)
+    naja.SNLParameter.createString(model, 'LABEL_TEXT', '')
+    naja.SNLParameter.createBoolean(model, 'ACTIVE', False)
 
 
 class HDLPrimitiveTest(unittest.TestCase):
@@ -104,6 +133,71 @@ class HDLPrimitiveTest(unittest.TestCase):
             'library ieee; use ieee.std_logic_1164.all;\n'
             'entity cell_a is port(a: in std_logic; y: out std_logic); end;\narchitecture rtl'),
             'vhd'))
+
+    def test_vhdl_primitive_generics_through_wrapper(self):
+        model = self.cells.getSNLDesign('CELL_A')
+        add_cell_parameters(model)
+        top = self.load(VHDL_PRIMITIVE_GENERICS, 'vhd')
+        wrapper = top.getInstance('u').getModel()
+        for name, expected in [
+                ('edited', {'PATTERN': "4'b1001", 'FLAG': "1'b0", 'DEPTH': '5',
+                            'LABEL_TEXT': 'a"b', 'ACTIVE': 'FALSE'}),
+                ('defaults', {'PATTERN': "4'b0010", 'FLAG': "1'b1", 'DEPTH': '-2',
+                              'LABEL_TEXT': 'plain', 'ACTIVE': 'TRUE'})]:
+            cell = wrapper.getInstance(name)
+            self.assertEqual(cell.getModel(), model)
+            self.assertEqual({p.getName(): p.getValue() for p in cell.getInstParameters()}, expected)
+
+        edited = wrapper.getInstance('edited')
+        numeric_parameters = ('PATTERN', 'FLAG', 'DEPTH')
+        vhdl_values = [edited.getInstParameter(name).getValue() for name in numeric_parameters]
+        self.reset()
+        add_cell_parameters(self.cells.getSNLDesign('CELL_A'))
+        path = self.root / 'equivalent.v'
+        path.write_text("""module top(input a, output y);
+          CELL_A #(.PATTERN(4'h9), .FLAG(1'b0), .DEPTH(5)) u(.A(a), .Y(y));
+        endmodule""")
+        netlist.load_gate_level_verilog(str(path))
+        cell = self.db.getTopDesign().getInstance('u')
+        self.assertEqual([cell.getInstParameter(name).getValue() for name in numeric_parameters],
+                         vhdl_values)
+
+    def test_vhdl_primitive_named_actuals_without_generic_declarations(self):
+        for source in (VHDL_COMPONENT, VHDL_DIRECT):
+            with self.subTest(source=source):
+                self.reset()
+                model = self.cells.getSNLDesign('CELL_A')
+                add_cell_parameters(model)
+                top = self.load(source.replace('port map', 'generic map (pattern => "0110") port map'), 'vhd')
+                instance = top.getInstance('u')
+                self.assertEqual(instance.getModel(), model)
+                self.assertEqual(instance.getInstParameter('PATTERN').getValue(), "4'b0110")
+                self.assertIsNone(instance.getInstParameter('FLAG'))
+
+    def test_vhdl_primitive_generic_errors(self):
+        cases = [
+            ('generic (missing : bit := \'1\');', '', 'unknown primitive parameter: missing'),
+            ('', 'generic map (missing => \'1\')', 'unknown primitive parameter: missing'),
+            ('', 'generic map ("0110")', 'positional primitive generic'),
+            ('', 'generic map (pattern => a)', 'logic generic actual must be static'),
+            ('generic (pattern : bit_vector(3 downto 0));',
+             'generic map (pattern => "10")', 'length mismatch'),
+            ('generic (pattern : integer := 2);', '', 'type does not match primitive parameter'),
+        ]
+        for generic, mapping, error in cases:
+            with self.subTest(generic=generic, mapping=mapping):
+                self.reset()
+                add_cell_parameters(self.cells.getSNLDesign('CELL_A'))
+                source = VHDL_COMPONENT.replace('component cell_a port', f'component cell_a {generic} port')
+                with self.assertRaisesRegex(RuntimeError, error):
+                    self.load(source.replace('port map', f'{mapping} port map'), 'vhd')
+
+        self.reset()
+        model = self.cells.getSNLDesign('CELL_A')
+        add_cell_parameters(model)
+        naja.SNLParameter.createBinary(model, 'pattern', 4, 0)
+        with self.assertRaisesRegex(RuntimeError, 'ambiguous primitive parameter'):
+            self.load(VHDL_DIRECT.replace('port map', 'generic map (pattern => "0110") port map'), 'vhd')
 
     def test_bus_declaration_order(self):
         sv = '''module top(input [0:2] a, output [0:2] y);

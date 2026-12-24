@@ -22,6 +22,7 @@
 #include "SNLDesignModeling.h"
 #include "SNLInstance.h"
 #include "SNLInstTerm.h"
+#include "SNLParameter.h"
 #include "SNLBusTermBit.h"
 #include <functional>
 #include <fstream>
@@ -751,6 +752,12 @@ class RTLConstructor {
     }();
     if (composite && (!effective.size() || value.shape.dynamicBounds))
       fail("composite generic requires non-null static bounds");
+    GenericValue result{{}, staticGenericBits(value, composite)};
+    if (composite) result.compositeShape = std::move(effective);
+    return result;
+  }
+
+  std::string staticGenericBits(const Value& value, bool composite) {
     std::string bits;
     for (auto* bit : value.bits) {
       const auto binary = constantValue(bit);
@@ -759,9 +766,7 @@ class RTLConstructor {
       else if (bit && bit->isConstantZ()) bits += 'Z';
       else fail(composite ? "composite generic actual must be static" : "logic generic actual must be static");
     }
-    GenericValue result{{}, std::move(bits)};
-    if (composite) result.compositeShape = std::move(effective);
-    return result;
+    return bits;
   }
 
   const auto& getInitializationFiles() const { return *initializationFiles_; }
@@ -2549,6 +2554,49 @@ class RTLConstructor {
         model->getTermCaseInsensitive(NLName(name.spelling));
   }
 
+  static SNLParameter* primitiveParameter(SNLDesign* model, const vhdl::Name& name) {
+    SNLParameter* parameter = nullptr;
+    if (extendedName(name)) {
+      parameter = model->getParameter(NLName(primitiveName(name)));
+    } else {
+      const auto folded = foldNameCase(name.spelling);
+      for (auto* candidate : model->getParameters()) {
+        if (foldNameCase(candidate->getName().getString()) != folded) continue;
+        if (parameter) fail("ambiguous primitive parameter: " + name.spelling);
+        parameter = candidate;
+      }
+    }
+    if (!parameter) fail("unknown primitive parameter: " + name.spelling);
+    return parameter;
+  }
+
+  static std::string primitiveParameterValue(const SNLParameter* parameter, const GenericValue& value) {
+    using Type = SNLParameter::Type;
+    const auto type = parameter->getType();
+    if (value.bits && !value.bits->empty() && type == Type::Binary)
+      return std::to_string(value.bits->size()) + "'b" + foldNameCase(*value.bits);
+    if (value.text && type == Type::String) return *value.text;
+    if (value.real && type == Type::Decimal) return realLiteral(*value.real);
+    if (!value.bits && !value.text && !value.real) {
+      if (value.scalar.boolean && type == Type::Boolean) return value.scalar.value ? "TRUE" : "FALSE";
+      if (!value.scalar.boolean && type == Type::Decimal) return std::to_string(value.scalar.value);
+    }
+    fail("generic value type does not match primitive parameter: " + parameter->getName().getString());
+  }
+
+  GenericValue undeclaredPrimitiveActual(const SNLParameter* parameter, const Expr& actual) {
+    DiagnosticScope location(actual.span);
+    using Type = SNLParameter::Type;
+    if (parameter->getType() == Type::String) return {{}, {}, stringValue(actual)};
+    if (parameter->getType() != Type::Binary) return {scalar(actual), {}};
+    const auto value = expression(actual, State{});
+    const auto& type = value.shape;
+    if (type.types.empty() || (type.types.back() != "bit" && type.types.back() != "std_logic") ||
+        !type.declarations.empty() || type.ranges.size() > 1)
+      fail("binary primitive parameter requires static logic: " + parameter->getName().getString());
+    return {{}, staticGenericBits(value, false)};
+  }
+
   void lowerInstance(const vhdl::EntityInstantiation& instance, const std::string& prefix = "") {
     if (libraryContext_.progress) libraryContext_.progress->checkpoint(entity_.name.spelling);
     DiagnosticScope location(instance.span);
@@ -2606,8 +2654,6 @@ class RTLConstructor {
         }
         entity = &generated;
       }
-      if (!instance.generics.empty() || !entity->generics.empty())
-        fail("primitive generic declarations/overrides are unsupported: " + key(instance.entity));
       if (generatedInterface && (instance.formals.size() != instance.actuals.size() ||
           std::any_of(instance.formals.begin(), instance.formals.end(),
           [](const auto& formal) { return !formal.has_value(); })))
@@ -2620,11 +2666,25 @@ class RTLConstructor {
       for (const auto& name : generic.names) genericNames.push_back(key(name));
     GenericValues overrides;
     std::map<std::string, const Expr*> actuals;
+    std::vector<std::pair<SNLParameter*, std::string>> primitiveParameters;
+    std::set<NLName> boundParameters;
+    const auto bindParameter = [&](SNLParameter* parameter, const GenericValue& value) {
+      if (!boundParameters.insert(parameter->getName()).second)
+        fail("duplicate primitive parameter association: " + parameter->getName().getString());
+      primitiveParameters.emplace_back(parameter, primitiveParameterValue(parameter, value));
+    };
     bool named = false;
     for (size_t i = 0; i < instance.generics.size(); ++i) {
       const auto& association = instance.generics[i];
-      if (i >= genericNames.size()) fail("too many generic actuals");
+      DiagnosticScope location(association.span);
+      if (primitive && interface.generics.empty() && entity->generics.empty()) {
+        if (!association.formal) fail("positional primitive generic associations require an explicit VHDL generic declaration");
+        auto* parameter = primitiveParameter(primitive, *association.formal);
+        bindParameter(parameter, undeclaredPrimitiveActual(parameter, *association.actual));
+        continue;
+      }
       if (!association.formal && named) fail("positional generic follows named generic");
+      if (!association.formal && i >= genericNames.size()) fail("too many generic actuals");
       named |= association.formal.has_value();
       const auto name = association.formal ? key(*association.formal) : genericNames[i];
       if (std::find(genericNames.begin(), genericNames.end(), name) == genericNames.end() ||
@@ -2672,11 +2732,13 @@ class RTLConstructor {
       childScope.signed_ = signed_;
       childScope.work_ = work_;
     }
-    childScope.prepareEntity();
-    overrides = childScope.genericOverrides_;
+    auto& entityScope = primitive && instance.component && entity == &interface ?
+        *componentDefaultScope : childScope;
+    if (&entityScope == &childScope) childScope.prepareEntity();
+    if (!primitive) overrides = childScope.genericOverrides_;
     std::map<std::string, Shape> formalShapes;
     for (const auto& port : entity->ports)
-      for (const auto& name : port.names) formalShapes.emplace(key(name), childScope.shape(port.type));
+      for (const auto& name : port.names) formalShapes.emplace(key(name), entityScope.shape(port.type));
     if (instance.component) {
       const auto& component = *components_.at(key(instance.entity));
       std::map<std::string, vhdl::PortMode> modes;
@@ -2703,6 +2765,17 @@ class RTLConstructor {
           if (!entityGenerics.contains(id) || entityGenerics.at(id) != key(generic.type.name))
             fail("component generic interface mismatch: " + id);
         }
+    }
+    if (primitive) {
+      for (const auto& generic : entity->generics) for (const auto& name : generic.names) {
+        DiagnosticScope location(name.span);
+        auto* parameter = primitiveParameter(primitive, name);
+        const auto& value = entityScope.resolvedGenerics_.at(key(name));
+        const auto type = key(generic.type.name);
+        if (value.bits && !logicVectorType(type) && type != "bit" && type != "std_logic" && type != "std_ulogic")
+          fail("unsupported primitive generic type: " + type);
+        bindParameter(parameter, value);
+      }
     }
     auto* model = primitive ? primitive : build_(targetLibrary, key(instance.entity), overrides);
     if (const auto* property = dynamic_cast<RTLSourceProperty*>(model->getProperty("VHDLRTLSource")))
@@ -2740,6 +2813,8 @@ class RTLConstructor {
     const auto instanceName = prefix + instance.label.spelling;
     if (!instanceNames_.insert(prefix + key(instance.label)).second) fail("duplicate instance label");
     auto* child = declaration(SNLInstance::create(design_, model, NLName(instanceName)), instance.span);
+    for (const auto& [parameter, value] : primitiveParameters)
+      SNLInstParameter::create(child, parameter, value);
     if (retainingIntent()) {
       if (const auto* modelIntent = VHDLIntent::get(model)) {
         auto record = std::get<IntentDict>(modelIntent->value);
