@@ -1037,10 +1037,10 @@ inside static function bodies remain unsupported and are diagnosed.
 
 Vector conversions between ``std_logic_vector``, ``std_ulogic_vector``,
 ``unsigned``, and ``signed`` preserve bit order and width, including ascending
-source ranges. Logic-vector conversions require ``std_logic_1164``;
-``signed`` requires ``numeric_std``. The ``unsigned`` types from ``numeric_std``
-and ``std_logic_arith`` are distinct. An unqualified ``unsigned`` type mark
-requires exactly one of those types to be visible. These type conversions
+source ranges. Logic-vector conversions require ``std_logic_1164``.
+The ``signed`` and ``unsigned`` types from ``numeric_std`` and
+``std_logic_arith`` are distinct. An unqualified type mark requires exactly
+one declaration of that type name to be visible. These type conversions
 preserve the operand width. Constrained vector subtype marks check the length
 and supply the result bounds.
 
@@ -1304,6 +1304,14 @@ The loader extends each operand to the result width before creating a word
 operator. This also applies to ranged integer expressions and supported
 ``std_logic_unsigned`` addition and subtraction, including sources that
 also import ``std_logic_arith``.
+``std_logic_arith`` addition and subtraction support both vector types, as
+well as ``integer`` and ``std_ulogic`` on either side of a vector. The
+result can be used as a numeric vector or assigned directly to a
+``std_logic_vector``. With one vector, the result has that vector's width.
+With two vectors, the result has the larger width after reserving a sign
+bit for the unsigned operand in a mixed signed/unsigned operation.
+Vector literals in these overloads require an explicit type. Explicit X/Z
+operands are rejected.
 Static ``resize(vector, size)`` calls support unsigned zero extension and
 truncation, and signed sign extension and sign-preserving truncation. Unsigned
 resize and static selections of expression results propagate the required width

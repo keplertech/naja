@@ -10637,6 +10637,92 @@ end;
   }
 }
 
+TEST_F(VHDLConstructorTest, StdLogicArithAddsAndSubtracts) {
+  auto* design = VHDLConstructor(library_).construct(R"(
+library ieee;
+use ieee.std_logic_1164.all;
+use ieee.std_logic_arith.all;
+entity legacy_arithmetic is
+  port (data : in std_logic_vector(4 to 6); small : in std_logic_vector(1 downto 0);
+        offset_value : in integer range -2 to 1; take : in std_ulogic;
+        incremented, decremented, unsigned_sum, signed_difference, signed_adjusted, scalar_sum,
+          scalar_difference, runtime_sum, reverse_difference : out std_logic_vector(2 downto 0);
+        mixed_sum, mixed_difference : out std_logic_vector(3 downto 0));
+end;
+architecture rtl of legacy_arithmetic is
+  subtype word is signed(2 downto 0);
+  signal updated : word;
+begin
+  incremented <= std_logic_vector(unsigned(data) + 1);
+  decremented <= std_logic_vector(unsigned(data) - 1);
+  unsigned_sum <= unsigned(data) + unsigned(small);
+  updated <= signed(data) - signed(small);
+  signed_difference <= std_logic_vector(updated);
+  signed_adjusted <= std_logic_vector(signed(data) + (-1));
+  scalar_sum <= signed(data) + take;
+  scalar_difference <= '1' - unsigned(data);
+  runtime_sum <= std_logic_vector(unsigned(data) + offset_value);
+  reverse_difference <= offset_value - unsigned(data);
+  mixed_sum <= unsigned(data) + signed(small);
+  mixed_difference <= signed(small) - unsigned(data);
+end;
+)");
+  ASSERT_GT(SNLRTLPrimitives::lowerArithmetic(design), 0u);
+  for (int data = 0; data < 8; ++data) {
+    for (int small = 0; small < 4; ++small) {
+      for (int offset = -2; offset < 2; ++offset) {
+        for (bool take : {false, true}) {
+          std::unordered_map<SNLBitNet*, bool> values;
+          std::unordered_set<SNLBitNet*> visiting;
+          for (int bit = 0; bit < 3; ++bit)
+            values[design->getBusTerm(NLName("data"))->getBit(6 - bit)->getNet()] = (data >> bit) & 1;
+          for (int bit = 0; bit < 2; ++bit)
+            values[design->getBusTerm(NLName("small"))->getBit(bit)->getNet()] = (small >> bit) & 1;
+          for (int bit = 0; bit < 32; ++bit)
+            values[design->getBusTerm(NLName("offset_value"))->getBit(bit)->getNet()] = (uint32_t(offset) >> bit) & 1;
+          values[design->getScalarTerm(NLName("take"))->getNet()] = take;
+          const auto signedData = data < 4 ? data : data - 8;
+          const auto signedSmall = small < 2 ? small : small - 4;
+          const std::pair<const char*, int> outputs[] = {
+            {"incremented", data + 1}, {"decremented", data - 1}, {"unsigned_sum", data + small},
+            {"signed_difference", signedData - signedSmall}, {"signed_adjusted", signedData - 1},
+            {"scalar_sum", signedData + take},
+            {"scalar_difference", 1 - data}, {"runtime_sum", data + offset},
+            {"reverse_difference", offset - data}, {"mixed_sum", data + signedSmall},
+            {"mixed_difference", signedSmall - data}
+          };
+          for (const auto& [name, expected] : outputs) {
+            auto* term = design->getBusTerm(NLName(name));
+            for (unsigned bit = 0; bit < term->getWidth(); ++bit)
+              EXPECT_EQ(evaluateRTL(term->getBit(bit)->getNet(), values, visiting),
+                  bool((uint32_t(expected) >> bit) & 1)) << name << " bit " << bit;
+          }
+        }
+      }
+    }
+  }
+}
+
+TEST_F(VHDLConstructorTest, StdLogicArithRejectsInvisibleOrMismatchedOverloads) {
+  const auto source = [](const std::string& imports, const std::string& operandType,
+      const std::string& expression) {
+    return "library ieee; use ieee.std_logic_1164.all; " + imports +
+        " entity typed_arithmetic is port(a : in " + operandType +
+        "(2 downto 0); y : out std_logic_vector(2 downto 0)); end; "
+        "architecture rtl of typed_arithmetic is begin y <= " + expression + "; end;";
+  };
+  EXPECT_THROW(VHDLConstructor(library_).construct(source(
+      "use ieee.std_logic_arith.unsigned;", "unsigned", "std_logic_vector(a + 1)")), NLException);
+  EXPECT_THROW(VHDLConstructor(library_).construct(source(
+      "use ieee.std_logic_arith.all; use ieee.numeric_std.signed;", "signed", "std_logic_vector(a + 1)")),
+      NLException);
+  EXPECT_THROW(VHDLConstructor(library_).construct(source(
+      "use ieee.std_logic_arith.all;", "signed", "a + unsigned(a)")), NLException);
+  EXPECT_THROW(VHDLConstructor(library_).construct(source(
+      "use ieee.std_logic_arith.all;", "signed", "a + 'X'")), NLException);
+  EXPECT_TRUE(library_->getSNLDesigns().empty());
+}
+
 TEST_F(VHDLConstructorTest, StdLogicArithAndNumericStdUnsignedAreDistinct) {
   const std::string source = R"(
 library ieee;
