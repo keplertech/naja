@@ -1,0 +1,23 @@
+# SPDX-FileCopyrightText: 2026 The Naja authors <https://github.com/najaeda/naja/blob/main/AUTHORS>
+# SPDX-License-Identifier: Apache-2.0
+
+python = ["310", "311", "312", "313", "314", "314t", "315", "315t"]
+
+[[platform]]
+os = "ubuntu-latest"
+platform_id = "manylinux_x86_64"
+manylinux_image = "manylinux_2_28"
+
+[[platform]]
+os = "ubuntu-24.04-arm"
+platform_id = "manylinux_aarch64"
+manylinux_image = "manylinux_2_28"
+cibw_arch = "aarch64"
+
+[[platform]]
+os = "macos-15"
+platform_id = "macosx_arm64"
+
+[[platform]]
+os = "windows-latest"
+platform_id = "win_amd64"

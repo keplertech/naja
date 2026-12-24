@@ -57,6 +57,8 @@ jobs:
 
     - name: Test
       working-directory: ${{ github.workspace }}/build
+      env:
+        NAJA_DETERMINISM_RUN_SEPARATELY: '1'
       run: ctest --parallel $(nproc) -VV -C ${{ env.BUILD_TYPE }}
 
     - name: Generate coverage

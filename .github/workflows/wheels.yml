@@ -1,13 +1,13 @@
 name: najaeda Wheel builder
 
 on:
-  # Save CI by only running this on release branches or tags.
+  # Build the full matrix on main, release tags, and manual runs.
   push:
     branches:
       - main
     tags:
       - v*
-  # Also run this action on PRs.
+  # Ordinary PRs build the CPython endpoints. Packaging changes run the full matrix.
   pull_request:
   # Manual run
   workflow_dispatch:
@@ -24,10 +24,44 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       artifact_name: parser-generated-sources
+      wheel_matrix: ${{ steps.wheel-matrix.outputs.matrix }}
+      wheel_platforms: ${{ steps.wheel-matrix.outputs.platforms }}
     steps:
       - uses: actions/checkout@v7
         with:
           submodules: true
+          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
+
+      - name: Select wheel matrix
+        id: wheel-matrix
+        run: |
+          mode=full
+          # GitHub checks out a PR test merge. Its first parent is the base tree.
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]] &&
+              git diff --quiet --no-renames --ignore-submodules=none HEAD^1 HEAD -- \
+                .github/workflows/wheels.yml \
+                .github/workflows/packaging-consistency.yml \
+                .gitmodules \
+                pyproject.toml \
+                ':(glob)**/CMakeLists.txt' \
+                ':(glob)**/*.cmake' \
+                thirdparty \
+                src/core/NajaVersion.h.in \
+                src/nl/python \
+                src/najaeda/najaeda \
+                ':(exclude)src/najaeda/najaeda/docs' \
+                ci/check_python_support_sync.py \
+                ci/wheel-matrix.toml \
+                ':(glob)ci/*wheel*.py' \
+                ':(glob)ci/windows_*.ps1'; then
+            mode=endpoints
+          fi
+          echo "Wheel matrix: $mode"
+          matrix=$(python3 ci/check_python_support_sync.py --wheel-matrix "$mode")
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+          platforms=$(jq -c '{include: [.include | group_by(.platform_id)[] |
+            {os: .[0].os, platform_id: .[0].platform_id, python: map(.python)}]}' <<< "$matrix")
+          echo "platforms=$platforms" >> "$GITHUB_OUTPUT"
 
       - name: Install flex & bison
         run: |
@@ -54,111 +88,7 @@ jobs:
     name: Build wheel for cp${{ matrix.python }}-${{ matrix.platform_id }}-${{ matrix.manylinux_image }}
     runs-on: ${{ matrix.os }}
     strategy:
-      matrix:
-        include:
-          # Linux wheels: use manylinux_2_28 for a modern C++20 toolchain
-          - os: ubuntu-latest
-            python: 310
-            platform_id: manylinux_x86_64
-            manylinux_image: manylinux_2_28
-          - os: ubuntu-latest
-            python: 311
-            platform_id: manylinux_x86_64
-            manylinux_image: manylinux_2_28
-          - os: ubuntu-latest
-            python: 312
-            platform_id: manylinux_x86_64
-            manylinux_image: manylinux_2_28
-          - os: ubuntu-latest
-            python: 313
-            platform_id: manylinux_x86_64
-            manylinux_image: manylinux_2_28
-          - os: ubuntu-latest
-            python: 314
-            platform_id: manylinux_x86_64
-            manylinux_image: manylinux_2_28
-          - os: ubuntu-latest
-            python: 314t
-            platform_id: manylinux_x86_64
-            manylinux_image: manylinux_2_28
-          - os: ubuntu-latest
-            python: 315
-            platform_id: manylinux_x86_64
-            manylinux_image: manylinux_2_28
-
-          - os: ubuntu-24.04-arm
-            python: 310
-            platform_id: manylinux_aarch64
-            manylinux_image: manylinux_2_28
-            cibw_arch: aarch64
-          - os: ubuntu-24.04-arm
-            python: 311
-            platform_id: manylinux_aarch64
-            manylinux_image: manylinux_2_28
-            cibw_arch: aarch64
-          - os: ubuntu-24.04-arm
-            python: 312
-            platform_id: manylinux_aarch64
-            manylinux_image: manylinux_2_28
-            cibw_arch: aarch64
-          - os: ubuntu-24.04-arm
-            python: 313
-            platform_id: manylinux_aarch64
-            manylinux_image: manylinux_2_28
-            cibw_arch: aarch64
-          - os: ubuntu-24.04-arm
-            python: 314
-            platform_id: manylinux_aarch64
-            manylinux_image: manylinux_2_28
-            cibw_arch: aarch64
-          - os: ubuntu-24.04-arm
-            python: 315
-            platform_id: manylinux_aarch64
-            manylinux_image: manylinux_2_28
-            cibw_arch: aarch64
-
-          # MacOS arm64
-          - os: macos-15
-            python: 310
-            platform_id: macosx_arm64
-          - os: macos-15
-            python: 311
-            platform_id: macosx_arm64
-          - os: macos-15
-            python: 312
-            platform_id: macosx_arm64
-          - os: macos-15
-            python: 313
-            platform_id: macosx_arm64
-          - os: macos-15
-            python: 314
-            platform_id: macosx_arm64
-          - os: macos-15
-            python: 314t
-            platform_id: macosx_arm64
-          - os: macos-15
-            python: 315
-            platform_id: macosx_arm64
-
-          # Windows x86_64 wheels
-          - os: windows-latest
-            python: 310
-            platform_id: win_amd64
-          - os: windows-latest
-            python: 311
-            platform_id: win_amd64
-          - os: windows-latest
-            python: 312
-            platform_id: win_amd64
-          - os: windows-latest
-            python: 313
-            platform_id: win_amd64
-          - os: windows-latest
-            python: 314
-            platform_id: win_amd64
-          - os: windows-latest
-            python: 315
-            platform_id: win_amd64
+      matrix: ${{ fromJSON(needs.generate-parser.outputs.wheel_matrix) }}
 
     steps:
       # build steps
@@ -188,7 +118,7 @@ jobs:
             eval "$(brew shellenv)"
             brew install -q boost
       - name: Install cibuildwheel (and delvewheel for Windows)
-        run: python -m pip install cibuildwheel==4.3.5 delvewheel==1.13.4 wheel==0.45.1
+        run: python -m pip install cibuildwheel==4.4.0 delvewheel==1.13.4 wheel==0.48.0
       - name: Test Windows runtime validation
         run: python -m unittest discover -s ci -p test_windows_wheel_runtime.py
       - name: Configure Windows dependency cache
@@ -232,7 +162,7 @@ jobs:
           CIBW_MANYLINUX_AARCH64_IMAGE: ${{ matrix.manylinux_image }}
           CIBW_MANYLINUX_I686_IMAGE: ${{ matrix.manylinux_image }}
           CIBW_BEFORE_BUILD_WINDOWS: >-
-            python -m pip install delvewheel==1.13.4 wheel==0.45.1 &&
+            python -m pip install delvewheel==1.13.4 wheel==0.48.0 &&
             pwsh -Command "foreach($d in 'build','dist'){ if(Test-Path $d){ Remove-Item -Recurse -Force $d -ErrorAction SilentlyContinue } }"
           # Keep the native audit executable available to the installed-wheel tests.
           CIBW_CONFIG_SETTINGS: >-
@@ -346,7 +276,7 @@ jobs:
 
       - name: Build source distribution
         run: |
-          python -m pip install build
+          python -m pip install build==1.6.1
           python -m build --sdist
 
       - name: Verify source distribution
@@ -361,6 +291,47 @@ jobs:
         with:
           name: sdist
           path: dist/*.tar.gz
+
+  smoke_test_wheels:
+    if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
+    needs: [generate-parser, build_wheels]
+    name: Clean install (${{ matrix.platform_id }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.generate-parser.outputs.wheel_platforms) }}
+    env:
+      WHEEL_PYTHONS: ${{ toJSON(matrix.python) }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: cibw-wheels-*-${{ matrix.platform_id }}
+          path: release-wheels
+          merge-multiple: true
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: latest-known
+          require-checksums: true
+          enable-cache: false
+
+      - name: Test wheels on the manylinux glibc baseline
+        if: runner.os == 'Linux'
+        run: |
+          docker run --rm --workdir /tmp --env WHEEL_PYTHONS \
+            --volume "$(command -v uv):/usr/local/bin/uv:ro" \
+            --volume "$PWD/ci/smoke_test_wheels.py:/smoke_test_wheels.py:ro" \
+            --volume "$PWD/release-wheels:/release-wheels:ro" \
+            almalinux:8 uv run --no-project --managed-python --python 3.12 \
+            python /smoke_test_wheels.py /release-wheels
+
+      - name: Test wheels on a fresh native runner
+        if: runner.os != 'Linux'
+        run: >-
+          uv run --no-project --managed-python --python 3.12
+          python ci/smoke_test_wheels.py release-wheels
 
 
   test_upload_pypi:
@@ -388,7 +359,7 @@ jobs:
 
   pypi-publish:
     if: github.repository == 'keplertech/naja' && github.event_name == 'push' && github.ref_type == 'tag'
-    needs: [test_upload_pypi]
+    needs: [test_upload_pypi, smoke_test_wheels]
     name: Upload release to PyPI
     runs-on: ubuntu-latest
     permissions:
