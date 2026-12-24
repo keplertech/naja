@@ -1168,6 +1168,9 @@ file declarations and other simulation operations remain unsupported.
 In synthesis mode, assertion and report statements are parsed but ignored,
 including their conditions, messages, and severity (even ``failure``).
 Configuration assertions therefore do not validate generic values for now.
+Elaboration can compare unconstrained ``string`` constants from packages and
+local declarations in ``if ... generate`` conditions. Supported initializers
+are string literals, static string names, and concatenations of those values.
 RTL elaboration keeps undriven output bits and undriven bits read from internal
 signals connected to their nets without adding a driver. The
 ``undriven-signal`` warning identifies the declaration and counts the affected

@@ -9804,6 +9804,50 @@ TEST_F(VHDLConstructorTest, RTLMultilineSourceReferencesWithWideColumns) {
 }
 
 
+TEST_F(VHDLConstructorTest, StringConstantsSelectGenerateBranches) {
+  auto* design = VHDLConstructor(library_).construct(R"vhdl(
+package words is
+  constant prefix : string := "a";
+  constant message : string := prefix & """b";
+end;
+
+use work.words.message;
+entity choices is port(y, z : out bit); end;
+architecture rtl of choices is
+  constant expected : string := "a""b";
+  constant diagnostic : string := integer'image(42);
+begin
+  equal_value: if message = expected generate
+    constant suffix : string := "!";
+  begin
+    nested: if expected & suffix /= message generate
+      y <= '1';
+    else generate
+      y <= '0';
+    end generate;
+  else generate
+    y <= '0';
+  end generate;
+  unequal_value: if message /= "a""b" generate
+    z <= '0';
+  elsif not (expected /= message) generate
+    constant suffix : string := "";
+  begin
+    z <= '1' when expected & suffix = message and suffix'length = 0 else '0';
+  end generate;
+  assert expected = message report diagnostic severity failure;
+end;
+)vhdl");
+  ASSERT_NE(design, nullptr);
+  for (const auto* name : {"y", "z"}) {
+    auto* output = design->getScalarTerm(NLName(name));
+    ASSERT_NE(output, nullptr);
+    auto* source = assignSource(output->getNet());
+    ASSERT_NE(source, nullptr);
+    EXPECT_TRUE(source->isConstant1()) << name;
+  }
+}
+
 TEST_F(VHDLConstructorTest, StringGenericAttributesAndOrderingAreStatic) {
   for (const auto* condition : {
       "label'left = 1", "label'low = 1", "label'right = 3", "label'high = 3",
