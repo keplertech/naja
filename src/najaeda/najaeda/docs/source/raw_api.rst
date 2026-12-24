@@ -565,7 +565,8 @@ side-effect-free scalar expressions and supported string expressions. Other
 defaults carry ``default_value_status``. Non-overridden defaults reuse the value
 already computed by elaboration. Vector/record/enum constants carry bits in
 Naja's declaration order, identified by ``value_format``; integer and boolean
-values remain Python integers and booleans. Composite generics carry their
+values remain Python integers and booleans. Evaluated string constants carry a
+Python string in ``effective_value``. Composite generics carry their
 effective bits in the same declaration order and include ``resolved_type``
 with the effective array bounds and record fields. ``expression`` and
 ``default_expression`` retain parser-delimited source and source coordinates.

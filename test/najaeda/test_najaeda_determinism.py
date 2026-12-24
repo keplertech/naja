@@ -2778,6 +2778,22 @@ begin
 end;
 """)
 
+    def test_vhdl_static_string_generate(self):
+        self.check_determinism("vhd", """
+package settings is constant prefix : string := "r"; end;
+use work.settings.all;
+entity top is port(a, b : in bit; y : out bit); end;
+architecture rtl of top is
+  constant label_text : string := prefix & "s";
+begin
+  branch_g: if label_text = "rs" generate
+    y <= a xor b;
+  else generate
+    y <= a and b;
+  end generate;
+end;
+""")
+
     def test_vhdl_retained_intent(self):
         from test_najaeda_vhdl_intent import PACKAGE, SOURCE
         self.check_determinism("vhd_intent", PACKAGE + SOURCE)

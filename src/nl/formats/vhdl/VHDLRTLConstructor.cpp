@@ -1101,6 +1101,7 @@ class RTLConstructor {
       const auto id = key(name);
       if (integers_.contains(id)) record["effective_value"] = integers_.at(id);
       else if (booleans_.contains(id)) record["effective_value"] = bool(booleans_.at(id));
+      else if (strings_.contains(id)) record["effective_value"] = strings_.at(id);
       else if (objects_.contains(id)) {
         const auto& value = objects_.at(id).value;
         record["resolved_type"] = shapeIntent(value.shape);
@@ -2350,7 +2351,12 @@ class RTLConstructor {
           integerTables_.contains(key(id)) || (enumerations_.contains(key(id)) || records_.contains(key(id))) || arrayDeclarations_.contains(key(id)))
         fail("duplicate constant: " + key(id));
     if (name == "string") {
-      // String constants are synthesis diagnostics metadata; retain no hardware value.
+      // Reuse the static string evaluator for elaboration. Other string
+      // initializers may still appear in ignored report and assertion text.
+      if (!type.constraint && staticString(*declaration.value)) {
+        const auto value = stringValue(*declaration.value);
+        for (const auto& id : declaration.object.names) strings_.emplace(key(id), value);
+      }
       return;
     }
     if (name == "boolean") {
@@ -2470,6 +2476,7 @@ class RTLConstructor {
       integers_.erase(key(name));
       locallyStaticIntegers_.erase(key(name));
       booleans_.erase(key(name));
+      strings_.erase(key(name));
       integerTables_.erase(key(name));
     }
     for (const auto& array : branch.arrayTypes) {
@@ -2518,7 +2525,7 @@ class RTLConstructor {
       return;
     }
     auto name = key(statement.iterator);
-    if (reals_.contains(name) || integers_.contains(name) || objects_.contains(name) || integerTables_.contains(name) ||
+    if (reals_.contains(name) || strings_.contains(name) || integers_.contains(name) || objects_.contains(name) || integerTables_.contains(name) ||
         (enumerations_.contains(name) || records_.contains(name)) || arrayDeclarations_.contains(name)) fail("shadowed generate parameter");
     const auto bounds = range(statement.range);
     for (size_t i = 0; i < bounds.size(); ++i) {
@@ -4517,6 +4524,7 @@ class RTLConstructor {
       } else {
         if (integers_.contains(name)) return false;
         if (booleans_.contains(name)) return true;
+        if (strings_.contains(name)) fail("static scalar expression requires an integer or boolean value");
         if (const auto found = objects_.find(name); found != objects_.end() &&
             found->second.value.shape.enumeration) return false;
       }
@@ -4625,6 +4633,7 @@ class RTLConstructor {
       } else {
         if (const auto found = integers_.find(name); found != integers_.end()) return {found->second, false};
         if (const auto found = booleans_.find(name); found != booleans_.end()) return {found->second, true};
+        if (strings_.contains(name)) fail("static scalar expression requires an integer or boolean value");
         if (const auto found = objects_.find(name); found != objects_.end() && found->second.constant &&
             found->second.value.shape.enumeration) {
           if (found->second.value.shape.enumeration == &standardCharacter())
@@ -7642,6 +7651,7 @@ class RTLConstructor {
       objects_.erase(id);
       integers_.erase(id);
       booleans_.erase(id);
+      strings_.erase(id);
       integerTables_.erase(id);
       locallyStaticIntegers_.erase(id);
     }

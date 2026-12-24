@@ -335,7 +335,8 @@ begin y <= bits; end;
         self.assertEqual("1010", declarations["bits"]["effective_value"])
         self.assertEqual("bits_in_declaration_order", declarations["bits"]["value_format"])
         self.assertEqual(4, declarations["bits"]["resolved_type"]["width"])
-        for name in ["message_text", "values", "fixed_values"]:
+        self.assertEqual("example", declarations["message_text"]["effective_value"])
+        for name in ["values", "fixed_values"]:
             self.assertEqual("unsupported", declarations[name]["value_status"])
         for name in ["fixed_t", "table_t"]:
             self.assertEqual("static_integer_table", declarations[name]["resolution_status"])
