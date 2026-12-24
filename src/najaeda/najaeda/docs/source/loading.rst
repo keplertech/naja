@@ -1211,6 +1211,9 @@ Unconstrained array formals, including arrays of records, take their static
 bounds and direction from the actual at each call. A positional aggregate
 passed directly to an unconstrained user-defined array input takes its lower
 bound from the array's index subtype.
+Unconstrained logic-vector constants in architectures and processes take their
+bounds and direction from the initializer. String and bit-string literals use
+ascending bounds starting at zero. These declarations require a static value.
 Procedures can initialize local unconstrained logic-vector constants from
 vector values and local scalar constants from runtime integer or boolean
 expressions.
@@ -1227,11 +1230,13 @@ shifts and the sign bit for signed right shifts. ``rotate_left`` and
 Fixed-width vector slices may have runtime positions when their endpoint
 expressions prove a constant width. They use canonical table-select primitives;
 out-of-range reads produce X. Their results may be assigned by position or
-returned from functions. Indexing those runtime-bound results or passing them to
-unconstrained function formals remains unsupported; constrained formals fix the
-bounds. Nested dynamic writes can select array dimensions and record fields in
-signals or definitely assigned variables. Hardware integer multiplication and
-``mod`` by a static positive power of two are supported.
+returned from functions. A function can also return vectors with different
+bounds on different branches when their widths match. Indexing runtime-bound
+results or passing them to unconstrained function formals remains unsupported.
+Constrained formals fix the bounds. Nested dynamic writes can select array
+dimensions and record fields in signals or definitely assigned variables.
+Hardware integer multiplication and ``mod`` by a static positive power of two
+are supported.
 
 ``numeric_std.std_match`` supports a typed logic operand and a binary/don't-care
 literal pattern in either order, scalar operands, and static logic values.

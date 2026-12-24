@@ -739,7 +739,8 @@ class RTLConstructor {
     const auto value = [&] {
       if (!openArray) return expression(actual, State{}, expected);
       if (actual.kind == Expr::Kind::Aggregate || actual.kind == Expr::Kind::Others) {
-        effective.ranges.front() = genericArrayAggregateBounds(actual, *openArray, effective);
+        const auto domain = arrayIndexDomain(*openArray, effective.ranges.front().indexEnumeration);
+        effective.ranges.front() = arrayAggregateBounds(actual, domain, effective);
         return expression(actual, State{}, &effective);
       }
       auto actualValue = expression(actual, State{});
@@ -2147,23 +2148,21 @@ class RTLConstructor {
     if (type.constraint) range(*type.constraint).position(value);
   }
 
-  Range positionalArrayBounds(const Expr& value, int64_t lower, int64_t upper,
-                              const vhdl::EnumerationTypeDeclaration* enumeration = nullptr) {
+  Range positionalArrayBounds(const Expr& value, const Range& domain) {
     if (value.kind != Expr::Kind::Aggregate || value.elements.empty() ||
         std::any_of(value.elements.begin(), value.elements.end(),
             [](const auto& item) { return item->kind == Expr::Kind::Association; }))
       fail("unconstrained array requires a positional aggregate or explicit bounds");
-    const auto right = lower + int64_t(value.elements.size()) - 1;
-    if (right > upper) fail("array bounds violate the index subtype");
-    return {lower, right, true, enumeration};
+    const auto right = domain.left + int64_t(value.elements.size()) - 1;
+    if (right > domain.right) fail("array bounds violate the index subtype");
+    return {domain.left, right, true, domain.indexEnumeration};
   }
 
-  Range positionalArrayBounds(const Expr& value, const vhdl::ArrayTypeDeclaration& array,
-                              const vhdl::EnumerationTypeDeclaration* enumeration) {
-    const auto subtype = key(*array.indexSubtype);
-    const int64_t lower = subtype == "positive" ? 1 : subtype == "integer" ? INT32_MIN : 0;
-    const int64_t upper = enumeration ? int64_t(enumeration->literals.size()) - 1 : INT32_MAX;
-    return positionalArrayBounds(value, lower, upper, enumeration);
+  static Range arrayIndexDomain(const vhdl::ArrayTypeDeclaration& array,
+                               const vhdl::EnumerationTypeDeclaration* enumeration) {
+    if (enumeration)
+      return {0, int64_t(enumeration->literals.size()) - 1, true, enumeration};
+    return predefinedIntegerBounds(key(*array.indexSubtype)).value();
   }
 
   static bool othersChoice(const Expr& choice) {
@@ -2183,16 +2182,12 @@ class RTLConstructor {
     return !expression(rhs, state, nullptr, 0).shape.ranges.empty();
   }
 
-  Range genericArrayAggregateBounds(const Expr& aggregate, const vhdl::ArrayTypeDeclaration& array,
-                                    const Shape& target) {
+  Range arrayAggregateBounds(const Expr& aggregate, const Range& domain, const Shape& target) {
     if (aggregate.kind == Expr::Kind::Others) fail("others requires explicit array bounds");
-    const auto* enumeration = target.ranges.front().indexEnumeration;
     const bool named = std::any_of(aggregate.elements.begin(), aggregate.elements.end(),
         [](const auto& item) { return item->kind == Expr::Kind::Association; });
-    if (!named) return positionalArrayBounds(aggregate, array, enumeration);
+    if (!named) return positionalArrayBounds(aggregate, domain);
 
-    const auto domain = enumeration ? Range{0, int64_t(enumeration->literals.size()) - 1, true, enumeration} :
-        predefinedIntegerBounds(key(*array.indexSubtype)).value();
     int64_t low = domain.right, high = domain.left;
     std::optional<bool> rangeDirection;
     bool mixedDirections = false, hasSlice = false;
@@ -2205,7 +2200,7 @@ class RTLConstructor {
         if (othersChoice(index)) fail("others requires explicit array bounds");
         const auto selected = sliceRange(index, domain);
         if (selected) {
-          if (!selected->length()) fail("composite generic requires non-null static bounds");
+          if (!selected->length()) fail("array aggregate slice choice requires non-null static bounds");
           if (rangeDirection && *rangeDirection != selected->ascending) mixedDirections = true;
           rangeDirection = selected->ascending;
           if (choice.kind != Expr::Kind::Aggregate && arrayAggregateSlice(*item->right, State{}, target))
@@ -2221,7 +2216,7 @@ class RTLConstructor {
     if (hasSlice && mixedDirections) fail("array aggregate slice choices must have the same direction");
     // Element associations use the index subtype's direction. A slice association uses its choice's direction.
     const bool ascending = !hasSlice || *rangeDirection;
-    return {ascending ? low : high, ascending ? high : low, ascending, enumeration};
+    return {ascending ? low : high, ascending ? high : low, ascending, domain.indexEnumeration};
   }
 
   Range constantBounds(const vhdl::ArrayTypeDeclaration& array,
@@ -2246,7 +2241,7 @@ class RTLConstructor {
       fail("unsupported static integer table index subtype: " + subtype);
     const int64_t lower = subtype == "natural" ? 0 : subtype == "positive" ? 1 : INT32_MIN;
     if (type.constraint) bounds = scope ? staticRange(*type.constraint, scope) : range(*type.constraint);
-    else bounds = positionalArrayBounds(value, lower, INT32_MAX);
+    else bounds = positionalArrayBounds(value, {lower, INT32_MAX, true});
     if (bounds.left < lower || bounds.right < lower || bounds.left > INT32_MAX || bounds.right > INT32_MAX)
       fail("array bounds violate the index subtype");
     return bounds;
@@ -2315,6 +2310,30 @@ class RTLConstructor {
         locallyStaticPortIndex(*expr.left) && (!expr.right || locallyStaticPortIndex(*expr.right));
   }
 
+  Value unconstrainedConstantValue(const Expr& initializer, Shape target, const Range& domain) {
+    if (initializer.kind == Expr::Kind::StringLiteral || initializer.kind == Expr::Kind::BitStringLiteral) {
+      const auto width = int64_t(vectorLiteralWidth(initializer));
+      const auto right = domain.left + width - 1;
+      if (right > domain.right) fail("array bounds violate the index subtype");
+      target.ranges.front() = {domain.left, right, true, domain.indexEnumeration};
+      return expression(initializer, State{}, &target);
+    }
+    if (initializer.kind == Expr::Kind::Aggregate || initializer.kind == Expr::Kind::Others) {
+      target.ranges.front() = arrayAggregateBounds(initializer, domain, target);
+      return expression(initializer, State{}, &target);
+    }
+    auto value = expression(initializer, State{});
+    if (value.shape.ranges.empty()) fail("constant initializer type mismatch: expected an array");
+    if (value.shape.dynamicBounds) fail("constant initializer requires static array bounds");
+    const auto& bounds = value.shape.ranges.front();
+    target.ranges.front() = {bounds.left, bounds.right, bounds.ascending, domain.indexEnumeration};
+    if (!compatible(target, value.shape)) fail("constant initializer type mismatch");
+    if (bounds.length() && (std::min(bounds.left, bounds.right) < domain.left ||
+        std::max(bounds.left, bounds.right) > domain.right))
+      fail("array bounds violate the index subtype");
+    return value;
+  }
+
   void addConstant(const vhdl::ConstantDeclaration& declaration) {
     struct Capture {
       RTLConstructor& owner;
@@ -2353,16 +2372,16 @@ class RTLConstructor {
       }
       return;
     }
-    auto constantType = type;
+    const auto& initializer = *declaration.value;
     if (arrayDeclarations_.contains(name)) {
       const auto& array = *arrayDeclarations_.at(name);
       if (libraryContext_.precedes(type.name.span.start.offset, array.span.start.offset)) fail("array type used before declaration");
-      const auto bounds = constantBounds(array, type, *declaration.value);
-      if (!bounds.size()) fail("null array constant is unsupported");
       const auto element = key(array.elementType.name);
       if (element == "integer" || element == "natural" || element == "positive") {
+        const auto bounds = constantBounds(array, type, initializer);
+        if (!bounds.size()) fail("null array constant is unsupported");
         IntegerTable table{bounds, {}, &array};
-        for (const auto* item : arrayAggregateElements(*declaration.value, bounds)) {
+        for (const auto* item : arrayAggregateElements(initializer, bounds)) {
           const auto value = integer(*item);
           checkInteger(value, array.elementType);
           table.values.push_back(value);
@@ -2370,11 +2389,21 @@ class RTLConstructor {
         for (const auto& id : declaration.object.names) integerTables_.emplace(key(id), table);
         return;
       }
-      if (array.indexSubtype && !bounds.indexEnumeration) constantType.constraint = vhdl::DiscreteRange{
-          bounds.left, bounds.right, bounds.ascending, {}, {}, {}};
     }
-    const auto target = shape(constantType);
-    const auto value = expression(*declaration.value, State{}, &target);
+    const auto* openArray = unconstrainedArray(type);
+    const bool inferBounds = openArray || (!type.constraint && logicVectorType(name));
+    const auto target = shape(declaration.object.type, inferBounds);
+    auto value = [&] {
+      if (inferBounds) {
+        const auto domain = openArray ? arrayIndexDomain(*openArray, target.ranges.front().indexEnumeration) :
+            predefinedIntegerBounds("natural").value();
+        return unconstrainedConstantValue(initializer, target, domain);
+      }
+      if (arrayDeclarations_.contains(name) && !target.size()) fail("null array constant is unsupported");
+      auto result = expression(initializer, State{}, &target);
+      if (!target.ranges.empty()) result.shape = target;
+      return result;
+    }();
     for (auto* bit : value.bits) if (!bit->isConstant()) fail("constant initializer must be static");
     for (const auto& id : declaration.object.names)
       objects_.emplace(key(id), Object{value, false, false, false, true});
@@ -3240,6 +3269,8 @@ class RTLConstructor {
     }
     const auto selected = selection(prefix);
     if (selected.shape.ranges.empty()) fail("array attribute prefix must denote an array");
+    if (selected.shape.dynamicBounds && key(*attribute) != "length")
+      fail("array attribute requires static bounds");
     return selected.shape.ranges.front();
   }
 
@@ -3752,14 +3783,17 @@ class RTLConstructor {
 
   Value mergeRuntimeResults(SNLBitNet* condition, const Value& yes, const Value& no) {
     if (!compatible(yes.shape, no.shape)) fail("function return branch type mismatch");
+    if (const auto selected = constantValue(condition)) return *selected ? yes : no;
+    auto shape = yes.shape;
+    shape.dynamicBounds |= no.shape.dynamicBounds;
+    // Both branches have the same size, so the mux can preserve array positions.
+    // A consumer that needs index values must first apply a constrained subtype.
     for (size_t i = 0; i < yes.shape.ranges.size(); ++i) {
       const auto& a = yes.shape.ranges[i];
       const auto& b = no.shape.ranges[i];
       if (a.left != b.left || a.right != b.right || a.ascending != b.ascending)
-        fail("runtime-dependent function return bounds are unsupported");
+        shape.dynamicBounds = true;
     }
-    auto shape = yes.shape;
-    shape.dynamicBounds |= no.shape.dynamicBounds;
     return {shape, mux(condition, yes.bits, no.bits)};
   }
 
@@ -4222,7 +4256,7 @@ class RTLConstructor {
           if (argument->kind == Expr::Kind::Aggregate || argument->kind == Expr::Kind::Others) {
             type = frame.shape(formal.type, true);
             auto& bounds = type->ranges.front();
-            bounds = frame.positionalArrayBounds(*argument, *array, bounds.indexEnumeration);
+            bounds = frame.positionalArrayBounds(*argument, arrayIndexDomain(*array, bounds.indexEnumeration));
           }
         } else if (formalType.constraint || !vector) type = frame.functionShape(formal.type);
         values[i] = evaluator.expression(*argument, argumentState, type ? &*type : nullptr);
@@ -4930,8 +4964,9 @@ class RTLConstructor {
     if (!alias) name = resolvedNumericType(name);
     if (name == "bit_vector" || (visibleLogic && name == "std_logic_vector") ||
         arithVectorType(name) || (numericVectorType(name) && (numericVisible(name) || alias))) {
-      if (!type.constraint) fail("vector requires a constraint");
-      return {{name, name == "bit_vector" ? "bit" : "std_logic"}, {range(*type.constraint)}};
+      if (!type.constraint && !allowUnconstrainedArray) fail("vector requires a constraint");
+      return {{name, name == "bit_vector" ? "bit" : "std_logic"},
+              {type.constraint ? range(*type.constraint) : Range{0, -1, true}}};
     }
     fail("unsupported or invisible RTL type: " + name);
   }
@@ -5440,6 +5475,12 @@ class RTLConstructor {
     if (!width) fail("empty vector");
     return {{scalar == "bit" ? "bit_vector" : "std_logic_vector", scalar},
             {{int64_t(width - 1), 0, false}}};
+  }
+  static size_t vectorLiteralWidth(const Expr& expr) {
+    if (expr.kind == Expr::Kind::StringLiteral) return expr.text.size() - 2;
+    const auto digits = std::count_if(expr.text.begin() + 1, expr.text.end() - 1,
+        [](char c) { return c != '_'; });
+    return digits * (expr.canonical == "x" ? 4 : expr.canonical == "o" ? 3 : 1);
   }
 
   Value stdLogicArith(Value left, Value right, const std::optional<int64_t>& leftInteger,
@@ -6164,7 +6205,10 @@ class RTLConstructor {
             (source == "std_logic_vector" || numericVectorType(source));
         if (value.shape.ranges.size() != 1 || (!logicVector && value.shape.types != target.types) ||
             !value.shape.declarations.empty()) fail("unsupported vector conversion operand");
-        if (!resolved.constraint) target.ranges = value.shape.ranges;
+        if (!resolved.constraint) {
+          target.ranges = value.shape.ranges;
+          target.dynamicBounds = value.shape.dynamicBounds;
+        }
         if (target.size() != value.bits.size()) fail("vector conversion length mismatch");
         value.shape = std::move(target);
       } else {
@@ -6378,6 +6422,7 @@ class RTLConstructor {
       } else if (expr.left->kind != Expr::Kind::Name &&
           (expr.right->kind == Expr::Kind::Range || isStaticIndex(*expr.right))) {
         const auto prefix = expression(*expr.left, state, nullptr, 0);
+        if (prefix.shape.dynamicBounds) fail("indexing runtime-dependent array bounds is unsupported");
         if (prefix.shape.ranges.empty()) fail("expression selection requires an array");
         const auto bounds = prefix.shape.ranges.front();
         if (!bounds.size()) fail("cannot index a null array");
@@ -6442,11 +6487,8 @@ class RTLConstructor {
     } else if (expr.kind == Expr::Kind::CharacterLiteral || expr.kind == Expr::Kind::StringLiteral ||
                expr.kind == Expr::Kind::Others || expr.kind == Expr::Kind::BitStringLiteral) {
       if (!expected && expr.kind != Expr::Kind::Others) {
-        const auto digits = expr.kind == Expr::Kind::BitStringLiteral ?
-            std::count_if(expr.text.begin() + 1, expr.text.end() - 1, [](char c) { return c != '_'; }) :
-            expr.text.size() - 2;
-        const auto width = digits * (expr.kind == Expr::Kind::BitStringLiteral ? (expr.canonical == "x" ? 4 : expr.canonical == "o" ? 3 : 1) : 1);
-        inferred = expr.kind == Expr::Kind::CharacterLiteral ? Shape{{"std_logic"}, {}} : vectorShape(width);
+        inferred = expr.kind == Expr::Kind::CharacterLiteral ? Shape{{"std_logic"}, {}} :
+            Shape{{"std_logic_vector", "std_logic"}, {{0, int64_t(vectorLiteralWidth(expr)) - 1, true}}};
         expected = &inferred;
       }
       if (!expected) fail("literal requires a constrained target type");
@@ -6521,6 +6563,12 @@ class RTLConstructor {
         const auto result = wordGate("not", Bits(value.bits.begin() + first, value.bits.end()));
         std::copy(result.begin(), result.end(), value.bits.begin() + first);
       }
+      if (value.shape.ranges.size() == 1) {
+        const auto& type = value.shape.types.front();
+        const auto width = int64_t(value.bits.size());
+        if (type == "std_logic_vector") value.shape.ranges.front() = {1, width, true};
+        else if (numericVectorType(type)) value.shape.ranges.front() = {width - 1, 0, false};
+      }
     } else if (expr.kind == Expr::Kind::Binary) {
       const bool ordering = expr.text == "<" || expr.text == "<=" || expr.text == ">" || expr.text == ">=";
       const bool comparison = expr.text == "=" || expr.text == "/=" || ordering;
@@ -6574,7 +6622,9 @@ class RTLConstructor {
           fail("unsupported concatenation operands");
         value.bits = left.bits;
         value.bits.insert(value.bits.end(), right.bits.begin(), right.bits.end());
-        value.shape = vectorShape(value.bits.size(), left.shape.types.back());
+        const auto& scalar = left.shape.types.back();
+        value.shape = {{scalar == "bit" ? "bit_vector" : "std_logic_vector", scalar},
+            {{0, int64_t(value.bits.size()) - 1, true}}};
         const auto& leftName = left.shape.types.front();
         const auto& rightName = right.shape.types.front();
         if (numericVectorType(leftName) || numericVectorType(rightName)) {
@@ -6755,6 +6805,12 @@ class RTLConstructor {
           const auto result = wordGate(expr.text, Bits(left.bits.begin() + first, left.bits.end()),
               Bits(right.bits.begin() + first, right.bits.end()));
           std::copy(result.begin(), result.end(), value.bits.begin() + first);
+          if (!value.shape.ranges.empty()) {
+            const auto& type = value.shape.types.front();
+            const auto width = int64_t(value.bits.size());
+            if (type == "std_logic_vector") value.shape.ranges.front() = {1, width, true};
+            else if (numericVectorType(type)) value.shape.ranges.front() = {width - 1, 0, false};
+          }
         }
       }
     } else fail("unsupported RTL expression");

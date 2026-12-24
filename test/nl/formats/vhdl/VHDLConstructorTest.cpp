@@ -4420,17 +4420,23 @@ end;
   }
 }
 
-TEST_F(VHDLConstructorTest, RejectsRuntimeDependentFunctionReturnBounds) {
-  EXPECT_THROW(VHDLConstructor(library_).construct(R"(
+TEST_F(VHDLConstructorTest, RejectsIndexingRuntimeDependentFunctionReturnBounds) {
+  try {
+    VHDLConstructor(library_).construct(R"(
 entity invalid is port(a : in bit_vector(2 downto 0); b : in bit_vector(4 to 6);
-  choice : in bit; y : out bit_vector(2 downto 0)); end;
+  choice : in bit; y : out bit); end;
 architecture rtl of invalid is
   function pick(left, right : bit_vector; choice : bit) return bit_vector is
   begin
     if choice = '1' then return left; else return right; end if;
   end;
-begin y <= pick(a, b, choice); end;
-)"), NLException);
+begin y <= pick(a, b, choice)(0); end;
+)");
+    FAIL() << "expected a runtime-dependent bounds diagnostic";
+  } catch (const NLException& error) {
+    EXPECT_NE(std::string(error.what()).find(
+        "indexing runtime-dependent array bounds is unsupported"), std::string::npos);
+  }
   EXPECT_TRUE(library_->getSNLDesigns().empty());
 }
 
@@ -7799,6 +7805,117 @@ end;
     std::unordered_set<SNLBitNet*> visiting;
     EXPECT_EQ(evaluateRTL(design->getScalarTerm(NLName("y"))->getNet(), values, visiting), !input);
     EXPECT_EQ(evaluateRTL(design->getScalarTerm(NLName("z"))->getNet(), values, visiting), input);
+  }
+}
+
+TEST_F(VHDLConstructorTest, UnconstrainedConstantsUseInitializerBounds) {
+  auto* design = VHDLConstructor(library_).construct(R"(
+library ieee;
+use ieee.std_logic_1164.all;
+use ieee.numeric_std.all;
+entity inferred_bounds is port(y : out std_logic_vector(5 downto 0)); end;
+architecture rtl of inferred_bounds is
+  subtype logic_word is std_logic_vector;
+  constant pattern : logic_word := "101";
+  constant empty_word : bit_vector := "";
+  constant encoded : unsigned := x"A";
+  constant fixed_word : bit_vector(8 downto 6) := "001";
+  constant rebased : bit_vector(3 to 5) := fixed_word;
+  constant selected : bit_vector := rebased(4 to 5);
+  constant descending : bit_vector := fixed_word(8 downto 7);
+  constant combined : bit_vector := selected & descending;
+  constant inverted : std_logic_vector := not pattern;
+  constant toggled : std_logic_vector := pattern xor pattern;
+  type samples is array(positive range <>) of bit;
+  constant sequence_data : samples := ('0', '1');
+  constant selected_data : samples := sequence_data(2 to 2);
+begin
+  process(all)
+    constant mask : std_logic_vector := (5 => '1', 4 => '0');
+    constant copied : logic_word := pattern(1 to 2);
+  begin
+    y <= copied(2) & mask(4) & pattern(0) & encoded(1) &
+         to_stdulogic(selected(5)) & to_stdulogic(selected_data(2))
+         when pattern'left = 0 and pattern'right = 2 and pattern'ascending and
+              empty_word'length = 0 and empty_word'left = 0 and empty_word'right = -1 and
+              encoded'left = 0 and encoded'right = 3 and encoded'ascending and
+              selected'left = 4 and selected'right = 5 and selected'ascending and
+              descending'left = 8 and descending'right = 7 and not descending'ascending and
+              combined'left = 0 and combined'right = 3 and combined'ascending and
+              inverted'left = 1 and inverted'right = 3 and inverted(2) = '1' and
+              toggled'left = 1 and toggled'right = 3 and toggled(2) = '0' and
+              selected_data'left = 2 and selected_data'right = 2 and
+              mask'left = 4 and mask'right = 5 and mask'ascending
+         else (others => '0');
+  end process;
+end;
+)");
+  auto* y = design->getBusTerm(NLName("y"));
+  const std::string expected = "101011";
+  for (int i = 0; i < 6; ++i) {
+    auto* source = assignSource(y->getBit(5 - i)->getNet());
+    ASSERT_TRUE(source->isConstant());
+    EXPECT_EQ(source->isConstant1(), expected[i] == '1');
+  }
+}
+
+TEST_F(VHDLConstructorTest, UnconstrainedFunctionReturnsMergeByPosition) {
+  const std::string source = R"(
+library ieee; use ieee.std_logic_1164.all;
+entity return_bounds is
+  port(choose : in bit; a : in std_logic_vector(5 downto 3); y : out std_logic_vector(2 to 4));
+end;
+architecture rtl of return_bounds is
+  function choose_word(flag : bit; data : std_logic_vector) return std_logic_vector is
+  begin
+    if flag = '1' then return data; else return "011"; end if;
+  end;
+  function inspect(data : std_logic_vector) return std_logic_vector is
+  begin return data(data'left to data'right); end;
+begin
+)";
+  auto* design = VHDLConstructor(library_).construct(source + "y <= choose_word(choose, a); end;");
+  for (const bool choose : {false, true}) {
+    std::unordered_map<SNLBitNet*, bool> values{
+        {design->getScalarTerm(NLName("choose"))->getNet(), choose}};
+    std::unordered_set<SNLBitNet*> visiting;
+    for (int i = 0; i < 3; ++i)
+      values[design->getBusTerm(NLName("a"))->getBit(5 - i)->getNet()] = i == 0;
+    for (int i = 0; i < 3; ++i) {
+      auto* output = design->getBusTerm(NLName("y"))->getBit(2 + i)->getNet();
+      EXPECT_EQ(evaluateRTL(output, values, visiting), choose ? i == 0 : i != 0);
+    }
+  }
+  design->destroy();
+  try {
+    VHDLConstructor(library_).construct(
+        source + "y <= inspect(std_logic_vector(choose_word(choose, a))); end;");
+    FAIL() << "expected a runtime-dependent bounds diagnostic";
+  } catch (const NLException& error) {
+    EXPECT_NE(std::string(error.what()).find(
+        "runtime-dependent unconstrained function argument bounds are unsupported"), std::string::npos);
+  }
+}
+
+TEST_F(VHDLConstructorTest, UnconstrainedConstantsRequireStaticValuesAndKnownBounds) {
+  for (const std::string initializer : {"a", "a(5 downto 4)", "(others => '1')", "'1'"}) {
+    SCOPED_TRACE(initializer);
+    const auto source = std::string(R"(
+entity invalid is port(a : in bit_vector(5 downto 3); y : out bit_vector(5 downto 3)); end;
+architecture rtl of invalid is begin
+  process(all)
+    constant captured : bit_vector := )") + initializer + R"(;
+  begin y <= a; end process;
+end;
+)";
+    try {
+      VHDLConstructor(library_).construct(source);
+      FAIL() << "expected an invalid initializer diagnostic";
+    } catch (const NLException& error) {
+      const auto expected = initializer.starts_with("a") ? "constant initializer must be static" :
+          initializer.starts_with("(") ? "others requires explicit array bounds" : "type mismatch";
+      EXPECT_NE(std::string(error.what()).find(expected), std::string::npos) << error.what();
+    }
   }
 }
 
