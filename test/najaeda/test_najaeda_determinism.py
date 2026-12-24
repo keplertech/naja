@@ -2865,6 +2865,13 @@ end;
         self.check_determinism("vhd", source)
 
 
+def load_tests(loader, tests, pattern):
+    # CI runs this file directly when it also runs broad unittest discovery.
+    if __name__ != "__main__" and os.environ.get("NAJA_DETERMINISM_RUN_SEPARATELY") == "1":
+        return unittest.TestSuite()
+    return tests
+
+
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "--worker":
         worker(*sys.argv[2:])
