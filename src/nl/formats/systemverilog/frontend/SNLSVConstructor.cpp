@@ -1387,7 +1387,18 @@ void SNLSVConstructorImpl::createNets(SNLDesign* design, const InstanceBodySymbo
         visitScope(sym.as<slang::ast::CheckerInstanceSymbol>().body);
         continue;
       }
-      if (sym.kind != SymbolKind::Net && sym.kind != SymbolKind::Variable) {
+      if (sym.kind == SymbolKind::StatementBlock && options_.preserveAssertions) {
+        visitBlockCheckers(sym.as<slang::ast::StatementBlockSymbol>(), [&](const Symbol& held) {
+          if (held.kind == SymbolKind::CheckerInstance)
+            visitScope(held.as<slang::ast::CheckerInstanceSymbol>().body);
+        });
+        continue;
+      }
+      // An output of a checker is a variable of the checker (IEEE 1800-2017,
+      // 17.2).
+      const bool checkerOutput = sym.kind == SymbolKind::FormalArgument &&
+        sym.getParentScope()->asSymbol().kind == SymbolKind::CheckerInstanceBody;
+      if (sym.kind != SymbolKind::Net && sym.kind != SymbolKind::Variable && !checkerOutput) {
         continue;
       }
 #ifdef NAJA_ENABLE_SV_CONSTRUCTOR_PERF_REPORT
@@ -1547,6 +1558,13 @@ void SNLSVConstructorImpl::createInstances(SNLDesign* design, const InstanceBody
       }
       if (sym.kind == SymbolKind::CheckerInstance && options_.preserveAssertions) {
         visitScope(sym.as<slang::ast::CheckerInstanceSymbol>().body);
+        continue;
+      }
+      if (sym.kind == SymbolKind::StatementBlock && options_.preserveAssertions) {
+        visitBlockCheckers(sym.as<slang::ast::StatementBlockSymbol>(), [&](const Symbol& held) {
+          if (held.kind == SymbolKind::CheckerInstance)
+            visitScope(held.as<slang::ast::CheckerInstanceSymbol>().body);
+        });
         continue;
       }
       if (sym.kind == SymbolKind::InstanceArray) {

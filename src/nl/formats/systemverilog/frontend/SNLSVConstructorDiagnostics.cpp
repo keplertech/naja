@@ -1203,7 +1203,8 @@ void SNLSVConstructorImpl::validateLoweringCoverage(
   LoweringCoverageScope coverageScope) {
   for (const auto& sym : scope.members()) {
     if (progress_) progress_->checkpoint(sym.name);
-    if (isIgnorableLoweringCoverageMember(sym)) {
+    // A block of a procedure can hold checker instances: see below.
+    if (sym.kind != SymbolKind::StatementBlock && isIgnorableLoweringCoverageMember(sym)) {
       continue;
     }
 
@@ -1234,43 +1235,133 @@ void SNLSVConstructorImpl::validateLoweringCoverage(
       continue;
     }
 
-    if (sym.kind == SymbolKind::InstanceArray) {
-      // An array of checker instances is not elaborated: it is refused
-      // rather than left out.
-      const Symbol* element = &sym;
-      while (element && element->kind == SymbolKind::InstanceArray) {
-        const auto& elements = element->as<slang::ast::InstanceArraySymbol>().elements;
-        element = elements.empty() ? nullptr : elements.front();
+    // A checker instance, also one that a block of a procedure holds: its
+    // contents exist as those of an instance outside a procedure do (IEEE
+    // 1800-2017, 17.3).
+    const auto checkerInstance = [&](const Symbol& sym) {
+      if (sym.kind == SymbolKind::InstanceArray) {
+        // An array of checker instances is not elaborated: it is refused
+        // rather than left out.
+        const Symbol* element = &sym;
+        while (element && element->kind == SymbolKind::InstanceArray) {
+          const auto& elements = element->as<slang::ast::InstanceArraySymbol>().elements;
+          element = elements.empty() ? nullptr : elements.front();
+        }
+        if (element && element->kind == SymbolKind::CheckerInstance) {
+          reportUnsupportedError("Unsupported checker '" +
+              std::string(element->as<slang::ast::CheckerInstanceSymbol>().body.checker.name) +
+              "' in module '" + moduleName + "': an array of instances", getSourceRange(sym));
+          return true;
+        }
       }
-      if (element && element->kind == SymbolKind::CheckerInstance) {
-        reportUnsupportedError("Unsupported checker '" +
-            std::string(element->as<slang::ast::CheckerInstanceSymbol>().body.checker.name) +
-            "' in module '" + moduleName + "': an array of instances", getSourceRange(sym));
-        continue;
-      }
-    }
 
-    if (sym.kind == SymbolKind::CheckerInstance && options_.preserveAssertions) {
-      const auto& checker = sym.as<slang::ast::CheckerInstanceSymbol>().body;
-      // What the elaboration in place does not give its meaning to.
-      for (const auto& member : checker.members()) {
-        const char* refused = nullptr;
-        if (member.kind == SymbolKind::Variable &&
-            member.as<slang::ast::VariableSymbol>().flags.has(
-              slang::ast::VariableFlags::CheckerFreeVariable) &&
-            member.as<slang::ast::VariableSymbol>().flags.has(slang::ast::VariableFlags::Const))
-          refused = "a `rand const` variable, a free value that never changes";
-        else if (member.kind == SymbolKind::ProceduralBlock &&
-                 member.as<slang::ast::ProceduralBlockSymbol>().procedureKind ==
-                   slang::ast::ProceduralBlockKind::AlwaysLatch)
-          refused = "an always_latch procedure";
-        else if (member.kind == SymbolKind::FormalArgument)
-          refused = "an output port";
-        if (refused)
-          reportUnsupportedError("Unsupported checker '" + std::string(checker.checker.name) +
-              "' in module '" + moduleName + "': " + refused, getSourceRange(member));
+      if (sym.kind == SymbolKind::CheckerInstance && options_.preserveAssertions) {
+        const auto& checker = sym.as<slang::ast::CheckerInstanceSymbol>().body;
+        // What the elaboration in place does not give its meaning to.
+        for (const auto& member : checker.members()) {
+          const char* refused = nullptr;
+          if (member.kind == SymbolKind::Variable &&
+              member.as<slang::ast::VariableSymbol>().flags.has(
+                slang::ast::VariableFlags::CheckerFreeVariable) &&
+              member.as<slang::ast::VariableSymbol>().flags.has(slang::ast::VariableFlags::Const)) {
+            // IEEE 1800-2017, 17.7: a constant free variable without an initial
+            // value has any value at the start and never changes. It stays
+            // without a driver, a free value, with the assumption that it
+            // keeps its value from each time step to the next. With an
+            // initial value it is a constant.
+            const auto& variable = member.as<slang::ast::VariableSymbol>();
+            auto* net = getLoweredValueSymbolNet(design, variable);
+            const auto bits = net ? collectBits(net) : std::vector<SNLBitNet*>{};
+            if (bits.empty()) {
+              refused = "a `rand const` variable that is not a packed value";
+            } else if (!variable.getInitializer()) {
+              createFreeVariableAssumption(design, variable, bits, "constant",
+                "$stable(" + std::string(variable.name) + ")");
+            } else if (auto digits = getConstantDFFInitDigits(
+                         *variable.getInitializer(), variable, bits.size())) {
+              for (size_t bit = 0; bit < bits.size(); ++bit) {
+                const auto type = (*digits)[bit] == '0' ? SNLNet::Type::Assign0 :
+                  (*digits)[bit] == '1' ? SNLNet::Type::Assign1 :
+                  (*digits)[bit] == 'z' ? SNLNet::Type::AssignZ : SNLNet::Type::AssignX;
+                createAssignInstance(design, getSingleBitNet(getConstNet(design, type)), bits[bit],
+                                    getSourceRange(variable));
+              }
+            } else {
+              refused = "a `rand const` variable with an initial value that is not a constant";
+            }
+          } else if (member.kind == SymbolKind::ProceduralBlock &&
+                   member.as<slang::ast::ProceduralBlockSymbol>().procedureKind ==
+                     slang::ast::ProceduralBlockKind::AlwaysLatch)
+            refused = "an always_latch procedure";
+          else if (member.kind == SymbolKind::ProceduralBlock) {
+            // An action block runs in a simulation only: an output that one
+            // assigns has no value where no simulation runs.
+            bool assigned = false;
+            auto target = slang::ast::makeVisitor(
+              [&](auto&, const slang::ast::NamedValueExpression& named) {
+                assigned = assigned ||
+                  (named.symbol.kind == SymbolKind::FormalArgument &&
+                   named.symbol.getParentScope()->asSymbol().kind ==
+                     SymbolKind::CheckerInstanceBody);
+              });
+            auto action = slang::ast::makeVisitor(
+              [&](auto& self, const slang::ast::AssignmentExpression& assignment) {
+                assignment.left().visit(target);
+                self.visitDefault(assignment);
+              });
+            const auto actions = [&](const auto& stated) {
+              if (stated.ifTrue) stated.ifTrue->visit(action);
+              if (stated.ifFalse) stated.ifFalse->visit(action);
+            };
+            member.as<slang::ast::ProceduralBlockSymbol>().getBody().visit(slang::ast::makeVisitor(
+              [&](auto& self, const slang::ast::ConcurrentAssertionStatement& stated) {
+                actions(stated);
+                self.visitDefault(stated);
+              },
+              [&](auto& self, const slang::ast::ImmediateAssertionStatement& stated) {
+                actions(stated);
+                self.visitDefault(stated);
+              }));
+            if (assigned) refused = "an output port that an action block assigns";
+          }
+          if (refused)
+            reportUnsupportedError("Unsupported checker '" + std::string(checker.checker.name) +
+                "' in module '" + moduleName + "': " + refused, getSourceRange(member));
+        }
+        // IEEE 1800-2017, 17.3: an output of a checker drives the variable or
+        // the net connected to it as a continuous assignment does.
+        for (const auto& connection :
+             sym.as<slang::ast::CheckerInstanceSymbol>().getPortConnections()) {
+          if (connection.formal.kind != SymbolKind::FormalArgument) continue;
+          const auto* const* bound = std::get_if<const Expression*>(&connection.actual);
+          const Expression* actual = bound ? *bound : nullptr;
+          if (actual && actual->kind == slang::ast::ExpressionKind::Assignment)
+            actual = &actual->as<slang::ast::AssignmentExpression>().left();
+          auto* net = getLoweredValueSymbolNet(
+            design, connection.formal.as<slang::ast::ValueSymbol>());
+          const auto bits = net ? collectBits(net) : std::vector<SNLBitNet*>{};
+          std::vector<SNLBitNet*> driven;
+          std::string reason;
+          if (!actual) continue;
+          if (bits.empty() || !resolveAssignmentLHSBits(design, *actual, driven, &reason, true) ||
+              driven.size() != bits.size()) {
+            reportUnsupportedError("Unsupported checker '" + std::string(checker.checker.name) +
+                "' in module '" + moduleName + "': an output port connected to what is not a "
+                "packed variable or net of its width", getSourceRange(connection.formal));
+            continue;
+          }
+          for (size_t bit = 0; bit < bits.size(); ++bit)
+            createAssignInstance(design, bits[bit], driven[bit], getSourceRange(connection.formal));
+        }
+        validateLoweringCoverage(design, checker, moduleName, LoweringCoverageScope::GenerateBody);
+        return true;
       }
-      validateLoweringCoverage(design, checker, moduleName, LoweringCoverageScope::GenerateBody);
+      return false;
+    };
+    if (checkerInstance(sym)) continue;
+    if (sym.kind == SymbolKind::StatementBlock) {
+      if (options_.preserveAssertions)
+        visitBlockCheckers(sym.as<slang::ast::StatementBlockSymbol>(), checkerInstance);
       continue;
     }
 
@@ -1334,6 +1425,12 @@ void SNLSVConstructorImpl::validateLoweringCoverage(
     }
 
     if (isLoweredInCoverageScope(sym.kind, coverageScope)) {
+      continue;
+    }
+
+    // An output of a checker is a variable of the checker.
+    if (sym.kind == SymbolKind::FormalArgument &&
+        sym.getParentScope()->asSymbol().kind == SymbolKind::CheckerInstanceBody) {
       continue;
     }
 

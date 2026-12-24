@@ -34602,18 +34602,19 @@ endmodule
 
   // What has no model is refused by its name.
   const std::pair<const char*, const char*> refused[] = {
-      {"rand bit pick;", "rand const bit pick;"},
       {"logic seen = 1'b0;", "logic seen = 1'b0; always_latch if (x) seen = 1'b1;"},
-      {"event clock);", "event clock, output logic o);"},
+      {"event clock);",
+       "event clock, output logic o);\n  a_o: assert property (@clock x) else o = 1'b1;"},
       {"follows u_one(a, q, posedge clk);", "follows u_one [1:0] (a, q, posedge clk);"}};
-  const char* const reasons[] = {"a `rand const` variable", "an always_latch procedure", "an output port",
+  const char* const reasons[] = {"an always_latch procedure",
+                                 "an output port that an action block assigns",
                                  "an array of instances"};
   for (size_t i = 0; i < std::size(refused); ++i) {
     std::string changed = text;
     const auto position = changed.find(refused[i].first);
     ASSERT_NE(std::string::npos, position);
     changed.replace(position, std::string(refused[i].first).size(), refused[i].second);
-    if (i == 2) {
+    if (i == 1) {
       // Each instance gives the new port a net.
       const std::string end = "posedge clk);";
       for (auto at = changed.find(end); at != std::string::npos; at = changed.find(end, at + 1))
@@ -34719,11 +34720,16 @@ module top(input logic clk, en, rst, a, input logic [1:0] b, output logic q, d);
 TEST_F(SNLSVConstructorTestSimple, FreeCheckerVariableWithInitialValue) {
   // A free variable of a checker with an initial value that nothing assigns
   // has that value in the first time step only and is free afterwards (IEEE
-  // 1800-2017, 17.7 and F.3.4.6): it is refused, not built as a constant.
+  // 1800-2017, 17.7 and F.3.4.6): it is not built as a constant. It has no
+  // driver, and the initial value is kept as an assumption on its bits. So
+  // is a constant free variable, with the assumption that it never changes.
   const std::string text = R"(
 checker chk(logic b, event clk);
   rand bit a = 1'b0;
+  rand const bit [1:0] k;
+  rand const bit [1:0] two = 2'd2;
   p1: assert property (@clk a |-> b);
+  p2: assert property (@clk k == two |-> b);
 endchecker
 module top(input logic clk, b);
   chk u(b, posedge clk);
@@ -34731,10 +34737,38 @@ endmodule
 )";
   SNLSVConstructor::ConstructOptions options;
   options.preserveAssertions = true;
-  SNLSVConstructor refusing(library_);
-  expectUnsupportedConstruct(refusing, writeSVTestFile("formal_checker_free_initial", text),
-      {"Unsupported checker variable 'a'",
-       "a `rand` variable with an initial value and no assignment"}, options);
+  {
+    auto* library = NLLibrary::create(library_->getDB(), NLName("FREE"));
+    SNLSVConstructor(library).construct(writeSVTestFile("formal_checker_free_initial", text), options);
+    auto* top = library->getSNLDesign(NLName("top"));
+    ASSERT_NE(nullptr, top);
+    for (const auto& [name, bound] : {std::pair<const char*, const char*>{"top_u_a_initial_value", "u.a"},
+                                      std::pair<const char*, const char*>{"top_u_k_constant", "u.k"}}) {
+      auto* assumption = top->getInstance(NLName(name));
+      ASSERT_NE(nullptr, assumption) << name;
+      const auto property = NLDB0::getFormalProperty(assumption);
+      EXPECT_EQ(NLDB0::FormalProperty::Kind::Assume, property.kind) << name;
+      ASSERT_EQ(1u, property.bindings.size()) << name;
+      EXPECT_EQ(bound, property.bindings.front().name) << name;
+    }
+    // Neither has a driver: each is an input of a proof.
+    for (const char* name : {"top_u_a", "top_u_k"}) {
+      auto* net = top->getNet(NLName(name));
+      ASSERT_NE(nullptr, net) << name;
+      for (auto* bit : net->getBits())
+        for (auto* pin : bit->getInstTerms())
+          EXPECT_NE(SNLTerm::Direction::Output, pin->getDirection()) << name;
+    }
+    // A constant free variable with an initial value is that constant.
+    auto* two = top->getBusNet(NLName("top_u_two"));
+    ASSERT_NE(nullptr, two);
+    for (auto* bit : two->getBits()) {
+      size_t drivers = 0;
+      for (auto* pin : bit->getInstTerms())
+        drivers += pin->getDirection() == SNLTerm::Direction::Output ? 1 : 0;
+      EXPECT_EQ(1u, drivers);
+    }
+  }
 
   // One that a procedure assigns is a register that starts at the value, one
   // without an initial value is free in every step, and one that nothing
@@ -34760,6 +34794,66 @@ endmodule
   EXPECT_TRUE(driven("top_u_a"));
   EXPECT_FALSE(driven("top_u_c"));
   EXPECT_FALSE(driven("top_u_d"));
+}
+
+TEST_F(SNLSVConstructorTestSimple, CheckerOutputsAndInstancesInsideProcedures) {
+  // An output of a checker is a variable of the checker that drives what is
+  // connected to it (IEEE 1800-2017, 17.2 and 17.3). The contents of an
+  // instance inside a procedure are built as those of one outside, and the
+  // assertions that the checker holds outside its own procedures are bound
+  // with the conditions around the instance (17.3).
+  const std::string text = R"(
+checker chk(logic b, event clk, output logic o = 1'b1, output logic w);
+  always_ff @clk o <= b;
+  assign w = b & o;
+  p1: assert property (@clk w |-> b);
+endchecker
+module top(input logic clk, b, en);
+  logic r, s, t, v;
+  chk u1(b, posedge clk, r, s);
+  always_ff @(posedge clk) begin
+    if (en) begin
+      chk u2(b, posedge clk, t, v);
+    end
+  end
+endmodule
+)";
+  SNLSVConstructor::ConstructOptions options;
+  options.preserveAssertions = true;
+  SNLSVConstructor(library_).construct(writeSVTestFile("formal_checker_outputs", text), options);
+  auto* top = library_->getSNLDesign(NLName("top"));
+  ASSERT_NE(nullptr, top);
+  for (const char* name : {"r", "s", "t", "v"}) {
+    auto* net = top->getScalarNet(NLName(name));
+    ASSERT_NE(nullptr, net) << name;
+    size_t drivers = 0;
+    for (auto* pin : net->getInstTerms())
+      drivers += pin->getDirection() == SNLTerm::Direction::Output ? 1 : 0;
+    EXPECT_EQ(1u, drivers) << name;
+  }
+  const auto bound = [&](const char* name) {
+    std::set<std::string> names;
+    auto* check = top->getInstance(NLName(name));
+    EXPECT_NE(nullptr, check) << name;
+    if (check != nullptr)
+      for (const auto& binding : NLDB0::getFormalProperty(check).bindings) names.insert(binding.name);
+    return names;
+  };
+  EXPECT_EQ((std::set<std::string>{"clk", "b", "u1.w"}), bound("top_u1_p1"));
+  EXPECT_EQ((std::set<std::string>{"clk", "b", "en", "u2.w"}), bound("top_u2_p1"));
+
+  // An output that an action block assigns has no value in a proof.
+  std::string acted = text;
+  for (const auto& [written, changed] :
+       {std::pair<std::string, std::string>{"  always_ff @clk o <= b;\n", ""},
+        std::pair<std::string, std::string>{"p1: assert property (@clk w |-> b);",
+                                            "p1: assert property (@clk b) else o = 1'b0;"}})
+    acted.replace(acted.find(written), written.size(), changed);
+  auto* library = NLLibrary::create(library_->getDB(), NLName("ACTED"));
+  SNLSVConstructor refusing(library);
+  expectUnsupportedConstruct(refusing, writeSVTestFile("formal_checker_output_acted", acted),
+      {"Unsupported checker 'chk' in module 'top'", "an output port that an action block assigns"},
+      options);
 }
 
 TEST_F(SNLSVConstructorTestSimple, FormalPropertiesFromSystemVerilog) {

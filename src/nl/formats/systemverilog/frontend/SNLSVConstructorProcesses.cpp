@@ -282,10 +282,27 @@ void SNLSVConstructorImpl::createFormalProperties(SNLDesign* design, const Insta
     // it and of the event control of its block. The reader of the property
     // gives it its meaning. One of a function is captured at each statement
     // that calls the function from a block that runs with the design.
+    // IEEE 1800-2017, 17.3: an assertion that a checker holds outside its own
+    // procedures is tried, for an instance inside a procedure, when that
+    // procedure reaches the instance. It is captured with that procedure.
+    if (block.isFromAssertion) {
+      bool held = false;
+      for (const auto* scope = block.getParentScope();
+           scope && scope->asSymbol().kind != SymbolKind::InstanceBody;
+           scope = scope->asSymbol().getHierarchicalParent()) {
+        if (scope->asSymbol().kind == SymbolKind::CheckerInstanceBody)
+          held = scope->asSymbol().template as<slang::ast::CheckerInstanceBodySymbol>().isProcedural;
+      }
+      if (held) return;
+    }
     AssertionSiteVisitor found;
     found.functions = options_.preserveAssertions && !initial && !final;
     found.visit(block.getBody());
-    const auto capture = [&](const auto* assertion, const AssertionSiteVisitor::Site& site) {
+    // `own` is the block that holds the assertion: `block`, or for a checker
+    // instance that `block` holds the one that the assertion makes inside
+    // the checker.
+    const auto capture = [&](const auto* assertion, const AssertionSiteVisitor::Site& site,
+                             const slang::ast::ProceduralBlockSymbol& own) {
       const auto& around = site.around;
       constexpr bool immediate = std::is_same_v<
           std::remove_cvref_t<decltype(*assertion)>, slang::ast::ImmediateAssertionStatement>;
@@ -373,7 +390,7 @@ void SNLSVConstructorImpl::createFormalProperties(SNLDesign* design, const Insta
       };
       // Delay bounds and genvars can be folded out of the assertion AST.
       // Keep their elaborated values without rewriting the stored source.
-      for (auto* scope = block.getParentScope(); scope; scope = scope->asSymbol().getParentScope()) {
+      for (auto* scope = own.getParentScope(); scope; scope = scope->asSymbol().getParentScope()) {
         for (const auto& member : scope->members())
           if (member.kind == SymbolKind::Parameter) declaration(member);
         if (&scope->asSymbol() == &body) break;
@@ -390,7 +407,7 @@ void SNLSVConstructorImpl::createFormalProperties(SNLDesign* design, const Insta
       FormalSourceVisitor visitor;
       visitor.declaration = declaration;
       visitor.unsupported = fail;
-      for (const auto* scope = block.getParentScope(); scope && !visitor.globalClocking;
+      for (const auto* scope = own.getParentScope(); scope && !visitor.globalClocking;
            scope = scope->asSymbol().getHierarchicalParent()) {
         for (const auto& member : scope->membersOfType<slang::ast::ClockingBlockSymbol>())
           if (member.isGlobal) { visitor.globalClocking = &member; break; }
@@ -441,7 +458,10 @@ void SNLSVConstructorImpl::createFormalProperties(SNLDesign* design, const Insta
           data.insert(data.end(), bits.begin(), bits.end());
           return;
         }
-        if ((value.kind != SymbolKind::Net && value.kind != SymbolKind::Variable) ||
+        // An output of a checker is a variable of the checker.
+        const bool checkerOutput = value.kind == SymbolKind::FormalArgument &&
+          value.getParentScope()->asSymbol().kind == SymbolKind::CheckerInstanceBody;
+        if ((value.kind != SymbolKind::Net && value.kind != SymbolKind::Variable && !checkerOutput) ||
             !value.getType().isIntegral()) {
           fail("reference cannot be bound to a local packed net: " + std::string(value.name)); return;
         }
@@ -657,13 +677,13 @@ void SNLSVConstructorImpl::createFormalProperties(SNLDesign* design, const Insta
       };
       if (!block.isFromAssertion && !initial) follow();
       // Preserve inherited contexts as text and connect their signal references.
-      if (const auto* clocking = compilation_->getDefaultClocking(*block.getParentScope())) {
+      if (const auto* clocking = compilation_->getDefaultClocking(*own.getParentScope())) {
         if (clocking->kind == SymbolKind::ClockingBlock)
           visitor.clocking(clocking->as<slang::ast::ClockingBlockSymbol>());
         else
           declaration(*clocking);
       }
-      if (const auto* disable = compilation_->getDefaultDisable(*block.getParentScope())) {
+      if (const auto* disable = compilation_->getDefaultDisable(*own.getParentScope())) {
         if (disable->syntax)
           property.contextText += "default disable iff (" +
               verbatim(*disable->syntax).value_or(print(*disable->syntax, true)) + ");\n";
@@ -681,11 +701,11 @@ void SNLSVConstructorImpl::createFormalProperties(SNLDesign* design, const Insta
           self.visitDefault(call);
         });
       assertion->propertySpec.visit(calls);
-      for (const auto* scope = block.getParentScope(); inferred && scope;
+      for (const auto* scope = own.getParentScope(); inferred && scope;
            scope = scope->asSymbol().getParentScope()) {
         if (scope->asSymbol().kind != SymbolKind::CheckerInstanceBody) continue;
         const auto& checker = scope->asSymbol().template as<slang::ast::CheckerInstanceBodySymbol>();
-        if (!checker.parentInstance || checker.isProcedural) continue;
+        if (!checker.parentInstance) continue;
         const auto* outside = checker.parentInstance->getParentScope();
         if (const auto* clocking = compilation_->getDefaultClocking(*outside);
             clocking && clocking->kind == SymbolKind::ClockingBlock)
@@ -707,9 +727,9 @@ void SNLSVConstructorImpl::createFormalProperties(SNLDesign* design, const Insta
         if (syntax.label) {
           auto label = std::string(syntax.label->name.valueText());
           for (const auto& [variable, value] : turn) label += "_" + std::to_string(value);
-          if (isInsideGenerateScope(block) ||
-              block.getParentScope()->asSymbol().kind == SymbolKind::CheckerInstanceBody)
-            label = sanitizeName(block.getParentScope()->asSymbol().getHierarchicalPath() + "." + label);
+          if (isInsideGenerateScope(own) ||
+              own.getParentScope()->asSymbol().kind == SymbolKind::CheckerInstanceBody)
+            label = sanitizeName(own.getParentScope()->asSymbol().getHierarchicalPath() + "." + label);
           name = NLName(label);
           // Two blocks may hold a statement of the same label, and so may two
           // calls of one function.
@@ -723,18 +743,43 @@ void SNLSVConstructorImpl::createFormalProperties(SNLDesign* design, const Insta
         // An assertion of a function stands where the function is called.
         annotateSourceInfo(instance,
             site.caller ? getSourceRange(*site.caller) : getSourceRange(*assertion));
-        bindLiveASTLink(instance, block);
-        if (liveASTLink_) liveASTLink_->bindAssertion(instance, {assertion, site.caller, turn});
+        bindLiveASTLink(instance, own);
+        if (liveASTLink_)
+          liveASTLink_->bindAssertion(
+            instance, {assertion, site.caller ? site.caller : site.instance, turn});
       }
     };
     for (const auto& site : found.sites) {
-      if (site.concurrent) capture(site.concurrent, site);
+      if (site.concurrent) capture(site.concurrent, site, block);
       // An initial block keeps the assertions that its evaluation at load
       // time left to the run.
       else if (options_.preserveAssertions &&
                (!initial || runtimeInitialAssertions_.contains(site.immediate))) {
-        capture(site.immediate, site);
+        capture(site.immediate, site, block);
         if (site.caller) reached.insert(site.immediate);
+      }
+    }
+    // The assertions that a checker instance of the block holds outside its
+    // own procedures, and those of the checker instances inside it: each is
+    // as if it stood where the instance stands (IEEE 1800-2017, 17.3), with
+    // the conditions around the instance and what the block runs before it.
+    for (const auto& site : found.instances) {
+      if (!options_.preserveAssertions) break;
+      for (const auto* held : site.instance->as<slang::ast::ProceduralCheckerStatement>().instances) {
+        if (held->kind != SymbolKind::CheckerInstance) continue;
+        auto stated = [&](const Symbol& member) {
+          if (member.kind != SymbolKind::ProceduralBlock) return;
+          const auto& own = member.as<slang::ast::ProceduralBlockSymbol>();
+          if (!own.isFromAssertion) return;
+          AssertionSiteVisitor inside;
+          inside.visit(own.getBody());
+          for (const auto& one : inside.sites) {
+            if (one.concurrent) capture(one.concurrent, site, own);
+            else capture(one.immediate, site, own);
+          }
+        };
+        visitElaboratedNonGenerateMembers(
+          held->as<slang::ast::CheckerInstanceSymbol>().body, stated);
       }
     }
   };
@@ -2466,6 +2511,13 @@ void SNLSVConstructorImpl::createContinuousAssigns(SNLDesign* design, const Inst
       }
       if (sym.kind == SymbolKind::CheckerInstance && options_.preserveAssertions) {
         visitScope(sym.as<slang::ast::CheckerInstanceSymbol>().body);
+        continue;
+      }
+      if (sym.kind == SymbolKind::StatementBlock && options_.preserveAssertions) {
+        visitBlockCheckers(sym.as<slang::ast::StatementBlockSymbol>(), [&](const Symbol& held) {
+          if (held.kind == SymbolKind::CheckerInstance)
+            visitScope(held.as<slang::ast::CheckerInstanceSymbol>().body);
+        });
         continue;
       }
       std::optional<slang::ast::NamedValueExpression> netInitializerLhs;

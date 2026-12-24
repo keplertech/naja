@@ -701,7 +701,23 @@ bool SNLSVConstructorImpl::analyzeDFFInitialBlock(
 
 void SNLSVConstructorImpl::analyzeDFFDeclarationInitializers(SNLDesign* design, const InstanceBodySymbol& body) {
   std::vector<const slang::ast::VariableSymbol*> variables;
+  // The initial value of an output of a checker is written with the port and
+  // is the initial value of a variable (IEEE 1800-2017, 17.2).
+  std::unordered_map<const slang::ast::VariableSymbol*, const Expression*> outputInitial;
   auto collectVariable = [&](const Symbol& sym) {
+    if (sym.kind == SymbolKind::FormalArgument &&
+        sym.getParentScope()->asSymbol().kind == SymbolKind::CheckerInstanceBody) {
+      const auto& checker =
+        sym.getParentScope()->asSymbol().as<slang::ast::CheckerInstanceBodySymbol>();
+      if (!checker.parentInstance) return; // LCOV_EXCL_LINE
+      for (const auto& connection : checker.parentInstance->getPortConnections()) {
+        if (&connection.formal != &sym || !connection.getOutputInitialExpr()) continue;
+        const auto& output = sym.as<slang::ast::VariableSymbol>();
+        outputInitial.emplace(&output, connection.getOutputInitialExpr());
+        variables.push_back(&output);
+      }
+      return;
+    }
     if (sym.kind != SymbolKind::Variable) {
       return;
     }
@@ -726,8 +742,10 @@ void SNLSVConstructorImpl::analyzeDFFDeclarationInitializers(SNLDesign* design, 
     if (bits.empty()) {
       continue; // LCOV_EXCL_LINE - lowered scalar/bus nets always expose bits
     }
+    const auto written = outputInitial.find(variable);
     auto digits = getConstantDFFInitDigits(
-      *variable->getInitializer(), *variable, bits.size());
+      written != outputInitial.end() ? *written->second : *variable->getInitializer(),
+      *variable, bits.size());
     if (!digits || digits->size() != bits.size()) {
       continue;
     }
@@ -779,6 +797,42 @@ bool SNLSVConstructorImpl::hasMixedInitializerDrivers(const slang::ast::Variable
     drivers.push_back(driver);
   }
   return false;
+}
+
+void SNLSVConstructorImpl::createFreeVariableAssumption(
+  SNLDesign* design,
+  const slang::ast::VariableSymbol& variable,
+  const std::vector<SNLBitNet*>& bits,
+  const std::string& what,
+  const std::string& text) {
+  // The name of the variable below the module that holds the checker.
+  std::string prefix;
+  for (const auto* scope = variable.getParentScope(); scope;
+       scope = scope->asSymbol().getHierarchicalParent()) {
+    if (scope->asSymbol().kind == SymbolKind::InstanceBody) {
+      prefix = scope->asSymbol().getHierarchicalPath() + ".";
+      break;
+    }
+  }
+  const auto path = variable.getHierarchicalPath();
+  NLDB0::FormalProperty property;
+  property.kind = NLDB0::FormalProperty::Kind::Assume;
+  property.sourceFormat = "systemverilog";
+  property.text = text;
+  property.statementText = text;
+  property.originalText = text;
+  property.bindings.push_back(
+    {path.starts_with(prefix) ? path.substr(prefix.size()) : path,
+     specializationType(variable.getType()), 0, bits.size(),
+     variable.getType().isSigned(), variable.getType().isFourState()});
+  auto* model = NLDB0::getOrCreateFormalProperty(bits.size());
+  NLName name(sanitizeName(path + "." + what));
+  if (design->getInstance(name)) name = NLName();
+  auto* instance = SNLInstance::create(design, model, name);
+  NLDB0::setFormalProperty(instance, property);
+  connectInstanceTermBits(instance, NLDB0::getFormalPropertyData(model), bits);
+  annotateSourceInfo(instance, getSourceRange(variable));
+  bindLiveASTLink(instance, variable);
 }
 
 bool SNLSVConstructorImpl::lowerNonStateVariableInitializer(
@@ -836,16 +890,16 @@ bool SNLSVConstructorImpl::lowerNonStateVariableInitializer(
   } else if (variable.flags.has(slang::ast::VariableFlags::CheckerFreeVariable)) {
     // IEEE 1800-2017, 17.7 and F.3.4.6: a free variable of a checker that is
     // never assigned has its initial value in the first time step only and
-    // any value in every later one. A constant would hold it forever, and the
-    // netlist has no source of a free value to put behind a choice on the
-    // first step, so a variable that something reads is refused.
+    // any value in every later one. The variable stays without a driver, a
+    // free value, and the initial value is kept as the assumption that the
+    // annex gives for it, on the first step. The reader of the properties
+    // finds the declaration behind it.
     if (std::any_of(bits.begin(), bits.end(),
                     [](auto* bit) { return !bit->getComponents().empty(); })) {
-      reportUnsupportedError(
-        "Unsupported checker variable '" + std::string(variable.name) +
-          "': a `rand` variable with an initial value and no assignment "
-          "(the value holds in the first time step only, then the variable is free)",
-        getSourceRange(variable));
+      createFreeVariableAssumption(design, variable, bits, "initial_value",
+        std::string(variable.name) + " === " +
+          (variable.getInitializer()->syntax
+             ? variable.getInitializer()->syntax->toString() : std::string("its initial value")));
     }
   } else {
     for (size_t bit = 0; bit < bits.size(); ++bit) {

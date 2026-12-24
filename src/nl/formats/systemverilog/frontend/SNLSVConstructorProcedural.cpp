@@ -137,6 +137,8 @@ bool SNLSVConstructorImpl::isIgnorableSequentialTimingStatement(const Statement&
     case slang::ast::StatementKind::Empty:
     case slang::ast::StatementKind::ConcurrentAssertion:
     case slang::ast::StatementKind::ImmediateAssertion:
+    // A checker instance assigns nothing in the block that holds it.
+    case slang::ast::StatementKind::ProceduralChecker:
       return true;
     case slang::ast::StatementKind::ExpressionStatement: {
       const auto& expr = stmt.as<slang::ast::ExpressionStatement>().expr;
@@ -322,7 +324,9 @@ bool SNLSVConstructorImpl::analyzeConfigurationInitialStatement(
   const Statement* current = unwrapStatement(stmt);
   if (!current || current->kind == slang::ast::StatementKind::Empty) return true;
   // Kept as a formal property, whose reader says whether it can be checked.
-  if (current->kind == slang::ast::StatementKind::ConcurrentAssertion &&
+  // So are the assertions of a checker instance.
+  if ((current->kind == slang::ast::StatementKind::ConcurrentAssertion ||
+       current->kind == slang::ast::StatementKind::ProceduralChecker) &&
       options_.preserveAssertions) return true;
   if (current->kind == slang::ast::StatementKind::List) {
     for (const auto* item : current->as<slang::ast::StatementList>().list) {

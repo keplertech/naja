@@ -956,6 +956,20 @@ class SNLSVConstructorImpl {
       const std::string& moduleName,
       LoweringCoverageScope coverageScope);
 
+    // The checker instances that the blocks of a procedure hold. The contents
+    // of such an instance exist in every time step, as those of an instance
+    // outside a procedure do (IEEE 1800-2017, 17.3): each is elaborated in
+    // place.
+    template <typename Visitor>
+    void visitBlockCheckers(const slang::ast::Scope& block, Visitor&& visitor) const {
+      for (const auto& sym : block.members()) {
+        if (sym.kind == SymbolKind::StatementBlock)
+          visitBlockCheckers(sym.as<slang::ast::StatementBlockSymbol>(), visitor);
+        else if (sym.kind == SymbolKind::CheckerInstance || sym.kind == SymbolKind::InstanceArray)
+          visitor(sym);
+      }
+    }
+
     template <typename Visitor>
     void visitElaboratedNonGenerateMembers(
       const slang::ast::Scope& scope,
@@ -986,6 +1000,13 @@ class SNLSVConstructorImpl {
           visitElaboratedNonGenerateMembers(
             sym.as<slang::ast::CheckerInstanceSymbol>().body, visitor);
           continue;
+        }
+        if (sym.kind == SymbolKind::StatementBlock && options_.preserveAssertions) {
+          visitBlockCheckers(sym.as<slang::ast::StatementBlockSymbol>(), [&](const Symbol& held) {
+            if (held.kind == SymbolKind::CheckerInstance)
+              visitElaboratedNonGenerateMembers(
+                held.as<slang::ast::CheckerInstanceSymbol>().body, visitor);
+          });
         }
         visitor(sym);
       }
@@ -1245,6 +1266,17 @@ class SNLSVConstructorImpl {
     slang::analysis::AnalysisManager& getDriverAnalysis();
 
     bool hasMixedInitializerDrivers(const slang::ast::VariableSymbol& variable);
+
+    // Keeps what the declaration of a free variable of a checker says about
+    // its value as an assumption on the bits of the variable, named after
+    // the variable and `what`. The reader of the properties finds the
+    // declaration behind it.
+    void createFreeVariableAssumption(
+      SNLDesign* design,
+      const slang::ast::VariableSymbol& variable,
+      const std::vector<SNLBitNet*>& bits,
+      const std::string& what,
+      const std::string& text);
 
     bool lowerNonStateVariableInitializer(
       SNLDesign* design, const slang::ast::VariableSymbol& variable);
@@ -3664,6 +3696,9 @@ class SNLSVConstructorImpl {
         const Statement* caller {nullptr};
         std::vector<const Expression*> roots;
         std::vector<const Statement*> around;
+        // The statement of a checker instance, for the assertions that the
+        // checker holds outside its own procedures.
+        const Statement* instance {nullptr};
       };
       // The expressions that a statement holds itself.
       struct Roots {
@@ -3673,11 +3708,15 @@ class SNLSVConstructorImpl {
         }
       };
       std::vector<Site> sites;
+      // The statements of the checker instances of the block.
+      std::vector<Site> instances;
       std::vector<const Statement*> around;
       bool functions {false};
       template<typename T> void visit(const T& stmt) {
         if constexpr (std::is_same_v<T, Statement>) stmt.visit(*this);
         else {
+          if constexpr (std::is_same_v<T, slang::ast::ProceduralCheckerStatement>)
+            instances.push_back({nullptr, nullptr, nullptr, {}, around, &stmt});
           if constexpr (std::is_same_v<T, slang::ast::ImmediateAssertionStatement>)
             sites.push_back({&stmt, nullptr, nullptr, {}, around});
           if constexpr (std::is_same_v<T, slang::ast::ConcurrentAssertionStatement>)
