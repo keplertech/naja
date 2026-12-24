@@ -998,31 +998,6 @@ SNLBitNet* SNLSVConstructorImpl::resolveConditionNet(
     if (auto* bit = getSingleBitNet(resolveExpressionNet(design, *strippedExpr))) {
       return bit;
     }
-    // For direct Call conditions (user functions, DPI calls, system calls):
-    // try resolving and reducing the integral result first; if that fails,
-    // fall back to constant-false so the enclosing sequential block can
-    // still be lowered.
-    if (strippedExpr->kind == slang::ast::ExpressionKind::Call) {
-      auto callWidth = getIntegralExpressionBitWidth(*strippedExpr);
-      if (callWidth && *callWidth) {
-        const auto failureMark = functionFailures_.size();
-        std::vector<SNLBitNet*> callBits;
-        if (resolveExpressionBits(design, *strippedExpr, *callWidth, callBits) &&
-            callBits.size() == *callWidth) {
-          if (*callWidth == 1) {
-            return callBits.front();
-          }
-          return reduceBitsToTruthBit(design, callBits, sourceRange);
-        }
-        // Non-synthesizable / unresolvable call: treat as constant-0
-        // for structural netlist purposes.
-        // This path accepts the condition. A failed probe must not replace
-        // an unrelated error later in the same process.
-        functionFailures_.resize(failureMark);
-        return static_cast<SNLBitNet*>(getConstNet(design, false));
-      }
-      return nullptr;
-    }
     auto exprWidth = getIntegralExpressionBitWidth(*strippedExpr);
     if (!exprWidth || !*exprWidth) {
       return nullptr;

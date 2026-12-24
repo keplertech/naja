@@ -1696,6 +1696,19 @@ void SNLSVConstructorImpl::createSequentialLogic(SNLDesign* design, const Instan
       if (clockEvent) {
         clockEdge = clockEvent->edge;
         clkNet = getSingleBitNet(resolveExpressionNet(design, *clockEvent->expr));
+        if (!clkNet) {
+          // Any other clock, such as v[2] or a & b, is a wire that carries the
+          // value of the expression (IEEE 1800-2017, 10.3.2; A. Lööw, "The
+          // Simulation Semantics of Synthesisable Verilog", 2025, 3.1). An edge
+          // is detected on the lowest bit of the expression (9.4.2).
+          const auto clockWidth = getIntegralExpressionBitWidth(*clockEvent->expr);
+          std::vector<SNLBitNet*> clockBits;
+          if (clockWidth && *clockWidth &&
+              resolveExpressionBits(design, *clockEvent->expr, *clockWidth, clockBits) &&
+              clockBits.size() == *clockWidth) {
+            clkNet = clockBits.front();
+          }
+        }
         auto asyncEvent = getSingleAsyncEventExpression(*timing, *clockEvent->expr, clockEvent->edge);
         if (asyncEvent.multiple) {
           std::ostringstream reason;
@@ -1707,9 +1720,6 @@ void SNLSVConstructorImpl::createSequentialLogic(SNLDesign* design, const Instan
         asyncResetEventExpr = asyncEvent.expr;
         asyncResetEventEdge = asyncEvent.edge;
       }
-    }
-    if (!clkNet) {
-      clkNet = getSingleBitNet(design->getNet(NLName("clk")));
     }
     if (!clkNet) {
       std::ostringstream reason;

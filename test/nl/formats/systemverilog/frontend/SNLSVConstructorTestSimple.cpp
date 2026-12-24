@@ -19727,7 +19727,7 @@ endmodule
 
 TEST_F(
   SNLSVConstructorTestSimple,
-  parseSequentialEnableCondWideCallConditionSupported) {
+  parseSequentialEnableCondWideCallConditionRefused) {
   SNLSVConstructor constructor(library_);
   std::filesystem::path outPath(SNL_SV_DUMPER_TEST_PATH);
   outPath = outPath / "seq_enable_cond_wide_call_condition_supported";
@@ -19765,11 +19765,7 @@ endmodule
 )";
   svFile.close();
 
-  constructor.construct(svPath);
-
-  auto top = library_->getSNLDesign(NLName("seq_enable_cond_wide_call_condition_supported"));
-  ASSERT_NE(top, nullptr);
-  EXPECT_NE(top->getNet(NLName("q_o")), nullptr);
+  expectUnsupportedConstruct(constructor, svPath, {"wide_cond"});
 }
 
 TEST_F(
@@ -29835,7 +29831,7 @@ endmodule
 
 TEST_F(
   SNLSVConstructorTestSimple,
-  parseSequentialMultiAssignmentElseBlockConditionCallFallbackSupported) {
+  parseSequentialMultiAssignmentElseBlockConditionCallRefused) {
   SNLSVConstructor constructor(library_);
   std::filesystem::path outPath(SNL_SV_DUMPER_TEST_PATH);
   outPath = outPath / "seq_multi_assignment_else_block_condition_call_fallback_supported";
@@ -29880,13 +29876,7 @@ endmodule
 )";
   svFile.close();
 
-  // bad_cond(a_i) is an unresolvable 1-bit Call — resolves to constant-false,
-  // so the if-branch is never taken and construction succeeds.
-  EXPECT_NO_THROW(constructor.construct(svPath));
-  auto top = SNLUtils::findTop(library_);
-  ASSERT_NE(nullptr, top);
-  EXPECT_NE(top->getNet(NLName("q0_o")), nullptr);
-  EXPECT_NE(top->getNet(NLName("q1_o")), nullptr);
+  expectUnsupportedConstruct(constructor, svPath, {"bad_cond"});
 }
 
 TEST_F(
@@ -33391,7 +33381,7 @@ endmodule
 
 TEST_F(
   SNLSVConstructorTestSimple,
-  parseSequentialEnableCondLogicalAndLHSCallFallbackSupported) {
+  parseSequentialEnableCondLogicalAndLHSCallRefused) {
   SNLSVConstructor constructor(library_);
   std::filesystem::path outPath(SNL_SV_DUMPER_TEST_PATH);
   outPath = outPath / "seq_enable_cond_logical_and_lhs_call_fallback_supported";
@@ -33429,19 +33419,13 @@ endmodule
 )";
   svFile.close();
 
-  // bad_cond() is a 1-bit Call whose result cannot be synthesised; the
-  // resolveSingleBitExpression() fallback now treats it as constant-false so
-  // the else-if branch is statically not taken → construction succeeds.
-  EXPECT_NO_THROW(constructor.construct(svPath));
-  auto top = SNLUtils::findTop(library_);
-  ASSERT_NE(nullptr, top);
-  // q_o is always driven by the reset branch (constant 0).
-  EXPECT_NE(top->getNet(NLName("q_o")), nullptr);
+  // bad_cond() cannot be built, so whether the branch runs is not known.
+  expectUnsupportedConstruct(constructor, svPath, {"bad_cond"});
 }
 
 TEST_F(
   SNLSVConstructorTestSimple,
-  parseSequentialEnableCondLogicalAndRHSCallFallbackSupported) {
+  parseSequentialEnableCondLogicalAndRHSCallRefused) {
   SNLSVConstructor constructor(library_);
   std::filesystem::path outPath(SNL_SV_DUMPER_TEST_PATH);
   outPath = outPath / "seq_enable_cond_logical_and_rhs_call_fallback_supported";
@@ -33480,12 +33464,7 @@ endmodule
 )";
   svFile.close();
 
-  // en_i && bad_cond(a_i): bad_cond is an unresolvable 1-bit Call — treated as
-  // constant-false, so the else-if branch is statically not taken → succeeds.
-  EXPECT_NO_THROW(constructor.construct(svPath));
-  auto top = SNLUtils::findTop(library_);
-  ASSERT_NE(nullptr, top);
-  EXPECT_NE(top->getNet(NLName("q_o")), nullptr);
+  expectUnsupportedConstruct(constructor, svPath, {"bad_cond"});
 }
 
 TEST_F(SNLSVConstructorTestSimple, parseSequentialEnableCondLogicalShortcutsSupported) {
@@ -34771,6 +34750,128 @@ module top(input logic clk, rst, a, b, c, output logic q);
     SNLSVConstructor(library).construct(
         writeSVTestFile("event_sequence_kept_" + std::to_string(i),
                         head + "  " + kept[i] + "\nendmodule\n"));
+    EXPECT_NE(nullptr, library->getSNLDesign(NLName("top")));
+  }
+}
+
+TEST_F(SNLSVConstructorTestSimple, ClockWrittenAsAnExpression) {
+  // A clock that is no plain net is the value of the expression (IEEE
+  // 1800-2017, 10.3.2), and its edges are those of the lowest bit (9.4.2). The
+  // net named `clk` is another signal.
+  const std::string head = R"(
+module top(input logic clk, d, input logic [5:0] a, output logic q);
+  import "DPI-C" function bit outside(input bit x);
+  localparam P = 1;
+  typedef struct packed { logic high; logic low; } pair_t;
+  pair_t pair;
+  logic [0:2] up;
+  logic several [2];
+  assign pair = a[4:3];
+  assign up = a[2:0];
+  assign several[0] = a[3];
+  assign several[1] = a[5];
+  let gated(x) = x & a[4];
+  function automatic logic both(input logic x, y);
+    return x & y;
+  endfunction
+)";
+  const auto bit = [](unsigned input, unsigned i) { return ((input >> i) & 1u) != 0; };
+  const struct {
+    const char* event;
+    std::function<bool(unsigned)> value;
+  } built[] = {
+      {"posedge a[2]", [&](unsigned i) { return bit(i, 2); }},
+      {"negedge a[2]", [&](unsigned i) { return bit(i, 2); }},
+      {"posedge a[P]", [&](unsigned i) { return bit(i, 1); }},
+      {"posedge a", [&](unsigned i) { return bit(i, 0); }},
+      {"posedge up", [&](unsigned i) { return bit(i, 0); }},
+      {"posedge pair.high", [&](unsigned i) { return bit(i, 4); }},
+      {"posedge several[1]", [&](unsigned i) { return bit(i, 5); }},
+      {"posedge {a[0], a[1]}", [&](unsigned i) { return bit(i, 1); }},
+      {"posedge !a[0]", [&](unsigned i) { return !bit(i, 0); }},
+      {"posedge (a[0] & a[1])", [&](unsigned i) { return bit(i, 0) && bit(i, 1); }},
+      {"posedge (a[0] ? a[1] : a[2])", [&](unsigned i) { return bit(i, bit(i, 0) ? 1 : 2); }},
+      {"posedge a[a[1:0]]", [&](unsigned i) { return bit(i, i & 3u); }},
+      {"posedge gated(a[0])", [&](unsigned i) { return bit(i, 0) && bit(i, 4); }},
+      {"posedge both(a[0], a[1])", [&](unsigned i) { return bit(i, 0) && bit(i, 1); }}};
+  for (size_t n = 0; n < std::size(built); ++n) {
+    SCOPED_TRACE(built[n].event);
+    auto* library = NLLibrary::create(library_->getDB(), NLName("CLOCK" + std::to_string(n)));
+    SNLSVConstructor(library).construct(
+        writeSVTestFile("clock_expression_" + std::to_string(n),
+                        head + "  always_ff @(" + built[n].event + ") q <= d;\nendmodule\n"));
+    auto* top = library->getSNLDesign(NLName("top"));
+    ASSERT_NE(nullptr, top);
+    SNLNet* clock = nullptr;
+    for (auto* instance : top->getInstances()) {
+      if (NLDB0::isDFF(instance->getModel())) {
+        clock = instance->getInstTerm(NLDB0::getDFFClock())->getNet();
+      } else if (NLDB0::isDFFN(instance->getModel())) {
+        clock = instance->getInstTerm(NLDB0::getDFFNClock())->getNet();
+      }
+    }
+    ASSERT_NE(nullptr, clock);
+    for (unsigned input = 0; input < 64; ++input) {
+      EXPECT_EQ(built[n].value(input),
+                evaluateFunctionResultBit(top, static_cast<SNLBitNet*>(clock), input)) << input;
+    }
+  }
+
+  const char* refused[] = {"posedge $onehot(a)", "negedge outside(a[0])"};
+  for (size_t n = 0; n < std::size(refused); ++n) {
+    SCOPED_TRACE(refused[n]);
+    auto* library = NLLibrary::create(library_->getDB(), NLName("NOCLOCK" + std::to_string(n)));
+    SNLSVConstructor refusing(library);
+    expectUnsupportedConstruct(refusing,
+        writeSVTestFile("clock_expression_refused_" + std::to_string(n),
+                        head + "  always_ff @(" + refused[n] + ") q <= d;\nendmodule\n"),
+        {"unable to resolve a single-bit clock net"});
+  }
+}
+
+TEST_F(SNLSVConstructorTestSimple, ConditionThatCallsAFunctionThatIsNotBuilt) {
+  // The condition decides which statement runs (IEEE 1800-2017, 12.4): when its
+  // value is not known, no value stands for it.
+  const std::string head = R"(
+module top(input logic clk, rst, d, input logic [3:0] v, output logic q);
+  import "DPI-C" function bit outside(input bit x);
+  function automatic logic any(input logic [3:0] x);
+    return |x;
+  endfunction
+  always_ff @(posedge clk)
+)";
+  const char* refused[] = {
+      "if (rst) q <= 0; else if ($onehot(v)) q <= 1;",
+      "if (rst) q <= 0; else if ($isunknown(v)) q <= 1;",
+      "if (rst) q <= 0; else if ($past(d)) q <= 1;",
+      "if (rst) q <= 0; else if (outside(d)) q <= 1;",
+      "if (rst) q <= 0; else if (!$onehot(v)) q <= 1;",
+      "if (rst) q <= 0; else if (d && $onehot(v)) q <= 1;",
+      "if (rst) q <= 0; else if ($onehot(v) || d) q <= 1;",
+      "if ($onehot(v)) q <= 0; else q <= d;"};
+  for (size_t n = 0; n < std::size(refused); ++n) {
+    SCOPED_TRACE(refused[n]);
+    auto* library = NLLibrary::create(library_->getDB(), NLName("NOCALL" + std::to_string(n)));
+    SNLSVConstructor refusing(library);
+    expectUnsupportedConstruct(refusing,
+        writeSVTestFile("condition_call_refused_" + std::to_string(n),
+                        head + "  " + refused[n] + "\nendmodule\n"),
+        {"condition net"});
+  }
+
+  // A call that is built, one that cannot matter and one that guards no
+  // assignment.
+  const char* kept[] = {
+      "if (rst) q <= 0; else if (any(v)) q <= 1;",
+      "if (rst) q <= 0; else if ($countones(v) == 1) q <= 1;",
+      "if (rst) q <= 0; else if (1'b0 && $onehot(v)) q <= 1;",
+      "begin q <= d; if ($onehot(v)) $display(\"one\"); end"};
+  for (size_t n = 0; n < std::size(kept); ++n) {
+    SCOPED_TRACE(kept[n]);
+    auto* library = NLLibrary::create(library_->getDB(), NLName("CALL" + std::to_string(n)));
+    SNLSVConstructor(library).construct(
+        writeSVTestFile("condition_call_kept_" + std::to_string(n),
+                        head + "  " + kept[n] + "\nendmodule\n"));
     EXPECT_NE(nullptr, library->getSNLDesign(NLName("top")));
   }
 }
