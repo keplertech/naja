@@ -1649,7 +1649,7 @@ bool SNLSVConstructorImpl::emitSequentialConditionalAssignment(
         break;
       }
     }
-    candidateResetNet = resolveAsyncResetEventNet(design, *asyncResetEventExpr);
+    candidateResetNet = resolveEdgeEventNet(design, *asyncResetEventExpr);
     if (candidateResetNet) {
       if (*asyncResetEventEdge == slang::ast::EdgeKind::NegEdge &&
           resetToZero &&
@@ -3623,7 +3623,7 @@ std::optional<bool> SNLSVConstructorImpl::getControlConditionActiveLevel(
   return std::nullopt;
 }
 
-SNLBitNet* SNLSVConstructorImpl::resolveAsyncResetEventNet(
+SNLBitNet* SNLSVConstructorImpl::resolveEdgeEventNet(
   SNLDesign* design,
   const Expression& expr) {
   if (auto* bit = getSingleBitNet(resolveExpressionNet(design, expr))) {

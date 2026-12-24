@@ -993,7 +993,7 @@ void SNLSVConstructorImpl::createSequentialLogic(SNLDesign* design, const Instan
       auto clockEvent = getSequentialClockEventInfo(*timing, stmt);
       if (clockEvent) {
         clockEdge = clockEvent->edge;
-        clkNet = getSingleBitNet(resolveExpressionNet(design, *clockEvent->expr));
+        clkNet = resolveEdgeEventNet(design, *clockEvent->expr);
         const auto* clockExpr = stripConversions(*clockEvent->expr);
         if (!clkNet && clockExpr &&
             clockExpr->kind == slang::ast::ExpressionKind::MemberAccess &&
@@ -1361,7 +1361,7 @@ void SNLSVConstructorImpl::createSequentialLogic(SNLDesign* design, const Instan
     }
     if (chain.resetCond && asyncResetEventExpr && asyncResetEventEdge && !resetBits.empty()) {
       auto* candidateResetNet =
-        resolveAsyncResetEventNet(design, *asyncResetEventExpr);
+        resolveEdgeEventNet(design, *asyncResetEventExpr);
       if (candidateResetNet) {
         if (*asyncResetEventEdge == slang::ast::EdgeKind::NegEdge &&
             resetToZero &&
