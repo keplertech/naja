@@ -919,6 +919,22 @@ bool SNLSVConstructorImpl::tryApplyOutputFunctionCallForLhs(
   return true;
 }
 
+bool SNLSVConstructorImpl::subtreeLeavesAlone(
+  const Statement& stmt,
+  const Expression& lhsExpr,
+  CombinationalSubtreeSummaryCache& cache,
+  const std::unordered_set<const slang::ast::ValueSymbol*>* ignoredSymbols,
+  const std::unordered_set<const slang::ast::ValueSymbol*>* replaySymbols) const {
+  const slang::ast::ValueSymbol* trackedSymbol = nullptr;
+  if (!tryGetRootValueSymbolReference(lhsExpr, trackedSymbol)) return false;
+  const auto& summary = getOrComputeCombinationalSubtreeSummary(stmt, cache, ignoredSymbols);
+  return !summary.hasUnknownEffects && !summary.mayBreak &&
+    !summary.affectedSymbols.contains(trackedSymbol) &&
+    (!replaySymbols || std::none_of(
+      summary.affectedSymbols.begin(), summary.affectedSymbols.end(),
+      [&](const auto* symbol) { return replaySymbols->contains(symbol); }));
+}
+
 bool SNLSVConstructorImpl::applyCombinationalStatementForLhs(
   SNLDesign* design,
   const Statement& stmt,
@@ -936,27 +952,9 @@ bool SNLSVConstructorImpl::applyCombinationalStatementForLhs(
   if (!current) {
     return true; // LCOV_EXCL_LINE
   }
-  if (subtreeSummaryCache) {
-    const slang::ast::ValueSymbol* trackedSymbol = nullptr;
-    if (tryGetRootValueSymbolReference(lhsExpr, trackedSymbol)) {
-      const auto& subtreeSummary = getOrComputeCombinationalSubtreeSummary(
-        *current,
-        *subtreeSummaryCache,
-        ignoredSymbols);
-      const bool affectsTrackedSymbol = subtreeSummary.affectedSymbols.contains(trackedSymbol);
-      const bool affectsReplaySymbol =
-        replaySymbols &&
-        std::any_of(
-          subtreeSummary.affectedSymbols.begin(),
-          subtreeSummary.affectedSymbols.end(),
-          [&](const auto* symbol) { return replaySymbols->contains(symbol); });
-      if (!subtreeSummary.hasUnknownEffects &&
-          !subtreeSummary.mayBreak &&
-          !affectsTrackedSymbol &&
-          !affectsReplaySymbol) {
-        return true;
-      }
-    }
+  if (subtreeSummaryCache && subtreeLeavesAlone(
+        *current, lhsExpr, *subtreeSummaryCache, ignoredSymbols, replaySymbols)) {
+    return true;
   }
   if (isIgnorableSequentialTimingStatement(*current)) {
     return true;
@@ -996,6 +994,15 @@ bool SNLSVConstructorImpl::applyCombinationalStatementForLhs(
   if (current->kind == slang::ast::StatementKind::ForLoop ||
       current->kind == slang::ast::StatementKind::ForeachLoop) {
     const auto& forStmt = *current;
+    const slang::ast::ValueSymbol* trackedSymbol = nullptr;
+    if (activeProceduralReplayEnv_ && replaySymbols &&
+        tryGetRootValueSymbolReference(lhsExpr, trackedSymbol) && loopExitsOnSignal(forStmt)) {
+      const LoopReplay loopReplay {
+        *trackedSymbol, ignoredSymbols, subtreeSummaryCache, preserveAssignmentScheduling,
+        failureReason};
+      return replayFunctionLoopTransfers(
+        design, forStmt, lhsExpr, lhsBits, dataBits, *replaySymbols, true, &loopReplay);
+    }
     const auto mark = functionFailures_.size();
     const bool unrolled = unrollStaticLoopStatement(
       forStmt,
@@ -1043,10 +1050,21 @@ bool SNLSVConstructorImpl::applyCombinationalStatementForLhs(
         activeProceduralReplayLHS_ = savedActiveProceduralReplayLHS;
         activeProceduralReplayBits_ = savedActiveProceduralReplayBits;
       });
-      conditionBit = resolveCombinationalConditionNet(
-        design,
-        *condStmt.conditions[0].expr,
-        &conditionFailureReason);
+      // All the clauses of `a &&& b matches p` hold (IEEE 1800-2017, 12.6.2).
+      for (const auto& condition : condStmt.conditions) {
+        auto* clause = condition.pattern
+          ? resolvePatternConditionNet(
+              design, *condition.expr, condition.pattern, "cond", getSourceRange(*condition.expr))
+          : resolveCombinationalConditionNet(design, *condition.expr, &conditionFailureReason);
+        if (!clause) {
+          if (condition.pattern) conditionFailureReason = "unsupported pattern in a condition";
+          failureReason = conditionFailureReason;
+          return false;
+        }
+        conditionBit = conditionBit ? getSingleBitNet(createBinaryGate(
+          design, NLDB0::GateType(NLDB0::GateType::And), conditionBit, clause, nullptr,
+          getSourceRange(*condition.expr))) : clause;
+      }
     }
     if (!conditionBit) {
       failureReason = conditionFailureReason;
@@ -1876,27 +1894,77 @@ std::vector<bool> SNLSVConstructorImpl::makeProceduralAssignedBitMask(
   const Expression& lhsExpr,
   const std::vector<SNLBitNet*>& lhsBits,
   const std::unordered_set<const slang::ast::ValueSymbol*>* ignoredSymbols,
-  bool requireDefiniteAssignment) {
+  bool requireDefiniteAssignment,
+  DefiniteLoopState* loopState) {
   std::vector<bool> assignedMask(lhsBits.size(), false);
   const auto* current = unwrapStatement(stmt);
-  auto mergeStatement = [&](const Statement& child) {
-    const auto childMask = makeProceduralAssignedBitMask(
-      design, child, lhsExpr, lhsBits, ignoredSymbols, requireDefiniteAssignment);
-    for (size_t bit = 0; bit < assignedMask.size(); ++bit) {
-      assignedMask[bit] = assignedMask[bit] || childMask[bit];
-    }
+  const auto unite = [](std::vector<bool>& mask, const std::vector<bool>& other) {
+    for (size_t bit = 0; bit < mask.size(); ++bit) mask[bit] = mask[bit] || other[bit];
   };
+  const auto intersect = [](std::vector<bool>& mask, const std::vector<bool>& other) {
+    for (size_t bit = 0; bit < mask.size(); ++bit) mask[bit] = mask[bit] && other[bit];
+  };
+  const auto entry = loopState ? loopState->before : std::vector<bool>{};
+  // The mask of one branch, and whether every path of it leaves the loop.
+  auto branchMask = [&](const Statement& child) {
+    if (loopState) loopState->before = entry;
+    setCurrentForLoopBreakRequested(false);
+    auto mask = makeProceduralAssignedBitMask(
+      design, child, lhsExpr, lhsBits, ignoredSymbols, requireDefiniteAssignment, loopState);
+    const bool leaves = isCurrentForLoopBreakRequested();
+    setCurrentForLoopBreakRequested(false);
+    return std::make_pair(std::move(mask), leaves);
+  };
+  auto mergeStatement = [&](const Statement& child) {
+    if (loopState) {
+      loopState->before = entry;
+      unite(loopState->before, assignedMask);
+    }
+    unite(assignedMask, makeProceduralAssignedBitMask(
+      design, child, lhsExpr, lhsBits, ignoredSymbols, requireDefiniteAssignment, loopState));
+  };
+  // A jump leaves the statements after it to the other paths. As the Java
+  // Language Specification does (chapter 16, "Definite Assignment"), take every
+  // bit as assigned after it, and keep what is assigned where it lands.
+  if (loopState && (current->kind == slang::ast::StatementKind::Break ||
+                    current->kind == slang::ast::StatementKind::Continue)) {
+    const bool leaves = current->kind == slang::ast::StatementKind::Break;
+    intersect(leaves ? loopState->atExit : loopState->atContinue, entry);
+    if (leaves) requestCurrentForLoopBreak();
+    assignedMask.assign(assignedMask.size(), true);
+    return assignedMask;
+  }
   // Resolve loop-dependent selections while the iteration context is live.
   if (current->kind == slang::ast::StatementKind::ForLoop ||
       current->kind == slang::ast::StatementKind::ForeachLoop) {
     const auto& loop = *current;
+    const std::vector<bool> all(lhsBits.size(), true);
+    DefiniteLoopState state{assignedMask, all, all};
+    const bool exits = requireDefiniteAssignment && loopExitsOnSignal(loop);
+    const auto* condition = loop.kind == slang::ast::StatementKind::ForLoop &&
+        loop.as<slang::ast::ForLoopStatement>().loopVars.size() <= 1
+      ? loop.as<slang::ast::ForLoopStatement>().stopExpr : nullptr;
     std::string reason;
     if (!unrollStaticLoopStatement(loop, [&]() {
-          mergeStatement(getStaticLoopBody(loop));
+          if (!exits) {
+            unite(assignedMask, makeProceduralAssignedBitMask(design, getStaticLoopBody(loop),
+              lhsExpr, lhsBits, ignoredSymbols, requireDefiniteAssignment));
+            return true;
+          }
+          if (condition && !getForLoopConditionValue(*condition,
+                *activeForLoopConstants_.back().first, activeForLoopConstants_.back().second)) {
+            intersect(state.atExit, assignedMask);
+          }
+          state.before = assignedMask;
+          state.atContinue = all;
+          unite(assignedMask, makeProceduralAssignedBitMask(design, getStaticLoopBody(loop),
+            lhsExpr, lhsBits, ignoredSymbols, true, &state));
+          intersect(assignedMask, state.atContinue);
           return true;
-        }, reason)) {
+        }, reason, {}, true)) {
       std::fill(assignedMask.begin(), assignedMask.end(), true); // LCOV_EXCL_LINE: Loop collection / replay rejects non-unrollable loops before mask construction.
     }
+    if (exits) intersect(assignedMask, state.atExit);
     return assignedMask;
   }
   if (current->kind == slang::ast::StatementKind::List) {
@@ -1915,18 +1983,13 @@ std::vector<bool> SNLSVConstructorImpl::makeProceduralAssignedBitMask(
       if (value) mergeStatement(conditional.ifTrue);
       else if (conditional.ifFalse) mergeStatement(*conditional.ifFalse);
     } else {
-      mergeStatement(conditional.ifTrue);
-      if (requireDefiniteAssignment) {
-        const auto falseMask = conditional.ifFalse
-          ? makeProceduralAssignedBitMask(
-              design, *conditional.ifFalse, lhsExpr, lhsBits, ignoredSymbols, true)
-          : std::vector<bool>(lhsBits.size(), false);
-        for (size_t bit = 0; bit < assignedMask.size(); ++bit) {
-          assignedMask[bit] = assignedMask[bit] && falseMask[bit];
-        }
-      } else if (conditional.ifFalse) {
-        mergeStatement(*conditional.ifFalse);
-      }
+      bool leaves = false;
+      std::tie(assignedMask, leaves) = branchMask(conditional.ifTrue);
+      auto [falseMask, falseLeaves] = conditional.ifFalse ? branchMask(*conditional.ifFalse) :
+        std::make_pair(std::vector<bool>(lhsBits.size(), false), false);
+      if (requireDefiniteAssignment) intersect(assignedMask, falseMask);
+      else unite(assignedMask, falseMask);
+      setCurrentForLoopBreakRequested(leaves && falseLeaves);
     }
     return assignedMask;
   }
@@ -1975,17 +2038,17 @@ std::vector<bool> SNLSVConstructorImpl::makeProceduralAssignedBitMask(
         fallback = caseStmt.items.back().stmt;
       }
       if (!fallback) return assignedMask;
-      mergeStatement(*fallback);
+      bool leaves = false;
+      std::tie(assignedMask, leaves) = branchMask(*fallback);
       for (const auto& item : caseStmt.items) {
-        const auto itemMask = makeProceduralAssignedBitMask(
-          design, *item.stmt, lhsExpr, lhsBits, ignoredSymbols, true);
-        for (size_t bit = 0; bit < assignedMask.size(); ++bit) {
-          assignedMask[bit] = assignedMask[bit] && itemMask[bit];
-        }
+        const auto [itemMask, itemLeaves] = branchMask(*item.stmt);
+        intersect(assignedMask, itemMask);
+        leaves = leaves && itemLeaves;
       }
+      setCurrentForLoopBreakRequested(leaves);
     } else {
-      for (const auto& item : caseStmt.items) mergeStatement(*item.stmt);
-      if (caseStmt.defaultCase) mergeStatement(*caseStmt.defaultCase);
+      for (const auto& item : caseStmt.items) unite(assignedMask, branchMask(*item.stmt).first);
+      if (caseStmt.defaultCase) unite(assignedMask, branchMask(*caseStmt.defaultCase).first);
     }
     return assignedMask;
   }
@@ -2259,7 +2322,7 @@ bool SNLSVConstructorImpl::isPureProceduralValue(const Expression& expression) {
               if (!unrollStaticLoopStatement(statement, [&]() {
                     getStaticLoopBody(statement).visit(visitor);
                     return pure;
-                  }, reason)) pure = false;
+                  }, reason, {}, true)) pure = false;
               return;
             }
             switch (statement.kind) {
@@ -2271,6 +2334,7 @@ bool SNLSVConstructorImpl::isPureProceduralValue(const Expression& expression) {
               case slang::ast::StatementKind::ExpressionStatement:
               case slang::ast::StatementKind::Return:
               case slang::ast::StatementKind::Break:
+              case slang::ast::StatementKind::Continue:
                 visitor.visitDefault(statement);
                 break;
               default: pure = false; break;

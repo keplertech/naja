@@ -9819,18 +9819,18 @@ endmodule
 
 TEST_F(
   SNLSVConstructorTestSimple,
-  parseContinuousAssignConfigRangeCheckFunctionNonBinaryStopExprUnsupported) {
+  parseContinuousAssignConfigRangeCheckFunctionNonBinaryStopExprSupported) {
   SNLSVConstructor constructor(library_);
   std::filesystem::path outPath(SNL_SV_DUMPER_TEST_PATH);
   outPath =
-    outPath / "continuous_assign_config_range_check_function_non_binary_stop_expr_unsupported";
+    outPath / "continuous_assign_config_range_check_function_non_binary_stop_expr_supported";
   if (std::filesystem::exists(outPath)) {
     std::filesystem::remove_all(outPath);
   }
   std::filesystem::create_directory(outPath);
 
   const auto svPath =
-    outPath / "continuous_assign_config_range_check_function_non_binary_stop_expr_unsupported.sv";
+    outPath / "continuous_assign_config_range_check_function_non_binary_stop_expr_supported.sv";
   std::ofstream svFile(svPath);
   ASSERT_TRUE(svFile.good());
   svFile
@@ -9857,7 +9857,7 @@ TEST_F(
   endfunction
 endpackage
 
-module continuous_assign_config_range_check_function_non_binary_stop_expr_unsupported(
+module continuous_assign_config_range_check_function_non_binary_stop_expr_supported(
   input logic [63:0] addr,
   output logic inside_o
 );
@@ -9872,11 +9872,12 @@ endmodule
 )";
   svFile.close();
 
-  expectUnsupportedConstruct(
-    constructor,
-    svPath,
-    {"unsupported for-loop stop expression (expected binary comparison)",
-     "is not supported in function \'cfg_pkg::is_inside_nonidempotent_regions\'"});
+  constructor.construct(svPath);
+  auto* top = library_->getSNLDesign(
+    NLName("continuous_assign_config_range_check_function_non_binary_stop_expr_supported"));
+  ASSERT_NE(nullptr, top);
+  // The condition is 0 before the first turn.
+  EXPECT_FALSE(evaluateFunctionResultBit(top, top->getScalarTerm(NLName("inside_o"))->getNet(), 0));
 }
 
 TEST_F(
@@ -26933,11 +26934,11 @@ endmodule
 
 TEST_F(
   SNLSVConstructorTestSimple,
-  parseSequentialMultiAssignmentFlatResetThenGuardedDirectSupported) {
+  parseSequentialMultiAssignmentFlatResetThenGuardedDirectUnsupported) {
   SNLSVConstructor constructor(library_);
   const auto svPath = writeSVTestFile(
-    "seq_multi_assignment_flat_reset_then_guarded_direct_supported",
-    R"(module seq_multi_assignment_flat_reset_then_guarded_direct_supported(
+    "seq_multi_assignment_flat_reset_then_guarded_direct_unsupported",
+    R"(module seq_multi_assignment_flat_reset_then_guarded_direct_unsupported(
   input  logic clk,
   input  logic rst,
   input  logic en,
@@ -26959,15 +26960,9 @@ TEST_F(
 endmodule
 )");
 
-  constructor.construct(svPath);
-
-  auto top = library_->getSNLDesign(
-    NLName("seq_multi_assignment_flat_reset_then_guarded_direct_supported"));
-  ASSERT_NE(top, nullptr);
-
-  EXPECT_EQ(2u, countDFFBits(top));
-  EXPECT_EQ(1u, countDFFRBits(top));
-  EXPECT_EQ(3u, countMux2Instances(top));
+  // The edge of `rst` also loads `q` and `u` when `en` is 1.
+  expectUnsupportedConstruct(
+    constructor, svPath, {"unable to preserve asynchronous reset for 'q'"});
 }
 
 TEST_F(
@@ -30564,7 +30559,7 @@ module runtime_bound(input logic clk, input int limit, output logic q);
 endmodule
 )");
   SNLSVConstructor constructor(library_);
-  expectUnsupportedConstruct(constructor, source, {"statement does not contain assignments"});
+  expectUnsupportedConstruct(constructor, source, {"not known to end after 4096 turns"});
 }
 
 TEST_F(SNLSVConstructorTestSimple, sequentialZeroIterationCounterInitializerHasSideEffects) {
@@ -37103,11 +37098,11 @@ endmodule
 }
 
 TEST_F(SNLSVConstructorTestSimple,
-       parseSequentialTimingEventListPatternConjunctionSupported) {
+       parseSequentialTimingEventListPatternConjunctionUnsupported) {
   SNLSVConstructor constructor(library_);
   const auto svPath = writeSVTestFile(
-    "seq_timing_event_list_pattern_conjunction_supported",
-    R"(module seq_timing_event_list_pattern_conjunction_supported(
+    "seq_timing_event_list_pattern_conjunction_unsupported",
+    R"(module seq_timing_event_list_pattern_conjunction_unsupported(
   input  logic clk_i,
   input  logic rst_i,
   input  logic mode_i,
@@ -37123,12 +37118,9 @@ TEST_F(SNLSVConstructorTestSimple,
 endmodule
 )");
 
-  constructor.construct(svPath);
-
-  auto* top = library_->getSNLDesign(
-    NLName("seq_timing_event_list_pattern_conjunction_supported"));
-  ASSERT_NE(nullptr, top);
-  EXPECT_EQ(1u, countPrimitiveBits(top, isSequentialDFFPrimitive));
+  // The edge of `rst_i` loads `d_i` when `mode_i` is 0.
+  expectUnsupportedConstruct(
+    constructor, svPath, {"unable to preserve asynchronous reset for 'q_o'"});
 }
 
 TEST_F(SNLSVConstructorTestSimple,
@@ -47598,5 +47590,280 @@ endmodule
     memo[top->getScalarNet(NLName("held"))] = enabled ? bool(input & 16u) : previous;
     EXPECT_EQ(enabled ? bool(input & 16u) : previous,
       evaluateFunctionResultBit(top, top->getScalarNet(NLName("y")), input, 0, &memo));
+  }
+}
+
+// The output of a block with a loop whose turns, or what a turn runs, depend on
+// a signal (IEEE 1800-2017, 12.7.1 and 12.8), for each value of the input.
+TEST_F(SNLSVConstructorTestSimple, loopsThatEndOnASignal) {
+  struct Case {
+    const char* name;
+    const char* body;
+    std::function<unsigned(unsigned)> expected;
+  };
+  const auto lowestOne = [](unsigned a) {
+    unsigned index = 0;
+    while (index < 6 && !((a >> index) & 1u)) ++index;
+    return index;
+  };
+  const auto zeros = [](unsigned a, unsigned width) {
+    unsigned count = 0;
+    for (unsigned index = 0; index < width; ++index) count += !((a >> index) & 1u);
+    return count;
+  };
+  const Case cases[] = {
+    {"bound", "always_comb begin y = 0; for (int i = 0; i < a[2:0]; i++) y = y + 1; end",
+     [](unsigned a) { return a & 7u; }},
+    {"bound_expression",
+     "always_comb begin y = 0; for (int i = 0; i <= a[1:0] + a[3:2]; i++) y = y + 2; end",
+     [](unsigned a) { return 2 * ((a & 3u) + ((a >> 2) & 3u) + 1); }},
+    {"bound_down", "always_comb begin y = 0; for (int i = 6; i > a[2:0]; i--) y[i] = 1; end",
+     [](unsigned a) {
+       unsigned y = 0;
+       for (unsigned index = 6; index > (a & 7u); --index) y |= 1u << index;
+       return y;
+     }},
+    {"bound_choice",
+     "always_comb begin y = 0; for (int i = 0; i < (a[0] ? 5 : 2); i++) y = y + 1; end",
+     [](unsigned a) { return (a & 1u) ? 5u : 2u; }},
+    {"break",
+     "always_comb begin y = 6; for (int i = 0; i < 6; i++) if (a[i]) begin y = i; break; end end",
+     lowestOne},
+    {"break_first",
+     "always_comb begin y = 0; for (int i = 0; i < 6; i++) begin if (a[i]) break; y = y + 1; end end",
+     lowestOne},
+    {"break_foreach",
+     "always_comb begin y = 6; foreach (a[i]) if (i < 6 && a[i]) y = i; "
+     "foreach (a[i]) if (a[i]) begin y = i; break; end end",
+     [](unsigned a) {
+       for (unsigned index = 6; index-- > 0;) if ((a >> index) & 1u) return index;
+       return 6u;
+     }},
+    {"break_in_case",
+     "always_comb begin y = 0; for (int i = 0; i < 3; i++) begin "
+     "case (a[2*i +: 2]) 0: y = y + 1; 1: break; default: ; endcase y = y + 4; end end",
+     [](unsigned a) {
+       unsigned y = 0;
+       for (unsigned index = 0; index < 3; ++index) {
+         const unsigned part = (a >> (2 * index)) & 3u;
+         if (part == 1) break;
+         y += part == 0 ? 5 : 4;
+       }
+       return y;
+     }},
+    {"continue",
+     "always_comb begin y = 0; for (int i = 0; i < 6; i++) begin if (a[i]) continue; y = y + 1; end end",
+     [&](unsigned a) { return zeros(a, 6); }},
+    {"continue_and_break",
+     "always_comb begin y = 0; for (int i = 0; i < 5; i++) begin "
+     "if (a[i]) continue; if (a[5]) break; y = y + 1; end end",
+     [&](unsigned a) { return (a & 32u) ? 0u : zeros(a, 5); }},
+    {"flag",
+     "logic found; always_comb begin found = 0; y = 0; "
+     "for (int i = 0; i < 6 && !found; i++) begin found = a[i]; y = i; end end",
+     [&](unsigned a) { return std::min(lowestOne(a), 5u); }},
+    {"index_after",
+     "int i; always_comb begin for (i = 0; i < 6; i++) if (a[i]) break; y = i; end",
+     lowestOne},
+    {"nested",
+     "always_comb begin y = 0; for (int i = 0; i < 3; i++) for (int j = 0; j < 2; j++) begin "
+     "if (a[2*i + j]) break; y = y + 1; end end",
+     [](unsigned a) {
+       unsigned y = 0;
+       for (unsigned i = 0; i < 3; ++i) {
+         for (unsigned j = 0; j < 2 && !((a >> (2 * i + j)) & 1u); ++j) ++y;
+       }
+       return y;
+     }},
+    {"two_indexes",
+     "always_comb begin y = 0; for (int i = 0, j = 5; i < j; i++, j--) begin "
+     "if (a[i] != a[j]) break; y = y + 1; end end",
+     [](unsigned a) {
+       unsigned y = 0;
+       while (y < 3 && ((a >> y) & 1u) == ((a >> (5 - y)) & 1u)) ++y;
+       return y;
+     }},
+    {"task_call",
+     "task automatic fill(input logic [5:0] v, output logic [6:0] o); o = 0; "
+     "for (int i = 0; i < 6; i++) begin if (v[i]) break; o[i] = 1; end endtask "
+     "always_comb fill(a, y);",
+     [&](unsigned a) { return (1u << lowestOne(a)) - 1; }},
+    {"written_in_every_way_out",
+     "always_comb for (int i = 0; i < 2; i++) begin if (a[i]) begin y = i + 1; break; end y = 0; end",
+     [](unsigned a) { return (a & 1u) ? 1u : (a & 2u) ? 2u : 0u; }},
+  };
+  for (const auto& test : cases) {
+    SCOPED_TRACE(test.name);
+    const auto name = std::string("signal_loop_") + test.name;
+    const auto source = writeSVTestFile(name, "module " + name +
+      "(input logic [5:0] a, output logic [6:0] y); " + test.body + "\nendmodule\n");
+    SNLSVConstructor(library_).construct(source);
+    auto* top = library_->getSNLDesign(NLName(name));
+    ASSERT_NE(nullptr, top);
+    EXPECT_EQ(0u, countPrimitiveInstances(top, [](const SNLDesign* model) {
+      return NLDB0::isDLatch(model);
+    }));
+    for (unsigned input = 0; input < 64; ++input) {
+      unsigned value = 0;
+      std::unordered_map<SNLBitNet*, std::optional<bool>> memo;
+      for (auto* bit : top->getBusTerm(NLName("y"))->getBits()) {
+        value |= unsigned(evaluateFunctionResultBit(top, bit->getNet(), input, 0, &memo))
+          << bit->getBit();
+      }
+      ASSERT_EQ(test.expected(input) & 127u, value) << "input " << input;
+    }
+  }
+}
+
+TEST_F(SNLSVConstructorTestSimple, loopThatLeavesAnOutputUnassignedInfersALatch) {
+  const auto source = writeSVTestFile("signal_loop_latch", R"(
+module signal_loop_latch(input logic [5:0] a, output logic y);
+  always_latch
+    for (int i = 0; i < 2; i++) begin
+      if (a[i]) break;
+      y = a[i + 2];
+      if (a[4]) continue;
+      y = a[5];
+    end
+endmodule
+)");
+  SNLSVConstructor(library_).construct(source);
+  auto* top = library_->getSNLDesign(NLName("signal_loop_latch"));
+  ASSERT_NE(nullptr, top);
+  SNLInstance* latch = nullptr;
+  for (auto* instance : top->getInstances()) {
+    if (NLDB0::isDLatch(instance->getModel())) { ASSERT_EQ(nullptr, latch); latch = instance; }
+  }
+  ASSERT_NE(nullptr, latch);
+  for (unsigned input = 0; input < 64; ++input) {
+    const auto bit = [&](unsigned index) { return bool((input >> index) & 1u); };
+    std::unordered_map<SNLBitNet*, std::optional<bool>> memo;
+    EXPECT_EQ(!bit(0), evaluateFunctionResultBit(top,
+      latch->getInstTerm(NLDB0::getDLatchEnable())->getNet(), input, 0, &memo));
+    if (!bit(0)) {
+      const bool data = bit(4) ? bit(bit(1) ? 2 : 3) : bit(5);
+      EXPECT_EQ(data, evaluateFunctionResultBit(top,
+        latch->getInstTerm(NLDB0::getDLatchData())->getNet(), input, 0, &memo));
+    }
+  }
+}
+
+TEST_F(SNLSVConstructorTestSimple, loopsThatAreRefused) {
+  const std::vector<std::tuple<const char*, const char*, const char*>> cases = {
+    {"no_bound", "always_comb begin y = 0; for (int i = 0; i != a; i++) y = y + 1; end",
+     "not known to end after 4096 turns"},
+    {"index_written",
+     "always_comb begin y = 0; for (int i = 0; i < 6; i++) if (a[i]) i = 5; else y = y + 1; end",
+     "for-loop that writes its index 'i' in its body"},
+    {"index_written_with_others",
+     "logic t; always_comb begin y = 0; "
+     "for (int i = 0; i < 6; i++) begin if (a[i]) {t, i} = 33'd5; y = y + 1; end end",
+     "for-loop that writes its index 'i' in its body"},
+    {"index_outside_a_latch",
+     "int i; always_latch for (i = 0; i < 6; i++) begin if (a[i]) break; y[i] = 1; end",
+     "loop that ends on a signal and has its index declared outside it"},
+  };
+  for (const auto& [name, body, reason] : cases) {
+    SCOPED_TRACE(name);
+    const auto top = std::string("refused_loop_") + name;
+    const auto source = writeSVTestFile(top, "module " + top +
+      "(input logic [5:0] a, output logic [6:0] y); " + body + "\nendmodule\n");
+    SNLSVConstructor constructor(library_);
+    expectUnsupportedConstruct(constructor, source, {reason});
+  }
+}
+
+// All the clauses of an `if` hold (IEEE 1800-2017, 12.6.2).
+TEST_F(SNLSVConstructorTestSimple, conditionWithSeveralClauses) {
+  const auto source = writeSVTestFile("several_clauses", R"(
+module several_clauses(input logic clk, input logic [5:0] a, output logic y, output logic q);
+  always_comb if (a[0] &&& a[1] matches 1'b1 &&& a[2]) y = a[3]; else y = a[4];
+  always_ff @(posedge clk) if (a[0] &&& a[1]) q <= 1;
+endmodule
+)");
+  SNLSVConstructor(library_).construct(source);
+  auto* top = library_->getSNLDesign(NLName("several_clauses"));
+  ASSERT_NE(nullptr, top);
+  SNLInstance* flop = nullptr;
+  for (auto* instance : top->getInstances()) {
+    if (isSequentialDFFPrimitive(instance->getModel())) flop = instance;
+  }
+  ASSERT_NE(nullptr, flop);
+  auto* data = flop->getInstTerm(NLDB0::getDFFData());
+  ASSERT_NE(nullptr, data);
+  auto* output = top->getScalarTerm(NLName("q"))->getNet();
+  for (unsigned input = 0; input < 32; ++input) {
+    EXPECT_EQ(bool(input & ((input & 7u) == 7u ? 8u : 16u)), evaluateFunctionResultBit(
+      top, top->getScalarTerm(NLName("y"))->getNet(), input));
+    std::unordered_map<SNLBitNet*, std::optional<bool>> memo{{output, false}};
+    EXPECT_EQ((input & 3u) == 3u, evaluateFunctionResultBit(top, data->getNet(), input, 0, &memo));
+  }
+}
+
+// Either edge runs the block (IEEE 1800-2017, 9.4.2.1). It is a register with
+// an asynchronous reset or set when it gives a constant while the second signal
+// is active, in whatever way it is written.
+TEST_F(SNLSVConstructorTestSimple, blocksOnTwoEdges) {
+  struct Case {
+    const char* name;
+    const char* body;
+    size_t resets, lowResets, sets;
+  };
+  const Case built[] = {
+    {"choice", "always_ff @(posedge clk or negedge rn) q <= rn ? d : 2'b00;", 0, 2, 0},
+    {"choice_clock_second", "always_ff @(negedge rn or posedge clk) q <= !rn ? 2'b00 : d;", 0, 2, 0},
+    {"high_choice", "always_ff @(posedge clk or posedge rst) q <= rst ? 2'b00 : d;", 2, 0, 0},
+    {"high_mixed", "always_ff @(posedge clk or posedge rst) q <= rst ? 2'b01 : d;", 1, 0, 1},
+    {"or_clear",
+     "always_ff @(posedge clk or negedge rn) if (!rn || en) q <= 0; else q <= d;", 0, 2, 0},
+    {"last_word",
+     "always_ff @(posedge clk or posedge rst) begin q <= d; if (rst) q <= 0; end", 2, 0, 0},
+    {"case_item",
+     "always_ff @(posedge clk or posedge rst) case (rst) 1'b1: q <= 0; default: q <= d; endcase",
+     2, 0, 0},
+    {"loop_with_break",
+     "always_ff @(posedge clk or negedge rn) for (int i = 0; i < 2; i++) begin "
+     "if (en && rn) break; q[i] <= rn & d[i]; end", 0, 2, 0},
+  };
+  const auto text = [](const std::string& name, const char* body) {
+    return "module " + name + "(input logic clk, rst, rn, en, input logic [1:0] d, "
+      "output logic [1:0] q); " + body + "\nendmodule\n";
+  };
+  for (const auto& test : built) {
+    SCOPED_TRACE(test.name);
+    const auto name = std::string("two_edges_") + test.name;
+    SNLSVConstructor(library_).construct(writeSVTestFile(name, text(name, test.body)));
+    auto* top = library_->getSNLDesign(NLName(name));
+    ASSERT_NE(nullptr, top);
+    EXPECT_EQ(test.resets, countDFFRBits(top));
+    EXPECT_EQ(test.lowResets, countDFFRNBits(top));
+    EXPECT_EQ(test.sets, countDFFSBits(top));
+    EXPECT_EQ(2u, countPrimitiveBits(top, isSequentialDFFPrimitive));
+  }
+  const std::vector<std::tuple<const char*, const char*, const char*>> refused = {
+    {"no_test", "always_ff @(posedge clk or posedge rst) q <= d;",
+     "unable to preserve asynchronous reset for 'q'"},
+    {"wrong_level", "always_ff @(posedge clk or posedge rst) if (!rst) q <= 0; else q <= d;",
+     "unable to preserve asynchronous reset for 'q'"},
+    {"reset_with_condition",
+     "always_ff @(posedge clk or posedge rst) if (rst && en) q <= 0; else q <= d;",
+     "unable to preserve asynchronous reset for 'q'"},
+    {"both_edges", "always_ff @(posedge clk or negedge clk) q <= d;",
+     "a block on two edges needs an `if` on the active level of its reset or set"},
+    {"memory",
+     "logic [1:0] m [4]; assign q = m[d]; "
+     "always_ff @(posedge clk or negedge rn) if (en) m[d] <= d;",
+     "unable to preserve asynchronous reset for 'm'"},
+    {"whole_memory",
+     "logic [1:0] m [4]; logic [1:0] n [4]; assign q = m[d]; "
+     "always_comb begin n = m; if (en) n[d] = d; end "
+     "always_ff @(posedge clk or negedge rn) m <= n;",
+     "unable to preserve asynchronous reset for 'm'"},
+  };
+  for (const auto& [name, body, reason] : refused) {
+    SCOPED_TRACE(name);
+    const auto top = std::string("two_edges_refused_") + name;
+    SNLSVConstructor constructor(library_);
+    expectUnsupportedConstruct(constructor, writeSVTestFile(top, text(top, body)), {reason});
   }
 }

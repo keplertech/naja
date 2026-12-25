@@ -656,7 +656,8 @@ void SNLSVConstructorImpl::collectProceduralReplayDependencies(
   if (!current ||
       isIgnorableSequentialTimingStatement(*current) ||
       current->kind == slang::ast::StatementKind::Empty ||
-      current->kind == slang::ast::StatementKind::Break) {
+      current->kind == slang::ast::StatementKind::Break ||
+      current->kind == slang::ast::StatementKind::Continue) {
     return;
   }
 
@@ -675,10 +676,45 @@ void SNLSVConstructorImpl::collectProceduralReplayDependencies(
 
   if (current->kind == slang::ast::StatementKind::ForLoop ||
       current->kind == slang::ast::StatementKind::ForeachLoop) {
+    auto loopConditionSymbols = conditionSymbols;
+    if (loopExitsOnSignal(*current)) {
+      // What a turn assigns depends on every test that can end the loop or
+      // an earlier part of the turn.
+      auto conditions = slang::ast::makeVisitor(
+        [&](auto& visitor, const slang::ast::ConditionalStatement& conditional) {
+          for (const auto& condition : conditional.conditions) {
+            collectExpressionRootValueSymbols(*condition.expr, loopConditionSymbols);
+          }
+          visitor.visitDefault(conditional);
+        },
+        [&](auto& visitor, const slang::ast::CaseStatement& cases) {
+          collectExpressionRootValueSymbols(cases.expr, loopConditionSymbols);
+          for (const auto& item : cases.items) {
+            for (const auto* expr : item.expressions) {
+              collectExpressionRootValueSymbols(*expr, loopConditionSymbols);
+            }
+          }
+          visitor.visitDefault(cases);
+        });
+      getStaticLoopBody(*current).visit(conditions);
+      if (current->kind == slang::ast::StatementKind::ForLoop) {
+        const auto& loop = current->as<slang::ast::ForLoopStatement>();
+        if (loop.stopExpr) collectExpressionRootValueSymbols(*loop.stopExpr, loopConditionSymbols);
+        // So does an index that is read after the loop.
+        const Symbol* index = nullptr;
+        int64_t value = 0;
+        std::string unusedReason;
+        if (loop.loopVars.empty() && extractForLoopControl(loop, index, value, unusedReason) &&
+            index->kind == SymbolKind::Variable) {
+          dependencyMap[&index->as<slang::ast::ValueSymbol>()].insert(
+            loopConditionSymbols.begin(), loopConditionSymbols.end());
+        }
+      }
+    }
     collectProceduralReplayDependencies(
       getStaticLoopBody(*current),
       dependencyMap,
-      conditionSymbols,
+      loopConditionSymbols,
       ignoredSymbols);
     return;
   }
@@ -967,6 +1003,7 @@ const SNLSVConstructorImpl::CombinationalSubtreeSummary& SNLSVConstructorImpl::g
   if (current->kind == slang::ast::StatementKind::ForeachLoop) {
     mergeSummary(getOrComputeCombinationalSubtreeSummary(
       getStaticLoopBody(*current), cache, ignoredSymbols));
+    summary.mayBreak = false;
     return summary;
   }
 
@@ -985,6 +1022,7 @@ const SNLSVConstructorImpl::CombinationalSubtreeSummary& SNLSVConstructorImpl::g
     }
     mergeSummary(
       getOrComputeCombinationalSubtreeSummary(forStmt.body, cache, ignoredSymbols));
+    summary.mayBreak = false;
     return summary;
   }
 
@@ -1024,7 +1062,8 @@ const SNLSVConstructorImpl::CombinationalSubtreeSummary& SNLSVConstructorImpl::g
     return summary;
   }
 
-  if (current->kind == slang::ast::StatementKind::Break) {
+  if (current->kind == slang::ast::StatementKind::Break ||
+      current->kind == slang::ast::StatementKind::Continue) {
     summary.mayBreak = true;
     return summary;
   }
@@ -1373,7 +1412,8 @@ void SNLSVConstructorImpl::warnLargeUninferredMemoryAssignments(
   if (isIgnorableSequentialTimingStatement(*current) ||
       current->kind == slang::ast::StatementKind::Empty ||
       current->kind == slang::ast::StatementKind::VariableDeclaration ||
-      current->kind == slang::ast::StatementKind::Break) {
+      current->kind == slang::ast::StatementKind::Break ||
+      current->kind == slang::ast::StatementKind::Continue) {
     return;
   }
 
@@ -2452,6 +2492,248 @@ bool SNLSVConstructorImpl::applyForLoopStepExpression(
   return false;
 }
 
+// The least and the greatest value an expression can have, from the widths of
+// the signals it reads: an interval for each operand, then for each operator
+// (B. Blanchet and others, "A Static Analyzer for Large Safety-Critical
+// Software", PLDI 2003, arXiv cs/0701193, 6.2.1 and 6.3). A result that may not
+// fit the width of its expression (IEEE 1800-2017, 11.6) has every value of it.
+std::optional<std::pair<int64_t, int64_t>> SNLSVConstructorImpl::getExpressionValueRange(
+  const Expression& expr) const {
+  using Range = std::pair<int64_t, int64_t>;
+  const auto& type = expr.type->getCanonicalType();
+  if (!type.isIntegral() || type.getBitWidth() > 61) return std::nullopt;
+  const int64_t size = int64_t{1} << type.getBitWidth();
+  const Range all = type.isSigned() ? Range{-size / 2, size / 2 - 1} : Range{0, size - 1};
+  const auto fit = [&](int64_t low, int64_t high) -> Range {
+    if (low == high) {
+      const int64_t value = ((low % size) + size) % size;
+      return value > all.second ? Range{value - size, value - size} : Range{value, value};
+    }
+    return low >= all.first && high <= all.second ? Range{low, high} : all;
+  };
+  if (expr.kind == slang::ast::ExpressionKind::Conversion) {
+    const auto operand = getExpressionValueRange(
+      expr.as<slang::ast::ConversionExpression>().operand());
+    return operand ? fit(operand->first, operand->second) : all;
+  }
+  int64_t constant = 0;
+  if (getConstantInt64(expr, constant)) return fit(constant, constant);
+  if (expr.kind == slang::ast::ExpressionKind::ConditionalOp) {
+    const auto& choice = expr.as<slang::ast::ConditionalExpression>();
+    const auto left = getExpressionValueRange(choice.left());
+    const auto right = getExpressionValueRange(choice.right());
+    if (!left || !right) return all;
+    return fit(std::min(left->first, right->first), std::max(left->second, right->second));
+  }
+  if (expr.kind != slang::ast::ExpressionKind::BinaryOp) return all;
+  const auto& binary = expr.as<slang::ast::BinaryExpression>();
+  const auto left = getExpressionValueRange(binary.left());
+  const auto right = getExpressionValueRange(binary.right());
+  if (!left || !right) return all;
+  const bool positive = left->first >= 0 && right->first >= 0;
+  using Op = slang::ast::BinaryOperator;
+  switch (binary.op) {
+    case Op::Add:
+      return fit(left->first + right->first, left->second + right->second);
+    case Op::Subtract:
+      return fit(left->first - right->second, left->second - right->first);
+    case Op::Multiply:
+      if (!positive || (right->second && left->second > all.second / right->second)) return all;
+      return fit(left->first * right->first, left->second * right->second);
+    case Op::Divide:
+    case Op::Mod:
+    case Op::BinaryAnd:
+    case Op::LogicalShiftRight:
+    case Op::ArithmeticShiftRight:
+      // None of them gives more than its left operand.
+      return positive ? Range{0, left->second} : all;
+    default:
+      return all;
+  }
+}
+
+// The value of a loop condition when it is the same whatever the signals are.
+std::optional<bool> SNLSVConstructorImpl::getForLoopConditionValue(
+  const Expression& condition, const Symbol& loopSymbol, int64_t loopValue) const {
+  activeForLoopConstants_.emplace_back(&loopSymbol, loopValue);
+  const auto guard = slang::ScopeGuard([&]() { activeForLoopConstants_.pop_back(); });
+  const auto* stripped = stripConversions(condition);
+  if (stripped->kind == slang::ast::ExpressionKind::BinaryOp) {
+    using Op = slang::ast::BinaryOperator;
+    const auto& binary = stripped->as<slang::ast::BinaryExpression>();
+    if (binary.op == Op::LogicalAnd || binary.op == Op::LogicalOr) {
+      const bool decides = binary.op == Op::LogicalOr;
+      const auto left = getForLoopConditionValue(binary.left(), loopSymbol, loopValue);
+      const auto right = getForLoopConditionValue(binary.right(), loopSymbol, loopValue);
+      if (left == decides || right == decides) return decides;
+      return left && right ? std::optional<bool>(!decides) : std::nullopt;
+    }
+    const auto left = getExpressionValueRange(binary.left());
+    const auto right = getExpressionValueRange(binary.right());
+    if (left && right) {
+      const auto known = [](bool always, bool never) {
+        return always ? std::optional<bool>(true) :
+          never ? std::optional<bool>(false) : std::nullopt;
+      };
+      const bool below = left->second < right->first;
+      const bool above = left->first > right->second;
+      const bool same = left->first == left->second && *left == *right;
+      switch (binary.op) {
+        case Op::LessThan: return known(below, left->first >= right->second);
+        case Op::LessThanEqual: return known(left->second <= right->first, above);
+        case Op::GreaterThan: return known(above, left->second <= right->first);
+        case Op::GreaterThanEqual: return known(left->first >= right->second, below);
+        case Op::Equality: return known(same, below || above);
+        case Op::Inequality: return known(below || above, same);
+        default: break;
+      }
+    }
+  }
+  const auto range = getExpressionValueRange(condition);
+  if (range && range->first == 0 && range->second == 0) return false;
+  if (range && (range->first > 0 || range->second < 0)) return true;
+  return std::nullopt;
+}
+
+const SNLSVConstructorImpl::LoopBodyEffects& SNLSVConstructorImpl::getLoopBodyEffects(
+  const Statement& loop) const {
+  const auto [found, inserted] = loopBodyEffects_.try_emplace(&loop);
+  auto& effects = found->second;
+  if (!inserted) return effects;
+  std::vector<const Symbol*> conditions;
+  auto reads = slang::ast::makeVisitor(
+    [&](auto&, const slang::ast::ValueExpressionBase& value) {
+      const auto kind = value.symbol.kind;
+      if (kind != SymbolKind::Parameter && kind != SymbolKind::EnumValue) {
+        conditions.push_back(&value.symbol);
+      }
+    },
+    [&](auto& visitor, const slang::ast::CallExpression& call) {
+      if (!call.isSystemCall()) conditions.push_back(nullptr);
+      visitor.visitDefault(call);
+    });
+  auto exits = slang::ast::makeVisitor(
+    // The exits of a loop inside this one are its own.
+    [&](auto&, const slang::ast::ForLoopStatement&) {},
+    [&](auto&, const slang::ast::ForeachLoopStatement&) {},
+    [&](auto& visitor, const slang::ast::ConditionalStatement& conditional) {
+      const auto outer = conditions.size();
+      for (const auto& condition : conditional.conditions) {
+        condition.expr->visit(reads);
+        if (condition.pattern) conditions.push_back(nullptr);
+      }
+      conditional.ifTrue.visit(visitor);
+      if (conditional.ifFalse) conditional.ifFalse->visit(visitor);
+      conditions.resize(outer);
+    },
+    [&](auto& visitor, const slang::ast::CaseStatement& cases) {
+      conditions.push_back(nullptr);
+      for (const auto& item : cases.items) item.stmt->visit(visitor);
+      if (cases.defaultCase) cases.defaultCase->visit(visitor);
+      conditions.pop_back();
+    },
+    [&](auto&, const slang::ast::BreakStatement&) {
+      effects.exitConditionSymbols.insert(conditions.begin(), conditions.end());
+    },
+    [&](auto&, const slang::ast::ContinueStatement&) { effects.exitsOnSignal = true; });
+  getStaticLoopBody(loop).visit(exits);
+  // An index that selects a part of a target is only read.
+  auto target = slang::ast::makeVisitor(
+    [&](auto&, const slang::ast::ValueExpressionBase& value) {
+      effects.writtenSymbols.insert(&value.symbol);
+    },
+    [&](auto& visitor, const slang::ast::ElementSelectExpression& select) {
+      select.value().visit(visitor);
+    },
+    [&](auto& visitor, const slang::ast::RangeSelectExpression& select) {
+      select.value().visit(visitor);
+    });
+  auto writes = slang::ast::makeVisitor(
+    [&](auto& visitor, const slang::ast::AssignmentExpression& assignment) {
+      assignment.left().visit(target);
+      visitor.visitDefault(assignment);
+    },
+    [&](auto& visitor, const slang::ast::UnaryExpression& unary) {
+      if (slang::ast::OpInfo::isLValue(unary.op)) unary.operand().visit(target);
+      visitor.visitDefault(unary);
+    },
+    [&](auto& visitor, const slang::ast::CallExpression& call) {
+      if (!call.isSystemCall()) effects.writtenSymbols.insert(nullptr);
+      visitor.visitDefault(call);
+    });
+  getStaticLoopBody(loop).visit(writes);
+  return effects;
+}
+
+// Whether the number of turns of a loop, or what a turn runs, depends on a
+// signal: the condition of the loop reads one, or a `break` or a `continue` of
+// the loop is reached under a condition that reads one.
+bool SNLSVConstructorImpl::loopExitsOnSignal(const Statement& loop) const {
+  std::unordered_set<const Symbol*> indexes;
+  for (const auto& [symbol, value] : activeForLoopConstants_) indexes.insert(symbol);
+  if (loop.kind == slang::ast::StatementKind::ForLoop) {
+    const auto& forLoop = loop.as<slang::ast::ForLoopStatement>();
+    indexes.insert(forLoop.loopVars.begin(), forLoop.loopVars.end());
+    const Symbol* index = nullptr;
+    int64_t value = 0;
+    bool execute = false;
+    std::string unusedReason;
+    if (forLoop.loopVars.size() <= 1 && forLoop.stopExpr &&
+        extractForLoopControl(forLoop, index, value, unusedReason)) {
+      if (!evaluateForLoopStopCondition(
+            *forLoop.stopExpr, *index, value, execute, unusedReason)) return true;
+      indexes.insert(index);
+    }
+  } else {
+    for (const auto& dim : loop.as<slang::ast::ForeachLoopStatement>().loopDims) {
+      indexes.insert(dim.loopVar);
+    }
+  }
+  const auto& effects = getLoopBodyEffects(loop);
+  return effects.exitsOnSignal || std::ranges::any_of(
+    effects.exitConditionSymbols, [&](const auto* symbol) { return !indexes.contains(symbol); });
+}
+
+// Whether a block holds a loop that ends on a signal, or an `if` with several
+// clauses or a pattern. The direct lowering of clocked blocks reads neither.
+bool SNLSVConstructorImpl::needsProceduralReplay(const Statement& stmt) const {
+  bool found = false;
+  // A loop inside another one can have a bound that is an index of it.
+  const auto inside = [&](auto& visitor, const Statement& loop, const auto& bind) {
+    found = found || loopExitsOnSignal(loop);
+    const auto size = activeForLoopConstants_.size();
+    bind();
+    getStaticLoopBody(loop).visit(visitor);
+    activeForLoopConstants_.resize(size);
+  };
+  auto visitor = slang::ast::makeVisitor(
+    [&](auto& visitor, const slang::ast::ConditionalStatement& conditional) {
+      found = found || conditional.conditions.size() != 1 || conditional.conditions[0].pattern;
+      visitor.visitDefault(conditional);
+    },
+    [&](auto& visitor, const slang::ast::ForLoopStatement& loop) {
+      inside(visitor, loop, [&]() {
+        const Symbol* index = nullptr;
+        int64_t value = 0;
+        std::string unusedReason;
+        if (extractForLoopControl(loop, index, value, unusedReason)) {
+          activeForLoopConstants_.emplace_back(index, value);
+        }
+      });
+    },
+    [&](auto& visitor, const slang::ast::ForeachLoopStatement& loop) {
+      inside(visitor, loop, [&]() {
+        for (const auto& dim : loop.loopDims) {
+          if (dim.loopVar && dim.range) {
+            activeForLoopConstants_.emplace_back(dim.loopVar, dim.range->left);
+          }
+        }
+      });
+    });
+  stmt.visit(visitor);
+  return found;
+}
+
 const Statement& SNLSVConstructorImpl::getStaticLoopBody(const Statement& stmt) const {
   if (stmt.kind == slang::ast::StatementKind::ForeachLoop) {
     return stmt.as<slang::ast::ForeachLoopStatement>().body;
@@ -2459,11 +2741,19 @@ const Statement& SNLSVConstructorImpl::getStaticLoopBody(const Statement& stmt) 
   return stmt.as<slang::ast::ForLoopStatement>().body;
 }
 
+// Unless `signalExits` is set, a loop that ends on a signal is refused: the
+// caller runs every statement of every turn. With it, the turns are all those
+// the loop can have, and the caller tests what ends it.
 bool SNLSVConstructorImpl::unrollStaticLoopStatement(
   const Statement& stmt,
   const std::function<bool()>& bodyCallback,
   std::string& failureReason,
-  const std::function<void(const Symbol&, int64_t)>& normalExitCallback) const {
+  const std::function<void(const Symbol&, int64_t)>& normalExitCallback,
+  bool signalExits) const {
+  if (!signalExits && loopExitsOnSignal(stmt)) {
+    failureReason = "loop that ends on a signal";
+    return false;
+  }
   if (stmt.kind == slang::ast::StatementKind::ForLoop) {
     return unrollForLoopStatement(
       stmt.as<slang::ast::ForLoopStatement>(), bodyCallback,
@@ -2511,12 +2801,25 @@ bool SNLSVConstructorImpl::unrollForLoopStatement(
   std::string& failureReason,
   const std::function<void(const Symbol&, int64_t)>& normalExitCallback,
   const Expression* staticStop) const {
+  // The turns are counted from the header of the loop alone. A body that writes
+  // nothing but an index of its own gives the same whatever they are.
+  const auto writesIndex = [&](const Symbol* symbol) {
+    const auto& written = getLoopBodyEffects(forStmt).writtenSymbols;
+    if (!written.contains(symbol) || (written.size() == 1 && !forStmt.loopVars.empty())) {
+      return false;
+    }
+    failureReason =
+      "for-loop that writes its index '" + std::string(symbol->name) + "' in its body";
+    return true;
+  };
+  if (std::ranges::any_of(forStmt.loopVars, writesIndex)) return false;
   if (forStmt.loopVars.size() > 1 && !staticStop) {
     return unrollMultiVariableForLoop(forStmt, bodyCallback, failureReason);
   }
   const Symbol* loopSymbol = nullptr;
   int64_t loopValue = 0;
-  if (!extractForLoopControl(forStmt, loopSymbol, loopValue, failureReason)) {
+  if (!extractForLoopControl(forStmt, loopSymbol, loopValue, failureReason) ||
+      writesIndex(loopSymbol)) {
     return false;
   }
 
@@ -2530,6 +2833,34 @@ bool SNLSVConstructorImpl::unrollForLoopStatement(
     return false;
   }
 
+  constexpr size_t kMaxForLoopUnrollIterations = 4096;
+  bool firstTurn = false;
+  std::string stopReason;
+  const bool endsOnSignal = !evaluateForLoopStopCondition(
+    *staticStop, *loopSymbol, loopValue, firstTurn, stopReason);
+  const auto* body = unwrapStatement(forStmt.body);
+  const bool leavesFirstTurn = body && body->kind == slang::ast::StatementKind::List &&
+    std::ranges::any_of(body->as<slang::ast::StatementList>().list, [&](const auto* item) {
+      const auto* statement = unwrapStatement(*item);
+      return statement && statement->kind == slang::ast::StatementKind::Break;
+    });
+  if (endsOnSignal && !leavesFirstTurn) {
+    // The loop is unrolled until its condition is 0 whatever the signals are
+    // (IEEE 1800-2017, 12.7.1; E. Clarke, D. Kroening, F. Lerda, "A Tool for
+    // Checking ANSI-C Programs", TACAS 2004). Count the turns first.
+    int64_t value = loopValue;
+    for (size_t turns = 0; getForLoopConditionValue(*staticStop, *loopSymbol, value) != false;
+         ++turns) {
+      if (turns >= kMaxForLoopUnrollIterations) {
+        failureReason = stopReason + " that is not known to end after " +
+          std::to_string(kMaxForLoopUnrollIterations) + " turns";
+        return false;
+      }
+      if (!applyForLoopStepExpression(
+            *forStmt.steps.front(), *loopSymbol, value, failureReason)) return false;
+    }
+  }
+
   activeForLoopBreaks_.push_back(false);
   auto popBreakContext = [&]() {
     if (!activeForLoopBreaks_.empty()) {
@@ -2537,34 +2868,24 @@ bool SNLSVConstructorImpl::unrollForLoopStatement(
     }
   };
 
-  constexpr size_t kMaxForLoopUnrollIterations = 4096;
   size_t iterationCount = 0;
   while (true) {
     setCurrentForLoopBreakRequested(false);
 
     bool shouldExecuteBody = false;
     std::string stopFailureReason;
-    if (!evaluateForLoopStopCondition(
+    if (endsOnSignal) {
+      shouldExecuteBody =
+        getForLoopConditionValue(*staticStop, *loopSymbol, loopValue) != false;
+    } else if (!evaluateForLoopStopCondition(
           *staticStop,
           *loopSymbol,
           loopValue,
           shouldExecuteBody,
           stopFailureReason)) {
-      if (!activeInlinedCallSubroutines_.empty()) {
-        failureReason = stopFailureReason;
-        popBreakContext();
-        return false;
-      }
-      // The loop bound is not statically evaluable (e.g. it depends on a
-      // runtime signal like a counter).  Treat the loop as zero iterations:
-      // the LHS signals retain whatever values they had before the loop.
-      // Emit a warning so the caller knows something was skipped, but do
-      // NOT propagate the failure — doing so would abort the whole block.
-      // Also do NOT set failureReason here: returning true with a non-empty
-      // failureReason is an inconsistent state that causes callers to take
-      // a fallback path and generate duplicate (MULTIDRIVEN) assignments.
+      failureReason = stopFailureReason;
       popBreakContext();
-      return true;  // zero-iteration skip, not a hard failure
+      return false;
     }
 
     if (!shouldExecuteBody) {
@@ -3715,9 +4036,33 @@ bool SNLSVConstructorImpl::lowerIndependentLatchWrites(
     return true;
   };
   std::function<bool(const Statement&, SNLBitNet*)> visit;
+  // The paths that have left the loop by a `break` or its condition, and those
+  // that have left the turn by a `continue` (IEEE 1800-2017, 12.8): the
+  // statements that follow run on the others only, as a jump is a guard in
+  // D. Kroening, P. Schrammel, M. Tautschnig, "CBMC: The C Bounded Model
+  // Checker", arXiv 2302.02384, 5.2.
+  auto* broken = const0;
+  auto* continued = const0;
+  const auto visitLive = [&](const Statement& statement, SNLBitNet* guard) {
+    auto* left = mux(broken, continued, const1);
+    if (left == const0) return visit(statement, guard);
+    if (!left || left == const1) return left != nullptr;
+    const auto incoming = replayEnv;
+    auto* const incomingBroken = std::exchange(broken, const0);
+    auto* const incomingContinued = std::exchange(continued, const0);
+    if (!visit(statement, mux(left, guard, const0))) return false;
+    broken = mux(left, broken, incomingBroken);
+    continued = mux(left, continued, incomingContinued);
+    return broken && continued && mergeReplay(replayEnv, incoming, left);
+  };
   visit = [&](const Statement& statement, SNLBitNet* guard) -> bool {
     const auto* current = unwrapStatement(statement);
     if (!current || guard == const0 || current->kind == slang::ast::StatementKind::Empty) {
+      return true;
+    }
+    if (current->kind == slang::ast::StatementKind::Break ||
+        current->kind == slang::ast::StatementKind::Continue) {
+      (current->kind == slang::ast::StatementKind::Break ? broken : continued) = const1;
       return true;
     }
     if (current->kind == slang::ast::StatementKind::List) {
@@ -3731,7 +4076,7 @@ bool SNLSVConstructorImpl::lowerIndependentLatchWrites(
         }
       }
       for (const auto* item : list) {
-        if (item && !visit(*item, guard)) {
+        if (item && !visitLive(*item, guard)) {
           return false;
         }
       }
@@ -3764,8 +4109,28 @@ bool SNLSVConstructorImpl::lowerIndependentLatchWrites(
     if (current->kind == slang::ast::StatementKind::ForLoop ||
         current->kind == slang::ast::StatementKind::ForeachLoop) {
       const auto& loop = *current;
-      return unrollStaticLoopStatement(loop, [&]() { return visit(getStaticLoopBody(loop), guard); },
-                                    failureReason);
+      const auto* forLoop = loop.kind == slang::ast::StatementKind::ForLoop
+        ? &loop.as<slang::ast::ForLoopStatement>() : nullptr;
+      if (forLoop && forLoop->loopVars.empty() && loopExitsOnSignal(loop)) {
+        failureReason = "loop that ends on a signal and has its index declared outside it";
+        return false;
+      }
+      const bool unrolled = unrollStaticLoopStatement(loop, [&]() {
+        if (forLoop && forLoop->loopVars.size() == 1 && !getForLoopConditionValue(
+              *forLoop->stopExpr, *activeForLoopConstants_.back().first,
+              activeForLoopConstants_.back().second)) {
+          if (!collectReads(*forLoop->stopExpr)) return false;
+          auto* more = resolveCombinationalConditionNet(design, *forLoop->stopExpr, &failureReason);
+          if (!more) return false;
+          broken = mux(more, const1, broken);
+        }
+        continued = const0;
+        if (!broken || !visitLive(getStaticLoopBody(loop), guard)) return false;
+        if (broken == const1) requestCurrentForLoopBreak();
+        return true;
+      }, failureReason, {}, true);
+      broken = continued = const0;
+      return unrolled;
     }
     if (current->kind == slang::ast::StatementKind::Conditional) {
       const auto& conditional = current->as<slang::ast::ConditionalStatement>();
@@ -3784,22 +4149,23 @@ bool SNLSVConstructorImpl::lowerIndependentLatchWrites(
       }
       auto* trueGuard = mux(select, const0, guard);
       auto* falseGuard = mux(select, guard, const0);
-      if (retainedBits && trueGuard && falseGuard) {
-        // Each branch observes its own blocking writes without the outer
-        // guard. Merge only when leaving the branch; otherwise unreachable
-        // retained values can create false feedback between assigned bits.
-        const auto incoming = replayEnv;
-        if (!visit(conditional.ifTrue, trueGuard)) return false;
-        const auto trueValues = std::move(replayEnv);
-        replayEnv = incoming;
-        if (conditional.ifFalse && !visit(*conditional.ifFalse, falseGuard)) return false;
-        const auto falseValues = std::move(replayEnv);
-        replayEnv = incoming;
-        return mergeReplay(replayEnv, falseValues, const1) &&
-          mergeReplay(replayEnv, trueValues, select);
-      }
-      return trueGuard && falseGuard && visit(conditional.ifTrue, trueGuard) &&
-        (!conditional.ifFalse || visit(*conditional.ifFalse, falseGuard));
+      if (!trueGuard || !falseGuard) return false;
+      // Each branch observes its own blocking writes without the outer
+      // guard. Merge only when leaving the branch; otherwise unreachable
+      // retained values can create false feedback between assigned bits.
+      const auto incoming = replayEnv;
+      if (!visit(conditional.ifTrue, trueGuard)) return false;
+      const auto trueValues = std::move(replayEnv);
+      auto* const trueBroken = std::exchange(broken, const0);
+      auto* const trueContinued = std::exchange(continued, const0);
+      replayEnv = incoming;
+      if (conditional.ifFalse && !visit(*conditional.ifFalse, falseGuard)) return false;
+      const auto falseValues = std::move(replayEnv);
+      broken = mux(select, broken, trueBroken);
+      continued = mux(select, continued, trueContinued);
+      replayEnv = incoming;
+      return broken && continued && mergeReplay(replayEnv, falseValues, const1) &&
+        mergeReplay(replayEnv, trueValues, select);
     }
     if (retainedBits && current->kind == slang::ast::StatementKind::Case) {
       const auto& caseStmt = current->as<slang::ast::CaseStatement>();
@@ -3817,6 +4183,13 @@ bool SNLSVConstructorImpl::lowerIndependentLatchWrites(
       }
       const auto incoming = replayEnv;
       auto merged = incoming;
+      auto* mergedBroken = const0;
+      auto* mergedContinued = const0;
+      const auto mergeExits = [&](SNLBitNet* selected) {
+        mergedBroken = mux(selected, mergedBroken, std::exchange(broken, const0));
+        mergedContinued = mux(selected, mergedContinued, std::exchange(continued, const0));
+        return mergedBroken && mergedContinued;
+      };
       auto* remaining = const1;
       size_t index = 0;
       for (const auto& item : caseStmt.items) {
@@ -3825,14 +4198,16 @@ bool SNLSVConstructorImpl::lowerIndependentLatchWrites(
         auto* selectedGuard = selected ? mux(selected, const0, guard) : nullptr;
         replayEnv = incoming;
         if (!selectedGuard || !remaining || !visit(*item.stmt, selectedGuard) ||
-            !mergeReplay(merged, replayEnv, selected)) return false;
+            !mergeExits(selected) || !mergeReplay(merged, replayEnv, selected)) return false;
       }
       if (caseStmt.defaultCase) {
         replayEnv = incoming;
         auto* defaultGuard = mux(remaining, const0, guard);
         if (!defaultGuard || !visit(*caseStmt.defaultCase, defaultGuard) ||
-            !mergeReplay(merged, replayEnv, remaining)) return false;
+            !mergeExits(remaining) || !mergeReplay(merged, replayEnv, remaining)) return false;
       }
+      broken = mergedBroken;
+      continued = mergedContinued;
       replayEnv = std::move(merged);
       return true;
     }

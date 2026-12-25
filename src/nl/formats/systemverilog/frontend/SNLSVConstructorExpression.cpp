@@ -3100,11 +3100,17 @@ bool SNLSVConstructorImpl::replayFunctionLoopTransfers(
   const std::vector<SNLBitNet*>& lhsBits,
   std::vector<SNLBitNet*>& dataBits,
   const std::unordered_set<const slang::ast::ValueSymbol*>& replaySymbols,
-  bool implicitResult) {
+  bool implicitResult,
+  const LoopReplay* loopReplay) {
   using Kind = slang::ast::StatementKind;
   auto* zero = static_cast<SNLBitNet*>(getConstNet(design, false));
   auto* one = static_cast<SNLBitNet*>(getConstNet(design, true));
-  const auto* result = activeInlinedCallSubroutines_.back()->returnValVar;
+  // With scheduling, the tracked value is the one the next clock edge loads,
+  // apart from the value the block reads.
+  const bool scheduled = loopReplay && loopReplay->preserveAssignmentScheduling;
+  const slang::ast::ValueSymbol* result = nullptr;
+  if (!loopReplay) result = activeInlinedCallSubroutines_.back()->returnValVar;
+  else if (!scheduled) result = &loopReplay->trackedSymbol;
   size_t tempIndex = 0;
   std::string reason;
   const Statement* failed = nullptr;
@@ -3120,13 +3126,20 @@ bool SNLSVConstructorImpl::replayFunctionLoopTransfers(
   };
   State state{*activeProceduralReplayEnv_, dataBits, zero, zero, zero};
   auto* savedEnv = activeProceduralReplayEnv_;
+  const auto* savedLhs = activeProceduralReplayLHS_;
   const auto* savedBits = activeProceduralReplayBits_;
   activeProceduralReplayEnv_ = &state.env;
+  if (loopReplay) activeProceduralReplayLHS_ = &trackedLhs;
   activeProceduralReplayBits_ = &state.value;
   const auto guard = slang::ScopeGuard([&]() {
     activeProceduralReplayEnv_ = savedEnv;
+    activeProceduralReplayLHS_ = savedLhs;
     activeProceduralReplayBits_ = savedBits;
   });
+  // A condition reads the active value, which a merge can have moved.
+  const auto refreshBits = [&]() {
+    if (scheduled) activeProceduralReplayBits_ = &getActiveProceduralReplayValue(trackedLhs, lhsBits);
+  };
 
   const auto select = [&](SNLBitNet* condition, SNLBitNet* no, SNLBitNet* yes,
                           const Statement& stmt) -> SNLBitNet* {
@@ -3150,7 +3163,7 @@ bool SNLSVConstructorImpl::replayFunctionLoopTransfers(
     State merged;
     if (!createMux2Instance(design, condition, state.value, yes.value, merged.value, source) ||
         !mergeProceduralReplayEnvs(design, condition, state.env, yes.env, merged.env,
-          source, reason, result, &merged.value)) return false;
+          source, reason, result, result ? &merged.value : nullptr)) return false;
     merged.returned = select(condition, state.returned, yes.returned, stmt);
     merged.broken = select(condition, state.broken, yes.broken, stmt);
     merged.continued = select(condition, state.continued, yes.continued, stmt);
@@ -3173,6 +3186,9 @@ bool SNLSVConstructorImpl::replayFunctionLoopTransfers(
   execute = [&](const Statement& stmt) {
     const auto* current = unwrapStatement(stmt);
     if (!current) return true;
+    if (loopReplay && loopReplay->subtreeSummaryCache && subtreeLeavesAlone(
+          *current, trackedLhs, *loopReplay->subtreeSummaryCache,
+          loopReplay->ignoredSymbols, &replaySymbols)) return true;
     failed = current;
     switch (current->kind) {
       case Kind::List:
@@ -3209,7 +3225,11 @@ bool SNLSVConstructorImpl::replayFunctionLoopTransfers(
           if (!externalIndex || symbol.kind != SymbolKind::Variable) return;
           const auto& index = symbol.as<slang::ast::ValueSymbol>();
           auto found = state.env.find(&index);
-          if (found == state.env.end()) return;
+          if (found == state.env.end()) {
+            const auto width = getValueSymbolBitWidth(index);
+            if (!loopReplay || !replaySymbols.contains(&index) || !width) return;
+            found = state.env.emplace(&index, std::vector<SNLBitNet*>(*width, zero)).first;
+          }
           auto& previous = found->second;
           std::vector<SNLBitNet*> next;
           appendSignedConstantBits(design, value, previous.size(), next);
@@ -3222,9 +3242,10 @@ bool SNLSVConstructorImpl::replayFunctionLoopTransfers(
           &current->as<slang::ast::ForLoopStatement>() : nullptr;
         const Expression* bound = nullptr;
         std::vector<const Expression*> guards;
-        if (loop && loop->stopExpr && isLoopConjunction(stripConversions(*loop->stopExpr))) {
+        if (loop && loop->stopExpr && loop->loopVars.size() <= 1) {
           // A conjunct can bound the entire loop. Keep every other operand
           // as an ordered test of the current iteration's blocking values.
+          // Without such a bound the loop ends when no path can go on.
           const Symbol* index = nullptr;
           int64_t initial = 0;
           if (!extractForLoopControl(*loop, index, initial, reason)) return false;
@@ -3245,10 +3266,6 @@ bool SNLSVConstructorImpl::replayFunctionLoopTransfers(
             }
           };
           split(split, *loop->stopExpr);
-          if (!bound) {
-            reason = "unsupported non-constant for-loop bound in conjunction";
-            return false;
-          }
         }
         const auto iteration = [&]() {
           if (externalIndex) {
@@ -3257,6 +3274,7 @@ bool SNLSVConstructorImpl::replayFunctionLoopTransfers(
           }
           state.continued = zero;
           for (const auto* guard : guards) {
+            refreshBits();
             auto* test = resolveCombinationalConditionNet(design, *guard, &reason);
             if (!test) return false;
             // A failed guard exits permanently, even if a later index
@@ -3270,7 +3288,7 @@ bool SNLSVConstructorImpl::replayFunctionLoopTransfers(
           return true;
         };
         if (loop ? !unrollForLoopStatement(*loop, iteration, reason, updateIndex, bound) :
-                   !unrollStaticLoopStatement(*current, iteration, reason, updateIndex)) return false;
+                   !unrollStaticLoopStatement(*current, iteration, reason, updateIndex, true)) return false;
         state.broken = state.continued = zero;
         return true;
       }
@@ -3278,6 +3296,7 @@ bool SNLSVConstructorImpl::replayFunctionLoopTransfers(
         const auto& cond = current->as<slang::ast::ConditionalStatement>();
         if (cond.conditions.size() != 1 || !cond.conditions[0].expr ||
             cond.conditions[0].pattern) return false;
+        refreshBits();
         auto* test = resolveCombinationalConditionNet(design, *cond.conditions[0].expr, &reason);
         if (!test) return false;
         if (test == one) return execute(cond.ifTrue);
@@ -3296,6 +3315,7 @@ bool SNLSVConstructorImpl::replayFunctionLoopTransfers(
         }
         for (const auto& item : c.items) {
           if (item.stmt == fallback) continue;
+          refreshBits();
           auto* match = buildCaseItemMatchBit(design, c.expr, c, item, reason);
           if (!match) return false;
           if (match == zero) continue;
@@ -3318,18 +3338,27 @@ bool SNLSVConstructorImpl::replayFunctionLoopTransfers(
       }
       default:
         return applyCombinationalStatementForLhs(design, *current, trackedLhs,
-          lhsBits, state.value, tempIndex, reason, nullptr, nullptr, &replaySymbols);
+          lhsBits, state.value, tempIndex, reason,
+          loopReplay ? loopReplay->ignoredSymbols : nullptr,
+          loopReplay ? loopReplay->subtreeSummaryCache : nullptr, &replaySymbols, scheduled);
     }
   };
   const auto failureMark = functionFailures_.size();
   if (!execute(body)) {
+    if (loopReplay) {
+      loopReplay->failureReason = reason.empty() ? "unsupported statement in a loop" : reason;
+      if (const auto info = getSourceInfo(getSourceRange(failed ? *failed : body))) {
+        loopReplay->failureReason += " at " + info->file + ":" + std::to_string(info->line);
+      }
+    }
     if (functionFailures_.size() == failureMark) {
       noteFunctionFailure((failed ? *failed : body).sourceRange,
         reason.empty() ? "statement in function loop replay" : reason);
     }
     return false;
   }
-  if (!implicitResult && state.returned != one) return false;
+  if (loopReplay) *savedEnv = std::move(state.env);
+  else if (!implicitResult && state.returned != one) return false;
   dataBits = std::move(state.value);
   return true;
 }

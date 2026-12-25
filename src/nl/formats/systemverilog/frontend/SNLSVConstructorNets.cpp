@@ -1503,6 +1503,12 @@ SNLNet* SNLSVConstructorImpl::createUnaryGate(
   SNLNet* in0,
   SNLBitNet* outNet,
   const std::optional<slang::SourceRange>& sourceRange) {
+  if (in0 && type.getString() == "not" && (in0->isConstant0() || in0->isConstant1())) {
+    auto* simplified = getConstNet(design, in0->isConstant0());
+    if (!outNet) return simplified;
+    createAssignInstance(design, simplified, outNet, sourceRange);
+    return outNet;
+  }
   return createGateOutput(design, type, std::vector<SNLNet*> { in0 }, outNet, sourceRange);
 }
 
@@ -1623,6 +1629,10 @@ bool SNLSVConstructorImpl::createMux2Instance(
   bool preserveIdenticalBits) {
   if (inA.size() != inB.size() || inA.empty()) {
     return false; // LCOV_EXCL_LINE
+  }
+  if (!explicitOutNet && (select->isConstant0() || select->isConstant1())) {
+    outBits = select->isConstant1() ? inB : inA;
+    return true;
   }
   if (preserveIdenticalBits && !explicitOutNet) {
     bool hasIdenticalBits = false;

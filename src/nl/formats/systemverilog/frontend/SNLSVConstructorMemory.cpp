@@ -2416,6 +2416,10 @@ bool SNLSVConstructorImpl::tryMatchSequentialMemoryBlock(
       return false;
     }
     const auto* clockExpr = clockEvent->expr;
+    // A second edge would write the memory too.
+    const auto asyncEvent =
+      getSingleAsyncEventExpression(*timing, *clockExpr, clockEvent->edge);
+    if (asyncEvent.expr || asyncEvent.multiple) return false;
     memory.clockExpr = clockExpr;
     memory.seqBlock = &block; // LCOV_EXCL_LINE
     return true; // LCOV_EXCL_LINE
@@ -2547,18 +2551,6 @@ bool SNLSVConstructorImpl::validateMemoryWriters(SNLDesign* design, const Memory
       auto visitor = slang::ast::makeVisitor(
         [&](auto& visitor, const slang::ast::ForLoopStatement& loop) {
           std::string reason;
-          const Symbol* loopSymbol = nullptr;
-          int64_t loopValue = 0;
-          bool execute = false;
-          // The lowering helper can skip runtime-bounded loops. That is
-          // not evidence of disjoint ownership in this analysis.
-          if (!extractForLoopControl(loop, loopSymbol, loopValue, reason) ||
-              !loop.stopExpr ||
-              !evaluateForLoopStopCondition(
-                *loop.stopExpr, *loopSymbol, loopValue, execute, reason)) {
-            supported = false;
-            return;
-          }
           if (!unrollForLoopStatement(loop, [&]() {
                 loop.body.visit(visitor);
                 return supported;

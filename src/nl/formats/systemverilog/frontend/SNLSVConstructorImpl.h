@@ -1883,6 +1883,8 @@ class SNLSVConstructorImpl {
       std::vector<SNLBitNet*>& bits,
       std::string& failureReason);
 
+    struct LoopReplay;
+
     bool replayFunctionLoopTransfers(
       SNLDesign* design,
       const Statement& body,
@@ -1890,7 +1892,8 @@ class SNLSVConstructorImpl {
       const std::vector<SNLBitNet*>& lhsBits,
       std::vector<SNLBitNet*>& dataBits,
       const std::unordered_set<const slang::ast::ValueSymbol*>& replaySymbols,
-      bool implicitResult);
+      bool implicitResult,
+      const LoopReplay* loopReplay = nullptr);
 
     bool resolveSimpleProceduralReturnFunctionCallBits(
       SNLDesign* design,
@@ -2616,6 +2619,26 @@ class SNLSVConstructorImpl {
 
     using CombinationalSubtreeSummaryCache =
       std::unordered_map<const Statement*, CombinationalSubtreeSummary>;
+
+    // A loop that applyCombinationalStatementForLhs hands over because the
+    // number of its turns, or what a turn runs, depends on a signal. It is
+    // unrolled up to a bound, and a jump is a guard on the statements after it
+    // (IEEE 1800-2017, 12.8; D. Kroening, P. Schrammel, M. Tautschnig, "CBMC:
+    // The C Bounded Model Checker", arXiv 2302.02384, 3.1 and 5.2).
+    struct LoopReplay {
+      const slang::ast::ValueSymbol& trackedSymbol;
+      const std::unordered_set<const slang::ast::ValueSymbol*>* ignoredSymbols;
+      CombinationalSubtreeSummaryCache* subtreeSummaryCache;
+      bool preserveAssignmentScheduling;
+      std::string& failureReason;
+    };
+
+    bool subtreeLeavesAlone(
+      const Statement& stmt,
+      const Expression& lhsExpr,
+      CombinationalSubtreeSummaryCache& cache,
+      const std::unordered_set<const slang::ast::ValueSymbol*>* ignoredSymbols,
+      const std::unordered_set<const slang::ast::ValueSymbol*>* replaySymbols) const;
     using ProceduralReplayEnv =
       std::unordered_map<const slang::ast::ValueSymbol*, std::vector<SNLBitNet*>>;
     using PendingReplayValues =
@@ -2744,6 +2767,26 @@ class SNLSVConstructorImpl {
       bool& shouldExecuteBody,
       std::string& failureReason) const;
 
+    std::optional<std::pair<int64_t, int64_t>> getExpressionValueRange(
+      const Expression& expr) const;
+
+    std::optional<bool> getForLoopConditionValue(
+      const Expression& condition, const Symbol& loopSymbol, int64_t loopValue) const;
+
+    // What the body of a loop does to the turns of the loop. A null symbol
+    // stands for what is not known.
+    struct LoopBodyEffects {
+      std::unordered_set<const Symbol*> exitConditionSymbols;
+      std::unordered_set<const Symbol*> writtenSymbols;
+      bool exitsOnSignal {false};
+    };
+
+    const LoopBodyEffects& getLoopBodyEffects(const Statement& loop) const;
+
+    bool loopExitsOnSignal(const Statement& loop) const;
+
+    bool needsProceduralReplay(const Statement& stmt) const;
+
     bool evaluateForLoopStepRHS(
       const Expression& rhsExpr,
       const Symbol& loopSymbol,
@@ -2769,7 +2812,8 @@ class SNLSVConstructorImpl {
       const Statement& stmt,
       const std::function<bool()>& bodyCallback,
       std::string& failureReason,
-      const std::function<void(const Symbol&, int64_t)>& normalExitCallback = {}) const;
+      const std::function<void(const Symbol&, int64_t)>& normalExitCallback = {},
+      bool signalExits = false) const;
 
     bool unrollForLoopStatement(
       const slang::ast::ForLoopStatement& forStmt,
@@ -3311,13 +3355,22 @@ class SNLSVConstructorImpl {
       size_t lhsWidth,
       std::vector<size_t>& assignedOffsets);
 
+    // The bits assigned on every path of a loop that ends on a signal: up to
+    // the current statement, at the ends of the loop and at a `continue`.
+    struct DefiniteLoopState {
+      std::vector<bool> before;
+      std::vector<bool> atExit;
+      std::vector<bool> atContinue;
+    };
+
     std::vector<bool> makeProceduralAssignedBitMask(
       SNLDesign* design,
       const Statement& stmt,
       const Expression& lhsExpr,
       const std::vector<SNLBitNet*>& lhsBits,
       const std::unordered_set<const slang::ast::ValueSymbol*>* ignoredSymbols,
-      bool requireDefiniteAssignment = false);
+      bool requireDefiniteAssignment = false,
+      DefiniteLoopState* loopState = nullptr);
 
     bool checkCombinationalBlockCycles(
       SNLDesign* design,
@@ -3386,6 +3439,13 @@ class SNLSVConstructorImpl {
     void canonicalizeSequentialResetBits(
       SNLDesign* design, std::vector<SNLBitNet*>& bits);
 
+    bool isLeadingAsyncCondition(
+      const Statement& stmt,
+      const Expression& asyncEventExpr,
+      slang::ast::EdgeKind asyncEventEdge) const;
+
+    // With `resetBitsByLevel`, the reset bits are what the block gives while the
+    // asynchronous event is at its active level, whatever condition it tests.
     bool emitSequentialConditionalAssignment(
       SNLDesign* design,
       const Expression& lhsExpr,
@@ -3399,7 +3459,8 @@ class SNLSVConstructorImpl {
       const Expression* asyncResetEventExpr,
       const std::optional<slang::ast::EdgeKind>& asyncResetEventEdge,
       const std::optional<slang::SourceRange>& blockSourceRange,
-      std::string& failureReason);
+      std::string& failureReason,
+      bool resetBitsByLevel = false);
 
     SNLBitNet* resolveGuardedSequentialConditionNet(
       SNLDesign* design,
@@ -3973,6 +4034,7 @@ class SNLSVConstructorImpl {
     mutable std::vector<std::pair<const Symbol*, int64_t>> activeForLoopConstants_ {};
     mutable std::vector<std::pair<std::string, int64_t>> activeForLoopNameConstants_ {};
     mutable std::vector<bool> activeForLoopBreaks_ {};
+    mutable std::unordered_map<const Statement*, LoopBodyEffects> loopBodyEffects_ {};
     std::unordered_map<SNLBitNet*, SNLBitNet*> functionArgumentValues_ {};
     mutable std::vector<std::unordered_map<const Symbol*, SNLNet*>> activeFunctionArgumentNets_ {};
     mutable std::vector<const slang::ast::SubroutineSymbol*> activeInlinedCallSubroutines_ {};

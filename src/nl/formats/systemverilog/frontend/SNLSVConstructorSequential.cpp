@@ -740,7 +740,9 @@ bool SNLSVConstructorImpl::collectAssignedLHSExpressions(
               trackSequentialFallbackLHS,
               ignoredSymbols);
           },
-          forLoopFailureReason)) {
+          forLoopFailureReason,
+          {},
+          true)) {
       setFailureReason(forLoopFailureReason);
       appendFailureContext(getStaticLoopBody(forStmt), "for-loop body");
       return false;
@@ -823,6 +825,8 @@ bool SNLSVConstructorImpl::collectAssignedLHSExpressions(
 
   if (current->kind == slang::ast::StatementKind::Case) {
     const auto& caseStmt = current->as<slang::ast::CaseStatement>();
+    // A `break` in some of the items leaves the rest of the turn to the others.
+    const auto caseGuard = slang::ScopeGuard([&]() { setCurrentForLoopBreakRequested(false); });
     for (const auto& item : caseStmt.items) {
       if (!collectAssignedLHSExpressions(
             *item.stmt,
@@ -861,6 +865,7 @@ bool SNLSVConstructorImpl::collectAssignedLHSExpressions(
     requestCurrentForLoopBreak();
     return true;
   }
+  if (current->kind == slang::ast::StatementKind::Continue) return true;
 
   const Expression* lhsExpr = nullptr;
   AssignAction action;
@@ -1106,6 +1111,7 @@ bool SNLSVConstructorImpl::isSequentialBlockingTemporary(
   // across branches, and check reads before recording each blocking write.
   // Partial writes and unknown side effects conservatively retain storage.
   bool safe = true;
+  bool inLoopWithExits = false;
   auto read = [&](const Expression& expression, bool defined) {
     std::unordered_set<const slang::ast::ValueSymbol*> reads;
     collectExpressionRootValueSymbols(expression, reads);
@@ -1143,12 +1149,24 @@ bool SNLSVConstructorImpl::isSequentialBlockingTemporary(
       return result;
     }
     if (current->kind == Kind::ForLoop || current->kind == Kind::ForeachLoop) {
+      // A loop that ends on a signal can leave before any of its writes.
+      const bool exits = loopExitsOnSignal(*current);
+      const bool saved = std::exchange(inLoopWithExits, exits);
+      const auto& loop = *current;
       std::string reason;
-      if (!unrollStaticLoopStatement(*current, [&]() {
-            defined = walk(getStaticLoopBody(*current), defined);
+      if (exits && loop.kind == Kind::ForLoop && loop.as<slang::ast::ForLoopStatement>().stopExpr) {
+        read(*loop.as<slang::ast::ForLoopStatement>().stopExpr, defined);
+      }
+      if (!unrollStaticLoopStatement(loop, [&]() {
+            const bool after = walk(getStaticLoopBody(loop), defined);
+            if (!exits) defined = after;
             return true;
-          }, reason)) safe = false;
+          }, reason, {}, true)) safe = false;
+      inLoopWithExits = saved;
       return defined;
+    }
+    if (inLoopWithExits && (current->kind == Kind::Break || current->kind == Kind::Continue)) {
+      return true;
     }
     if (current->kind == Kind::VariableDeclaration) {
       const auto& declaration = current->as<slang::ast::VariableDeclStatement>();
@@ -1253,6 +1271,19 @@ bool SNLSVConstructorImpl::readsEarlierSequentialBlockingWrite(
   return found;
 }
 
+// Whether a block is one `if` on the active level of its asynchronous event.
+bool SNLSVConstructorImpl::isLeadingAsyncCondition(
+  const Statement& stmt,
+  const Expression& asyncEventExpr,
+  slang::ast::EdgeKind asyncEventEdge) const {
+  const auto* top = unwrapStatement(stmt);
+  if (!top || top->kind != slang::ast::StatementKind::Conditional) return false;
+  const auto& conditions = top->as<slang::ast::ConditionalStatement>().conditions;
+  if (conditions.size() != 1 || conditions[0].pattern) return false;
+  return getControlConditionActiveLevel(*conditions[0].expr, asyncEventExpr) ==
+    (asyncEventEdge == slang::ast::EdgeKind::PosEdge);
+}
+
 SNLSVConstructorImpl::DirectSequentialConditionalLowering SNLSVConstructorImpl::lowerSequentialProceduralScheduling(
   SNLDesign* design,
   const Statement& stmt,
@@ -1269,7 +1300,28 @@ SNLSVConstructorImpl::DirectSequentialConditionalLowering SNLSVConstructorImpl::
         stmt, schedulingSummary, schedulingPathState, failureReason, ignoredSymbols)) {
     return DirectSequentialConditionalLowering::Failed; // LCOV_EXCL_LINE: collector failure propagation.
   }
-  if (!schedulingSummary.hasBlocking) {
+  bool requiresSchedulingReplay = needsProceduralReplay(stmt);
+  // Either event runs the block (IEEE 1800-2017, 9.4.2.1), so a register with
+  // an asynchronous control stands for it only when the block leaves the
+  // register alone or gives it a constant while the second signal is active.
+  // An `if` on that signal around the block says so. Without it, the block is
+  // replayed at both levels of the signal.
+  const bool byLevel = asyncResetEventExpr && asyncResetEventEdge &&
+    !isLeadingAsyncCondition(stmt, *asyncResetEventExpr, *asyncResetEventEdge);
+  const slang::ast::ValueSymbol* asyncSymbol = nullptr;
+  if (byLevel) {
+    requiresSchedulingReplay = true;
+    auto* asyncNet = getSingleBitNet(resolveExpressionNet(design, *asyncResetEventExpr));
+    if (!tryGetRootValueSymbolReference(*asyncResetEventExpr, asyncSymbol) ||
+        !isValueSymbolReference(*asyncResetEventExpr, *asyncSymbol) ||
+        getValueSymbolBitWidth(*asyncSymbol) != 1 || !asyncNet || asyncNet == clkNet ||
+        schedulingSummary.schedulingBySymbol.contains(asyncSymbol)) {
+      failureReason =
+        "a block on two edges needs an `if` on the active level of its reset or set around it";
+      return DirectSequentialConditionalLowering::Failed;
+    }
+  }
+  if (!schedulingSummary.hasBlocking && !requiresSchedulingReplay) {
     return DirectSequentialConditionalLowering::NotApplicable;
   }
 
@@ -1277,7 +1329,6 @@ SNLSVConstructorImpl::DirectSequentialConditionalLowering SNLSVConstructorImpl::
   std::unordered_set<const slang::ast::ValueSymbol*> conditionSymbols;
   collectProceduralReplayDependencies(
     stmt, replayDependencyMap, conditionSymbols, ignoredSymbols);
-  bool requiresSchedulingReplay = false;
   for (const auto& [blockingSymbol, schedulingMask] :
        schedulingSummary.schedulingBySymbol) {
     if ((schedulingMask & 1u) == 0u) {
@@ -1310,25 +1361,8 @@ SNLSVConstructorImpl::DirectSequentialConditionalLowering SNLSVConstructorImpl::
     }
     if (!hasTemporary) return DirectSequentialConditionalLowering::NotApplicable;
   }
-  const slang::ast::ConditionalStatement* reset = nullptr;
-  if (asyncResetEventExpr) {
-    const auto* top = unwrapStatement(stmt);
-    if (top->kind != slang::ast::StatementKind::Conditional ||
-        top->as<slang::ast::ConditionalStatement>().conditions.size() != 1 ||
-        top->as<slang::ast::ConditionalStatement>().conditions[0].pattern) {
-      failureReason = "async blocking replay requires a leading reset condition";
-      return DirectSequentialConditionalLowering::Failed;
-    }
-    reset = &top->as<slang::ast::ConditionalStatement>();
-    if (!asyncResetEventEdge ||
-        !((*asyncResetEventEdge == slang::ast::EdgeKind::NegEdge &&
-           isActiveLowResetConditionForSignal(*reset->conditions[0].expr, *asyncResetEventExpr)) ||
-          (*asyncResetEventEdge == slang::ast::EdgeKind::PosEdge &&
-           isActiveHighResetConditionForSignal(*reset->conditions[0].expr, *asyncResetEventExpr)))) {
-      failureReason = "async blocking replay reset condition does not match the event";
-      return DirectSequentialConditionalLowering::Failed;
-    }
-  }
+  const auto* reset = asyncResetEventExpr && !byLevel
+    ? &unwrapStatement(stmt)->as<slang::ast::ConditionalStatement>() : nullptr;
 
   std::vector<const Expression*> lhsExpressions;
   if (!collectAssignedLHSExpressions(
@@ -1364,7 +1398,7 @@ SNLSVConstructorImpl::DirectSequentialConditionalLowering SNLSVConstructorImpl::
       continue;
     }
     const auto scheduling = schedulingSummary.schedulingBySymbol.find(symbol);
-    if (reset && scheduling != schedulingSummary.schedulingBySymbol.end() &&
+    if (asyncResetEventExpr && scheduling != schedulingSummary.schedulingBySymbol.end() &&
         scheduling->second == 1u && !temporaries.contains(symbol) &&
         isSequentialBlockingTemporary(stmt, *symbol)) {
       temporaries.insert(symbol);
@@ -1414,9 +1448,13 @@ SNLSVConstructorImpl::DirectSequentialConditionalLowering SNLSVConstructorImpl::
     std::vector<SNLBitNet*> dataBits = lhsBits;
     std::vector<SNLBitNet*> resetBits = lhsBits;
     ProceduralReplayEnv replayEnv;
-    const auto seedReplayEnv = [&]() {
+    const auto seedReplayEnv = [&](bool asyncActive) {
       if (!trackedSymbol) {
         return;
+      }
+      if (byLevel) {
+        const bool level = asyncActive == (asyncResetEventEdge == slang::ast::EdgeKind::PosEdge);
+        replayEnv[asyncSymbol] = {static_cast<SNLBitNet*>(getConstNet(design, level))};
       }
       for (const auto* symbol : replaySymbols) {
         if (auto stored = storedBits.find(symbol); stored != storedBits.end()) {
@@ -1425,21 +1463,21 @@ SNLSVConstructorImpl::DirectSequentialConditionalLowering SNLSVConstructorImpl::
       }
       replayEnv[trackedSymbol] = lhsBits;
     };
-    seedReplayEnv();
+    seedReplayEnv(asyncResetEventExpr != nullptr);
     auto* savedActiveProceduralReplayEnv = activeProceduralReplayEnv_;
     activeProceduralReplayEnv_ = trackedSymbol ? &replayEnv : nullptr;
     const auto replayEnvGuard = slang::ScopeGuard([&]() {
       activeProceduralReplayEnv_ = savedActiveProceduralReplayEnv;
     });
     size_t tempIndex = 0;
-    if (reset) {
+    if (asyncResetEventExpr) {
       if (!applyCombinationalStatementForLhs(
-            design, reset->ifTrue, *lhsExpr, lhsBits, resetBits, tempIndex,
+            design, reset ? reset->ifTrue : stmt, *lhsExpr, lhsBits, resetBits, tempIndex,
             failureReason, ignoredSymbols, &subtreeSummaryCache, replaySymbolsPtr, true)) {
         return DirectSequentialConditionalLowering::Failed;
       }
       replayEnv.clear();
-      seedReplayEnv();
+      seedReplayEnv(false);
     }
     if ((!reset || reset->ifFalse) && !applyCombinationalStatementForLhs(
           design,
@@ -1457,15 +1495,19 @@ SNLSVConstructorImpl::DirectSequentialConditionalLowering SNLSVConstructorImpl::
       return DirectSequentialConditionalLowering::Failed; // LCOV_EXCL_LINE: replay helper failure propagation.
     }
     restrictSequentialAssignmentBits(
-      design, stmt, *lhsExpr, lhsBits, dataBits, reset ? &resetBits : nullptr, ignoredSymbols);
+      design, stmt, *lhsExpr, lhsBits, dataBits, asyncResetEventExpr ? &resetBits : nullptr,
+      ignoredSymbols);
     if (lhsBits.empty()) {
       continue; // LCOV_EXCL_LINE: Collected replay targets have at least one assignment after constant-control pruning.
     }
-    if (reset) {
+    if (asyncResetEventExpr) {
+      // The controls of the register read the signal itself.
+      replayEnv.erase(asyncSymbol);
       if (!emitSequentialConditionalAssignment(
             design, *lhsExpr, getLoweredValueSymbolNet(design, *trackedSymbol),
-            lhsBits, dataBits, resetBits, *reset->conditions[0].expr, clkNet, clockEdge,
-            asyncResetEventExpr, asyncResetEventEdge, blockSourceRange, failureReason)) {
+            lhsBits, dataBits, resetBits,
+            reset ? *reset->conditions[0].expr : *asyncResetEventExpr, clkNet, clockEdge,
+            asyncResetEventExpr, asyncResetEventEdge, blockSourceRange, failureReason, byLevel)) {
         return DirectSequentialConditionalLowering::Failed;
       }
       continue;
@@ -1536,7 +1578,8 @@ bool SNLSVConstructorImpl::emitSequentialConditionalAssignment(
   const Expression* asyncResetEventExpr,
   const std::optional<slang::ast::EdgeKind>& asyncResetEventEdge,
   const std::optional<slang::SourceRange>& blockSourceRange,
-  std::string& failureReason) {
+  std::string& failureReason,
+  bool resetBitsByLevel) {
   if (lhsBits.empty() ||
       dataBits.size() != lhsBits.size() ||
       resetBits.size() != lhsBits.size()) {
@@ -1592,7 +1635,7 @@ bool SNLSVConstructorImpl::emitSequentialConditionalAssignment(
               design, lhsExpr, lhsNet, selectedLhs, std::move(selectedData),
               selectedReset, resetConditionExpr, clkNet, clockEdge,
               asyncResetEventExpr, asyncResetEventEdge, blockSourceRange,
-              failureReason)) {
+              failureReason, resetBitsByLevel)) {
           return false; // LCOV_EXCL_LINE: Validated group widths; emitter failure propagation.
         }
       }
@@ -1617,6 +1660,12 @@ bool SNLSVConstructorImpl::emitSequentialConditionalAssignment(
   // LCOV_EXCL_STOP
 
   auto resetSourceRange = getSourceRange(resetConditionExpr);
+  const bool activeLowEvent = asyncResetEventExpr &&
+    asyncResetEventEdge == slang::ast::EdgeKind::NegEdge && (resetBitsByLevel ||
+      isActiveLowResetConditionForSignal(resetConditionExpr, *asyncResetEventExpr));
+  const bool activeHighEvent = asyncResetEventExpr &&
+    asyncResetEventEdge == slang::ast::EdgeKind::PosEdge && (resetBitsByLevel ||
+      isActiveHighResetConditionForSignal(resetConditionExpr, *asyncResetEventExpr));
   bool useAsyncResetDFFR = false;
   bool useAsyncResetDFFS = false;
   bool useAsyncResetDFFRN = false;
@@ -1640,25 +1689,13 @@ bool SNLSVConstructorImpl::emitSequentialConditionalAssignment(
     auto* candidateResetNet =
       getSingleBitNet(resolveExpressionNet(design, *asyncResetEventExpr));
     if (candidateResetNet) {
-      if (*asyncResetEventEdge == slang::ast::EdgeKind::NegEdge &&
-          resetToZero &&
-          NLDB0::getDFFRN() &&
-          isActiveLowResetConditionForSignal(
-            resetConditionExpr,
-            *asyncResetEventExpr)) {
+      if (activeLowEvent && resetToZero && NLDB0::getDFFRN()) {
         asyncResetControlNet = candidateResetNet;
         useAsyncResetDFFRN = true;
-      } else if (*asyncResetEventEdge == slang::ast::EdgeKind::NegEdge &&
-                 resetToOne && NLDB0::getDFFS() &&
-                 isActiveLowResetConditionForSignal(
-                   resetConditionExpr, *asyncResetEventExpr)) {
+      } else if (activeLowEvent && resetToOne && NLDB0::getDFFS()) {
         asyncResetControlNet = createNotBitGate(design, candidateResetNet, resetSourceRange);
         useAsyncResetDFFS = true;
-      } else if (
-        *asyncResetEventEdge == slang::ast::EdgeKind::PosEdge &&
-        isActiveHighResetConditionForSignal(
-          resetConditionExpr,
-          *asyncResetEventExpr)) {
+      } else if (activeHighEvent) {
         if (resetToZero && NLDB0::getDFFR()) {
           asyncResetControlNet = candidateResetNet;
           useAsyncResetDFFR = true;
@@ -1672,21 +1709,11 @@ bool SNLSVConstructorImpl::emitSequentialConditionalAssignment(
 
   if (!useAsyncResetDFFRN && !useAsyncResetDFFR && !useAsyncResetDFFS) {
     const bool resetIsHold = std::equal(resetBits.begin(), resetBits.end(), lhsBits.begin());
-    const bool holdsOnAsyncEvent = resetIsHold && asyncResetEventExpr && asyncResetEventEdge &&
-      ((*asyncResetEventEdge == slang::ast::EdgeKind::NegEdge &&
-        isActiveLowResetConditionForSignal(resetConditionExpr, *asyncResetEventExpr)) ||
-       (*asyncResetEventEdge == slang::ast::EdgeKind::PosEdge &&
-        isActiveHighResetConditionForSignal(resetConditionExpr, *asyncResetEventExpr)));
+    const bool holdsOnAsyncEvent = resetIsHold && (activeLowEvent || activeHighEvent);
     if (asyncResetEventExpr && !holdsOnAsyncEvent) {
-      const bool activeLowLoad = asyncResetEventEdge &&
-        *asyncResetEventEdge == slang::ast::EdgeKind::NegEdge &&
-        isActiveLowResetConditionForSignal(resetConditionExpr, *asyncResetEventExpr);
-      const bool activeHighLoad = asyncResetEventEdge &&
-        *asyncResetEventEdge == slang::ast::EdgeKind::PosEdge &&
-        isActiveHighResetConditionForSignal(resetConditionExpr, *asyncResetEventExpr);
       auto* load = getSingleBitNet(resolveExpressionNet(design, *asyncResetEventExpr));
-      if (load && (activeLowLoad || activeHighLoad)) {
-        if (activeLowLoad) load = createNotBitGate(design, load, resetSourceRange);
+      if (load && !resetBitsByLevel && (activeLowEvent || activeHighEvent)) {
+        if (activeLowEvent) load = createNotBitGate(design, load, resetSourceRange);
         if (clockEdge == slang::ast::EdgeKind::NegEdge)
           clkNet = createNotBitGate(design, clkNet, blockSourceRange);
         auto* model = NLDB0::getOrCreateALDFF(lhsBits.size());
@@ -1710,6 +1737,9 @@ bool SNLSVConstructorImpl::emitSequentialConditionalAssignment(
       resetConditionExpr,
       joinName("rst", baseName),
       resetSourceRange);
+    if (resetBitsByLevel && activeLowEvent) {
+      resetNet = createNotBitGate(design, resetNet, resetSourceRange);
+    }
     if (!resetNet) {
       std::ostringstream reason;
       reason << "unable to resolve reset condition net for '"
@@ -3722,6 +3752,21 @@ const Expression* SNLSVConstructorImpl::getClockExpression(
         }
       }
 
+    }
+
+    // The block reads its asynchronous control and not its clock, as in the
+    // example of IEEE 1800-2017, 9.2.2.4.
+    if (signalEvents.size() == 2 && stmt) {
+      std::unordered_set<const slang::ast::ValueSymbol*> symbols;
+      auto reads = slang::ast::makeVisitor(
+        [&](auto&, const slang::ast::ValueExpressionBase& value) { symbols.insert(&value.symbol); });
+      stmt->visit(reads);
+      const auto isRead = [&](const slang::ast::SignalEventControl* event) {
+        const slang::ast::ValueSymbol* symbol = nullptr;
+        return tryGetRootValueSymbolReference(event->expr, symbol) && symbols.contains(symbol);
+      };
+      const bool firstRead = isRead(signalEvents[0]);
+      if (firstRead != isRead(signalEvents[1])) return &signalEvents[firstRead ? 1 : 0]->expr;
     }
 
     // Preserve the established convention of treating the first posedge as
