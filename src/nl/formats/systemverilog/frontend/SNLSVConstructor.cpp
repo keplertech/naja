@@ -1767,6 +1767,7 @@ void SNLSVConstructorImpl::connectInstance(SNLInstance* inst, const InstanceSymb
     }
     const auto diagnosticGuard = enterDiagnosticContext(
       inst->getDesign(), "port connection", nullptr, expr);
+    if (refuseWritingCalls(nullptr, expr)) continue;
     auto exprSourceRange = getSourceRange(*expr);
     const Expression* connectionExpr = stripConnectionLValueArgConversions(
       *expr, term->getDirection() == SNLTerm::Direction::Output);

@@ -2599,6 +2599,39 @@ class SNLSVConstructorImpl {
 
     bool isDiscardedInputOnlyFunctionCall(const Expression& expr) const;
 
+    static bool isLocalOfSubroutine(const Symbol& symbol);
+
+    // Whether a variable lives for one run of the block that uses it: an
+    // automatic one, or an argument or a local variable of a function that
+    // runs in place of its call.
+    bool isAutomaticVariable(const slang::ast::ValueSymbol& symbol) const;
+
+    // Whether a call of the function writes a variable of the design that is
+    // not one of the function, also through a call in it.
+    bool writesOutside(const slang::ast::SubroutineSymbol& subroutine) const;
+    // Such a call of a function with inputs only, and one within an expression.
+    bool isWritingCall(const slang::ast::CallExpression& call) const;
+    bool hasWritingCall(const Expression& expr) const;
+
+    // The body of a block, with the statements of a function in place of a call
+    // statement that writes a variable outside the function: its arguments take
+    // the values of the call first (IEEE 1800-2017, 13.4 and 13.5.1; E. Clarke,
+    // D. Kroening, F. Lerda, "A Tool for Checking ANSI-C Programs", TACAS 2004).
+    const Statement& getBlockBody(const slang::ast::ProceduralBlockSymbol& block) const;
+    const Statement* runCallsInPlace(
+      const Statement& stmt,
+      const Symbol& block,
+      std::vector<const slang::ast::SubroutineSymbol*>& running) const;
+    const Statement* runInPlace(
+      const slang::ast::CallExpression& call,
+      slang::SourceRange range,
+      const Symbol& block,
+      std::vector<const slang::ast::SubroutineSymbol*>& running) const;
+
+    // Reports each call left in a block, or in an expression, that writes a
+    // variable outside its function. True when there is one.
+    bool refuseWritingCalls(const Statement* stmt, const Expression* expr);
+
     bool isIgnorableSequentialTimingStatement(const Statement& stmt) const;
 
     // Whether `stmt` writes no other variable than the automatic ones that it
@@ -4032,7 +4065,12 @@ class SNLSVConstructorImpl {
     // The answers of resolveEventControl(), and the statements it builds.
     std::unordered_map<const slang::ast::TimedStatement*, const slang::ast::TimedStatement*>
       resolvedEventControls_ {};
-    slang::BumpAllocator resolvedEventControlNodes_ {};
+    mutable slang::BumpAllocator resolvedEventControlNodes_ {};
+    // The answers of getBlockBody() and writesOutside(), and why a call could
+    // not run in place.
+    mutable std::unordered_map<const slang::ast::ProceduralBlockSymbol*, const Statement*> blockBodies_ {};
+    mutable std::unordered_map<const slang::ast::SubroutineSymbol*, bool> writesOutside_ {};
+    mutable std::unordered_map<const slang::ast::CallExpression*, const char*> callsNotRun_ {};
     // The immediate assertions of initial blocks that are not decided at load
     // time: with preserveAssertions they are captured as formal properties.
     std::unordered_set<const Statement*> runtimeInitialAssertions_ {};

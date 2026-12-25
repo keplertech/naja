@@ -1177,6 +1177,8 @@ void SNLSVConstructorImpl::createSequentialLogic(SNLDesign* design, const Instan
     };
     const auto diagnosticGuard = enterDiagnosticContext(
       design, context(block.procedureKind), &block.getBody(), nullptr);
+    if (block.procedureKind != slang::ast::ProceduralBlockKind::Final &&
+        refuseWritingCalls(&getBlockBody(block), nullptr)) continue;
     auto lowerCombinationalBlock = [
       &](const Statement& combinationalStmt,
          bool allowNonBlockingAssignments = false) {
@@ -1668,7 +1670,7 @@ void SNLSVConstructorImpl::createSequentialLogic(SNLDesign* design, const Instan
         ++svPerfReport_.alwaysCombBlocksVisited;
         noteSVPerfProgress();
 #endif
-        if (lowerCombinationalBlock(block.getBody())) {
+        if (lowerCombinationalBlock(getBlockBody(block))) {
 #ifdef NAJA_ENABLE_SV_CONSTRUCTOR_PERF_REPORT
           ++svPerfReport_.alwaysCombBlocksLowered;
           noteSVPerfProgress();
@@ -1688,7 +1690,7 @@ void SNLSVConstructorImpl::createSequentialLogic(SNLDesign* design, const Instan
         continue; // LCOV_EXCL_LINE
       }
       std::unordered_set<const slang::ast::ValueSymbol*> assignmentRoots;
-      collectInitialAssignmentRoots(block.getBody(), assignmentRoots);
+      collectInitialAssignmentRoots(getBlockBody(block), assignmentRoots);
       if (evaluateSelfContainedInitialBlock(block, body, assignmentRoots)) {
         reportUnsupportedWarning(
           "evaluated_initial_check",
@@ -1699,7 +1701,7 @@ void SNLSVConstructorImpl::createSequentialLogic(SNLDesign* design, const Instan
       size_t evaluatedIterations = 0;
       std::string initialFailureReason;
       if (!analyzeConfigurationInitialStatement(
-            block.getBody(), evaluatedIterations, initialFailureReason)) {
+            getBlockBody(block), evaluatedIterations, initialFailureReason)) {
         std::ostringstream reason;
         reason << "Unsupported initial block in module '" << moduleName << "'";
         if (!assignmentRoots.empty() && !dffInitFailureReason.empty()) {
@@ -1718,12 +1720,12 @@ void SNLSVConstructorImpl::createSequentialLogic(SNLDesign* design, const Instan
       continue;
     }
 
-    if (isIgnorableSequentialStatementTree(block.getBody())) {
+    if (isIgnorableSequentialStatementTree(getBlockBody(block))) {
       continue;
     }
 
     if (block.procedureKind == slang::ast::ProceduralBlockKind::AlwaysLatch) {
-      const Statement* latchStmt = unwrapStatement(block.getBody());
+      const Statement* latchStmt = unwrapStatement(getBlockBody(block));
       auto latchSourceRange = latchStmt ? getSourceRange(*latchStmt) : blockSourceRange;
       if (latchStmt && canLowerAlwaysLatchAsCombinational(*latchStmt)) {
         lowerCombinationalBlock(*latchStmt, true);
@@ -1763,7 +1765,7 @@ void SNLSVConstructorImpl::createSequentialLogic(SNLDesign* design, const Instan
     const auto* ignoredSequentialSymbolsPtr =
       ignoredSequentialSymbols.empty() ? nullptr : &ignoredSequentialSymbols;
 
-    const Statement* stmt = &block.getBody();
+    const Statement* stmt = &getBlockBody(block);
     const TimingControl* timing = nullptr;
     if (stmt) {
       if (const auto* timed = findTimedStatement(*stmt)) {
@@ -2713,7 +2715,7 @@ void SNLSVConstructorImpl::createSequentialLogic(SNLDesign* design, const Instan
   for (const auto* block : proceduralBlocks) {
     if (block->procedureKind != slang::ast::ProceduralBlockKind::Initial) continue;
     std::unordered_set<const slang::ast::ValueSymbol*> roots;
-    collectInitialAssignmentRoots(block->getBody(), roots);
+    collectInitialAssignmentRoots(getBlockBody(*block), roots);
     for (const auto* root : symbolsInDeclarationOrder(roots)) {
       if (!root->getType().isUnpackedArray() ||
           std::find(initialArrays.begin(), initialArrays.end(), root) != initialArrays.end()) continue;
@@ -2835,6 +2837,7 @@ void SNLSVConstructorImpl::createContinuousAssigns(SNLDesign* design, const Inst
     const auto diagnosticGuard = enterDiagnosticContext(
       design, sym.kind == SymbolKind::Net ? "net initializer" : "continuous assign",
       nullptr, rhsExpression);
+    if (refuseWritingCalls(nullptr, rhsExpression)) continue;
     auto lhsNet = resolveExpressionNet(design, *lhsExpression);
     std::vector<SNLBitNet*> lhsBits;
     bool lhsResolvedAsBitSlice = false;

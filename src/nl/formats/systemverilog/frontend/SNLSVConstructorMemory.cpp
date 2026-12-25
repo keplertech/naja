@@ -681,7 +681,7 @@ bool SNLSVConstructorImpl::analyzeDFFInitialBlock(
     }
     return true;
   };
-  if (!visitConstantInitialAssignments(block.getBody(), analyzeAssignment, failureReason, true, analyzeReadMemory)) {
+  if (!visitConstantInitialAssignments(getBlockBody(block), analyzeAssignment, failureReason, true, analyzeReadMemory)) {
     return false;
   }
   if (pendingInitBits.empty() && !sawReadMemory) {
@@ -859,7 +859,7 @@ bool SNLSVConstructorImpl::lowerNonStateVariableInitializer(
     if (driver->kind == DriverKind::Procedural) {
       if (!loweredCombinationalBlocks_.contains(owner)) return false;
       const auto& block = owner->as<slang::ast::ProceduralBlockSymbol>();
-      const Statement* statement = &block.getBody();
+      const Statement* statement = &getBlockBody(block);
       if (block.procedureKind == slang::ast::ProceduralBlockKind::Always) {
         const auto* timed = findTimedStatement(*statement);
         if (!timed) return false;
@@ -967,7 +967,7 @@ bool SNLSVConstructorImpl::tryGetTopLevelWholeArrayCopy(
   lhsSymbol = nullptr;
   rhsSymbol = nullptr;
 
-  const Statement* stmt = unwrapStatement(block.getBody());
+  const Statement* stmt = unwrapStatement(getBlockBody(block));
   if (!stmt) {
     return false; // LCOV_EXCL_LINE
   }
@@ -1845,7 +1845,7 @@ const slang::ast::ProceduralBlockSymbol* SNLSVConstructorImpl::findIndexedCommit
     std::map<int32_t, std::vector<InferredMemoryCommitAction>> blockCommitActionsByIndex;
     std::string blockFailureReason;
     if (!analyzeIndexedCommitStatement(
-          block->getBody(),
+          getBlockBody(*block),
           commitSymbol,
           shadowSymbol,
           stateSymbol,
@@ -2368,7 +2368,7 @@ bool SNLSVConstructorImpl::tryMatchSequentialMemoryBlock(
     return false; // LCOV_EXCL_LINE
   }
 
-  const Statement* stmt = &block.getBody();
+  const Statement* stmt = &getBlockBody(block);
   const TimingControl* timing = nullptr;
   if (const auto* timed = findTimedStatement(*stmt)) {
     timing = &timed->timing;
@@ -2519,7 +2519,7 @@ SNLSVConstructorImpl::MemoryWriterCensus SNLSVConstructorImpl::collectMemoryWrit
         }
         visitor.visitDefault(assignment);
       });
-    block.getBody().visit(visitor);
+    getBlockBody(block).visit(visitor);
   };
   visitElaboratedNonGenerateMembers(body, collect);
   return writers;
@@ -2585,7 +2585,7 @@ bool SNLSVConstructorImpl::validateMemoryWriters(SNLDesign* design, const Memory
           }
           visitor.visitDefault(assignment);
         });
-      block->getBody().visit(visitor);
+      getBlockBody(*block).visit(visitor);
       for (auto* bit : blockBits) {
         if (!ownedBits.insert(bit).second) {
           supported = false;
@@ -2692,7 +2692,7 @@ bool SNLSVConstructorImpl::tryMatchDirectSequentialMemoryBlock(
     return false; // LCOV_EXCL_LINE
   }
 
-  const Statement* stmt = &block.getBody();
+  const Statement* stmt = &getBlockBody(block);
   const TimingControl* timing = nullptr;
   if (const auto* timed = findTimedStatement(*stmt)) {
     timing = &timed->timing;
@@ -3434,7 +3434,7 @@ void SNLSVConstructorImpl::mergeInitialMemoryBlocks(
   for (const auto* block : initialBlocks) {
     if (!block) continue; // LCOV_EXCL_LINE
     std::unordered_set<const slang::ast::ValueSymbol*> roots;
-    collectInitialAssignmentRoots(block->getBody(), roots);
+    collectInitialAssignmentRoots(getBlockBody(*block), roots);
     std::vector<const slang::ast::ValueSymbol*> memoryRoots;
     for (const auto* root : roots) {
       NLDB0::MemorySignature signature;
@@ -3457,7 +3457,7 @@ void SNLSVConstructorImpl::mergeInitialMemoryBlocks(
       std::vector<bool> initBits;
       std::string failureReason;
       bool hasInitWrites = true;
-      bool valid = analyzeUniformInitialMemoryFill(block->getBody(), memory, initBits, failureReason);
+      bool valid = analyzeUniformInitialMemoryFill(getBlockBody(*block), memory, initBits, failureReason);
       if (!valid) {
         initBits.assign(memory.signature.width * memory.signature.depth, false);
         std::vector<bool> assigned(initBits.size(), false);
@@ -3480,7 +3480,7 @@ void SNLSVConstructorImpl::mergeInitialMemoryBlocks(
           }
           return true;
         };
-        valid = visitConstantInitialAssignments(block->getBody(),
+        valid = visitConstantInitialAssignments(getBlockBody(*block),
           [&](const Expression& lhs, const AssignAction& action) {
             const slang::ast::ValueSymbol* root = nullptr;
             if (!tryGetRootValueSymbolReference(lhs, root)) return false;
@@ -3591,7 +3591,7 @@ void SNLSVConstructorImpl::inferMemories(
           for (const auto* variable : loop.loopVars) loopVariables.insert(variable);
           visitor.visitDefault(loop);
         });
-      block->getBody().visit(loops);
+      getBlockBody(*block).visit(loops);
       auto scheduling = slang::ast::makeVisitor(
         [&](auto& visitor, const slang::ast::ForLoopStatement& loop) {
           // Loop controls are evaluated by unrolling. A blocking update in
@@ -3606,7 +3606,7 @@ void SNLSVConstructorImpl::inferMemories(
           if (assignment.isBlocking()) matched = false;
           visitor.visitDefault(assignment);
         });
-      block->getBody().visit(scheduling);
+      getBlockBody(*block).visit(scheduling);
       InferredMemory candidate;
       std::string reason;
       if (!matched || !tryMatchDirectSequentialMemoryBlock(
@@ -3668,7 +3668,7 @@ void SNLSVConstructorImpl::inferMemories(
 
   for (const auto* blockPtr : combinationalBlocks) {
     const auto& block = *blockPtr;
-    const Statement* combStmt = unwrapStatement(block.getBody());
+    const Statement* combStmt = unwrapStatement(getBlockBody(block));
     if (!combStmt) {
       continue; // LCOV_EXCL_LINE
     }
@@ -3751,7 +3751,7 @@ void SNLSVConstructorImpl::inferMemories(
   const auto collectDirectCandidates =
     [&](const slang::ast::ProceduralBlockSymbol& seqBlock,
         std::vector<const slang::ast::ValueSymbol*>& candidates) {
-    const Statement* candidateStmt = &seqBlock.getBody();
+    const Statement* candidateStmt = &getBlockBody(seqBlock);
     if (const auto* timed = findTimedStatement(*candidateStmt)) {
       candidateStmt = &timed->stmt;
     }
@@ -3812,10 +3812,44 @@ void SNLSVConstructorImpl::inferMemories(
   // of a whole-array reset, including sparse and four-state file images.
   std::unordered_set<const slang::ast::ValueSymbol*> initializedSymbols;
   for (const auto* block : initialBlocks) {
-    collectInitialAssignmentRoots(block->getBody(), initializedSymbols);
+    collectInitialAssignmentRoots(getBlockBody(*block), initializedSymbols);
   }
   std::erase_if(inferredMemories_, [&](const InferredMemory& memory) {
     const auto* symbol = memory.stateSymbol;
+    // A write port reads its address and data where the block has them. Those
+    // of a function are variables of the call: registers take them in order.
+    bool called = false;
+    auto blocks = memory.writerBlocks;
+    blocks.insert(blocks.end(), {memory.seqBlock, memory.combBlock, memory.commitBlock});
+    for (const auto* block : blocks) {
+      if (!block || &getBlockBody(*block) == &block->getBody()) continue;
+      std::unordered_set<const Symbol*> functions;
+      size_t depth = 0;
+      block->getBody().visit(slang::ast::makeVisitor(
+        [&](auto& visitor, const slang::ast::CallExpression& call) {
+          visitor.visitDefault(call);
+          if (call.isSystemCall() || !functions.insert(std::get<0>(call.subroutine)).second) return;
+          ++depth;
+          std::get<0>(call.subroutine)->getBody().visit(visitor);
+          --depth;
+        },
+        [&](auto& visitor, const slang::ast::AssignmentExpression& assignment) {
+          const slang::ast::ValueSymbol* root = nullptr;
+          called = called || (depth &&
+            tryGetRootValueSymbolReference(assignment.left(), root) &&
+            (root == symbol || root == memory.shadowSymbol));
+          visitor.visitDefault(assignment);
+        }));
+    }
+    if (called) {
+      warnedUninferredMemorySymbols_.insert(symbol);
+      reportWarning("uninferred_memory_generic_sequential_lowering",
+        "Memory '" + std::string(symbol->name) +
+          "' was not inferred as naja_mem: a function that a block calls writes it; "
+          "using generic sequential lowering",
+        getSourceRange(*symbol));
+      return true;
+    }
     const bool hasInitializer = initializedSymbols.contains(symbol) ||
       (symbol->kind == SymbolKind::Variable &&
        symbol->as<slang::ast::VariableSymbol>().getInitializer());

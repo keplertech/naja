@@ -1415,7 +1415,7 @@ bool SNLSVConstructorImpl::lowerInferredMemoryCombinationalBlock(
   std::vector<InferredMemoryWriteAction> writeActions;
   bool sawBaseCopy = false;
   if (!analyzeInferredMemoryCombinationalStatement(
-        memory.combBlock->getBody(),
+        getBlockBody(*memory.combBlock),
         memory,
         true,
         guards,

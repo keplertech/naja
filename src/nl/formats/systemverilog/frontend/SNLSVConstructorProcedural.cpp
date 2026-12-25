@@ -109,7 +109,8 @@ bool SNLSVConstructorImpl::isDiscardedInputOnlyFunctionCall(const Expression& ex
   }
   const auto& callExpr = expr.as<slang::ast::CallExpression>();
   if (callExpr.isSystemCall()) {
-    return true;
+    // $cast as a statement writes its first argument (IEEE 1800-2017, 6.24.2).
+    return callExpr.getSubroutineName() != "$cast";
   }
   if (callExpr.subroutine.index() != 0) {
     return false; // LCOV_EXCL_LINE
@@ -129,7 +130,384 @@ bool SNLSVConstructorImpl::isDiscardedInputOnlyFunctionCall(const Expression& ex
       return false;
     }
   }
-  return true;
+  return !writesOutside(*subroutine);
+}
+
+bool SNLSVConstructorImpl::isLocalOfSubroutine(const Symbol& symbol) {
+  for (const auto* scope = symbol.getParentScope(); scope;
+       scope = scope->asSymbol().getParentScope()) {
+    if (scope->asSymbol().kind == SymbolKind::Subroutine) return true;
+  }
+  return false;
+}
+
+bool SNLSVConstructorImpl::isAutomaticVariable(const slang::ast::ValueSymbol& symbol) const {
+  return (symbol.kind == SymbolKind::Variable &&
+      symbol.as<slang::ast::VariableSymbol>().lifetime == slang::ast::VariableLifetime::Automatic) ||
+    (activeInlinedCallSubroutines_.empty() && isLocalOfSubroutine(symbol));
+}
+
+bool SNLSVConstructorImpl::writesOutside(const slang::ast::SubroutineSymbol& subroutine) const {
+  const auto known = writesOutside_.find(&subroutine);
+  if (known != writesOutside_.end()) return known->second;
+  bool outside = false;
+  std::unordered_set<const slang::ast::SubroutineSymbol*> seen {&subroutine};
+  // The variable that an assignment writes, below the selects on it. One that
+  // no net stands for, as a string or a member of a class, is none of the design.
+  const auto written = [&](const auto& self, const Expression& target) -> void {
+    switch (target.kind) {
+      case slang::ast::ExpressionKind::ElementSelect:
+        return self(self, target.as<slang::ast::ElementSelectExpression>().value());
+      case slang::ast::ExpressionKind::RangeSelect:
+        return self(self, target.as<slang::ast::RangeSelectExpression>().value());
+      case slang::ast::ExpressionKind::MemberAccess:
+        return self(self, target.as<slang::ast::MemberAccessExpression>().value());
+      case slang::ast::ExpressionKind::Conversion:
+        return self(self, target.as<slang::ast::ConversionExpression>().operand());
+      case slang::ast::ExpressionKind::Concatenation:
+        for (const auto* operand : target.as<slang::ast::ConcatenationExpression>().operands())
+          self(self, *operand);
+        return;
+      case slang::ast::ExpressionKind::Streaming:
+        for (const auto& stream :
+             target.as<slang::ast::StreamingConcatenationExpression>().streams())
+          self(self, *stream.operand);
+        return;
+      case slang::ast::ExpressionKind::NamedValue:
+      case slang::ast::ExpressionKind::HierarchicalValue: {
+        const auto& symbol = target.as<slang::ast::ValueExpressionBase>().symbol;
+        outside = outside || (symbol.kind != SymbolKind::ClassProperty &&
+          !isLocalOfSubroutine(symbol) && getRepresentableTypeBitWidth(symbol.getType()));
+        return;
+      }
+      default:
+        outside = outside || getRepresentableTypeBitWidth(*target.type).has_value();
+    }
+  };
+  subroutine.getBody().visit(slang::ast::makeVisitor(
+    [&](auto& self, const slang::ast::AssignmentExpression& assignment) {
+      written(written, assignment.left());
+      self.visitDefault(assignment);
+    },
+    [&](auto& self, const slang::ast::UnaryExpression& unary) {
+      if (slang::ast::OpInfo::isLValue(unary.op)) written(written, unary.operand());
+      self.visitDefault(unary);
+    },
+    [&](auto& self, const slang::ast::VariableDeclStatement& declaration) {
+      if (const auto* value = declaration.symbol.getInitializer()) value->visit(self);
+    },
+    [&](auto& self, const slang::ast::CallExpression& call) {
+      if (!call.isSystemCall() && seen.insert(std::get<0>(call.subroutine)).second)
+        std::get<0>(call.subroutine)->getBody().visit(self);
+      if (call.isSystemCall() && call.getSubroutineName() == "$cast")
+        written(written, *call.arguments().front());
+      self.visitDefault(call);
+    }));
+  return writesOutside_[&subroutine] = outside;
+}
+
+const Statement* SNLSVConstructorImpl::runInPlace(
+  const slang::ast::CallExpression& call, slang::SourceRange range, const Symbol& block,
+  std::vector<const slang::ast::SubroutineSymbol*>& running) const {
+  const auto& subroutine = *std::get<0>(call.subroutine);
+  const auto refuse = [&](const char* reason) {
+    callsNotRun_.emplace(&call, reason);
+    return nullptr;
+  };
+  if (std::find(running.begin(), running.end(), &subroutine) != running.end())
+    return refuse("it calls itself");
+  // A name in the function stands for a net of the module that declares it.
+  const auto moduleOf = [](const Symbol& symbol) {
+    const auto* scope = symbol.getParentScope();
+    while (scope && scope->asSymbol().kind != SymbolKind::InstanceBody)
+      scope = scope->asSymbol().getParentScope();
+    return scope;
+  };
+  if (!moduleOf(subroutine) || moduleOf(subroutine) != moduleOf(block))
+    return refuse("it is declared outside the module of the call");
+
+  std::vector<const Statement*> statements;
+  const auto formals = subroutine.getArguments();
+  const auto actuals = call.arguments();
+  for (size_t i = 0; i < formals.size() && i < actuals.size(); ++i) {
+    const auto& formal = *formals[i];
+    auto& nodes = resolvedEventControlNodes_;
+    auto* name = nodes.emplace<slang::ast::NamedValueExpression>(formal, range);
+    const auto* assignment = nodes.emplace<slang::ast::AssignmentExpression>(
+      std::nullopt, false, formal.getType(), *name, const_cast<Expression&>(*actuals[i]),
+      nullptr, range);
+    statements.push_back(nodes.emplace<slang::ast::VariableDeclStatement>(formal, range));
+    statements.push_back(nodes.emplace<slang::ast::ExpressionStatement>(*assignment, range));
+  }
+  // The statements of the body, without a `return` that ends it.
+  const auto* body = &subroutine.getBody();
+  while (body->kind == slang::ast::StatementKind::Block)
+    body = &body->as<slang::ast::BlockStatement>().body;
+  const size_t start = statements.size();
+  if (body->kind == slang::ast::StatementKind::List) {
+    const auto& list = body->as<slang::ast::StatementList>().list;
+    statements.insert(statements.end(), list.begin(), list.end());
+  } else {
+    statements.push_back(body);
+  }
+  const char* reason = nullptr;
+  const auto checkValue = [&](const slang::ast::ReturnStatement& ending) {
+    if (ending.expr && hasWritingCall(*ending.expr))
+      reason = "its return value calls another such function";
+  };
+  if (statements.size() > start && statements.back()->kind == slang::ast::StatementKind::Return) {
+    checkValue(statements.back()->as<slang::ast::ReturnStatement>());
+    statements.pop_back();
+  }
+  // A static variable keeps its value from one call to the next (IEEE
+  // 1800-2017, 13.4.2), which nothing sees when each call sets it first: the
+  // first statement after its declaration that names it assigns it whole.
+  const auto setFirst = [](std::span<const Statement* const> list, const Symbol& variable) {
+    const auto names = [&](const auto& node) {
+      bool named = false;
+      node.visit(slang::ast::makeVisitor(
+        [&](auto& self, const slang::ast::VariableDeclStatement& declaration) {
+          if (const auto* value = declaration.symbol.getInitializer()) value->visit(self);
+        },
+        [&](auto&, const slang::ast::ValueExpressionBase& value) {
+          named = named || &value.symbol == &variable;
+        }));
+      return named;
+    };
+    const auto sets = [&](const Expression& expr) {
+      if (expr.kind != slang::ast::ExpressionKind::Assignment) return false;
+      const auto& assignment = expr.as<slang::ast::AssignmentExpression>();
+      return assignment.isBlocking() && !assignment.isCompound() &&
+        assignment.left().kind == slang::ast::ExpressionKind::NamedValue &&
+        assignment.left().getSymbolReference() == &variable && !names(assignment.right());
+    };
+    for (const auto* item : list) {
+      if (!names(*item)) continue;
+      if (item->kind == slang::ast::StatementKind::ExpressionStatement)
+        return sets(item->as<slang::ast::ExpressionStatement>().expr);
+      if (item->kind != slang::ast::StatementKind::ForLoop) return false;
+      const auto& first = item->as<slang::ast::ForLoopStatement>().initializers;
+      return first.size() == 1 && sets(*first.front());
+    }
+    return true;
+  };
+  const auto checkList = [&](std::span<const Statement* const> list) {
+    for (size_t i = 0; i < list.size(); ++i) {
+      if (list[i]->kind != slang::ast::StatementKind::VariableDeclaration) continue;
+      const auto& variable = list[i]->as<slang::ast::VariableDeclStatement>().symbol;
+      if (variable.lifetime == slang::ast::VariableLifetime::Static &&
+          (variable.getInitializer() || !setFirst(list.subspan(i + 1), variable)))
+        reason = "it has a static variable that keeps its value between calls";
+    }
+  };
+  const auto own = std::span<const Statement* const>(statements).subspan(start);
+  checkList(own);
+  if (const auto* value = subroutine.returnValVar; value &&
+      value->lifetime == slang::ast::VariableLifetime::Static && !setFirst(own, *value))
+    reason = "it has a static variable that keeps its value between calls";
+  bool returnsEarly = false;
+  size_t loops = 0;
+  const auto inLoop = [&](auto& self, const auto& loop) {
+    ++loops;
+    self.visitDefault(loop);
+    --loops;
+  };
+  auto check = slang::ast::makeVisitor(
+    [&](auto&, const slang::ast::ReturnStatement& ending) {
+      returnsEarly = true;
+      checkValue(ending);
+      if (loops) reason = "it returns from within a loop";
+    },
+    [&](auto& self, const slang::ast::ForLoopStatement& loop) { inLoop(self, loop); },
+    [&](auto& self, const slang::ast::ForeachLoopStatement& loop) { inLoop(self, loop); },
+    [&](auto& self, const slang::ast::RepeatLoopStatement& loop) { inLoop(self, loop); },
+    [&](auto& self, const slang::ast::WhileLoopStatement& loop) { inLoop(self, loop); },
+    [&](auto& self, const slang::ast::DoWhileLoopStatement& loop) { inLoop(self, loop); },
+    [&](auto& self, const slang::ast::ForeverLoopStatement& loop) { inLoop(self, loop); },
+    [&](auto& self, const slang::ast::StatementList& list) {
+      checkList(list.list);
+      self.visitDefault(list);
+    });
+  running.push_back(&subroutine);
+  for (size_t i = start; i < statements.size(); ++i) {
+    statements[i]->visit(check);
+    statements[i] = runCallsInPlace(*statements[i], block, running);
+  }
+  running.pop_back();
+  if (reason) return refuse(reason);
+  auto& nodes = resolvedEventControlNodes_;
+  const auto listOf = [&](std::span<const Statement* const> list) -> const Statement* {
+    return nodes.emplace<slang::ast::StatementList>(nodes.copyFrom(list), range);
+  };
+  if (returnsEarly) {
+    // A loop of one turn, which each `return` leaves as a `break` (12.8).
+    statements.push_back(nodes.emplace<slang::ast::BreakStatement>(range));
+    const auto* body = listOf(std::span<const Statement* const>(statements).subspan(start));
+    statements.resize(start);
+    statements.push_back(nodes.emplace<slang::ast::ForeverLoopStatement>(*body, range));
+  }
+  return listOf(statements);
+}
+
+const Statement* SNLSVConstructorImpl::runCallsInPlace(
+  const Statement& stmt, const Symbol& block,
+  std::vector<const slang::ast::SubroutineSymbol*>& running) const {
+  using slang::ast::StatementKind;
+  auto& nodes = resolvedEventControlNodes_;
+  const auto inner = [&](const Statement& child) {
+    return runCallsInPlace(child, block, running);
+  };
+  // The statement `built` in place of `stmt`.
+  const auto instead = [&](auto* built) -> const Statement* {
+    built->syntax = stmt.syntax;
+    return built;
+  };
+  switch (stmt.kind) {
+    case StatementKind::Return:
+      return instead(nodes.emplace<slang::ast::BreakStatement>(stmt.sourceRange));
+    case StatementKind::ExpressionStatement: {
+      const auto& expr = stmt.as<slang::ast::ExpressionStatement>().expr;
+      if (expr.kind != slang::ast::ExpressionKind::Call) return &stmt;
+      const auto& call = expr.as<slang::ast::CallExpression>();
+      if (!isWritingCall(call)) return &stmt;
+      const auto* run = runInPlace(call, stmt.sourceRange, block, running);
+      return run ? run : &stmt;
+    }
+    case StatementKind::Block: {
+      const auto& own = stmt.as<slang::ast::BlockStatement>();
+      const auto* body = inner(own.body);
+      if (body == &own.body) return &stmt;
+      auto* built = nodes.emplace<slang::ast::BlockStatement>(*body, own.blockKind, own.sourceRange);
+      built->blockSymbol = own.blockSymbol;
+      return instead(built);
+    }
+    case StatementKind::List: {
+      std::vector<const Statement*> list;
+      bool changed = false;
+      for (const auto* item : stmt.as<slang::ast::StatementList>().list) {
+        list.push_back(inner(*item));
+        changed = changed || list.back() != item;
+      }
+      if (!changed) return &stmt;
+      return instead(nodes.emplace<slang::ast::StatementList>(
+        nodes.copyFrom(std::span<const Statement* const>(list)), stmt.sourceRange));
+    }
+    case StatementKind::Timed: {
+      const auto& own = stmt.as<slang::ast::TimedStatement>();
+      const auto* body = inner(own.stmt);
+      if (body == &own.stmt) return &stmt;
+      return instead(nodes.emplace<slang::ast::TimedStatement>(own.timing, *body, own.sourceRange));
+    }
+    case StatementKind::Conditional: {
+      const auto& own = stmt.as<slang::ast::ConditionalStatement>();
+      const auto* ifTrue = inner(own.ifTrue);
+      const auto* ifFalse = own.ifFalse ? inner(*own.ifFalse) : nullptr;
+      if (ifTrue == &own.ifTrue && ifFalse == own.ifFalse) return &stmt;
+      return instead(nodes.emplace<slang::ast::ConditionalStatement>(
+        own.conditions, own.check, *ifTrue, ifFalse, own.sourceRange));
+    }
+    case StatementKind::Case: {
+      const auto& own = stmt.as<slang::ast::CaseStatement>();
+      std::vector<slang::ast::CaseStatement::ItemGroup> items(own.items.begin(), own.items.end());
+      const auto* defaultCase = own.defaultCase ? inner(*own.defaultCase) : nullptr;
+      bool changed = defaultCase != own.defaultCase;
+      for (auto& item : items) {
+        const auto* body = inner(*item.stmt);
+        changed = changed || body != item.stmt;
+        item.stmt = body;
+      }
+      if (!changed) return &stmt;
+      return instead(nodes.emplace<slang::ast::CaseStatement>(
+        own.condition, own.check, own.expr,
+        nodes.copyFrom(std::span<const slang::ast::CaseStatement::ItemGroup>(items)),
+        defaultCase, own.sourceRange));
+    }
+    default:
+      break;
+  }
+  if (!isLoopStatement(stmt)) return &stmt;
+  const auto& loopBody = getStaticLoopBody(stmt);
+  const auto* body = inner(loopBody);
+  if (body == &loopBody) return &stmt;
+  switch (stmt.kind) {
+    case StatementKind::ForLoop: {
+      const auto& own = stmt.as<slang::ast::ForLoopStatement>();
+      auto* built = nodes.emplace<slang::ast::ForLoopStatement>(
+        own.initializers, own.stopExpr, own.steps, *body, own.sourceRange);
+      built->loopVars = own.loopVars;
+      return instead(built);
+    }
+    case StatementKind::ForeachLoop: {
+      const auto& own = stmt.as<slang::ast::ForeachLoopStatement>();
+      return instead(nodes.emplace<slang::ast::ForeachLoopStatement>(
+        own.arrayRef, own.loopDims, *body, own.sourceRange));
+    }
+    case StatementKind::RepeatLoop:
+      return instead(nodes.emplace<slang::ast::RepeatLoopStatement>(
+        stmt.as<slang::ast::RepeatLoopStatement>().count, *body, stmt.sourceRange));
+    case StatementKind::WhileLoop:
+      return instead(nodes.emplace<slang::ast::WhileLoopStatement>(
+        stmt.as<slang::ast::WhileLoopStatement>().cond, *body, stmt.sourceRange));
+    case StatementKind::DoWhileLoop:
+      return instead(nodes.emplace<slang::ast::DoWhileLoopStatement>(
+        stmt.as<slang::ast::DoWhileLoopStatement>().cond, *body, stmt.sourceRange));
+    default:
+      return instead(nodes.emplace<slang::ast::ForeverLoopStatement>(*body, stmt.sourceRange));
+  }
+}
+
+const Statement& SNLSVConstructorImpl::getBlockBody(
+  const slang::ast::ProceduralBlockSymbol& block) const {
+  const auto [known, isNew] = blockBodies_.emplace(&block, &block.getBody());
+  if (isNew) {
+    std::vector<const slang::ast::SubroutineSymbol*> running;
+    known->second = runCallsInPlace(block.getBody(), block, running);
+  }
+  return *known->second;
+}
+
+bool SNLSVConstructorImpl::isWritingCall(const slang::ast::CallExpression& call) const {
+  if (call.isSystemCall()) return false;
+  const auto& subroutine = *std::get<0>(call.subroutine);
+  return subroutine.subroutineKind == slang::ast::SubroutineKind::Function &&
+    !subroutine.hasOutputArgs() && writesOutside(subroutine);
+}
+
+bool SNLSVConstructorImpl::hasWritingCall(const Expression& expr) const {
+  bool found = false;
+  expr.visit(slang::ast::makeVisitor(
+    [&](auto& self, const slang::ast::CallExpression& call) {
+      found = found || isWritingCall(call);
+      self.visitDefault(call);
+    }));
+  return found;
+}
+
+bool SNLSVConstructorImpl::refuseWritingCalls(const Statement* stmt, const Expression* expr) {
+  bool refused = false;
+  // The action of an assertion is not run.
+  auto calls = slang::ast::makeVisitor(
+    [](auto& self, const slang::ast::ImmediateAssertionStatement& assertion) {
+      assertion.cond.visit(self);
+    },
+    [](auto& self, const slang::ast::VariableDeclStatement& declaration) {
+      if (const auto* value = declaration.symbol.getInitializer()) value->visit(self);
+    },
+    [](auto&, const slang::ast::ConcurrentAssertionStatement&) {},
+    [&](auto& self, const slang::ast::CallExpression& call) {
+      self.visitDefault(call);
+      if (!isWritingCall(call)) return;
+      const auto reason = callsNotRun_.find(&call);
+      reportUnsupportedError(
+        "Unsupported call of '" + std::string(std::get<0>(call.subroutine)->name) +
+          "', which writes a variable outside the function: " +
+          (reason != callsNotRun_.end() ? reason->second : "only a call that is a statement of its own runs in place"),
+        getSourceRange(call));
+      refused = true;
+    });
+  if (stmt) stmt->visit(calls);
+  if (expr) expr->visit(calls);
+  return refused;
 }
 
 bool SNLSVConstructorImpl::isIgnorableSequentialTimingStatement(const Statement& stmt) const {
@@ -3420,9 +3798,7 @@ bool SNLSVConstructorImpl::appendOutputFunctionCallAssignedLHSExpressions(
       const slang::ast::ValueSymbol* autoSym = nullptr;
       if (tryGetRootValueSymbolReference(*lhsExpr, autoSym) &&
           autoSym &&
-          autoSym->kind == slang::ast::SymbolKind::Variable &&
-          autoSym->as<slang::ast::VariableSymbol>().lifetime ==
-            slang::ast::VariableLifetime::Automatic &&
+          isAutomaticVariable(*autoSym) &&
           (activeInlinedCallSubroutines_.empty() ||
            autoSym != activeInlinedCallSubroutines_.back()->returnValVar)) {
         continue;

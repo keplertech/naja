@@ -915,9 +915,7 @@ bool SNLSVConstructorImpl::collectAssignedLHSExpressions(
       const slang::ast::ValueSymbol* autoSym = nullptr;
       if (tryGetRootValueSymbolReference(*lhsExpr, autoSym) &&
           autoSym &&
-          autoSym->kind == slang::ast::SymbolKind::Variable &&
-          autoSym->as<slang::ast::VariableSymbol>().lifetime ==
-            slang::ast::VariableLifetime::Automatic &&
+          isAutomaticVariable(*autoSym) &&
           (activeInlinedCallSubroutines_.empty() ||
            autoSym != activeInlinedCallSubroutines_.back()->returnValVar)) {
         return true;
@@ -1404,9 +1402,7 @@ SNLSVConstructorImpl::DirectSequentialConditionalLowering SNLSVConstructorImpl::
     }
     std::vector<SNLBitNet*> bits;
     std::string unusedReason;
-    const bool automatic = symbol->kind == slang::ast::SymbolKind::Variable &&
-      symbol->as<slang::ast::VariableSymbol>().lifetime ==
-        slang::ast::VariableLifetime::Automatic;
+    const bool automatic = isAutomaticVariable(*symbol);
     if (automatic || temporaries.contains(symbol) ||
         withoutStoredBits.contains(symbol) || storedBits.contains(symbol) ||
         !resolveAssignmentLHSBits(design, *lhsExpr, bits, &unusedReason, true) ||

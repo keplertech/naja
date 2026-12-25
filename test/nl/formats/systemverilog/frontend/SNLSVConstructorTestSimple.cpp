@@ -30576,7 +30576,7 @@ module counter_side_effect(input logic clk, d, output logic q, z);
 endmodule
 )");
   SNLSVConstructor constructor(library_);
-  expectUnsupportedConstruct(constructor, source, {"statement does not contain assignments"});
+  expectUnsupportedConstruct(constructor, source, {"Unsupported call of 'start', which writes a variable outside the function"});
 }
 
 TEST_F(SNLSVConstructorTestSimple, sequentialZeroIterationObservableCounter) {
@@ -47896,6 +47896,133 @@ TEST_F(SNLSVConstructorTestSimple, loopsThatAreRefused) {
       "(input logic [5:0] a, output logic [6:0] y); " + body + "\nendmodule\n");
     SNLSVConstructor constructor(library_);
     expectUnsupportedConstruct(constructor, source, {reason});
+  }
+}
+
+// A call statement runs the function on the values of its arguments, also when
+// what it gives is a variable of the module (IEEE 1800-2017, 13.4 and 13.5.1).
+TEST_F(SNLSVConstructorTestSimple, callsThatWriteAVariableOfTheModule) {
+  const std::vector<std::tuple<const char*, const char*, const char*>> built = {
+    {"condition",
+     "function automatic void set(input logic b); y = b; endfunction "
+     "always_comb begin y = a[0]; if (a[1]) set(a[2]); end", "a[1] ? a[2] : a[0]"},
+    {"reads_what_it_wrote",
+     "function automatic void flip(input logic b); y = y ^ b; endfunction "
+     "always_comb begin y = a[0]; flip(a[1]); flip(y & a[2]); end",
+     "(a[0] ^ a[1]) & !a[2]"},
+    {"arguments_first",
+     "logic t; function automatic void swap(input logic b, input logic c); y = c; t = b; endfunction "
+     "always_comb begin y = a[0]; t = a[1]; swap(y, t); y = y & !t; end", "a[1] & !a[0]"},
+    {"names_of_the_module",
+     "logic b; assign b = a[3]; "
+     "function automatic void set(input logic b); logic c; c = !b; y = c; endfunction "
+     "always_comb begin set(a[0]); y = y & b; end", "!a[0] & a[3]"},
+    {"nested_and_static",
+     "function void inner(input logic b); logic t; t = b ^ a[5]; y = t; endfunction "
+     "function void outer(input logic b); begin inner(!b); end endfunction "
+     "always_comb outer(a[4]);", "!a[4] ^ a[5]"},
+    {"value_discarded",
+     "function automatic logic set(input logic b); y = b; return !b; endfunction "
+     "always_comb void'(set(a[2]));", "a[2]"},
+    {"loop_and_case",
+     "function automatic void any(input logic [5:0] v); "
+     "for (int i = 0; i < 6; i++) if (v[i]) begin y = 1; break; end endfunction "
+     "always_comb begin y = 0; case (a[1:0]) 2'd1: any(a & 6'h3c); 2'd2: any(6'd1); "
+     "default: ; endcase end", "(a[1:0] == 1 && a[5:2] != 0) || a[1:0] == 2"},
+    {"returns_early",
+     "function automatic void set(input logic [1:0] n); case (n) 0: return; 1: y = a[2]; "
+     "default: begin if (a[3]) return; y = !y; end endcase y = y ^ a[4]; endfunction "
+     "always_comb begin y = a[5]; set(a[1:0]); set(2'd0); end",
+     "a[1:0] == 0 ? a[5] : a[1:0] == 1 ? a[2] ^ a[4] : a[3] ? a[5] : !a[5] ^ a[4]"},
+    {"in_a_loop",
+     "function automatic void flip(input logic b); y = y ^ b; endfunction "
+     "always_comb begin y = 0; for (int i = 0; i < 6; i++) flip(a[i]); end", "^a"},
+    {"without_arguments_in_a_latch",
+     "function automatic void set(); y = a[1]; endfunction "
+     "always_latch if (a[0] | !a[0]) set();", "a[1]"},
+  };
+  const auto text = [](const std::string& name, const std::string& body) {
+    return "module " + name + "(input logic [5:0] a, output logic y, output logic z); " +
+      body + "\nendmodule\n";
+  };
+  for (const auto& [name, body, value] : built) {
+    SCOPED_TRACE(name);
+    const auto module = std::string("writing_call_") + name;
+    SNLSVConstructor(library_).construct(writeSVTestFile(
+      module, text(module, std::string(body) + " assign z = " + value + ";")));
+    auto* top = library_->getSNLDesign(NLName(module));
+    ASSERT_NE(nullptr, top);
+    if (module == "writing_call_without_arguments_in_a_latch") continue;
+    for (unsigned input = 0; input < 64; ++input) {
+      EXPECT_EQ(
+        evaluateFunctionResultBit(top, top->getScalarTerm(NLName("z"))->getNet(), input),
+        evaluateFunctionResultBit(top, top->getScalarTerm(NLName("y"))->getNet(), input))
+        << input;
+    }
+  }
+  const std::string call = "Unsupported call of 'set', which writes a variable outside the function: ";
+  const std::string part = call + "only a call that is a statement of its own runs in place";
+  const std::vector<std::tuple<const char*, const char*, std::string>> refused = {
+    {"in_an_expression",
+     "function automatic logic set(input logic b); y = b; return !b; endfunction "
+     "always_comb z = set(a[0]) & a[1];", part},
+    {"in_a_condition",
+     "function automatic logic set(input logic b); y = b; return !b; endfunction "
+     "always_comb if (set(a[0])) z = 1; else z = 0;", part},
+    {"in_an_assignment_of_the_module",
+     "function automatic logic set(input logic b); y = b; return !b; endfunction "
+     "assign z = set(a[0]);", part},
+    {"in_an_initial_value",
+     "function automatic logic set(input logic b); y = b; return !b; endfunction "
+     "always_comb begin automatic logic t = set(a[0]); z = t; end", part},
+    {"in_an_assertion",
+     "function automatic logic set(input logic b); y = b; return 1; endfunction "
+     "always_comb assert (set(a[0]));", part},
+    {"in_an_argument",
+     "function automatic logic set(input logic b); y = b; return !b; endfunction "
+     "function automatic void other(input logic b); z = b; endfunction "
+     "always_comb other(set(a[0]));", part},
+    {"in_a_port",
+     "function automatic logic set(input logic b); y = b; return !b; endfunction "
+     "writing_call_leaf leaf(.i(set(a[0])), .o(z));", part},
+    {"returns_in_a_loop",
+     "function automatic void set(input logic [5:0] v); "
+     "for (int i = 0; i < 6; i++) begin if (v[i]) return; y = !y; end endfunction "
+     "always_comb begin y = 0; set(a); end", call + "it returns from within a loop"},
+    {"returns_another_call",
+     "function automatic logic other(input logic b); z = b; return b; endfunction "
+     "function automatic logic set(input logic b); y = b; return other(b); endfunction "
+     "always_comb void'(set(a[0]));", call + "its return value calls another such function"},
+    {"calls_itself",
+     "function automatic void set(input logic [5:0] b); y = !y; if (b != 0) set(b - 1); endfunction "
+     "always_comb begin y = 0; set(a); end", call + "it calls itself"},
+    {"keeps_a_value",
+     "function void set(input logic b); logic t; if (a[1]) t = b; y = t; endfunction "
+     "always_comb set(a[0]);",
+     call + "it has a static variable that keeps its value between calls"},
+    {"starts_from_a_value",
+     "function void set(input logic b); static logic t = 1; y = t ^ b; endfunction "
+     "always_comb set(a[0]);",
+     call + "it has a static variable that keeps its value between calls"},
+    {"of_a_package",
+     "import writing_call_package::*; always_comb set(a[0]); assign y = held;",
+     call + "it is declared outside the module of the call"},
+    {"cast", "typedef enum logic {A, B} e_t; e_t e; always_comb $cast(e, a[0]); assign y = e;",
+     "unsupported statement kind while collecting assignments"},
+  };
+  const std::string leaf =
+    "module writing_call_leaf(input logic i, output logic o); assign o = i; endmodule\n";
+  const std::string package =
+    "package writing_call_package; logic held; "
+    "function automatic void set(input logic b); held = b; endfunction endpackage\n";
+  for (const auto& [name, body, reason] : refused) {
+    SCOPED_TRACE(name);
+    const auto module = std::string("writing_call_refused_") + name;
+    SNLSVConstructor constructor(library_);
+    expectUnsupportedConstruct(
+      constructor, writeSVTestFile(module, text(module, body) +
+        (std::string(name) == "in_a_port" ? leaf : "") +
+        (std::string(name) == "of_a_package" ? package : "")), {reason.c_str()});
   }
 }
 
