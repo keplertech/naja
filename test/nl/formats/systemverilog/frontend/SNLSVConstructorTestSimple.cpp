@@ -29921,7 +29921,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"unsupported statement kind while lowering sequential block"});
+    {"not known to end after 4096 turns"});
 }
 
 TEST_F(
@@ -29968,7 +29968,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"unsupported statement kind while lowering sequential block"});
+    {"not known to end after 4096 turns"});
 }
 
 TEST_F(
@@ -30083,7 +30083,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"unsupported statement kind while collecting assignments"});
+    {"not known to end after 4096 turns"});
 }
 
 TEST_F(
@@ -30138,7 +30138,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"unsupported statement kind while collecting assignments"});
+    {"not known to end after 4096 turns"});
 }
 
 TEST_F(
@@ -30193,7 +30193,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"unsupported statement kind while collecting assignments"});
+    {"not known to end after 4096 turns"});
 }
 
 TEST_F(
@@ -30249,7 +30249,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"unsupported statement kind while collecting assignments"});
+    {"not known to end after 4096 turns"});
 }
 
 TEST_F(
@@ -30307,7 +30307,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"unsupported statement kind while collecting assignments"});
+    {"not known to end after 4096 turns"});
 }
 
 TEST_F(
@@ -35586,6 +35586,81 @@ TEST_F(SNLSVConstructorTestSimple, RawFormalPropertyVerbatimAndMacroSource) {
   for (const auto& binding : first.bindings) EXPECT_TRUE(binding.isFourState);
 }
 
+TEST_F(SNLSVConstructorTestSimple, ImmediateAssertionBindsWhatItsBlockReads) {
+  // To run the block up to the assertion, a reader needs every signal that the
+  // block reads. That is so when the block has given a variable of the
+  // assertion another value by then.
+  const auto source = writeSVTestFile("formal_immediate_block_reads", R"(
+module top(input logic clk, a, b, c, d, input logic [1:0] n, output logic q, r);
+  logic t, u, w;
+  function automatic void put(input logic x); w = x; endfunction
+  function automatic logic seen(); return w; endfunction
+  always_ff @(posedge clk) begin
+    t = a ^ b;
+    if (c) t = d;
+    follows: assert (t);
+    follows_path: assert (top.t);
+    plain: assert (q);
+    q <= t;
+  end
+  always_comb begin
+    u = a;
+    early: assert (u);
+    u = b;
+    late: assert (u);
+  end
+  always_ff @(posedge clk) begin
+    put(a & b);
+    called: assert (seen());
+    r <= w;
+  end
+  always_ff @(posedge clk) begin
+    automatic logic k = c;
+    own: assert (k);
+    own_outer: assert (k) else own_inner: assert (d);
+  end
+  always_ff @(posedge clk) begin
+    automatic int i = 0;
+    while (i < n) begin
+      turns: assert (a);
+      i++;
+    end
+  end
+  always_ff @(posedge clk) begin : named
+    if (b) disable named;
+    ended: assert (a);
+  end
+endmodule
+)");
+  SNLSVConstructor::ConstructOptions options;
+  options.preserveAssertions = true;
+  options.diagnosticsReportPath = source.parent_path() / "diagnostics.log";
+  SNLSVConstructor constructor(library_);
+  constructor.construct(source, options);
+  auto* top = library_->getSNLDesign(NLName("top"));
+  ASSERT_NE(nullptr, top);
+  const std::pair<const char*, const char*> expected[] = {
+    {"follows", "abcd"}, {"follows_path", "abcd"}, {"plain", ""},      {"early", "ab"},
+    {"late", ""},        {"called", "ab"},         {"own", "cd"},      {"own_inner", "cd"},
+    {"turns", "a"},      {"ended", "ab"},
+  };
+  for (const auto& [name, signals] : expected) {
+    SCOPED_TRACE(name);
+    auto* check = top->getInstance(NLName(name));
+    ASSERT_NE(nullptr, check);
+    std::set<SNLBitNet*> nets;
+    const auto* data = NLDB0::getFormalPropertyData(check->getModel());
+    for (const auto& binding : NLDB0::getFormalProperty(check).bindings)
+      for (size_t bit = 0; bit < binding.width; ++bit)
+        nets.insert(check->getInstTerm(data->getBit(binding.offset + bit))->getNet());
+    for (const char* signal : {"a", "b", "c", "d"})
+      EXPECT_EQ(std::string(signals).find(signal) != std::string::npos,
+                nets.contains(top->getScalarNet(NLName(signal)))) << signal;
+  }
+  EXPECT_EQ(std::string::npos, readTextFile(*options.diagnosticsReportPath).find(
+      "immediate assertion is not fully captured"));
+}
+
 TEST_F(SNLSVConstructorTestSimple, FormalPropertiesFromImmediateAssertions) {
   const std::string text =
       "`define BOTH(x) assert (x); assume (x);\n"
@@ -35643,9 +35718,9 @@ endmodule
   constructor.construct(source, options);
   auto* top = library_->getSNLDesign(NLName("top"));
   ASSERT_NE(nullptr, top);
-  // Every assertion of an always block is captured; the one of the initial
-  // block is not.
-  EXPECT_EQ(12u, properties(top).size());
+  // Every assertion of an always block is captured, one in a loop once for
+  // each turn; the one of the initial block is not.
+  EXPECT_EQ(13u, properties(top).size());
   EXPECT_EQ(nullptr, top->getInstance(NLName("start")));
   const auto boundNets = [&](SNLInstance* check) {
     std::set<SNLBitNet*> nets;
@@ -35714,10 +35789,16 @@ endmodule
   EXPECT_EQ(2u, fromMacro);
   EXPECT_EQ(1u, secondCover);
 
-  // What cannot be bound is left out with a warning, and the load goes on.
-  ASSERT_NE(nullptr, top->getInstance(NLName("in_loop")));
-  EXPECT_NE(std::string::npos, readTextFile(*options.diagnosticsReportPath).find(
-      "immediate assertion is not fully captured: missing net for i"));
+  // The variable of the loop is a value of the turn, not a signal.
+  for (const char* name : {"in_loop_0", "in_loop_1"}) {
+    check = top->getInstance(NLName(name));
+    ASSERT_NE(nullptr, check) << name;
+    nets = boundNets(check);
+    EXPECT_TRUE(nets.contains(scalar("a"))) << name;
+    EXPECT_FALSE(nets.contains(scalar("clk"))) << name;
+  }
+  EXPECT_EQ(std::string::npos, readTextFile(*options.diagnosticsReportPath).find(
+      "immediate assertion is not fully captured"));
 
   // Not captured unless asked for, and without a warning.
   auto* otherLibrary = NLLibrary::create(library_->getDB(), NLName("IGNORED"));
@@ -47691,6 +47772,51 @@ TEST_F(SNLSVConstructorTestSimple, loopsThatEndOnASignal) {
     {"written_in_every_way_out",
      "always_comb for (int i = 0; i < 2; i++) begin if (a[i]) begin y = i + 1; break; end y = 0; end",
      [](unsigned a) { return (a & 1u) ? 1u : (a & 2u) ? 2u : 0u; }},
+    // Loops without an index in a header (12.7.2, 12.7.4 to 12.7.6).
+    {"while",
+     "always_comb begin automatic int i = 0; y = 0; "
+     "while (i < 6 && !a[i]) begin y = y + 1; i++; end end",
+     lowestOne},
+    {"while_continue",
+     "always_comb begin automatic int i = 0; y = 0; "
+     "while (i < 6) begin i++; if (a[i - 1]) continue; y = y + 1; end end",
+     [&](unsigned a) { return zeros(a, 6); }},
+    {"while_constant",
+     "always_comb begin automatic int i = 3; y = 0; while (i > 0) begin i--; y[i] = a[i]; end end",
+     [](unsigned a) { return a & 7u; }},
+    {"do_while",
+     "always_comb begin automatic int i = 0; y = 0; "
+     "do begin y = y + 1; i++; end while (i < a[2:0]); end",
+     [](unsigned a) { return std::max(a & 7u, 1u); }},
+    {"do_while_break",
+     "always_comb begin automatic int i = 0; y = 0; "
+     "do begin if (a[i]) break; y = y + 1; i++; end while (i < 6); end",
+     lowestOne},
+    {"repeat",
+     "always_comb begin y = 0; repeat (a[2:0]) y = y + 2; end",
+     [](unsigned a) { return 2 * (a & 7u); }},
+    {"repeat_none",
+     "always_comb begin y = a; repeat (-1) y = 0; end",
+     [](unsigned a) { return a; }},
+    {"forever",
+     "always_comb begin automatic int i = 0; y = 0; "
+     "forever begin if (i == 6 || a[i]) break; y = y + 1; i++; end end",
+     lowestOne},
+    {"while_in_for",
+     "always_comb begin y = 0; for (int i = 0; i < 2; i++) begin automatic int j = 0; "
+     "while (j < 3 && !a[3*i + j]) begin y = y + 1; j++; end end end",
+     [](unsigned a) {
+       unsigned y = 0;
+       for (unsigned i = 0; i < 2; ++i) {
+         for (unsigned j = 0; j < 3 && !((a >> (3 * i + j)) & 1u); ++j) ++y;
+       }
+       return y;
+     }},
+    // A negative constant in a signed variable of the block.
+    {"negative",
+     "always_comb begin automatic int k = -3; y = 0; if (k < 0) y = 1; k = k + a[2:0]; "
+     "if (k > 0) y = y + 2; end",
+     [](unsigned a) { return (a & 7u) > 3 ? 3u : 1u; }},
   };
   for (const auto& test : cases) {
     SCOPED_TRACE(test.name);

@@ -2638,6 +2638,23 @@ bool SNLSVConstructorImpl::buildAddSubBits(
   if (leftBits.empty() || leftBits.size() != rightBits.size()) {
     return false; // LCOV_EXCL_LINE
   }
+  // The sum of two constants is one, so that what a loop counts with has a
+  // known value in each turn.
+  const auto isConstant = [](const auto* bit) {
+    return bit && (bit->isConstant0() || bit->isConstant1());
+  };
+  if (std::ranges::all_of(leftBits, isConstant) && std::ranges::all_of(rightBits, isConstant)) {
+    std::vector<SNLBitNet*> sum;
+    bool carry = subtract;
+    for (size_t bit = 0; bit < leftBits.size(); ++bit) {
+      const bool left = leftBits[bit]->isConstant1();
+      const bool right = rightBits[bit]->isConstant1() != subtract;
+      sum.push_back(static_cast<SNLBitNet*>(getConstNet(design, (left != right) != carry)));
+      carry = (left && right) || (carry && (left || right));
+    }
+    resultBits = std::move(sum);
+    return true;
+  }
   const auto width = addSubWidth(leftBits, rightBits, subtract);
   auto* output = width == 1
     ? static_cast<SNLNet*>(SNLScalarNet::create(design))

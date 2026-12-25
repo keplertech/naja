@@ -1772,6 +1772,11 @@ class SNLSVConstructorImpl {
       const std::string& prefix,
       const std::string& description) const;
 
+    bool convertConstant(
+      const slang::ast::ConversionExpression& conversion,
+      int64_t operandValue,
+      int64_t& value) const;
+
     bool getConstantInt64(const Expression& expr, int64_t& value) const;
 
     void resizeBitsToWidth(
@@ -2596,6 +2601,9 @@ class SNLSVConstructorImpl {
 
     bool isIgnorableSequentialTimingStatement(const Statement& stmt) const;
 
+    // Whether `stmt` writes no other variable than the automatic ones that it
+    // declares, and neither waits nor starts another process.
+    bool writesOnlyItsVariables(const Statement& stmt) const;
     bool isIgnorableSequentialStatementTree(const Statement& stmt) const;
 
     bool evaluateConfigurationConstant(
@@ -2773,6 +2781,8 @@ class SNLSVConstructorImpl {
     std::optional<bool> getForLoopConditionValue(
       const Expression& condition, const Symbol& loopSymbol, int64_t loopValue) const;
 
+    std::optional<bool> getLoopConditionValue(const Expression& condition) const;
+
     // What the body of a loop does to the turns of the loop. A null symbol
     // stands for what is not known.
     struct LoopBodyEffects {
@@ -2805,6 +2815,14 @@ class SNLSVConstructorImpl {
       const Symbol& loopSymbol,
       int64_t& loopValue,
       std::string& failureReason) const;
+
+    // Whether a statement is a loop, and whether it is one without an index in
+    // its header: a `while`, `do`, `repeat` or `forever` loop.
+    static bool isLoopStatement(const Statement& stmt);
+    static bool isLoopWithoutIndex(const Statement& stmt);
+
+    // The condition of a `while` or `do` loop, or the count of a `repeat` loop.
+    static const Expression* getLoopExpression(const Statement& stmt);
 
     const Statement& getStaticLoopBody(const Statement& stmt) const;
 

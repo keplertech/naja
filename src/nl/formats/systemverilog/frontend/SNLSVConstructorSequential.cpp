@@ -62,8 +62,7 @@ bool SNLSVConstructorImpl::applySequentialStatementForLhs(
     return true;
   }
 
-  if (current->kind == slang::ast::StatementKind::ForLoop ||
-      current->kind == slang::ast::StatementKind::ForeachLoop) {
+  if (isLoopStatement(*current)) {
     const auto& forStmt = *current;
     return unrollStaticLoopStatement(
       forStmt,
@@ -725,8 +724,7 @@ bool SNLSVConstructorImpl::collectAssignedLHSExpressions(
     return true;
   }
 
-  if (current->kind == slang::ast::StatementKind::ForLoop ||
-      current->kind == slang::ast::StatementKind::ForeachLoop) {
+  if (isLoopStatement(*current)) {
     const auto& forStmt = *current;
     std::string forLoopFailureReason;
     if (!unrollStaticLoopStatement(
@@ -1148,7 +1146,7 @@ bool SNLSVConstructorImpl::isSequentialBlockingTemporary(
       }
       return result;
     }
-    if (current->kind == Kind::ForLoop || current->kind == Kind::ForeachLoop) {
+    if (isLoopStatement(*current)) {
       // A loop that ends on a signal can leave before any of its writes.
       const bool exits = loopExitsOnSignal(*current);
       const bool saved = std::exchange(inLoopWithExits, exits);
@@ -1157,6 +1155,7 @@ bool SNLSVConstructorImpl::isSequentialBlockingTemporary(
       if (exits && loop.kind == Kind::ForLoop && loop.as<slang::ast::ForLoopStatement>().stopExpr) {
         read(*loop.as<slang::ast::ForLoopStatement>().stopExpr, defined);
       }
+      if (const auto* tested = getLoopExpression(loop)) read(*tested, defined);
       if (!unrollStaticLoopStatement(loop, [&]() {
             const bool after = walk(getStaticLoopBody(loop), defined);
             if (!exits) defined = after;
@@ -1240,7 +1239,7 @@ bool SNLSVConstructorImpl::readsEarlierSequentialBlockingWrite(
       }
       return result;
     }
-    if (current->kind == Kind::ForLoop || current->kind == Kind::ForeachLoop) {
+    if (isLoopStatement(*current)) {
       std::string reason;
       unrollStaticLoopStatement(*current, [&]() {
         written = walk(getStaticLoopBody(*current), written);

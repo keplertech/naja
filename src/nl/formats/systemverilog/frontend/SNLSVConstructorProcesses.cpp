@@ -193,9 +193,76 @@ void SNLSVConstructorImpl::connectUpperFormalReferences() {
 
 namespace {
 
-// The turns of the `for` loops around a statement, outermost first, when the
-// loops run on constants: for each turn the values of the loop variables.
-// Nothing when a loop is not of that kind, or beyond 4096 turns.
+// The variables of the header of a loop: they live for one run of the loop.
+std::vector<const Symbol*> getLoopVariables(const Statement& loop) {
+  std::vector<const Symbol*> variables;
+  if (loop.kind == slang::ast::StatementKind::ForLoop) {
+    const auto& declared = loop.as<slang::ast::ForLoopStatement>().loopVars;
+    variables.assign(declared.begin(), declared.end());
+  } else if (loop.kind == slang::ast::StatementKind::ForeachLoop) {
+    for (const auto& dimension : loop.as<slang::ast::ForeachLoopStatement>().loopDims)
+      if (dimension.loopVar) variables.push_back(dimension.loopVar);
+  }
+  return variables;
+}
+
+// Visits the left side of each assignment of a statement, and the operand of
+// each increment or decrement: with `blocking`, not those of the nonblocking
+// assignments. Those of a function or task that the statement calls count too,
+// at the place of the call, which `assigned` gets as its second argument.
+template<typename Callback>
+void visitAssigned(const Statement& statement, bool blocking, const Callback& assigned) {
+  std::unordered_set<const Symbol*> called;
+  std::optional<slang::SourceLocation> caller;
+  const auto give = [&](const Expression& target) {
+    assigned(target, caller.value_or(target.sourceRange.start()));
+  };
+  statement.visit(slang::ast::makeVisitor(
+    [&](auto& self, const slang::ast::AssignmentExpression& assignment) {
+      if (!blocking || !assignment.isNonBlocking()) give(assignment.left());
+      self.visitDefault(assignment);
+    },
+    [&](auto& self, const slang::ast::UnaryExpression& unary) {
+      if (slang::ast::OpInfo::isLValue(unary.op)) give(unary.operand());
+      self.visitDefault(unary);
+    },
+    [&](auto& self, const slang::ast::CallExpression& call) {
+      self.visitDefault(call);
+      if (call.isSystemCall()) return;
+      const auto* subroutine = std::get<0>(call.subroutine);
+      if (!caller) called.clear();
+      if (!called.insert(subroutine).second) return;
+      const auto outer = caller;
+      if (!caller) caller = call.sourceRange.start();
+      subroutine->getBody().visit(self);
+      caller = outer;
+    }));
+}
+
+// Whether the body of a loop writes a variable of the header of the loop.
+bool writesLoopVariable(const Statement& body, const std::vector<const Symbol*>& variables) {
+  bool written = false;
+  const auto check = [&](const slang::ast::ValueExpressionBase& value) {
+    written = written ||
+      std::find(variables.begin(), variables.end(), &value.symbol) != variables.end();
+  };
+  visitAssigned(body, false, [&](const Expression& target, slang::SourceLocation) {
+    target.visit(slang::ast::makeVisitor(
+      [&](auto&, const slang::ast::NamedValueExpression& value) { check(value); },
+      [&](auto&, const slang::ast::HierarchicalValueExpression& value) { check(value); },
+      [&](auto& self, const slang::ast::ElementSelectExpression& select) {
+        select.value().visit(self);
+      },
+      [&](auto& self, const slang::ast::RangeSelectExpression& select) {
+        select.value().visit(self);
+      }));
+  });
+  return written;
+}
+
+// The turns of the `for` and `foreach` loops around a statement, outermost
+// first, when the loops run on constants: for each turn the values of the loop
+// variables. Nothing when a loop is not of that kind, or beyond 4096 turns.
 using LoopValues = std::vector<std::pair<const Symbol*, int64_t>>;
 std::optional<std::vector<LoopValues>> constantLoopTurns(
   const std::vector<const Statement*>& around,
@@ -206,10 +273,10 @@ std::optional<std::vector<LoopValues>> constantLoopTurns(
   context.pushEmptyFrame();
   const std::function<bool(size_t, const LoopValues&)> walk =
     [&](size_t index, const LoopValues& outer) {
-      while (index < around.size() && around[index]->kind != slang::ast::StatementKind::ForLoop) {
+      while (index < around.size() && around[index]->kind != slang::ast::StatementKind::ForLoop &&
+             around[index]->kind != slang::ast::StatementKind::ForeachLoop) {
         switch (around[index]->kind) {
           case slang::ast::StatementKind::RepeatLoop:
-          case slang::ast::StatementKind::ForeachLoop:
           case slang::ast::StatementKind::WhileLoop:
           case slang::ast::StatementKind::DoWhileLoop:
           case slang::ast::StatementKind::ForeverLoop:
@@ -222,8 +289,29 @@ std::optional<std::vector<LoopValues>> constantLoopTurns(
         turns.push_back(outer);
         return turns.size() <= maxTurns;
       }
+      if (around[index]->kind == slang::ast::StatementKind::ForeachLoop) {
+        // The last dimension runs fastest (IEEE 1800-2017, 12.7.3).
+        const auto& dimensions = around[index]->as<slang::ast::ForeachLoopStatement>().loopDims;
+        const std::function<bool(size_t, const LoopValues&)> elements =
+          [&](size_t dimension, const LoopValues& chosen) {
+            if (dimension == dimensions.size()) return walk(index + 1, chosen);
+            const auto& [range, variable] = dimensions[dimension];
+            if (!variable) return elements(dimension + 1, chosen);
+            if (!range) return false;
+            const int64_t step = range->left <= range->right ? 1 : -1;
+            for (int64_t value = range->left;; value += step) {
+              auto inner = chosen;
+              inner.emplace_back(variable, value);
+              context.createLocal(variable, slang::SVInt(32, static_cast<uint64_t>(value), true));
+              if (!elements(dimension + 1, inner)) return false;
+              if (value == range->right) return true;
+            }
+          };
+        return elements(0, outer);
+      }
       const auto& loop = around[index]->as<slang::ast::ForLoopStatement>();
-      if (loop.loopVars.empty() || !loop.initializers.empty() || !loop.stopExpr) return false;
+      if (loop.loopVars.empty() || !loop.initializers.empty() || !loop.stopExpr ||
+          writesLoopVariable(loop.body, getLoopVariables(loop))) return false;
       for (const auto* variable : loop.loopVars) {
         const auto* initializer = variable->getInitializer();
         auto value = initializer ? initializer->eval(context) : slang::ConstantValue();
@@ -479,15 +567,11 @@ void SNLSVConstructorImpl::createFormalProperties(SNLDesign* design, const Insta
           if (member.kind == SymbolKind::Parameter) declaration(member);
         if (&scope->asSymbol() == &body) break;
       }
-      // In a concurrent assertion the variable of a loop around it is the
-      // constant of one turn (IEEE 1800-2017, 16.14.6.1): it has no net.
+      // The variable of a loop around the assertion has the value of one turn
+      // of the loop (IEEE 1800-2017, 16.14.6.1): it has no net.
       std::unordered_set<const Symbol*> loopVariables;
-      if constexpr (!immediate) {
-        for (const auto* statement : around)
-          if (statement->kind == slang::ast::StatementKind::ForLoop)
-            for (const auto* variable : statement->template as<slang::ast::ForLoopStatement>().loopVars)
-              loopVariables.insert(variable);
-      }
+      for (const auto* statement : around)
+        for (const auto* variable : getLoopVariables(*statement)) loopVariables.insert(variable);
       FormalSourceVisitor visitor;
       visitor.declaration = declaration;
       visitor.unsupported = fail;
@@ -559,6 +643,11 @@ void SNLSVConstructorImpl::createFormalProperties(SNLDesign* design, const Insta
         createInferredMemoryNet(design, value);
         auto bits = getFormalReferenceBits(design, body, value,
             expr.kind == slang::ast::ExpressionKind::HierarchicalValue);
+        // A variable that lives for one run of a block has no net: a reader
+        // runs the block for its value.
+        if (bits.empty() && value.kind == SymbolKind::Variable &&
+            value.as<slang::ast::VariableSymbol>().lifetime ==
+              slang::ast::VariableLifetime::Automatic) return;
         if (bits.empty()) { fail("missing net for " + std::string(value.name)); return; }
         if (bits.size() != width) {
           fail("net width differs from source symbol " + std::string(value.name)); return;
@@ -667,59 +756,88 @@ void SNLSVConstructorImpl::createFormalProperties(SNLDesign* design, const Insta
             visitor.visit(choice.expr);
             for (const auto& item : choice.items)
               for (const auto* expression : item.expressions) visitor.visit(*expression);
+          } else if (statement->kind == slang::ast::StatementKind::ImmediateAssertion) {
+            // The assertion stands in the action block of another one.
+            visitor.visit(statement->template as<slang::ast::ImmediateAssertionStatement>().cond);
           }
         }
       };
-      if constexpr (immediate) {
-        // No default clocking or disable condition applies.
-        context();
-        // An assertion of a function reads what the calling statement reads,
-        // through the functions it calls.
-        if (site.caller)
-          for (const auto* root : site.roots) visitor.visit(*root);
-        else
-          visitor.visit(assertion->cond);
-      } else {
-      // An assertion inside procedural code can take its clock from the
-      // block and is checked under the conditions that lead to it (IEEE
-      // 1800-2017, 16.14.6).
-      if (!block.isFromAssertion) context();
       // The reader of the property follows what the block runs before the
-      // assertion (IEEE 1800-2017, 16.14.6.1) when the turns of a loop around
-      // the assertion are not constants, or when a condition around it, or a
-      // const cast in it, reads a variable that the block assigns with a
-      // blocking assignment. It then reads what the statements of the block
-      // read as they run: their conditions and what they assign at once.
+      // assertion (IEEE 1800-2017, 16.3 and 16.14.6.1) when the turns of a
+      // loop around the assertion are not constants, when the block can leave
+      // that loop, or when a condition around the assertion reads a variable
+      // that the block assigns with a blocking assignment. So it does when a
+      // const cast in a concurrent assertion, or the condition of an immediate
+      // one, reads such a variable. It then reads what the statements of the
+      // block read as they run: their conditions and what they assign at once.
       const auto follow = [&]() {
         bool reads = !constantLoopTurns(around, block);
+        // A `disable` ends a named block before the statements after it.
+        block.getBody().visit(slang::ast::makeVisitor(
+          [&](auto&, const slang::ast::DisableStatement&) { reads = true; }));
+        const Statement* outermost = nullptr;
+        for (const auto* statement : around) {
+          if (!isLoopStatement(*statement)) continue;
+          if (!outermost) outermost = statement;
+          statement->visit(slang::ast::makeVisitor(
+            [&](auto&, const slang::ast::BreakStatement&) { reads = true; },
+            [&](auto&, const slang::ast::ContinueStatement&) { reads = true; }));
+        }
         if (!reads) {
-          // What is named on the left side of a blocking assignment.
+          // What is named on the left side of a blocking assignment. In a
+          // block without a clock, a variable that nothing assigns from the
+          // assertion on is read as the block leaves it.
           std::unordered_set<const Symbol*> assigned;
           auto left = slang::ast::makeVisitor(
-            [&](auto&, const slang::ast::NamedValueExpression& value) { assigned.insert(&value.symbol); });
+            [&](auto&, const slang::ast::NamedValueExpression& value) { assigned.insert(&value.symbol); },
+            [&](auto&, const slang::ast::HierarchicalValueExpression& value) { assigned.insert(&value.symbol); });
+          bool clocked = !immediate;
           block.getBody().visit(slang::ast::makeVisitor(
-            [&](auto& self, const slang::ast::AssignmentExpression& assignment) {
-              if (!assignment.isNonBlocking()) assignment.left().visit(left);
-              self.visitDefault(assignment);
-            },
-            [&](auto& self, const slang::ast::UnaryExpression& unary) {
-              if (slang::ast::OpInfo::isLValue(unary.op)) unary.operand().visit(left);
-              self.visitDefault(unary);
+            [&](auto&, const slang::ast::SignalEventControl& event) {
+              clocked = clocked || event.edge != slang::ast::EdgeKind::None;
             }));
+          const Statement* place = outermost ? outermost
+                                 : site.caller ? site.caller
+                                 : site.instance ? site.instance : assertion;
+          const auto from = place->sourceRange.start();
+          visitAssigned(block.getBody(), true, [&](const Expression& target, slang::SourceLocation at) {
+            if (clocked || at >= from) target.visit(left);
+          });
+          // A variable that lives for one run of the block has no net: it is
+          // what the block has left in it. A concurrent assertion keeps it with
+          // the attempt.
+          const auto ofTheRun = [](const Symbol& symbol) {
+            return symbol.kind == SymbolKind::Variable &&
+              symbol.as<slang::ast::VariableSymbol>().lifetime ==
+                slang::ast::VariableLifetime::Automatic;
+          };
+          const auto check = [&](const slang::ast::ValueExpressionBase& value) {
+            reads = reads || ((assigned.contains(&value.symbol) || ofTheRun(value.symbol)) &&
+                              !loopVariables.contains(&value.symbol));
+          };
+          std::unordered_set<const Symbol*> called;
           auto named = slang::ast::makeVisitor(
-            [&](auto&, const slang::ast::NamedValueExpression& value) {
-              reads = reads || (assigned.contains(&value.symbol) && !loopVariables.contains(&value.symbol));
+            [&](auto&, const slang::ast::NamedValueExpression& value) { check(value); },
+            [&](auto&, const slang::ast::HierarchicalValueExpression& value) { check(value); },
+            [&](auto& self, const slang::ast::CallExpression& call) {
+              // What a called function reads, it reads for its caller.
+              self.visitDefault(call);
+              if (call.isSystemCall()) return;
+              const auto* subroutine = std::get<0>(call.subroutine);
+              if (called.insert(subroutine).second) subroutine->getBody().visit(self);
             });
-          // A variable that lives for one run of the block is kept with the
-          // attempt as the block has left it.
           auto kept = slang::ast::makeVisitor(
             [&](auto&, const slang::ast::NamedValueExpression& value) {
-              reads = reads || (value.symbol.kind == SymbolKind::Variable &&
-                  value.symbol.template as<slang::ast::VariableSymbol>().lifetime ==
-                    slang::ast::VariableLifetime::Automatic &&
-                  !loopVariables.contains(&value.symbol));
+              reads = reads || (ofTheRun(value.symbol) && !loopVariables.contains(&value.symbol));
             });
-          assertion->propertySpec.visit(kept);
+          const auto condition = [&](auto& reader) {
+            if constexpr (!immediate) return;
+            else if (site.caller)
+              for (const auto* root : site.roots) root->visit(reader);
+            else assertion->cond.visit(reader);
+          };
+          condition(named);
+          if constexpr (!immediate) assertion->propertySpec.visit(kept);
           for (const auto* statement : around) {
             if (statement->kind == slang::ast::StatementKind::Conditional) {
               for (const auto& condition : statement->template as<slang::ast::ConditionalStatement>().conditions)
@@ -729,6 +847,8 @@ void SNLSVConstructorImpl::createFormalProperties(SNLDesign* design, const Insta
               choice.expr.visit(named);
               for (const auto& item : choice.items)
                 for (const auto* expression : item.expressions) expression->visit(named);
+            } else if (statement->kind == slang::ast::StatementKind::ImmediateAssertion) {
+              statement->template as<slang::ast::ImmediateAssertionStatement>().cond.visit(named);
             }
           }
           auto casts = slang::ast::makeVisitor(
@@ -736,7 +856,7 @@ void SNLSVConstructorImpl::createFormalProperties(SNLDesign* design, const Insta
               if (cast.isConstCast) cast.operand().visit(named);
               else self.visitDefault(cast);
             });
-          assertion->propertySpec.visit(casts);
+          if constexpr (!immediate) assertion->propertySpec.visit(casts);
         }
         if (!reads) return;
         block.getBody().visit(slang::ast::makeVisitor(
@@ -773,6 +893,10 @@ void SNLSVConstructorImpl::createFormalProperties(SNLDesign* design, const Insta
             visitor.visit(loop.count);
             loop.body.visit(self);
           },
+          [&](auto& self, const slang::ast::ForeachLoopStatement& loop) {
+            for (const auto* variable : getLoopVariables(loop)) loopVariables.insert(variable);
+            loop.body.visit(self);
+          },
           [&](auto& self, const slang::ast::ConditionalStatement& conditional) {
             for (const auto& condition : conditional.conditions) visitor.visit(*condition.expr);
             self.visitDefault(conditional);
@@ -790,6 +914,21 @@ void SNLSVConstructorImpl::createFormalProperties(SNLDesign* design, const Insta
               visitor.visit(statement.expr);
           }));
       };
+      if constexpr (immediate) {
+        // No default clocking or disable condition applies.
+        context();
+        if (!block.isFromAssertion && !initial) follow();
+        // An assertion of a function reads what the calling statement reads,
+        // through the functions it calls.
+        if (site.caller)
+          for (const auto* root : site.roots) visitor.visit(*root);
+        else
+          visitor.visit(assertion->cond);
+      } else {
+      // An assertion inside procedural code can take its clock from the
+      // block and is checked under the conditions that lead to it (IEEE
+      // 1800-2017, 16.14.6).
+      if (!block.isFromAssertion) context();
       if (!block.isFromAssertion && !initial) follow();
       // Preserve inherited contexts as text and connect their signal references.
       if (const auto* clocking = compilation_->getDefaultClocking(*own.getParentScope())) {
@@ -831,12 +970,10 @@ void SNLSVConstructorImpl::createFormalProperties(SNLDesign* design, const Insta
       }
       if (data.empty()) data.push_back(static_cast<SNLBitNet*>(getConstNet(design, false)));
       auto* model = NLDB0::getOrCreateFormalProperty(data.size());
-      // A concurrent assertion in a loop is one assertion for each turn,
-      // named after the values of the loop variables.
+      // An assertion in a loop is one assertion for each turn, named after the
+      // values of the loop variables.
       std::vector<LoopValues> turns {{}};
-      if constexpr (!immediate) {
-        if (auto counted = constantLoopTurns(around, block)) turns = std::move(*counted);
-      }
+      if (auto counted = constantLoopTurns(around, block)) turns = std::move(*counted);
       for (const auto& turn : turns) {
         NLName name;
         if (syntax.label) {

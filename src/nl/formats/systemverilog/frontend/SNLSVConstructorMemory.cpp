@@ -1471,8 +1471,7 @@ bool SNLSVConstructorImpl::analyzeDirectSequentialMemoryWriteStatement(
     return true;
   }
 
-  if (current->kind == slang::ast::StatementKind::ForLoop ||
-      current->kind == slang::ast::StatementKind::ForeachLoop) {
+  if (isLoopStatement(*current)) {
     const auto& forStmt = *current;
     return unrollStaticLoopStatement(
       forStmt,
@@ -1701,8 +1700,7 @@ bool SNLSVConstructorImpl::analyzeIndexedCommitStatement(
     return true;
   }
 
-  if (current->kind == slang::ast::StatementKind::ForLoop ||
-      current->kind == slang::ast::StatementKind::ForeachLoop) {
+  if (isLoopStatement(*current)) {
     const auto& forStmt = *current;
     return unrollStaticLoopStatement(
       forStmt,
@@ -1962,8 +1960,7 @@ bool SNLSVConstructorImpl::analyzeSharedSequentialResetInitStatement(
     return true;
   }
 
-  if (current->kind == slang::ast::StatementKind::ForLoop ||
-      current->kind == slang::ast::StatementKind::ForeachLoop) {
+  if (isLoopStatement(*current)) {
     const auto& forStmt = *current;
     return unrollStaticLoopStatement(
       forStmt,
@@ -2636,8 +2633,7 @@ void SNLSVConstructorImpl::collectDirectSequentialMemoryCandidates(
     }
     return;
   }
-  if (current->kind == slang::ast::StatementKind::ForLoop ||
-      current->kind == slang::ast::StatementKind::ForeachLoop) {
+  if (isLoopStatement(*current)) {
     collectDirectSequentialMemoryCandidates(
       getStaticLoopBody(*current),
       candidates,
@@ -2870,8 +2866,7 @@ bool SNLSVConstructorImpl::analyzeInferredMemoryCombinationalStatement(
     return true;
   }
 
-  if (current->kind == slang::ast::StatementKind::ForLoop ||
-      current->kind == slang::ast::StatementKind::ForeachLoop) {
+  if (isLoopStatement(*current)) {
     const auto& forStmt = *current;
     return unrollStaticLoopStatement(
       forStmt,
@@ -3170,8 +3165,7 @@ void SNLSVConstructorImpl::collectInitialAssignmentRoots(
     }
     return;
   }
-  if (current->kind == slang::ast::StatementKind::ForLoop ||
-      current->kind == slang::ast::StatementKind::ForeachLoop) {
+  if (isLoopStatement(*current)) {
     collectInitialAssignmentRoots(
       getStaticLoopBody(*current), roots);
     return;

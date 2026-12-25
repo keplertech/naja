@@ -149,10 +149,102 @@ bool SNLSVConstructorImpl::isIgnorableSequentialTimingStatement(const Statement&
   }
 }
 
+bool SNLSVConstructorImpl::writesOnlyItsVariables(const Statement& stmt) const {
+  std::unordered_set<const Symbol*> own;
+  std::unordered_set<const Symbol*> functions;
+  bool only = true;
+  // The variable that an assignment writes, below the selects on it.
+  const auto writes = [&](const auto& self, const Expression& target) -> void {
+    switch (target.kind) {
+      case slang::ast::ExpressionKind::NamedValue:
+        only = only && own.contains(&target.as<slang::ast::NamedValueExpression>().symbol);
+        break;
+      case slang::ast::ExpressionKind::ElementSelect:
+        self(self, target.as<slang::ast::ElementSelectExpression>().value());
+        break;
+      case slang::ast::ExpressionKind::RangeSelect:
+        self(self, target.as<slang::ast::RangeSelectExpression>().value());
+        break;
+      case slang::ast::ExpressionKind::MemberAccess:
+        self(self, target.as<slang::ast::MemberAccessExpression>().value());
+        break;
+      case slang::ast::ExpressionKind::Concatenation:
+        for (const auto* operand : target.as<slang::ast::ConcatenationExpression>().operands())
+          self(self, *operand);
+        break;
+      default:
+        only = false;
+    }
+  };
+  const auto declared = [&](const slang::ast::VariableSymbol& variable) {
+    if (variable.lifetime == slang::ast::VariableLifetime::Automatic) own.insert(&variable);
+    else only = false;
+  };
+  auto visitor = slang::ast::makeVisitor(
+    [&](auto& self, const slang::ast::VariableDeclStatement& declaration) {
+      declared(declaration.symbol);
+      self.visitDefault(declaration);
+    },
+    [&](auto& self, const slang::ast::ForLoopStatement& loop) {
+      for (const auto* variable : loop.loopVars) declared(*variable);
+      // A variable of the module that a `for` header counts with is no
+      // assignment of the block either, in a block that has others.
+      for (const auto* initializer : loop.initializers) {
+        if (initializer->kind != slang::ast::ExpressionKind::Assignment) continue;
+        if (const auto* counter =
+              initializer->as<slang::ast::AssignmentExpression>().left().getSymbolReference())
+          own.insert(counter);
+      }
+      self.visitDefault(loop);
+    },
+    [&](auto& self, const slang::ast::AssignmentExpression& assignment) {
+      only = only && !assignment.isNonBlocking();
+      writes(writes, assignment.left());
+      self.visitDefault(assignment);
+    },
+    [&](auto& self, const slang::ast::UnaryExpression& unary) {
+      if (slang::ast::OpInfo::isLValue(unary.op)) writes(writes, unary.operand());
+      self.visitDefault(unary);
+    },
+    [&](auto& self, const slang::ast::CallExpression& call) {
+      if (!call.isSystemCall()) {
+        only = only && isDiscardedInputOnlyFunctionCall(call);
+        const auto* function = only ? std::get<0>(call.subroutine) : nullptr;
+        if (function && functions.insert(function).second) {
+          for (const auto& variable : function->membersOfType<slang::ast::VariableSymbol>())
+            own.insert(&variable);
+          function->getBody().visit(self);
+        }
+      }
+      self.visitDefault(call);
+    },
+    // What waits, or starts another process, is no list of assignments.
+    [&](auto&, const slang::ast::TimedStatement&) { only = false; },
+    [&](auto&, const slang::ast::WaitStatement&) { only = false; },
+    [&](auto&, const slang::ast::WaitForkStatement&) { only = false; },
+    [&](auto&, const slang::ast::WaitOrderStatement&) { only = false; },
+    [&](auto&, const slang::ast::DisableForkStatement&) { only = false; },
+    [&](auto&, const slang::ast::EventTriggerStatement&) { only = false; },
+    [&](auto&, const slang::ast::ProceduralAssignStatement&) { only = false; },
+    [&](auto&, const slang::ast::ProceduralDeassignStatement&) { only = false; },
+    [&](auto&, const slang::ast::RandCaseStatement&) { only = false; },
+    [&](auto&, const slang::ast::RandSequenceStatement&) { only = false; });
+  stmt.visit(visitor);
+  return only;
+}
+
 bool SNLSVConstructorImpl::isIgnorableSequentialStatementTree(const Statement& stmt) const {
   const Statement* current = unwrapStatement(stmt);
   if (!current) {
     return true; // LCOV_EXCL_LINE
+  }
+  // A list, a branch or a loop that writes nothing but variables that it
+  // declares itself, which no other statement sees. A declaration alone is
+  // read by the statements after it.
+  if (current->kind != slang::ast::StatementKind::VariableDeclaration &&
+      current->kind != slang::ast::StatementKind::ExpressionStatement &&
+      writesOnlyItsVariables(*current)) {
+    return true;
   }
   if (isIgnorableSequentialTimingStatement(*current) ||
       current->kind == slang::ast::StatementKind::Empty) {
@@ -674,8 +766,7 @@ void SNLSVConstructorImpl::collectProceduralReplayDependencies(
     return;
   }
 
-  if (current->kind == slang::ast::StatementKind::ForLoop ||
-      current->kind == slang::ast::StatementKind::ForeachLoop) {
+  if (isLoopStatement(*current)) {
     auto loopConditionSymbols = conditionSymbols;
     if (loopExitsOnSignal(*current)) {
       // What a turn assigns depends on every test that can end the loop or
@@ -697,6 +788,9 @@ void SNLSVConstructorImpl::collectProceduralReplayDependencies(
           visitor.visitDefault(cases);
         });
       getStaticLoopBody(*current).visit(conditions);
+      if (const auto* tested = getLoopExpression(*current)) {
+        collectExpressionRootValueSymbols(*tested, loopConditionSymbols);
+      }
       if (current->kind == slang::ast::StatementKind::ForLoop) {
         const auto& loop = current->as<slang::ast::ForLoopStatement>();
         if (loop.stopExpr) collectExpressionRootValueSymbols(*loop.stopExpr, loopConditionSymbols);
@@ -1000,7 +1094,7 @@ const SNLSVConstructorImpl::CombinationalSubtreeSummary& SNLSVConstructorImpl::g
     return summary;
   }
 
-  if (current->kind == slang::ast::StatementKind::ForeachLoop) {
+  if (current->kind == slang::ast::StatementKind::ForeachLoop || isLoopWithoutIndex(*current)) {
     mergeSummary(getOrComputeCombinationalSubtreeSummary(
       getStaticLoopBody(*current), cache, ignoredSymbols));
     summary.mayBreak = false;
@@ -1430,8 +1524,7 @@ void SNLSVConstructorImpl::warnLargeUninferredMemoryAssignments(
     return;
   }
 
-  if (current->kind == slang::ast::StatementKind::ForLoop ||
-      current->kind == slang::ast::StatementKind::ForeachLoop) {
+  if (isLoopStatement(*current)) {
     warnLargeUninferredMemoryAssignments(
       getStaticLoopBody(*current),
       moduleName,
@@ -2518,6 +2611,20 @@ std::optional<std::pair<int64_t, int64_t>> SNLSVConstructorImpl::getExpressionVa
   }
   int64_t constant = 0;
   if (getConstantInt64(expr, constant)) return fit(constant, constant);
+  if (std::vector<SNLBitNet*> bits; activeProceduralReplayEnv_ &&
+      resolveActiveProceduralReplayBits(expr, type.getBitWidth(), bits)) {
+    // A variable of the block being run: a bit without a constant is 0 or 1.
+    Range range{0, 0};
+    for (size_t bit = 0; bit < bits.size(); ++bit) {
+      const bool sign = type.isSigned() && bit + 1 == bits.size();
+      const int64_t weight = sign ? -(int64_t{1} << bit) : int64_t{1} << bit;
+      const bool set = bits[bit]->isConstant1();
+      const bool free = !set && !bits[bit]->isConstant0();
+      if (set || (free && sign)) range.first += weight;
+      if (set || (free && !sign)) range.second += weight;
+    }
+    return range;
+  }
   if (expr.kind == slang::ast::ExpressionKind::ConditionalOp) {
     const auto& choice = expr.as<slang::ast::ConditionalExpression>();
     const auto left = getExpressionValueRange(choice.left());
@@ -2552,19 +2659,24 @@ std::optional<std::pair<int64_t, int64_t>> SNLSVConstructorImpl::getExpressionVa
   }
 }
 
-// The value of a loop condition when it is the same whatever the signals are.
 std::optional<bool> SNLSVConstructorImpl::getForLoopConditionValue(
   const Expression& condition, const Symbol& loopSymbol, int64_t loopValue) const {
   activeForLoopConstants_.emplace_back(&loopSymbol, loopValue);
   const auto guard = slang::ScopeGuard([&]() { activeForLoopConstants_.pop_back(); });
+  return getLoopConditionValue(condition);
+}
+
+// The value of a loop condition when it is the same whatever the signals are.
+std::optional<bool> SNLSVConstructorImpl::getLoopConditionValue(
+  const Expression& condition) const {
   const auto* stripped = stripConversions(condition);
   if (stripped->kind == slang::ast::ExpressionKind::BinaryOp) {
     using Op = slang::ast::BinaryOperator;
     const auto& binary = stripped->as<slang::ast::BinaryExpression>();
     if (binary.op == Op::LogicalAnd || binary.op == Op::LogicalOr) {
       const bool decides = binary.op == Op::LogicalOr;
-      const auto left = getForLoopConditionValue(binary.left(), loopSymbol, loopValue);
-      const auto right = getForLoopConditionValue(binary.right(), loopSymbol, loopValue);
+      const auto left = getLoopConditionValue(binary.left());
+      const auto right = getLoopConditionValue(binary.right());
       if (left == decides || right == decides) return decides;
       return left && right ? std::optional<bool>(!decides) : std::nullopt;
     }
@@ -2616,6 +2728,10 @@ const SNLSVConstructorImpl::LoopBodyEffects& SNLSVConstructorImpl::getLoopBodyEf
     // The exits of a loop inside this one are its own.
     [&](auto&, const slang::ast::ForLoopStatement&) {},
     [&](auto&, const slang::ast::ForeachLoopStatement&) {},
+    [&](auto&, const slang::ast::WhileLoopStatement&) {},
+    [&](auto&, const slang::ast::DoWhileLoopStatement&) {},
+    [&](auto&, const slang::ast::RepeatLoopStatement&) {},
+    [&](auto&, const slang::ast::ForeverLoopStatement&) {},
     [&](auto& visitor, const slang::ast::ConditionalStatement& conditional) {
       const auto outer = conditions.size();
       for (const auto& condition : conditional.conditions) {
@@ -2667,8 +2783,10 @@ const SNLSVConstructorImpl::LoopBodyEffects& SNLSVConstructorImpl::getLoopBodyEf
 
 // Whether the number of turns of a loop, or what a turn runs, depends on a
 // signal: the condition of the loop reads one, or a `break` or a `continue` of
-// the loop is reached under a condition that reads one.
+// the loop is reached under a condition that reads one. A loop without an index
+// is taken as one: only the replay knows the values that end it.
 bool SNLSVConstructorImpl::loopExitsOnSignal(const Statement& loop) const {
+  if (isLoopWithoutIndex(loop)) return true;
   std::unordered_set<const Symbol*> indexes;
   for (const auto& [symbol, value] : activeForLoopConstants_) indexes.insert(symbol);
   if (loop.kind == slang::ast::StatementKind::ForLoop) {
@@ -2692,6 +2810,36 @@ bool SNLSVConstructorImpl::loopExitsOnSignal(const Statement& loop) const {
   const auto& effects = getLoopBodyEffects(loop);
   return effects.exitsOnSignal || std::ranges::any_of(
     effects.exitConditionSymbols, [&](const auto* symbol) { return !indexes.contains(symbol); });
+}
+
+bool SNLSVConstructorImpl::isLoopWithoutIndex(const Statement& stmt) {
+  switch (stmt.kind) {
+    case slang::ast::StatementKind::WhileLoop:
+    case slang::ast::StatementKind::DoWhileLoop:
+    case slang::ast::StatementKind::RepeatLoop:
+    case slang::ast::StatementKind::ForeverLoop:
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool SNLSVConstructorImpl::isLoopStatement(const Statement& stmt) {
+  return stmt.kind == slang::ast::StatementKind::ForLoop ||
+         stmt.kind == slang::ast::StatementKind::ForeachLoop || isLoopWithoutIndex(stmt);
+}
+
+const Expression* SNLSVConstructorImpl::getLoopExpression(const Statement& stmt) {
+  switch (stmt.kind) {
+    case slang::ast::StatementKind::WhileLoop:
+      return &stmt.as<slang::ast::WhileLoopStatement>().cond;
+    case slang::ast::StatementKind::DoWhileLoop:
+      return &stmt.as<slang::ast::DoWhileLoopStatement>().cond;
+    case slang::ast::StatementKind::RepeatLoop:
+      return &stmt.as<slang::ast::RepeatLoopStatement>().count;
+    default:
+      return nullptr;
+  }
 }
 
 // Whether a block holds a loop that ends on a signal, or an `if` with several
@@ -2729,21 +2877,36 @@ bool SNLSVConstructorImpl::needsProceduralReplay(const Statement& stmt) const {
           }
         }
       });
-    });
+    },
+    [&](auto&, const slang::ast::WhileLoopStatement&) { found = true; },
+    [&](auto&, const slang::ast::DoWhileLoopStatement&) { found = true; },
+    [&](auto&, const slang::ast::RepeatLoopStatement&) { found = true; },
+    [&](auto&, const slang::ast::ForeverLoopStatement&) { found = true; });
   stmt.visit(visitor);
   return found;
 }
 
 const Statement& SNLSVConstructorImpl::getStaticLoopBody(const Statement& stmt) const {
-  if (stmt.kind == slang::ast::StatementKind::ForeachLoop) {
-    return stmt.as<slang::ast::ForeachLoopStatement>().body;
+  switch (stmt.kind) {
+    case slang::ast::StatementKind::ForeachLoop:
+      return stmt.as<slang::ast::ForeachLoopStatement>().body;
+    case slang::ast::StatementKind::WhileLoop:
+      return stmt.as<slang::ast::WhileLoopStatement>().body;
+    case slang::ast::StatementKind::DoWhileLoop:
+      return stmt.as<slang::ast::DoWhileLoopStatement>().body;
+    case slang::ast::StatementKind::RepeatLoop:
+      return stmt.as<slang::ast::RepeatLoopStatement>().body;
+    case slang::ast::StatementKind::ForeverLoop:
+      return stmt.as<slang::ast::ForeverLoopStatement>().body;
+    default:
+      return stmt.as<slang::ast::ForLoopStatement>().body;
   }
-  return stmt.as<slang::ast::ForLoopStatement>().body;
 }
 
 // Unless `signalExits` is set, a loop that ends on a signal is refused: the
 // caller runs every statement of every turn. With it, the turns are all those
-// the loop can have, and the caller tests what ends it.
+// the loop can have, and the caller tests what ends it. A loop without an index
+// gets one turn: each of them holds the same statements.
 bool SNLSVConstructorImpl::unrollStaticLoopStatement(
   const Statement& stmt,
   const std::function<bool()>& bodyCallback,
@@ -2758,6 +2921,11 @@ bool SNLSVConstructorImpl::unrollStaticLoopStatement(
     return unrollForLoopStatement(
       stmt.as<slang::ast::ForLoopStatement>(), bodyCallback,
       failureReason, normalExitCallback);
+  }
+  if (isLoopWithoutIndex(stmt)) {
+    activeForLoopBreaks_.push_back(false);
+    const auto turn = slang::ScopeGuard([&]() { activeForLoopBreaks_.pop_back(); });
+    return bodyCallback();
   }
   const auto& loop = stmt.as<slang::ast::ForeachLoopStatement>();
   for (const auto& dim : loop.loopDims) {
@@ -4106,9 +4274,12 @@ bool SNLSVConstructorImpl::lowerIndependentLatchWrites(
         if (!variable.getInitializer()) return true;
       }
     }
-    if (current->kind == slang::ast::StatementKind::ForLoop ||
-        current->kind == slang::ast::StatementKind::ForeachLoop) {
+    if (isLoopStatement(*current)) {
       const auto& loop = *current;
+      if (isLoopWithoutIndex(loop)) {
+        failureReason = "`while`, `do`, `repeat` or `forever` loop in a block that models latches";
+        return false;
+      }
       const auto* forLoop = loop.kind == slang::ast::StatementKind::ForLoop
         ? &loop.as<slang::ast::ForLoopStatement>() : nullptr;
       if (forLoop && forLoop->loopVars.empty() && loopExitsOnSignal(loop)) {
@@ -4729,8 +4900,7 @@ bool SNLSVConstructorImpl::analyzeProceduralAssignmentScheduling(
     return true;
   }
 
-  if (current->kind == slang::ast::StatementKind::ForLoop ||
-      current->kind == slang::ast::StatementKind::ForeachLoop) {
+  if (isLoopStatement(*current)) {
     return analyzeProceduralAssignmentScheduling(
       getStaticLoopBody(*current),
       summary, pathState, failureReason, ignoredSymbols, combinational);
@@ -4889,12 +5059,13 @@ bool SNLSVConstructorImpl::analyzeCombinationalNonBlockingSafety(
     pendingNonBlocking = std::move(merged);
     return true;
   }
-  if (current->kind == slang::ast::StatementKind::ForLoop ||
-      current->kind == slang::ast::StatementKind::ForeachLoop) {
+  if (isLoopStatement(*current)) {
     if (current->kind == slang::ast::StatementKind::ForLoop) {
       const auto* stop = current->as<slang::ast::ForLoopStatement>().stopExpr;
       if (stop && !rejectPendingRead(*stop)) return false;
     }
+    const auto* tested = getLoopExpression(*current);
+    if (tested && !rejectPendingRead(*tested)) return false;
     const auto& body = getStaticLoopBody(*current);
     ProceduralAssignmentSchedulingSummary bodySummary;
     ProceduralSchedulingPathState bodyPathState;
@@ -5437,8 +5608,7 @@ bool SNLSVConstructorImpl::getSingleLHSFallbackPathAssignmentMax(
     return true;
   }
 
-  if (current->kind == slang::ast::StatementKind::ForLoop ||
-      current->kind == slang::ast::StatementKind::ForeachLoop) {
+  if (isLoopStatement(*current)) {
     const auto& forStmt = *current;
     size_t loopAssignments = 0;
     std::string loopFailureReason;

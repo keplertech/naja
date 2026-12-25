@@ -991,8 +991,7 @@ bool SNLSVConstructorImpl::applyCombinationalStatementForLhs(
     return true;
   }
 
-  if (current->kind == slang::ast::StatementKind::ForLoop ||
-      current->kind == slang::ast::StatementKind::ForeachLoop) {
+  if (isLoopStatement(*current)) {
     const auto& forStmt = *current;
     const slang::ast::ValueSymbol* trackedSymbol = nullptr;
     if (activeProceduralReplayEnv_ && replaySymbols &&
@@ -1935,8 +1934,7 @@ std::vector<bool> SNLSVConstructorImpl::makeProceduralAssignedBitMask(
     return assignedMask;
   }
   // Resolve loop-dependent selections while the iteration context is live.
-  if (current->kind == slang::ast::StatementKind::ForLoop ||
-      current->kind == slang::ast::StatementKind::ForeachLoop) {
+  if (isLoopStatement(*current)) {
     const auto& loop = *current;
     const std::vector<bool> all(lhsBits.size(), true);
     DefiniteLoopState state{assignedMask, all, all};
@@ -1944,6 +1942,11 @@ std::vector<bool> SNLSVConstructorImpl::makeProceduralAssignedBitMask(
     const auto* condition = loop.kind == slang::ast::StatementKind::ForLoop &&
         loop.as<slang::ast::ForLoopStatement>().loopVars.size() <= 1
       ? loop.as<slang::ast::ForLoopStatement>().stopExpr : nullptr;
+    // A `while` loop, or a `repeat` loop of an unknown count, can have no turn.
+    int64_t count = 0;
+    const bool canHaveNoTurn = loop.kind == slang::ast::StatementKind::WhileLoop ||
+      (loop.kind == slang::ast::StatementKind::RepeatLoop &&
+       (!getConstantInt64(*getLoopExpression(loop), count) || count <= 0));
     std::string reason;
     if (!unrollStaticLoopStatement(loop, [&]() {
           if (!exits) {
@@ -1951,8 +1954,8 @@ std::vector<bool> SNLSVConstructorImpl::makeProceduralAssignedBitMask(
               lhsExpr, lhsBits, ignoredSymbols, requireDefiniteAssignment));
             return true;
           }
-          if (condition && !getForLoopConditionValue(*condition,
-                *activeForLoopConstants_.back().first, activeForLoopConstants_.back().second)) {
+          if (canHaveNoTurn || (condition && !getForLoopConditionValue(*condition,
+                *activeForLoopConstants_.back().first, activeForLoopConstants_.back().second))) {
             intersect(state.atExit, assignedMask);
           }
           state.before = assignedMask;

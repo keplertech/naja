@@ -618,6 +618,23 @@ std::string SNLSVConstructorImpl::formatQuotedDescriptionFailure(
   return reason.str();
 }
 
+// The value of a conversion between packed types of an operand that has the
+// value `operandValue`.
+bool SNLSVConstructorImpl::convertConstant(
+  const slang::ast::ConversionExpression& conversion,
+  int64_t operandValue,
+  int64_t& value) const {
+  const auto& operandType = conversion.operand().type->getCanonicalType();
+  const auto& targetType = conversion.type->getCanonicalType();
+  auto bits = slang::SVInt(64, static_cast<uint64_t>(operandValue), operandValue < 0)
+    .resize(operandType.getBitWidth());
+  bits.setSigned(conversion.conversionKind == slang::ast::ConversionKind::Propagated
+    ? targetType.isSigned() : operandType.isSigned());
+  bits = bits.resize(targetType.getBitWidth());
+  bits.setSigned(targetType.isSigned());
+  return tryGetInt64FromSVInt(bits, value);
+}
+
 bool SNLSVConstructorImpl::getConstantInt64(const Expression& expr, int64_t& value) const {
   if (auto loopValue = getActiveForLoopConstant(expr)) {
     if (expr.kind == slang::ast::ExpressionKind::Conversion) {
@@ -631,13 +648,7 @@ bool SNLSVConstructorImpl::getConstantInt64(const Expression& expr, int64_t& val
         if (!getConstantInt64(conversion.operand(), operandValue)) {
           return false;
         }
-        auto bits = slang::SVInt(64, static_cast<uint64_t>(operandValue), operandValue < 0)
-          .resize(operandType.getBitWidth());
-        bits.setSigned(conversion.conversionKind == slang::ast::ConversionKind::Propagated
-          ? targetType.isSigned() : operandType.isSigned());
-        bits = bits.resize(targetType.getBitWidth());
-        bits.setSigned(targetType.isSigned());
-        return tryGetInt64FromSVInt(bits, value);
+        return convertConstant(conversion, operandValue, value);
       }
     }
     value = *loopValue;
@@ -695,6 +706,14 @@ bool SNLSVConstructorImpl::getConstantInt64(const Expression& expr, int64_t& val
     if (replayFound != activeProceduralReplayEnv_->end() &&
         !replayFound->second.empty() &&
         replayFound->second.size() <= 64) {
+      if (expr.kind == slang::ast::ExpressionKind::Conversion) {
+        const auto& conversion = expr.as<slang::ast::ConversionExpression>();
+        int64_t operandValue = 0;
+        if (conversion.operand().type->isIntegral() && expr.type->isIntegral() &&
+            getConstantInt64(conversion.operand(), operandValue)) {
+          return convertConstant(conversion, operandValue, value);
+        }
+      }
       bool allConst = true;
       int64_t intVal = 0;
       for (size_t rk = 0; rk < replayFound->second.size(); ++rk) {
@@ -707,6 +726,12 @@ bool SNLSVConstructorImpl::getConstantInt64(const Expression& expr, int64_t& val
         }
       }
       if (allConst) {
+        // The top bit of a signed variable is its sign.
+        const auto width = replayFound->second.size();
+        if (width < 64 && replaySym.getType().isIntegral() && replaySym.getType().isSigned() &&
+            replayFound->second.back()->isConstant1()) {
+          intVal -= int64_t(1) << static_cast<int>(width);
+        }
         value = intVal;
         return true;
       }
@@ -3125,6 +3150,13 @@ bool SNLSVConstructorImpl::replayFunctionLoopTransfers(
     SNLBitNet* continued;
   };
   State state{*activeProceduralReplayEnv_, dataBits, zero, zero, zero};
+  // In a loop without an index, the paths that left the turn being run, in the
+  // order they left: the condition to be one of them, and what they left with.
+  struct Left {
+    SNLBitNet* when;
+    State with;
+  };
+  std::vector<Left>* left = nullptr;
   auto* savedEnv = activeProceduralReplayEnv_;
   const auto* savedLhs = activeProceduralReplayLHS_;
   const auto* savedBits = activeProceduralReplayBits_;
@@ -3169,6 +3201,34 @@ bool SNLSVConstructorImpl::replayFunctionLoopTransfers(
     merged.continued = select(condition, state.continued, yes.continued, stmt);
     state = std::move(merged);
     return true;
+  };
+  // Joins the two sides of a branch, `state` and the one that `condition`
+  // selects. In a loop without an index, a side that leaves the turn is kept
+  // apart: what the other one counts with stays a constant. The paths that left
+  // on a side, `before` to `middle` for the first one run, left under its
+  // condition.
+  const auto countLeft = [&]() { return left ? left->size() : size_t{0}; };
+  const auto join = [&](SNLBitNet* condition, const State& yes, size_t before, size_t middle,
+                        bool yesFirst, const Statement& stmt) {
+    if (!left) return merge(condition, yes, stmt);
+    for (size_t path = before; path < left->size(); ++path) {
+      auto& when = (*left)[path].when;
+      when = (path < middle) == yesFirst
+        ? select(condition, zero, when, stmt) : select(condition, when, zero, stmt);
+    }
+    const auto leaves = [&](const State& side) {
+      return side.broken == one || side.continued == one;
+    };
+    if (leaves(yes) && (yes.broken != state.broken || yes.continued != state.continued)) {
+      left->push_back({condition, yes});
+      return true;
+    }
+    if (leaves(state) && !leaves(yes)) {
+      left->push_back({select(condition, one, zero, stmt), std::move(state)});
+      state = yes;
+      return true;
+    }
+    return merge(condition, yes, stmt);
   };
 
   std::function<bool(const Statement&)> execute;
@@ -3217,6 +3277,8 @@ bool SNLSVConstructorImpl::replayFunctionLoopTransfers(
       case Kind::ForLoop:
       case Kind::ForeachLoop: {
         const auto& loopBody = getStaticLoopBody(*current);
+        auto* const around = std::exchange(left, nullptr);
+        const auto aroundGuard = slang::ScopeGuard([&]() { left = around; });
         // An index declared outside the loop remains readable after a
         // break. Advance it only on paths still taking the loop step.
         const bool externalIndex = current->kind == Kind::ForLoop &&
@@ -3292,19 +3354,126 @@ bool SNLSVConstructorImpl::replayFunctionLoopTransfers(
         state.broken = state.continued = zero;
         return true;
       }
+      case Kind::WhileLoop:
+      case Kind::DoWhileLoop:
+      case Kind::RepeatLoop:
+      case Kind::ForeverLoop: {
+        // The loop runs turn by turn until no path stays (E. Clarke, D.
+        // Kroening, F. Lerda, "A Tool for Checking ANSI-C Programs", TACAS
+        // 2004). A path that leaves keeps the values it has there, and the
+        // loop goes on for the others.
+        constexpr size_t maxTurns = 4096;
+        std::vector<Left> gone, turn;
+        auto* const around = std::exchange(left, &turn);
+        const auto aroundGuard = slang::ScopeGuard([&]() { left = around; });
+        const auto* tested = getLoopExpression(*current);
+        // The count of a `repeat` is read once, before the first turn (IEEE
+        // 1800-2017, 12.7.2).
+        std::vector<SNLBitNet*> count;
+        if (current->kind == Kind::RepeatLoop) {
+          const auto width = getIntegralExpressionBitWidth(*tested);
+          refreshBits();
+          if (!width || !resolveExpressionBits(design, *tested, *width, count) ||
+              count.size() != *width) {
+            reason = "unsupported count of a repeat loop";
+            return false;
+          }
+          // A negative count runs nothing.
+          if (tested->type->isSigned()) {
+            auto* const negative = count.back();
+            for (auto*& bit : count) bit = select(negative, bit, zero, *current);
+          }
+        }
+        bool live = true;
+        for (size_t turns = 0;; ++turns) {
+          auto* stays = one;
+          if (current->kind == Kind::RepeatLoop) {
+            // A path that is still here has a count of `turns` or more.
+            auto* over = one;
+            for (size_t bit = 0; bit < count.size(); ++bit) {
+              const bool set = bit < 64 && ((turns >> bit) & 1) != 0;
+              over = set ? select(count[bit], zero, over, *current)
+                         : select(count[bit], over, zero, *current);
+            }
+            const bool beyond = count.size() < 64 && (turns >> count.size()) != 0;
+            stays = beyond ? zero : select(over, one, zero, *current);
+          } else if (tested && (turns != 0 || current->kind == Kind::WhileLoop)) {
+            failed = current;
+            refreshBits();
+            const auto known = getLoopConditionValue(*tested);
+            stays = known ? (*known ? one : zero) :
+              resolveCombinationalConditionNet(design, *tested, &reason);
+            if (!stays) return false;
+          }
+          if (stays == zero) break;
+          if (turns >= maxTurns) {
+            failed = current;
+            reason = "a loop that is not known to end after " + std::to_string(maxTurns) +
+              " turns";
+            return false;
+          }
+          if (stays != one) gone.push_back({select(stays, one, zero, *current), state});
+          turn.clear();
+          if (!execute(getStaticLoopBody(*current))) return false;
+          failed = current;
+          live = state.broken != one && state.continued != one;
+          if (!live) turn.push_back({one, std::move(state)});
+          // The paths that a `continue` took are back for the next turn. One
+          // that left later is none of them.
+          auto* others = one;
+          std::vector<Left> back;
+          for (auto& path : turn) {
+            if (path.with.continued == one) {
+              path.with.continued = zero;
+              others = select(path.when, others, zero, *current);
+              back.push_back(std::move(path));
+            } else {
+              path.when = select(path.when, zero, others, *current);
+              gone.push_back(std::move(path));
+            }
+          }
+          if (!live) {
+            if (back.empty()) break;
+            state = std::move(back.back().with);
+            back.pop_back();
+            live = true;
+          }
+          for (auto path = back.rbegin(); path != back.rend(); ++path) {
+            if (!merge(path->when, path->with, *current)) return false;
+          }
+        }
+        // All of them go on after the loop, each with its own values.
+        if (!live) {
+          state = std::move(gone.back().with);
+          gone.pop_back();
+        }
+        state.broken = state.continued = zero;
+        for (auto path = gone.rbegin(); path != gone.rend(); ++path) {
+          path->with.broken = path->with.continued = zero;
+          if (!merge(path->when, path->with, *current)) return false;
+        }
+        return true;
+      }
       case Kind::Conditional: {
         const auto& cond = current->as<slang::ast::ConditionalStatement>();
         if (cond.conditions.size() != 1 || !cond.conditions[0].expr ||
             cond.conditions[0].pattern) return false;
         refreshBits();
-        auto* test = resolveCombinationalConditionNet(design, *cond.conditions[0].expr, &reason);
+        // In a loop without an index it may be what ends the loop.
+        const auto known =
+          left ? getLoopConditionValue(*cond.conditions[0].expr) : std::nullopt;
+        auto* test = known ? (*known ? one : zero) :
+          resolveCombinationalConditionNet(design, *cond.conditions[0].expr, &reason);
         if (!test) return false;
         if (test == one) return execute(cond.ifTrue);
         if (test == zero) return !cond.ifFalse || execute(*cond.ifFalse);
         auto incoming = state;
+        const auto before = countLeft();
         if (!execute(cond.ifTrue)) return false;
+        const auto middle = countLeft();
         std::swap(state, incoming);
-        return (!cond.ifFalse || execute(*cond.ifFalse)) && merge(test, incoming, *current);
+        return (!cond.ifFalse || execute(*cond.ifFalse)) &&
+          join(test, incoming, before, middle, true, *current);
       }
       case Kind::Case: {
         const auto& c = current->as<slang::ast::CaseStatement>();
@@ -3326,13 +3495,15 @@ bool SNLSVConstructorImpl::replayFunctionLoopTransfers(
           branches.emplace_back(match, item.stmt);
         }
         const auto incoming = state;
+        const auto before = countLeft();
         if (fallback && !execute(*fallback)) return false;
         for (auto it = branches.rbegin(); it != branches.rend(); ++it) {
           auto accumulated = std::move(state);
           state = incoming;
+          const auto middle = countLeft();
           if (!execute(*it->second)) return false;
           std::swap(state, accumulated);
-          if (!merge(it->first, accumulated, *it->second)) return false;
+          if (!join(it->first, accumulated, before, middle, false, *it->second)) return false;
         }
         return true;
       }
