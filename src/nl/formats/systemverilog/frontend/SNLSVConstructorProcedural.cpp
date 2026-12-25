@@ -147,50 +147,79 @@ bool SNLSVConstructorImpl::isAutomaticVariable(const slang::ast::ValueSymbol& sy
     (activeInlinedCallSubroutines_.empty() && isLocalOfSubroutine(symbol));
 }
 
+void SNLSVConstructorImpl::forEachReadOfCall(
+  const slang::ast::CallExpression& call,
+  const std::function<void(const slang::ast::ValueSymbol&)>& variable) {
+  if (call.isSystemCall()) return;
+  std::unordered_set<const Symbol*> seen {std::get<0>(call.subroutine)};
+  std::get<0>(call.subroutine)->getBody().visit(slang::ast::makeVisitor(
+    [&](auto& self, const slang::ast::CallExpression& nested) {
+      self.visitDefault(nested);
+      if (!nested.isSystemCall() && seen.insert(std::get<0>(nested.subroutine)).second)
+        std::get<0>(nested.subroutine)->getBody().visit(self);
+    },
+    [&](auto&, const slang::ast::ValueExpressionBase& value) {
+      if (slang::ast::VariableSymbol::isKind(value.symbol.kind) &&
+          !isLocalOfSubroutine(value.symbol)) variable(value.symbol);
+    }));
+}
+
+void SNLSVConstructorImpl::forEachWritten(
+  const Expression& target, const std::function<void(const Expression&)>& variable,
+  const std::function<void(const Expression&)>& index) {
+  switch (target.kind) {
+    case slang::ast::ExpressionKind::ElementSelect: {
+      const auto& select = target.as<slang::ast::ElementSelectExpression>();
+      if (index) index(select.selector());
+      return forEachWritten(select.value(), variable, index);
+    }
+    case slang::ast::ExpressionKind::RangeSelect: {
+      const auto& select = target.as<slang::ast::RangeSelectExpression>();
+      if (index) index(select.left());
+      if (index) index(select.right());
+      return forEachWritten(select.value(), variable, index);
+    }
+    case slang::ast::ExpressionKind::MemberAccess:
+      return forEachWritten(
+        target.as<slang::ast::MemberAccessExpression>().value(), variable, index);
+    case slang::ast::ExpressionKind::Conversion:
+      return forEachWritten(
+        target.as<slang::ast::ConversionExpression>().operand(), variable, index);
+    case slang::ast::ExpressionKind::Concatenation:
+      for (const auto* operand : target.as<slang::ast::ConcatenationExpression>().operands())
+        forEachWritten(*operand, variable, index);
+      return;
+    case slang::ast::ExpressionKind::Streaming:
+      for (const auto& stream : target.as<slang::ast::StreamingConcatenationExpression>().streams())
+        forEachWritten(*stream.operand, variable, index);
+      return;
+    default:
+      return variable(target);
+  }
+}
+
 bool SNLSVConstructorImpl::writesOutside(const slang::ast::SubroutineSymbol& subroutine) const {
   const auto known = writesOutside_.find(&subroutine);
   if (known != writesOutside_.end()) return known->second;
   bool outside = false;
   std::unordered_set<const slang::ast::SubroutineSymbol*> seen {&subroutine};
-  // The variable that an assignment writes, below the selects on it. One that
-  // no net stands for, as a string or a member of a class, is none of the design.
-  const auto written = [&](const auto& self, const Expression& target) -> void {
-    switch (target.kind) {
-      case slang::ast::ExpressionKind::ElementSelect:
-        return self(self, target.as<slang::ast::ElementSelectExpression>().value());
-      case slang::ast::ExpressionKind::RangeSelect:
-        return self(self, target.as<slang::ast::RangeSelectExpression>().value());
-      case slang::ast::ExpressionKind::MemberAccess:
-        return self(self, target.as<slang::ast::MemberAccessExpression>().value());
-      case slang::ast::ExpressionKind::Conversion:
-        return self(self, target.as<slang::ast::ConversionExpression>().operand());
-      case slang::ast::ExpressionKind::Concatenation:
-        for (const auto* operand : target.as<slang::ast::ConcatenationExpression>().operands())
-          self(self, *operand);
-        return;
-      case slang::ast::ExpressionKind::Streaming:
-        for (const auto& stream :
-             target.as<slang::ast::StreamingConcatenationExpression>().streams())
-          self(self, *stream.operand);
-        return;
-      case slang::ast::ExpressionKind::NamedValue:
-      case slang::ast::ExpressionKind::HierarchicalValue: {
-        const auto& symbol = target.as<slang::ast::ValueExpressionBase>().symbol;
-        outside = outside || (symbol.kind != SymbolKind::ClassProperty &&
-          !isLocalOfSubroutine(symbol) && getRepresentableTypeBitWidth(symbol.getType()));
-        return;
-      }
-      default:
-        outside = outside || getRepresentableTypeBitWidth(*target.type).has_value();
-    }
+  // A variable that no net stands for, as a string or a member of a class, is
+  // none of the design.
+  const auto written = [&](const Expression& target) {
+    forEachWritten(target, [&](const Expression& variable) {
+      const auto* symbol = slang::ast::ValueExpressionBase::isKind(variable.kind)
+        ? &variable.as<slang::ast::ValueExpressionBase>().symbol : nullptr;
+      outside = outside || (getRepresentableTypeBitWidth(*variable.type).has_value() &&
+        (!symbol || (symbol->kind != SymbolKind::ClassProperty && !isLocalOfSubroutine(*symbol))));
+    });
   };
   subroutine.getBody().visit(slang::ast::makeVisitor(
     [&](auto& self, const slang::ast::AssignmentExpression& assignment) {
-      written(written, assignment.left());
+      written(assignment.left());
       self.visitDefault(assignment);
     },
     [&](auto& self, const slang::ast::UnaryExpression& unary) {
-      if (slang::ast::OpInfo::isLValue(unary.op)) written(written, unary.operand());
+      if (slang::ast::OpInfo::isLValue(unary.op)) written(unary.operand());
       self.visitDefault(unary);
     },
     [&](auto& self, const slang::ast::VariableDeclStatement& declaration) {
@@ -200,7 +229,7 @@ bool SNLSVConstructorImpl::writesOutside(const slang::ast::SubroutineSymbol& sub
       if (!call.isSystemCall() && seen.insert(std::get<0>(call.subroutine)).second)
         std::get<0>(call.subroutine)->getBody().visit(self);
       if (call.isSystemCall() && call.getSubroutineName() == "$cast")
-        written(written, *call.arguments().front());
+        written(*call.arguments().front());
       self.visitDefault(call);
     }));
   return writesOutside_[&subroutine] = outside;
@@ -1072,6 +1101,8 @@ void SNLSVConstructorImpl::collectExpressionRootValueSymbols(
           collectExpressionRootValueSymbols(*argument, symbols);
         }
       }
+      forEachReadOfCall(stripped->as<slang::ast::CallExpression>(),
+        [&](const slang::ast::ValueSymbol& symbol) { symbols.insert(&symbol); });
       return;
     // LCOV_EXCL_START
     case slang::ast::ExpressionKind::Assignment: {

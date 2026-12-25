@@ -47901,6 +47901,70 @@ TEST_F(SNLSVConstructorTestSimple, loopsThatAreRefused) {
 
 // A call statement runs the function on the values of its arguments, also when
 // what it gives is a variable of the module (IEEE 1800-2017, 13.4 and 13.5.1).
+TEST_F(SNLSVConstructorTestSimple, memoryPortsTakeTheValuesOfTheStatement) {
+  // A write port sees the values from before the clock edge, or the last ones
+  // of a combinational block. A memory that needs others is built of registers.
+  const std::string edge = "always_ff @(posedge clk) ";
+  const std::string next = edge + "m <= mn; always_comb begin mn = m; i = n; e = a; ";
+  const std::vector<std::tuple<const char*, std::string, size_t>> writes = {
+    {"plain", edge + "if (a) m[n + 2'd1] <= v;", 1},
+    {"address_before", edge + "begin i = n + 2'd1; m[i] <= v; end", 0},
+    {"address_after", edge + "begin m[i] <= v; i = n + 2'd1; end", 1},
+    {"data_before", edge + "begin d = v + 4'd1; m[n] <= d; end", 0},
+    {"condition_before", edge + "begin e = !a; if (e) m[n] <= v; end", 0},
+    {"in_the_other_branch", edge + "if (a) i = n; else m[i] <= v;", 1},
+    {"in_one_branch", edge + "begin if (a) i = n; m[i] <= v; end", 0},
+    {"in_a_concatenation", edge + "begin {e, i} = v[2:0]; m[i] <= v; end", 0},
+    {"by_an_increment", edge + "begin i++; m[i] <= v; end", 0},
+    {"local", edge + "begin automatic logic [1:0] t = n; m[t] <= v; end", 0},
+    {"in_a_function", "function automatic logic [1:0] at(input logic x); return x ? i : n; "
+     "endfunction " + edge + "begin i = n + 2'd1; m[at(a)] <= v; end", 0},
+    {"loop_index", edge + "for (int j = 0; j < 4; j++) if (v[j]) m[j] <= v;", 1},
+    {"loop_index_of_foreach", edge + "foreach (m[j]) if (v[j]) m[j] <= v;", 1},
+    {"in_the_turn_before", edge + "for (int j = 0; j < 2; j++) "
+     "begin if (v[j]) m[i] <= v; i = i + 2'd1; end", 0},
+    {"own_value", edge + "begin m[n] = v; r = m[n]; end", 0},
+    {"combinational", next + "if (e) mn[i] = v; end", 1},
+    {"combinational_after", next + "if (e) mn[i] = v; i = i + 2'd1; end", 0},
+    {"combinational_condition_after", next + "if (e) mn[i] = v; e = 0; end", 0},
+    {"combinational_other_item", next +
+     "case (n) 1: i = v[1:0]; 2: mn[i] = v; default: ; endcase end", 1},
+    {"combinational_case_after", next + "case (i) 2: mn[n] = v; default: ; endcase i = 0; end", 0},
+    {"combinational_in_a_loop", next + "for (int j = 0; j < 2; j++) "
+     "begin if (v[j]) mn[i] = v; i = i + 2'd1; end end", 0},
+  };
+  const auto build = [&](const std::string& name, const std::string& body) {
+    const auto module = "memory_values_" + name;
+    SNLSVConstructor(library_).construct(writeSVTestFile(module, "module " + module +
+      "(input logic clk, a, input logic [1:0] n, input logic [3:0] v, output logic [3:0] q, r); "
+      "logic [3:0] m [0:3], mn [0:3]; logic [3:0] d; logic [1:0] i; logic e; " + body +
+      "\nendmodule\n"));
+    return library_->getSNLDesign(NLName(module));
+  };
+  for (const auto& [name, body, memories] : writes) {
+    SCOPED_TRACE(name);
+    auto* top = build(name, body + " assign q = m[n];");
+    ASSERT_NE(nullptr, top);
+    EXPECT_EQ(memories, countPrimitiveInstances(top, NLDB0::isMemory));
+  }
+  // One read port for each address, also when one expression gives several.
+  const std::string word =
+    "function automatic logic [3:0] word(input logic [1:0] x); return m[x]; endfunction ";
+  const std::vector<std::tuple<const char*, std::string, size_t>> reads = {
+    {"read_in_a_loop", "always_comb for (int j = 0; j < 4; j++) q[j] = m[n + 2'(j)][0];", 4},
+    {"read_in_two_calls", word + "assign q = word(n) ^ word(v[1:0]);", 2},
+    {"read_twice", word + "assign q = word(n); assign r = word(n);", 1},
+  };
+  for (const auto& [name, body, ports] : reads) {
+    SCOPED_TRACE(name);
+    auto* top = build(name, edge + "if (a) m[n] <= v; " + body);
+    ASSERT_NE(nullptr, top);
+    auto* memory = findOnlyPrimitiveInstance(top, NLDB0::isMemory);
+    ASSERT_NE(nullptr, memory);
+    EXPECT_EQ(ports, NLDB0::getMemorySignature(memory).readPorts);
+  }
+}
+
 TEST_F(SNLSVConstructorTestSimple, callsThatWriteAVariableOfTheModule) {
   const std::vector<std::tuple<const char*, const char*, const char*>> built = {
     {"condition",

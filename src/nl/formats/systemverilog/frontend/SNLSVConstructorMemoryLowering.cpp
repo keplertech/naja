@@ -85,14 +85,21 @@ SNLSVConstructorImpl::InferredMemoryReadPort* SNLSVConstructorImpl::getOrCreateI
   int32_t constantSelectorIndex = constantIndex.value_or(0);
   const bool hasConstantSelector = constantIndex.has_value() ||
     (selectorExpr && getConstantInt32(*selectorExpr, constantSelectorIndex));
+  std::vector<SNLBitNet*> selectorBits;
   if (hasConstantSelector) {
     if (auto it = memory.readPortByConstantSelectorIndex.find(constantSelectorIndex);
         it != memory.readPortByConstantSelectorIndex.end()) {
       return &memory.readPorts[it->second];
     }
-  } else if (auto it = memory.readPortBySelectorExpr.find(selectorExpr);
-             it != memory.readPortBySelectorExpr.end()) {
-    return &memory.readPorts[it->second]; // LCOV_EXCL_LINE
+  } else {
+    if (!resolveExpressionBits(design, *selectorExpr, memory.signature.abits, selectorBits) ||
+        selectorBits.size() != memory.signature.abits) { // LCOV_EXCL_LINE
+      return nullptr; // LCOV_EXCL_LINE
+    }
+    if (auto it = memory.readPortBySelector.find({selectorExpr, selectorBits});
+        it != memory.readPortBySelector.end()) {
+      return &memory.readPorts[it->second];
+    }
   }
 
   const auto baseName = getInferredMemoryBaseName(*memory.stateSymbol);
@@ -108,7 +115,6 @@ SNLSVConstructorImpl::InferredMemoryReadPort* SNLSVConstructorImpl::getOrCreateI
     memory.signature.width,
     sourceRange);
 
-  std::vector<SNLBitNet*> selectorBits;
   if (hasConstantSelector) {
     auto* const0 = static_cast<SNLBitNet*>(getConstNet(design, false));
     auto* const1 = static_cast<SNLBitNet*>(getConstNet(design, true));
@@ -119,13 +125,6 @@ SNLSVConstructorImpl::InferredMemoryReadPort* SNLSVConstructorImpl::getOrCreateI
          1ULL) != 0ULL;
       selectorBits.push_back(one ? const1 : const0);
     }
-  } else if (!resolveExpressionBits(
-               design,
-               *selectorExpr,
-               memory.signature.abits,
-               selectorBits) ||
-             selectorBits.size() != memory.signature.abits) { // LCOV_EXCL_LINE
-    return nullptr; // LCOV_EXCL_LINE
   }
   connectBusNetBits(design, addrNet, selectorBits, sourceRange);
 
@@ -139,7 +138,7 @@ SNLSVConstructorImpl::InferredMemoryReadPort* SNLSVConstructorImpl::getOrCreateI
   if (hasConstantSelector) {
     memory.readPortByConstantSelectorIndex[constantSelectorIndex] = portIndex;
   } else {
-    memory.readPortBySelectorExpr[selectorExpr] = portIndex;
+    memory.readPortBySelector.emplace(std::pair{selectorExpr, selectorBits}, portIndex);
   }
   return &memory.readPorts.back();
 }

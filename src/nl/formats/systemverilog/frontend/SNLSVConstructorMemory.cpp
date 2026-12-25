@@ -3542,6 +3542,157 @@ void SNLSVConstructorImpl::mergeInitialMemoryBlocks(
   }
 }
 
+bool SNLSVConstructorImpl::writesChangingValues(const InferredMemory& memory) const {
+  using Symbols = std::unordered_set<const Symbol*>;
+  const auto isMemory = [&](const Symbol* symbol) {
+    return symbol && (symbol == memory.stateSymbol || symbol == memory.shadowSymbol ||
+      symbol == memory.commitSymbol);
+  };
+  const auto changes = [&](const slang::ast::ProceduralBlockSymbol& block, bool clocked) {
+    bool found = false;
+    // Whether the expression at hand is one that a write of the memory uses.
+    bool used = false;
+    // The variables written so far (clocked), or used so far (combinational),
+    // on some path to the statement at hand. The paths are followed as the Java
+    // Language Specification does for a variable that is not "definitely
+    // unassigned" (Java SE 21 edition, chapter 16, "Definite Assignment").
+    Symbols before;
+    Symbols locals, indices;
+    const auto writesTo = [&](const Expression& target) {
+      bool writes = false;
+      forEachWritten(target, [&](const Expression& variable) {
+        writes = writes || isMemory(variable.getSymbolReference());
+      });
+      return writes;
+    };
+    const auto writesMemory = [&](const Statement& statement) {
+      bool writes = false;
+      statement.visit(slang::ast::makeVisitor(
+        [&](auto&, const slang::ast::AssignmentExpression& assignment) {
+          writes = writes || writesTo(assignment.left());
+        }));
+      return writes;
+    };
+    const auto read = [&](const Symbol& symbol) {
+      if (indices.contains(&symbol)) return;
+      if (isMemory(&symbol)) {
+        found = found || (clocked && before.contains(&symbol));
+      } else if (used) {
+        found = found || locals.contains(&symbol) || (clocked && before.contains(&symbol));
+        if (!clocked) before.insert(&symbol);
+      }
+    };
+    const auto write = [&](const Expression& target, bool blocking) {
+      forEachWritten(target, [&](const Expression& variable) {
+        const auto* symbol = variable.getSymbolReference();
+        if (!symbol || indices.contains(symbol)) return;
+        if (!clocked) found = found || before.contains(symbol);
+        else if (blocking) before.insert(symbol);
+      });
+    };
+    const auto withUse = [&](bool use, const auto& visit) {
+      const bool saved = std::exchange(used, use);
+      visit();
+      used = saved;
+    };
+    // The paths that start here, each from what holds here.
+    const auto branches = [&](const std::vector<const Statement*>& paths, auto& self) {
+      const auto start = before;
+      auto after = start;
+      for (const auto* path : paths) {
+        before = start;
+        if (path) path->visit(self);
+        after.insert(before.begin(), before.end());
+      }
+      before = std::move(after);
+    };
+    // The body twice: a turn follows the writes and the uses of the one before.
+    const auto loop = [&](const Statement& statement, const Symbols& own, auto& self) {
+      const auto outer = indices;
+      indices.insert(own.begin(), own.end());
+      const auto& body = getStaticLoopBody(statement);
+      if (const auto* tested = getLoopExpression(statement))
+        withUse(writesMemory(body), [&]() { tested->visit(self); });
+      body.visit(self);
+      body.visit(self);
+      indices = outer;
+      if (clocked) before.insert(own.begin(), own.end());
+    };
+    auto visitor = slang::ast::makeVisitor(
+      [](auto&, const slang::ast::ImmediateAssertionStatement&) {},
+      [](auto&, const slang::ast::ConcurrentAssertionStatement&) {},
+      [&](auto& self, const slang::ast::VariableDeclStatement& declaration) {
+        if (const auto* value = declaration.symbol.getInitializer()) value->visit(self);
+        locals.insert(&declaration.symbol);
+      },
+      [&](auto& self, const slang::ast::ConditionalStatement& statement) {
+        withUse(writesMemory(statement), [&]() {
+          for (const auto& condition : statement.conditions) condition.expr->visit(self);
+        });
+        branches({&statement.ifTrue, statement.ifFalse}, self);
+      },
+      [&](auto& self, const slang::ast::CaseStatement& statement) {
+        std::vector<const Statement*> paths {statement.defaultCase};
+        withUse(writesMemory(statement), [&]() {
+          statement.expr.visit(self);
+          for (const auto& item : statement.items) {
+            for (const auto* match : item.expressions) match->visit(self);
+            paths.push_back(item.stmt);
+          }
+        });
+        branches(paths, self);
+      },
+      [&](auto& self, const slang::ast::ForLoopStatement& statement) {
+        Symbols own(statement.loopVars.begin(), statement.loopVars.end());
+        for (const auto* start : statement.initializers) {
+          start->visit(self);
+          if (start->kind != slang::ast::ExpressionKind::Assignment) continue;
+          own.insert(start->as<slang::ast::AssignmentExpression>().left().getSymbolReference());
+        }
+        loop(statement, own, self);
+      },
+      [&](auto& self, const slang::ast::ForeachLoopStatement& statement) {
+        Symbols own;
+        for (const auto& dimension : statement.loopDims) own.insert(dimension.loopVar);
+        loop(statement, own, self);
+      },
+      [&](auto& self, const slang::ast::RepeatLoopStatement& statement) {
+        loop(statement, {}, self);
+      },
+      [&](auto& self, const slang::ast::WhileLoopStatement& statement) {
+        loop(statement, {}, self);
+      },
+      [&](auto& self, const slang::ast::DoWhileLoopStatement& statement) {
+        loop(statement, {}, self);
+      },
+      [&](auto& self, const slang::ast::ForeverLoopStatement& statement) {
+        loop(statement, {}, self);
+      },
+      [&](auto& self, const slang::ast::AssignmentExpression& assignment) {
+        withUse(used || writesTo(assignment.left()), [&]() {
+          assignment.right().visit(self);
+          forEachWritten(assignment.left(), [](const Expression&) {},
+            [&](const Expression& index) { index.visit(self); });
+        });
+        write(assignment.left(), !assignment.isNonBlocking());
+      },
+      [&](auto& self, const slang::ast::UnaryExpression& unary) {
+        self.visitDefault(unary);
+        if (slang::ast::OpInfo::isLValue(unary.op)) write(unary.operand(), true);
+      },
+      [&](auto& self, const slang::ast::CallExpression& call) {
+        self.visitDefault(call);
+        forEachReadOfCall(call, read);
+      },
+      [&](auto&, const slang::ast::ValueExpressionBase& value) { read(value.symbol); });
+    getBlockBody(block).visit(visitor);
+    return found;
+  };
+  return (memory.seqBlock && changes(*memory.seqBlock, true)) ||
+    (memory.combBlock && changes(*memory.combBlock, false)) ||
+    (memory.commitBlock && changes(*memory.commitBlock, false));
+}
+
 void SNLSVConstructorImpl::inferMemories(
   SNLDesign* /*design*/, const InstanceBodySymbol& body, MemoryWriterCensus& writerCensus) {
   inferredMemories_.clear();
@@ -3816,37 +3967,12 @@ void SNLSVConstructorImpl::inferMemories(
   }
   std::erase_if(inferredMemories_, [&](const InferredMemory& memory) {
     const auto* symbol = memory.stateSymbol;
-    // A write port reads its address and data where the block has them. Those
-    // of a function are variables of the call: registers take them in order.
-    bool called = false;
-    auto blocks = memory.writerBlocks;
-    blocks.insert(blocks.end(), {memory.seqBlock, memory.combBlock, memory.commitBlock});
-    for (const auto* block : blocks) {
-      if (!block || &getBlockBody(*block) == &block->getBody()) continue;
-      std::unordered_set<const Symbol*> functions;
-      size_t depth = 0;
-      block->getBody().visit(slang::ast::makeVisitor(
-        [&](auto& visitor, const slang::ast::CallExpression& call) {
-          visitor.visitDefault(call);
-          if (call.isSystemCall() || !functions.insert(std::get<0>(call.subroutine)).second) return;
-          ++depth;
-          std::get<0>(call.subroutine)->getBody().visit(visitor);
-          --depth;
-        },
-        [&](auto& visitor, const slang::ast::AssignmentExpression& assignment) {
-          const slang::ast::ValueSymbol* root = nullptr;
-          called = called || (depth &&
-            tryGetRootValueSymbolReference(assignment.left(), root) &&
-            (root == symbol || root == memory.shadowSymbol));
-          visitor.visitDefault(assignment);
-        }));
-    }
-    if (called) {
+    if (writesChangingValues(memory)) {
       warnedUninferredMemorySymbols_.insert(symbol);
       reportWarning("uninferred_memory_generic_sequential_lowering",
         "Memory '" + std::string(symbol->name) +
-          "' was not inferred as naja_mem: a function that a block calls writes it; "
-          "using generic sequential lowering",
+          "' was not inferred as naja_mem: a variable that a write of it uses changes in the "
+          "same block; using generic sequential lowering",
         getSourceRange(*symbol));
       return true;
     }

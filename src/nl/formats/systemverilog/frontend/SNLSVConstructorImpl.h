@@ -802,7 +802,10 @@ class SNLSVConstructorImpl {
       std::vector<InferredMemoryWriteAction> sequentialOverrideActions {};
       std::vector<InferredMemoryWritePort> writePorts {};
       std::vector<InferredMemoryReadPort> readPorts {};
-      std::unordered_map<const slang::ast::Expression*, size_t> readPortBySelectorExpr {};
+      // The address too: a turn of a loop, or a call of a function, reads
+      // another entry through the same indexed name (IEEE 1800-2017, 7.4.6).
+      std::map<std::pair<const slang::ast::Expression*, std::vector<SNLBitNet*>>, size_t>
+        readPortBySelector {};
       std::unordered_map<int32_t, size_t> readPortByConstantSelectorIndex {};
       std::optional<slang::SourceRange> sourceRange {};
       bool hasInitialValue {false};
@@ -1507,6 +1510,13 @@ class SNLSVConstructorImpl {
     void mergeInitialMemoryBlocks(
       const std::vector<const slang::ast::ProceduralBlockSymbol*>& initialBlocks);
 
+    // Whether a write of the memory uses a variable whose value at the write is
+    // not the one that a port of the memory sees: the value before the clock
+    // edge in a clocked block, the last one of the block in a combinational
+    // block. A blocking assignment takes effect before the next statement, and
+    // a nonblocking one reads its operands when it runs (IEEE 1800-2017,
+    // 10.4.1 and 10.4.2).
+    bool writesChangingValues(const InferredMemory& memory) const;
     void inferMemories(
       SNLDesign* /*design*/, const InstanceBodySymbol& body, MemoryWriterCensus& writerCensus);
 
@@ -2605,6 +2615,20 @@ class SNLSVConstructorImpl {
     // automatic one, or an argument or a local variable of a function that
     // runs in place of its call.
     bool isAutomaticVariable(const slang::ast::ValueSymbol& symbol) const;
+
+    // Gives each variable outside the function that a call reads. The body runs
+    // in one time unit, so it reads them as they are at the call (IEEE
+    // 1800-2017, 13.2).
+    static void forEachReadOfCall(
+      const slang::ast::CallExpression& call,
+      const std::function<void(const slang::ast::ValueSymbol&)>& variable);
+
+    // Gives each variable that an assignment to `target` writes, below the
+    // selects on it, and each index of these selects.
+    static void forEachWritten(
+      const Expression& target,
+      const std::function<void(const Expression&)>& variable,
+      const std::function<void(const Expression&)>& index = {});
 
     // Whether a call of the function writes a variable of the design that is
     // not one of the function, also through a call in it.
