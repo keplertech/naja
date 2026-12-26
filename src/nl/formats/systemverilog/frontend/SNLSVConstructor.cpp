@@ -37,7 +37,9 @@ const SNLBitNet* findMultiplyDrivenLatchOutput(const SNLDesign& design) {
       const auto instTerms = bit->getInstTerms();
       const auto bitTerms = bit->getBitTerms();
       if (std::any_of(instTerms.begin(), instTerms.end(), [&](const auto* term) {
-            return term != output && term->getDirection() != Direction::Input;
+            // Automatic blackbox ports use InOut as a placeholder for unknown direction.
+            return term != output && term->getDirection() != Direction::Input &&
+              !term->getInstance()->isAutoBlackBox();
           }) || std::any_of(bitTerms.begin(), bitTerms.end(), [](const auto* term) {
             return term->getDirection() != Direction::Output;
           })) {
