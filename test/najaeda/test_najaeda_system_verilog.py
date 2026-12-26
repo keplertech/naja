@@ -305,6 +305,40 @@ endmodule
                     if bit_index == 7:
                         self.assertEqual("u", drivers[0].getInstance().getName())
 
+    def test_inferred_latch_drives_automatic_blackbox_port(self):
+        rtl = """
+        module dut(input logic enable, input logic [1:0] data);
+          logic [1:0] held;
+          unavailable_cell u(.value(held));
+          always @* begin
+            if (enable) held = data;
+          end
+        endmodule
+        """
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "dut.sv"
+            path.write_text(rtl, encoding="utf-8")
+            netlist.load_system_verilog(
+                str(path), diagnostics_report_path=None,
+                config=netlist.SystemVerilogConfig(blackbox_unknown_modules=True))
+
+            design = naja.NLUniverse.get().getTopDesign()
+            blackbox = design.getInstance("u")
+            self.assertTrue(blackbox.getModel().isAutoBlackBox())
+            port = blackbox.getModel().getTerm("value")
+            self.assertEqual(naja.SNLTerm.Direction.InOut, port.getDirection())
+            held = design.getBusNet("held")
+            for index in range(2):
+                with self.subTest(index=index):
+                    bit = held.getBit(index)
+                    port_bit = port.getBusTermBit(index)
+                    self.assertEqual(bit, blackbox.getInstTerm(port_bit).getNet())
+                    drivers = [term for term in bit.getComponents()
+                               if isinstance(term, naja.SNLInstTerm) and
+                               term.getDirection() == naja.SNLTerm.Direction.Output]
+                    self.assertEqual(1, len(drivers))
+                    self.assertEqual("naja_dlatch", drivers[0].getInstance().getModel().getName())
+
     def test_dynamic_struct_array_write_with_external_driver(self):
         rtl = """
         module source(input logic a, output logic y);
