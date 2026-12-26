@@ -170,7 +170,8 @@ bool SNLSVConstructorImpl::tryResolveInferredMemoryReadBits(
 
   const auto& elementExpr = elementSelectExpr->as<slang::ast::ElementSelectExpression>();
   const slang::ast::ValueSymbol* stateSymbol = nullptr;
-  if (!tryGetValueSymbolReference(elementExpr.value(), stateSymbol)) {
+  if (getSelectedValue(elementExpr.value())->kind == slang::ast::ExpressionKind::Conversion ||
+      !tryGetValueSymbolReference(elementExpr.value(), stateSymbol)) {
     return false;
   }
   auto found = inferredMemoryByStateSymbol_.find(stateSymbol);

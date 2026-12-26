@@ -1698,67 +1698,283 @@ const slang::ast::TimedStatement* SNLSVConstructorImpl::findTimedStatement(const
   return nullptr;
 }
 
+const Statement* SNLSVConstructorImpl::runUnderControl(
+  const Statement& stmt, const Expression& control, bool level) {
+  using slang::ast::StatementKind;
+  auto& nodes = resolvedEventControlNodes_;
+  switch (stmt.kind) {
+    case StatementKind::Block:
+      return runUnderControl(stmt.as<slang::ast::BlockStatement>().body, control, level);
+    case StatementKind::List: {
+      std::vector<const Statement*> list;
+      for (const auto* item : stmt.as<slang::ast::StatementList>().list)
+        list.push_back(runUnderControl(*item, control, level));
+      return nodes.emplace<slang::ast::StatementList>(
+        nodes.copyFrom(std::span<const Statement* const>(list)), stmt.sourceRange);
+    }
+    case StatementKind::Conditional: {
+      const auto& own = stmt.as<slang::ast::ConditionalStatement>();
+      const auto active = own.conditions.size() == 1 && !own.conditions.front().pattern
+        ? getControlConditionActiveLevel(*own.conditions.front().expr, control) : std::nullopt;
+      if (!active) return &stmt;
+      if (*active == level) return runUnderControl(own.ifTrue, control, level);
+      if (own.ifFalse) return runUnderControl(*own.ifFalse, control, level);
+      return nodes.emplace<slang::ast::EmptyStatement>(stmt.sourceRange);
+    }
+    case StatementKind::ExpressionStatement: {
+      const auto& expr = stmt.as<slang::ast::ExpressionStatement>().expr;
+      if (expr.kind != slang::ast::ExpressionKind::Assignment) return &stmt;
+      const auto& own = expr.as<slang::ast::AssignmentExpression>();
+      const auto* choice = stripConversions(own.right());
+      if (!choice || choice->kind != slang::ast::ExpressionKind::ConditionalOp) return &stmt;
+      const auto& chosen = choice->as<slang::ast::ConditionalExpression>();
+      const auto active = chosen.conditions.size() == 1 && !chosen.conditions.front().pattern
+        ? getControlConditionActiveLevel(*chosen.conditions.front().expr, control) : std::nullopt;
+      if (!active) return &stmt;
+      // The conversions around the choice hold for the operand it picks.
+      std::vector<const slang::ast::ConversionExpression*> around;
+      const Expression* outer = &own.right();
+      while (outer != choice && outer->kind == slang::ast::ExpressionKind::Conversion) {
+        around.push_back(&outer->as<slang::ast::ConversionExpression>());
+        outer = &around.back()->operand();
+      }
+      if (outer != choice) return &stmt; // LCOV_EXCL_LINE
+      // The value of the choice is one of its operands (11.4.11).
+      auto* value = const_cast<Expression*>(*active == level ? &chosen.left() : &chosen.right());
+      for (auto it = around.rbegin(); it != around.rend(); ++it)
+        value = nodes.emplace<slang::ast::ConversionExpression>(
+          *(*it)->type, (*it)->conversionKind, *value, (*it)->sourceRange);
+      const auto* assignment = nodes.emplace<slang::ast::AssignmentExpression>(
+        own.op, own.isNonBlocking(), *own.type, const_cast<Expression&>(own.left()), *value,
+        own.timingControl, own.sourceRange);
+      auto* built = nodes.emplace<slang::ast::ExpressionStatement>(*assignment, stmt.sourceRange);
+      built->syntax = stmt.syntax;
+      return built;
+    }
+    default:
+      return &stmt;
+  }
+}
+
+const Statement* SNLSVConstructorImpl::runWithConditionalEvent(
+  std::span<const TimingControl* const> events,
+  const slang::ast::SignalEventControl& conditional, const Statement& stmt) {
+  const auto isEdge = [](const slang::ast::SignalEventControl& event) {
+    return event.edge == slang::ast::EdgeKind::PosEdge ||
+      event.edge == slang::ast::EdgeKind::NegEdge;
+  };
+  if (events.size() != 2) return nullptr;
+  const auto* other = events[0] == &conditional ? events[1] : events[0];
+  if (!other || other->kind != slang::ast::TimingControlKind::SignalEvent) return nullptr;
+  const auto& control = other->as<slang::ast::SignalEventControl>();
+  if (control.iffCondition || !isEdge(control) || !isEdge(conditional) ||
+      control.expr.type->getBitWidth() != 1 || sameLhs(&control.expr, &conditional.expr)) {
+    return nullptr;
+  }
+  const bool level = control.edge == slang::ast::EdgeKind::PosEdge;
+  // The control is taken to become active with an edge that the block sees.
+  // A level that a wire or a port brings at the start comes with one, from x
+  // (IEEE 1800-2017, 9.4.2). An initial value of the control itself does not:
+  // it is in place before the block waits for its first event, or can be
+  // (10.5 and 4.7).
+  bool initial = false;
+  control.expr.visit(slang::ast::makeVisitor(
+    [&](auto&, const slang::ast::ValueExpressionBase& value) {
+      initial = initial || (value.symbol.kind == SymbolKind::Variable &&
+        (value.symbol.getInitializer() || (!level && !value.symbol.getType().isFourState()) ||
+         isAssignedIn(value.symbol, slang::ast::ProceduralBlockKind::Initial)));
+    }));
+  if (initial) {
+    reportUnsupportedError(
+      "Unsupported event list: an event with `iff` beside an asynchronous control that has an "
+      "initial value", getSourceRange(control));
+    return &stmt;
+  }
+  const auto* whileActive = runUnderControl(stmt, control.expr, level);
+
+  // The statement runs at the edge of the control whatever the condition is,
+  // and at an edge of the clock under the condition only (9.4.2.3). What it
+  // assigns while the control is active does not depend on when it runs when
+  // it is made of constants: an edge of the clock that the condition skips
+  // then finds these values in place, and a variable keeps its value until the
+  // next assignment (10.2).
+  bool constant = true;
+  std::unordered_set<const Symbol*> loopVariables;
+  auto reads = slang::ast::makeVisitor(
+    [&](auto&, const slang::ast::ValueExpressionBase& value) {
+      constant = constant && (value.symbol.kind == SymbolKind::Parameter ||
+        value.symbol.kind == SymbolKind::EnumValue || loopVariables.contains(&value.symbol));
+    },
+    [&](auto&, const slang::ast::CallExpression&) { constant = false; });
+  const std::function<void(const Expression&)> target = [&](const Expression& expr) {
+    using slang::ast::ExpressionKind;
+    switch (expr.kind) {
+      case ExpressionKind::NamedValue:
+      case ExpressionKind::HierarchicalValue:
+        return;
+      case ExpressionKind::ElementSelect:
+        target(expr.as<slang::ast::ElementSelectExpression>().value());
+        expr.as<slang::ast::ElementSelectExpression>().selector().visit(reads);
+        return;
+      case ExpressionKind::RangeSelect:
+        target(expr.as<slang::ast::RangeSelectExpression>().value());
+        expr.as<slang::ast::RangeSelectExpression>().left().visit(reads);
+        expr.as<slang::ast::RangeSelectExpression>().right().visit(reads);
+        return;
+      case ExpressionKind::MemberAccess:
+        return target(expr.as<slang::ast::MemberAccessExpression>().value());
+      case ExpressionKind::Concatenation:
+        for (const auto* part : expr.as<slang::ast::ConcatenationExpression>().operands())
+          target(*part);
+        return;
+      default:
+        constant = false;
+    }
+  };
+  whileActive->visit(slang::ast::makeVisitor(
+    // An assertion and a message assign nothing.
+    [](auto&, const slang::ast::ConcurrentAssertionStatement&) {},
+    [](auto&, const slang::ast::ImmediateAssertionStatement&) {},
+    [&](auto&, const slang::ast::ExpressionStatement& statement) {
+      const auto& expr = statement.expr;
+      if (expr.kind == slang::ast::ExpressionKind::Assignment) {
+        const auto& assignment = expr.as<slang::ast::AssignmentExpression>();
+        constant = constant && !assignment.isCompound();
+        target(assignment.left());
+        assignment.right().visit(reads);
+      } else {
+        constant = constant && expr.kind == slang::ast::ExpressionKind::Call &&
+          expr.as<slang::ast::CallExpression>().isSystemCall();
+      }
+    },
+    [&](auto& self, const slang::ast::ForLoopStatement& loop) {
+      for (const auto* variable : loop.loopVars) loopVariables.insert(variable);
+      if (loop.stopExpr) loop.stopExpr->visit(reads);
+      loop.body.visit(self);
+    },
+    [&](auto& self, const slang::ast::ConditionalStatement& choice) {
+      for (const auto& condition : choice.conditions) condition.expr->visit(reads);
+      choice.ifTrue.visit(self);
+      if (choice.ifFalse) choice.ifFalse->visit(self);
+    },
+    [&](auto&, const slang::ast::VariableDeclStatement& declaration) {
+      if (const auto* value = declaration.symbol.getInitializer()) value->visit(reads);
+    },
+    [&](auto&, const slang::ast::CaseStatement&) { constant = false; },
+    [&](auto&, const slang::ast::WhileLoopStatement&) { constant = false; },
+    [&](auto&, const slang::ast::DoWhileLoopStatement&) { constant = false; },
+    [&](auto&, const slang::ast::ForeverLoopStatement&) { constant = false; },
+    [&](auto&, const slang::ast::RepeatLoopStatement&) { constant = false; },
+    [&](auto& self, const slang::ast::ForeachLoopStatement& loop) {
+      for (const auto& dimension : loop.loopDims) {
+        if (dimension.loopVar) loopVariables.insert(dimension.loopVar);
+      }
+      loop.body.visit(self);
+    }));
+  if (!constant) return nullptr;
+
+  auto& nodes = resolvedEventControlNodes_;
+  const auto choose = [&](const Expression& condition, const Statement& ifTrue,
+                          const Statement* ifFalse) {
+    const auto* conditions = nodes.emplace<slang::ast::ConditionalStatement::Condition>(
+      slang::ast::ConditionalStatement::Condition{&condition});
+    return nodes.emplace<slang::ast::ConditionalStatement>(
+      std::span<const slang::ast::ConditionalStatement::Condition>(conditions, 1),
+      slang::ast::UniquePriorityCheck::None, ifTrue, ifFalse, stmt.sourceRange);
+  };
+  const Expression* active = &control.expr;
+  if (!level)
+    active = nodes.emplace<slang::ast::UnaryExpression>(
+      slang::ast::UnaryOperator::LogicalNot, *control.expr.type,
+      const_cast<Expression&>(control.expr), control.expr.sourceRange, control.expr.sourceRange);
+  return choose(*active, *whileActive,
+    choose(*conditional.iffCondition, *runUnderControl(stmt, control.expr, !level), nullptr));
+}
+
 const slang::ast::TimedStatement* SNLSVConstructorImpl::resolveEventControl(
   const slang::ast::TimedStatement& timed) {
   const auto [resolved, isNew] = resolvedEventControls_.emplace(&timed, &timed);
   if (!isNew) {
     return resolved->second;
   }
-  // IEEE 1800-2017, 14.13: a block that waits for the name of a clocking
-  // block runs once the registers of the clocking event have their new
-  // values. A register on the clocking event reads the values before it, so
-  // the name is refused rather than built as that event.
-  const auto refuseClockingBlockName = [this](const slang::ast::SignalEventControl& event) {
-    if (event.expr.kind != slang::ast::ExpressionKind::ArbitrarySymbol ||
-        event.expr.as<slang::ast::ArbitrarySymbolExpression>().symbol->kind !=
-          SymbolKind::ClockingBlock) {
-      return false;
-    }
-    reportUnsupportedError(
-      "Unsupported event control: the name of a clocking block (the block reads "
-      "the values after the clocking event, IEEE 1800-2017 14.13)",
-      getSourceRange(event));
-    return true;
-  };
+  // IEEE 1800-2017, 14.10: the name of a clocking block is its clocking event.
+  // orderClockingBlocks() gives the registers of the block the values after
+  // that event (14.13).
+  const slang::ast::ClockingBlockSymbol* waited = nullptr;
+  auto& nodes = resolvedEventControlNodes_;
   const auto& timing = timed.timing;
+  if (losesCondition(timing)) {
+    reportUnsupportedError(
+      "Unsupported event control: an `iff` beside an argument that stands for a whole event",
+      getSourceRange(timing));
+    return resolved->second;
+  }
   if (timing.kind == slang::ast::TimingControlKind::SignalEvent) {
-    const auto& event = timing.as<slang::ast::SignalEventControl>();
-    if (!refuseClockingBlockName(event) && event.iffCondition &&
-        (event.edge == slang::ast::EdgeKind::PosEdge ||
-         event.edge == slang::ast::EdgeKind::NegEdge)) {
+    const auto* event = &timing.as<slang::ast::SignalEventControl>();
+    if (const auto* clocking = getWaitedClockingBlock(*event)) {
+      const auto edge = getClockingEdge(*clocking);
+      if (!edge) {
+        reportUnsupportedError(
+          "Unsupported event control: the name of a clocking block that is not on one edge of "
+          "a signal", getSourceRange(*event));
+        return resolved->second;
+      }
+      waited = clocking;
+      event = nodes.emplace<slang::ast::SignalEventControl>(
+        edge->edge, *edge->clock, event->iffCondition, event->sourceRange);
+    }
+    const Statement* body = &timed.stmt;
+    if (event->iffCondition && (event->edge == slang::ast::EdgeKind::PosEdge ||
+                                event->edge == slang::ast::EdgeKind::NegEdge)) {
       // IEEE 1800-2017, 9.4.2.3: the event counts only when the condition is
       // true, so the statement runs under it like under an `if`, and what it
       // assigns keeps its value at the other edges.
-      const auto* condition =
-        resolvedEventControlNodes_.emplace<slang::ast::ConditionalStatement::Condition>(
-          slang::ast::ConditionalStatement::Condition{event.iffCondition});
-      const auto* body = resolvedEventControlNodes_.emplace<slang::ast::ConditionalStatement>(
+      const auto* condition = nodes.emplace<slang::ast::ConditionalStatement::Condition>(
+        slang::ast::ConditionalStatement::Condition{event->iffCondition});
+      body = nodes.emplace<slang::ast::ConditionalStatement>(
         std::span<const slang::ast::ConditionalStatement::Condition>(condition, 1),
         slang::ast::UniquePriorityCheck::None,
         timed.stmt,
         nullptr,
         timed.stmt.sourceRange);
-      resolved->second = resolvedEventControlNodes_.emplace<slang::ast::TimedStatement>(
-        timing, *body, timed.sourceRange);
     }
+    if (body != &timed.stmt || waited)
+      resolved->second = nodes.emplace<slang::ast::TimedStatement>(
+        *event, *body, timed.sourceRange);
   } else if (timing.kind == slang::ast::TimingControlKind::EventList) {
-    for (const auto* item : timing.as<slang::ast::EventListControl>().events) {
+    const auto& events = timing.as<slang::ast::EventListControl>().events;
+    const slang::ast::SignalEventControl* conditional = nullptr;
+    for (const auto* item : events) {
       if (!item || item->kind != slang::ast::TimingControlKind::SignalEvent) {
         continue; // LCOV_EXCL_LINE
       }
       const auto& event = item->as<slang::ast::SignalEventControl>();
-      // In a list the condition belongs to its own event only (IEEE
-      // 1800-2017, 9.4.2.3): it is not built from the one clock and one
-      // asynchronous control of a list, so the list is refused rather than
-      // built without it.
-      if (!refuseClockingBlockName(event) && event.iffCondition) {
+      // The block would run after the registers of the clocking event have
+      // changed (14.13) and, at the other events, before or with them: at one
+      // edge it can run twice (9.4.2.1), or find either value. No register
+      // does that: such a list is left out.
+      if (getWaitedClockingBlock(event)) {
         reportUnsupportedError(
-          "Unsupported event list: an event with `iff` beside other events "
-          "(the condition would hold for that event only)",
-          getSourceRange(*item));
+          "Unsupported event list: the name of a clocking block beside another event",
+          getSourceRange(event));
+        return resolved->second;
+      }
+      if (event.iffCondition) conditional = &event;
+    }
+    if (conditional) {
+      const auto* body = runWithConditionalEvent(events, *conditional, timed.stmt);
+      if (body) {
+        resolved->second = nodes.emplace<slang::ast::TimedStatement>(
+          timing, *body, timed.sourceRange);
+      } else {
+        reportUnsupportedError(
+          "Unsupported event list: an event with `iff` beside other events than one "
+          "asynchronous control for which the block assigns constants only",
+          getSourceRange(*conditional));
       }
     }
   }
+  if (waited) waitedClockingBlocks_[resolved->second] = waited;
   return resolved->second;
 }
 

@@ -293,6 +293,32 @@ const Expression* stripConversions(const Expression& expr) {
   return current;
 }
 
+bool dropsBits(const Expression& expr) {
+  for (const auto* current = &expr; current->kind == slang::ast::ExpressionKind::Conversion;) {
+    const auto& operand = current->as<slang::ast::ConversionExpression>().operand();
+    if (current->type->isIntegral() && operand.type->isIntegral() &&
+        current->type->getBitWidth() < operand.type->getBitWidth()) {
+      return true;
+    }
+    current = &operand;
+  }
+  return false;
+}
+
+const Expression* getSelectedValue(const Expression& value) {
+  const Expression* current = &value;
+  while (current->kind == slang::ast::ExpressionKind::Conversion &&
+         !isUnpackedStructBitstreamConversion(*current)) {
+    const auto& conversion = current->as<slang::ast::ConversionExpression>();
+    if (conversion.conversionKind == slang::ast::ConversionKind::Explicit &&
+        !conversion.operand().type->isMatching(*conversion.type)) {
+      break;
+    }
+    current = &conversion.operand();
+  }
+  return current;
+}
+
 void collectBinaryOperands(const Expression& expr, slang::ast::BinaryOperator op,
                            std::vector<const Expression*>& operands) {
   const Expression* current = stripConversions(expr);

@@ -413,6 +413,7 @@ void SNLSVConstructorImpl::attachDFFInitParameter(
   if (!inst) {
     return; // LCOV_EXCL_LINE
   }
+  if (createdRegisters_) createdRegisters_->push_back(inst);
   auto* model = inst->getModel();
   auto* initParam = model ? model->getParameter(NLName("INIT")) : nullptr;
   if (!initParam) {
@@ -795,6 +796,18 @@ bool SNLSVConstructorImpl::hasMixedInitializerDrivers(const slang::ast::Variable
           low <= otherHigh && otherLow <= high) return true;
     }
     drivers.push_back(driver);
+  }
+  return false;
+}
+
+bool SNLSVConstructorImpl::isAssignedIn(
+  const slang::ast::ValueSymbol& variable, slang::ast::ProceduralBlockKind kind) {
+  for (const auto* driver : getDriverAnalysis().getDrivers(variable)) {
+    const auto* owner = driver->containingSymbol.get();
+    if (owner->kind == SymbolKind::ProceduralBlock &&
+        owner->as<slang::ast::ProceduralBlockSymbol>().procedureKind == kind) {
+      return true;
+    }
   }
   return false;
 }
@@ -2371,6 +2384,9 @@ bool SNLSVConstructorImpl::tryMatchSequentialMemoryBlock(
   const Statement* stmt = &getBlockBody(block);
   const TimingControl* timing = nullptr;
   if (const auto* timed = findTimedStatement(*stmt)) {
+    // The write port of a memory reads the values before the edge, and such a
+    // block the ones after it (IEEE 1800-2017, 14.13).
+    if (waitedClockingBlocks_.contains(timed)) return false;
     timing = &timed->timing;
     stmt = &timed->stmt;
   }
@@ -2695,6 +2711,9 @@ bool SNLSVConstructorImpl::tryMatchDirectSequentialMemoryBlock(
   const Statement* stmt = &getBlockBody(block);
   const TimingControl* timing = nullptr;
   if (const auto* timed = findTimedStatement(*stmt)) {
+    // The write port of a memory reads the values before the edge, and such a
+    // block the ones after it (IEEE 1800-2017, 14.13).
+    if (waitedClockingBlocks_.contains(timed)) return false;
     timing = &timed->timing;
     stmt = &timed->stmt;
   }

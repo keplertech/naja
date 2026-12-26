@@ -1085,6 +1085,24 @@ AnonymousBusAssignAliasFixture createAnonymousBusAssignAliasFixture(SNLDesign* d
   return fixture;
 }
 
+// What drives a net, read through the assigns in between.
+SNLBitNet* getSourceThroughAssigns(SNLBitNet* net) {
+  for (bool found = true; found;) {
+    found = false;
+    for (auto* pin : net->getInstTerms()) {
+      auto* instance = pin->getInstance();
+      if (pin->getDirection() != SNLTerm::Direction::Output || !NLDB0::isAssign(instance->getModel()))
+        continue;
+      auto* source = instance->getInstTerm(NLDB0::getAssignInput())->getNet();
+      if (source == nullptr) return net;
+      net = source;
+      found = true;
+      break;
+    }
+  }
+  return net;
+}
+
 void expectUnsupportedConstruct(
   SNLSVConstructor& constructor,
   const std::filesystem::path& svPath,
@@ -12494,9 +12512,8 @@ TEST_F(SNLSVConstructorTestSimple, parseUnsupportedModuleBodyCoverageScopeLabelR
   std::ofstream svFile(svPath);
   ASSERT_TRUE(svFile.good());
   svFile << "module top(input logic clk);\n"
-         << "  clocking cb @(posedge clk);\n"
-         << "    input clk;\n"
-         << "  endclocking\n"
+         << "  checker c(event e);\n"
+         << "  endchecker\n"
          << "endmodule\n";
   svFile.close();
 
@@ -12520,9 +12537,8 @@ TEST_F(SNLSVConstructorTestSimple, parseUnsupportedGenerateBodyCoverageScopeLabe
   ASSERT_TRUE(svFile.good());
   svFile << "module top(input logic clk);\n"
          << "  if (1) begin : g\n"
-         << "    clocking cb @(posedge clk);\n"
-         << "      input clk;\n"
-         << "    endclocking\n"
+         << "    checker c(event e);\n"
+         << "    endchecker\n"
          << "  end\n"
          << "endmodule\n";
   svFile.close();
@@ -12545,10 +12561,10 @@ TEST_F(SNLSVConstructorTestSimple, parseUnsupportedModuleBodyCoverageScopeLabelU
   const auto svPath = outPath / "unsupported_module_body_coverage_scope_unnamed.sv";
   std::ofstream svFile(svPath);
   ASSERT_TRUE(svFile.good());
-  svFile << "module top(input logic clk);\n"
-         << "  default clocking @(posedge clk);\n"
-         << "    input clk;\n"
-         << "  endclocking\n"
+  svFile << "module top(input logic clk, output logic q);\n"
+         << "  specify\n"
+         << "    (clk => q) = 1;\n"
+         << "  endspecify\n"
          << "endmodule\n";
   svFile.close();
 
@@ -12559,9 +12575,9 @@ TEST_F(SNLSVConstructorTestSimple, parseUnsupportedModuleBodyCoverageScopeLabelU
     const std::string reason = e.what();
     EXPECT_NE(
       std::string::npos,
-      reason.find("Unsupported elaborated member in module body of module 'top': ClockingBlock"))
+      reason.find("Unsupported elaborated member in module body of module 'top': SpecifyBlock"))
       << reason;
-    EXPECT_EQ(std::string::npos, reason.find("ClockingBlock '")) << reason;
+    EXPECT_EQ(std::string::npos, reason.find("SpecifyBlock '")) << reason;
   }
 }
 
@@ -34576,13 +34592,11 @@ endmodule
 
   // What has no model is refused by its name.
   const std::pair<const char*, const char*> refused[] = {
-      {"logic seen = 1'b0;", "logic seen = 1'b0; always_latch if (x) seen = 1'b1;"},
+      {"follows u_one(a, q, posedge clk);", "follows u_one [2:0] ({a, q}, q, posedge clk);"},
       {"event clock);",
-       "event clock, output logic o);\n  a_o: assert property (@clock x) else o = 1'b1;"},
-      {"follows u_one(a, q, posedge clk);", "follows u_one [1:0] (a, q, posedge clk);"}};
-  const char* const reasons[] = {"an always_latch procedure",
-                                 "an output port that an action block assigns",
-                                 "an array of instances"};
+       "event clock, output logic o);\n  a_o: assert property (@clock x) else o = 1'b1;"}};
+  const char* const reasons[] = {"the connection of the port 'x' of an array of instances",
+                                 "an output port that an action block assigns"};
   for (size_t i = 0; i < std::size(refused); ++i) {
     std::string changed = text;
     const auto position = changed.find(refused[i].first);
@@ -34599,8 +34613,94 @@ endmodule
     SNLSVConstructor refusing(library);
     expectUnsupportedConstruct(refusing,
         writeSVTestFile("formal_checkers_refused_" + std::to_string(i), changed),
-        {"Unsupported checker 'follows' in module 'top'", reasons[i]}, options);
+        {"Unsupported checker 'follows'", reasons[i]}, options);
   }
+}
+
+TEST_F(SNLSVConstructorTestSimple, FormalPropertiesFromArraysOfCheckerInstances) {
+  const std::string text = R"(
+checker lane(event clock, logic x, logic [1:0] y, output logic z);
+  logic held;
+  always_latch if (x) held <= y[0];
+  assign z = !x;
+  a_lane: assert property (@clock x |-> y[0]);
+endchecker
+module top(input logic clk, input logic [1:0] a, input logic [1:0] b, input logic [1:0] c [2],
+           output logic [1:0] o, p);
+  lane u_part [1:0] (posedge clk, a, b, o);
+  lane u_each [0:1] (posedge clk, b, c, p);
+endmodule
+)";
+  SNLSVConstructor::ConstructOptions options;
+  options.preserveAssertions = true;
+  SNLSVConstructor(library_).construct(writeSVTestFile("formal_checker_arrays", text), options);
+  auto* top = library_->getSNLDesign(NLName("top"));
+  ASSERT_NE(nullptr, top);
+  // Each instance of an array has the whole of a connection of the size of
+  // its port and one part of a larger one, the right hand instance the lowest
+  // bits (IEEE 1800-2017, 23.3.3.5 and 28.3.6). Its body is built apart.
+  struct Lane {
+    const char* instance;
+    const char* x;
+  };
+  const Lane lanes[] = {{"top_u_part_1_", "a[1]"},
+                        {"top_u_part_0_", "a[0]"},
+                        {"top_u_each_0_", "b[1]"},
+                        {"top_u_each_1_", "b[0]"}};
+  for (const auto& lane : lanes) {
+    const std::string name = lane.instance;
+    EXPECT_NE(nullptr, top->getInstance(NLName(name + "a_lane"))) << name;
+    // The latch of the instance is open when its `x` is 1.
+    auto* held = top->getScalarNet(NLName(name + "held"));
+    ASSERT_NE(nullptr, held) << name;
+    size_t latches = 0;
+    for (auto* pin : held->getInstTerms()) {
+      auto* instance = pin->getInstance();
+      if (pin->getDirection() != SNLTerm::Direction::Output || !NLDB0::isDLatch(instance->getModel()))
+        continue;
+      ++latches;
+      for (auto* enable : instance->getInstTerms()) {
+        if (enable->getBitTerm()->getName() != NLName("E")) continue;
+        ASSERT_NE(nullptr, enable->getNet());
+        EXPECT_EQ(lane.x, getSourceThroughAssigns(enable->getNet())->getString()) << name;
+      }
+    }
+    EXPECT_EQ(1u, latches) << name;
+  }
+
+  // An output that several instances of the array would drive, and a start
+  // value that the latch behind an output port would lose.
+  struct Refused {
+    const char* from;
+    const char* to;
+    const char* reason;
+  };
+  const Refused refused[] = {
+      {"a, b, o);", "a, b, o[0]);",
+       "the connection of the port 'z' of an array of instances is driven by several of them"},
+      {"output logic z);\n  logic held;\n  always_latch if (x) held <= y[0];\n  assign z = !x;",
+       "output logic z = 1'b0);\n  always_latch if (x) z <= y[0];",
+       "an output port with an initial value that an always_latch procedure assigns"}};
+  for (size_t i = 0; i < std::size(refused); ++i) {
+    std::string changed = text;
+    const auto position = changed.find(refused[i].from);
+    ASSERT_NE(std::string::npos, position);
+    changed.replace(position, std::strlen(refused[i].from), refused[i].to);
+    auto* library = NLLibrary::create(library_->getDB(), NLName("REFUSED" + std::to_string(i)));
+    SNLSVConstructor refusing(library);
+    expectUnsupportedConstruct(refusing,
+        writeSVTestFile("formal_checker_arrays_refused_" + std::to_string(i), changed),
+        {"Unsupported checker 'lane'", refused[i].reason}, options);
+  }
+  // An unpacked array stands for all the dimensions of the instances or for
+  // none: here it would stand for one of two.
+  std::string part = text;
+  const std::string each = "u_each [0:1] (posedge clk, b, c, p);";
+  part.replace(part.find(each), each.size(), "u_each [0:1][0:1] (posedge clk, a[0], c, );");
+  auto* library = NLLibrary::create(library_->getDB(), NLName("PART"));
+  SNLSVConstructor refusing(library);
+  EXPECT_THROW(refusing.construct(writeSVTestFile("formal_checker_arrays_part", part), options),
+               SNLSVConstructorException);
 }
 
 TEST_F(SNLSVConstructorTestSimple, SequentialEventControlWithIffOrClockingBlock) {
@@ -34609,14 +34709,14 @@ TEST_F(SNLSVConstructorTestSimple, SequentialEventControlWithIffOrClockingBlock)
   // alone, with its statement under an `if` on the condition.
   const std::pair<const char*, const char*> blocks[] = {
       {"always_ff @(posedge clk iff en) q <= a;", "always_ff @(posedge clk) if (en) q <= a;"},
-      {"always @(negedge clk iff b == 2'd1) d <= a;", "always @(negedge clk) if (b == 2'd1) d <= a;"}};
+      {"always @(negedge clk iff b == 2'd1) d <= a;", "always @(negedge clk) if (b == 2'd1) d <= a;"},
+      // In a list the condition belongs to its own event only: a reset beside
+      // it acts also while the condition is 0.
+      {"always_ff @(posedge clk iff en or posedge rst) if (rst) r <= 1'b0; else r <= a;",
+       "always_ff @(posedge clk or posedge rst) if (rst) r <= 1'b0; else if (en) r <= a;"}};
   const std::string head = R"(
-module top(input logic clk, en, rst, a, input logic [1:0] b, output logic q, d);
+module top(input logic clk, en, rst, a, input logic [1:0] b, output logic q, d, r);
   clocking cb @(posedge clk); endclocking
-  clocking cb2 @(cb); endclocking
-  if (1) begin : g
-    clocking cb @(posedge clk); endclocking
-  end
 )";
   std::string text = head;
   std::string same = head;
@@ -34667,20 +34767,26 @@ module top(input logic clk, en, rst, a, input logic [1:0] b, output logic q, d);
   }
   EXPECT_EQ(1u, choices);
 
-  // In a list the condition belongs to its own event: the list is refused,
-  // not built without the condition. A block that waits for the name of a
-  // clocking block reads the values after the clocking event (IEEE
-  // 1800-2017, 14.13): it is refused, not built as a register on that event.
-  const char* list = "Unsupported event list: an event with `iff` beside other events";
-  const char* name = "Unsupported event control: the name of a clocking block";
+  // Lists where one condition has no such meaning are refused, not built
+  // without the condition. So is a reset that can be active before its first
+  // edge, and a clocking block beside another event.
   const std::pair<const char*, const char*> refused[] = {
-      {"always_ff @(posedge clk iff en or posedge rst) if (rst) q <= 1'b0; else q <= a;", list},
-      {"always @(cb) q <= a;", name},
-      {"always @(cb iff en) q <= a;", name},
-      {"always @(cb2) q <= a;", name},
-      {"always @(g.cb) q <= a;", name},
-      {"always @(cb or posedge rst) if (rst) q <= 1'b0; else q <= a;", name},
-      {"always @(cb or b) q <= a;", name}};
+      {"always_ff @(posedge clk iff en or posedge rst iff a) if (rst) q <= 1'b0; else q <= a;",
+       "Unsupported event list"},
+      {"always_ff @(posedge clk or posedge rst iff en) if (rst) q <= 1'b0; else q <= a;",
+       "Unsupported event list"},
+      {"logic on = 1'b1; always_ff @(posedge clk) on <= rst; "
+       "always_ff @(posedge clk iff en or posedge on) if (on) q <= 1'b0; else q <= a;",
+       "an asynchronous control that has an initial value"},
+      {"logic on; initial on = 1'b1; always_ff @(posedge clk) on <= rst; "
+       "always_ff @(posedge clk iff en or posedge on) if (on) q <= 1'b0; else q <= a;",
+       "an asynchronous control that has an initial value"},
+      {"bit low; always_ff @(posedge clk) low <= rst; "
+       "always_ff @(posedge clk iff en or negedge low) if (!low) q <= 1'b0; else q <= a;",
+       "an asynchronous control that has an initial value"},
+      {"always @(cb or b) q <= a;", "the name of a clocking block beside another event"},
+      {"always @(cb or posedge rst) if (rst) q <= 1'b0; else q <= a;",
+       "the name of a clocking block beside another event"}};
   for (size_t i = 0; i < std::size(refused); ++i) {
     auto* library = NLLibrary::create(library_->getDB(), NLName("REFUSED" + std::to_string(i)));
     SNLSVConstructor refusing(library);
@@ -34688,6 +34794,295 @@ module top(input logic clk, en, rst, a, input logic [1:0] b, output logic q, d);
         writeSVTestFile("seq_event_refused_" + std::to_string(i),
                         head + "  " + refused[i].first + "\nendmodule\n"),
         {refused[i].second});
+  }
+}
+
+TEST_F(SNLSVConstructorTestSimple, ClockingBlocksReadByTheDesign) {
+  // A signal read through a clocking block has its value from just before the
+  // last clocking event, and a block that waits for the clocking block reads
+  // the registers of that event after it (IEEE 1800-2017, 14.13).
+  const std::string head = R"(
+module top(input logic clk, en, rst, a, b, input logic [1:0] v, output logic q, d, r, s,
+           output logic [1:0] w);
+  clocking cb @(posedge clk); input v, clk; endclocking
+  clocking cb2 @(cb); input v; endclocking
+  clocking ce @(posedge clk iff en); input v; endclocking
+  clocking cn @(negedge clk); endclocking
+  if (1) begin : g
+    clocking cb @(posedge clk); endclocking
+  end
+  logic one, two, none;
+  always_ff @(posedge clk) one <= a;
+  always_ff @(posedge clk or posedge rst) if (rst) two <= 1'b0; else two <= b;
+)";
+  SNLSVConstructor(library_).construct(writeSVTestFile("clocking_blocks_design", head + R"(
+  assign w = cb.v;
+  always @(cb) q <= one;
+  always @(g.cb) r <= one;
+  // The other edge of the clock comes in another time step.
+  always_ff @(negedge clk) s <= cb.v[0];
+endmodule
+)"));
+  auto* top = library_->getSNLDesign(NLName("top"));
+  ASSERT_NE(nullptr, top);
+  const auto pinNet = [](SNLBitNet* output, SNLDesignModeling::SNLTermRole role) -> SNLBitNet* {
+    for (auto* pin : output->getInstTerms()) {
+      if (pin->getDirection() != SNLTerm::Direction::Output) continue;
+      for (auto* other : pin->getInstance()->getInstTerms())
+        if (SNLDesignModeling::getTermRole(other->getBitTerm()) == role && other->getNet())
+          return getSourceThroughAssigns(other->getNet());
+    }
+    return nullptr;
+  };
+  // One register of the clocking event for each bit that is read.
+  auto* bus = top->getBusNet(NLName("w"));
+  ASSERT_NE(nullptr, bus);
+  for (int bit : {0, 1}) {
+    auto* held = getSourceThroughAssigns(bus->getBit(bit));
+    ASSERT_NE(nullptr, held);
+    auto* data = pinNet(held, SNLDesignModeling::SNLTermRole::DataInput);
+    ASSERT_NE(nullptr, data);
+    EXPECT_EQ("v[" + std::to_string(bit) + "]", data->getString());
+  }
+  // After the event `one` has what `a` was at it: that is the value loaded.
+  for (const char* name : {"q", "r"}) {
+    auto* data = pinNet(top->getScalarNet(NLName(name)), SNLDesignModeling::SNLTermRole::DataInput);
+    ASSERT_NE(nullptr, data) << name;
+    EXPECT_EQ("a", data->getString()) << name;
+  }
+
+  // What the netlist has no one value for is refused.
+  const std::pair<const char*, const char*> refused[] = {
+      // The values after the event.
+      {"always @(cb) q <= a;", "depend on an input of the module"},
+      {"always @(cb) q <= two;", "depend on an input of the module"},
+      {"always @(cn) q <= one;", "depend on a register of another clock"},
+      {"always_latch if (en) none = one; always @(cb) q <= none;", "depend on a latch"},
+      {"always @(cb) none = one; always @(cb) q <= none;", "another such block assigns with `=`"},
+      {"always @(cb) w <= ce.v;", "depend on a signal of another clocking block"},
+      {"always @(cb2) q <= one;", "a clocking block that is not on one edge of a signal"},
+      {"assign w = cb2.v;", "its clocking block is not on one edge of a signal"},
+      // What reads the signals of a clocking block at a clock edge.
+      {"always @(posedge clk) w <= cb.v;", "a register that is not on the other edge"},
+      {"always @(posedge en) w <= cb.v;", "a register that is not on the other edge"},
+      {"logic gated; assign gated = clk & en; always @(posedge gated) w <= cb.v;",
+       "a register that is not on the other edge"},
+      {"always_ff @(posedge cb.v[0]) q <= a;", "the clock of a register"},
+      {"logic [1:0] m [4]; always_ff @(posedge clk) m[cb.v] <= v; assign w = m[v];",
+       "a latch or a memory"},
+      {"assign none = cb.v[0]; clocking cx @(posedge clk iff none); endclocking "
+       "always @(cx) q <= one;", "the condition of a clocking event"},
+      // A signal that changes with the clock, and a clock that logic makes.
+      {"assign q = cb.clk;", "follow the same signal"},
+      {"logic half; always_ff @(posedge clk) half <= !half; clocking cx @(posedge half); input clk; "
+       "endclocking assign q = cx.clk;", "follow the same signal"},
+      {"assign none = clk & en; clocking cx @(posedge none); input v; endclocking assign w = cx.v;",
+       "logic makes its clock"},
+      {"assign none = clk & en; clocking cx @(posedge none); endclocking always @(cx) q <= 1'b1;",
+       "logic makes its clock"},
+      // Clocks that change after the registers of the design.
+      {"always @(cb) none <= !none; always_ff @(posedge none) q <= one;",
+       "Unsupported clock or latch enable 'none'"},
+      {"always @(cb) none <= !none; always_latch if (none) q <= one;",
+       "Unsupported clock or latch enable 'none'"}};
+  for (size_t i = 0; i < std::size(refused); ++i) {
+    auto* library = NLLibrary::create(library_->getDB(), NLName("REFUSED" + std::to_string(i)));
+    SNLSVConstructor refusing(library);
+    expectUnsupportedConstruct(refusing,
+        writeSVTestFile("clocking_blocks_refused_" + std::to_string(i),
+                        head + "  " + refused[i].first + "\nendmodule\n"),
+        {refused[i].second});
+  }
+}
+
+TEST_F(SNLSVConstructorTestSimple, WhatACheckerMakesChangesAfterTheDesign) {
+  // The variables of a checker change after the registers of the design (IEEE
+  // 1800-2017, 17.7.3): what the design clocks with one is refused, and so is
+  // any clock that a latch of a checker makes. The checker itself reads
+  // sampled values (17.5), also at a clock of its own.
+  const std::string checkers = R"(
+checker half(event clock, logic x, output logic y);
+  logic slow = 1'b0, z;
+  always_ff @clock slow <= !slow;
+  always_ff @(posedge slow) z <= x;
+  assign y = slow;
+  a_slow: assert property (@(posedge slow) ##1 z == $past(x));
+endchecker
+checker gate(logic clock, x, output logic y);
+  logic open;
+  always_latch if (!clock) open <= x;
+  assign y = clock & open;
+endchecker
+module below(input logic clk, a, output logic q);
+  always_ff @(posedge clk) q <= a;
+endmodule
+)";
+  const std::string ports = "module top(input logic clk, a, output logic q);\n  logic c;\n  ";
+  SNLSVConstructor::ConstructOptions options;
+  options.preserveAssertions = true;
+  SNLSVConstructor(library_).construct(
+      writeSVTestFile("checker_clocks", checkers + ports + "half h(posedge clk, a, c);\nendmodule\n"),
+      options);
+  ASSERT_NE(nullptr, library_->getSNLDesign(NLName("top")));
+  const std::pair<const char*, const char*> refused[] = {
+      {"half h(posedge clk, a, c); always_ff @(posedge c) q <= a;",
+       "'c' in module 'top': a checker or a block that waits for a clocking block makes it"},
+      {"half h(posedge clk, a, c); always_latch if (c) q <= a;",
+       "'c' in module 'top': a checker or a block that waits for a clocking block makes it"},
+      {"half h(posedge clk, a, c); below b(c, a, q);",
+       "'clk' in module 'below': a checker or a block that waits for a clocking block makes it"},
+      {"gate g(clk, a, c); a_gate: assert property (@(posedge c) a);",
+       "in module 'top': a latch of a checker makes it"}};
+  for (size_t i = 0; i < std::size(refused); ++i) {
+    auto* library = NLLibrary::create(library_->getDB(), NLName("REFUSED" + std::to_string(i)));
+    SNLSVConstructor refusing(library);
+    expectUnsupportedConstruct(refusing,
+        writeSVTestFile("checker_clocks_refused_" + std::to_string(i),
+                        checkers + ports + refused[i].first + "\nendmodule\n"),
+        {"Unsupported clock or latch enable", refused[i].second}, options);
+  }
+}
+
+TEST_F(SNLSVConstructorTestSimple, ClockingBlocksAndCheckersRefusedByTheirOrder) {
+  // What changes in several turns of the time step of one clock edge (IEEE
+  // 1800-2017, 4.5, 14.13 and 17.7.3), what a wait for a clocking block cannot
+  // follow, and the latches of a checker that the netlist does not describe.
+  const std::string head = R"(
+checker echo(event clock, logic x, output logic y);
+  logic z;
+  always_ff @clock z <= x;
+  assign y = z;
+endchecker
+checker keep(logic en, x, output logic y);
+  always_latch if (en) y = x;
+endchecker
+module below(input logic clk, x, output logic y);
+  always_ff @(posedge clk) y <= x;
+endmodule
+module holder(input logic clk);
+  clocking cb @(posedge clk); endclocking
+endmodule
+module top(input logic clk, en, rst, a, b, output logic q, r, w);
+  clocking cb @(posedge clk); input a; endclocking
+  clocking early @(posedge clk); input #0 a; endclocking
+  clocking out @(posedge clk); output w; endclocking
+  logic one, low, c, d, n;
+  below deep(clk, a, c);
+  holder far(clk);
+  always_ff @(posedge clk) one <= a;
+  always_ff @(negedge clk) low <= b;
+)";
+  SNLSVConstructor::ConstructOptions options;
+  options.preserveAssertions = true;
+  const char* const read[] = {
+      // Late values where they have one value.
+      "always @(cb) d <= one; a_x: assert final (d == one);",
+      "always @(cb) d <= one; always_ff @(posedge clk or posedge d) if (d) q <= 0; else q <= b;",
+      // Latches of a checker.
+      "keep k(one, low, q);",
+      "keep k(one, b, q);",
+      "keep k(clk, one, q);",
+      "keep k(clk & low, one, q);",
+      "keep k(!clk & one, low, q);",
+      "keep k(b, a, q);",
+      "always_ff @(posedge clk or posedge rst) if (rst) d <= 0; else d <= b; keep k(d, one, q);"};
+  for (size_t i = 0; i < std::size(read); ++i) {
+    auto* library = NLLibrary::create(library_->getDB(), NLName("READ" + std::to_string(i)));
+    EXPECT_NO_THROW(SNLSVConstructor(library).construct(
+        writeSVTestFile("order_read_" + std::to_string(i), head + "  " + read[i] + "\nendmodule\n"),
+        options)) << read[i];
+  }
+  const std::pair<const char*, const char*> refused[] = {
+      // The statements and the signals of a block that waits.
+      {"always @(cb) begin : own if (a) disable own; q <= one; end", "it has a `disable` statement"},
+      {"always @(cb) begin static logic s = 1; q <= s & one; end",
+       "a static variable with an initial value"},
+      {"always @(cb) q <= deep.y;", "it has a path to a signal of another module"},
+      {"always @(far.cb) q <= one;", "the name of a clocking block of another module"},
+      {"clocking path @(posedge clk); input y = deep.y; endclocking assign q = path.y;",
+       "its clocking block reads a path to a signal of another module"},
+      {"assign q = early.a;", "its input skew is not #1step"},
+      {"always_ff @(posedge clk) out.w <= one;", "drives it through the clocking block"},
+      {"wire #1 slow = one; always @(cb) q <= slow;", "a signal that a delay holds back"},
+      {"assign n = cb.a; always @(cb) q <= n;", "a signal that follows one of a clocking block"},
+      {"always @(cb) q <= c;", "a latch, a memory or an output of another module"},
+      // Its readers.
+      {"echo e(posedge clk, cb.a, q);", "a register of a checker"},
+      {"below u(clk, cb.a, q);", "a register of another module"},
+      {"assign n = cb.a; always @(posedge clk) if (b) a_now: assert (one == n);",
+       "an assertion that reads its current value"},
+      // Two values in one time step.
+      {"always @(cb) d <= one; wire t = d ^ one; always_ff @(posedge clk or posedge t) "
+       "if (t) q <= 0; else q <= b;", "Unsupported asynchronous control 't'"},
+      {"always @(cb) d <= one; always @* a_x: assert (d == one);", "what it reads at any time"},
+      {"echo e(posedge clk, a, d); always @* a_x: assert (d == one);", "what it reads at any time"},
+      // The condition of a clocking event.
+      {"always_ff @(posedge clk iff en or posedge n) if (n) q <= 0; else q <= b; assign n = !clk;",
+       "control that follows the same signal"},
+      {"checker own(input logic x); logic p; always_ff @(cb iff x) p <= x; endchecker own o(a);",
+       "with `iff` in a checker"},
+      {"checker own(input logic x); logic p; always_ff @(posedge clk iff x) p <= x; endchecker "
+       "own o(a);", "it reads 'a', which the condition of its event also reads"},
+      // Latches of a checker.
+      {"checker own(input logic x); logic p; always_latch if (x) p = !p; endchecker own o(a);",
+       "reads a variable that it assigns"},
+      {"checker own(input logic x, y); logic p, o; always_latch if (x) {p, o} = {o, y}; endchecker "
+       "own o(a, b);", "reads a variable that it assigns"},
+      {"assign n = !q; keep k(one, n, q);", "its value follows itself while it is open"},
+      {"keep k(low, one, q);", "later in a clock period than its data"},
+      {"keep k(b, low, q);", "later in a clock period than its data"},
+      {"keep k(one & low, a, q);", "later in a clock period than its data"},
+      {"keep k(clk | one, a, q);", "later in a clock period than its data"},
+      {"keep k(!clk & b, one, q);", "later in a clock period than its data"},
+      {"keep k(one, clk, q);", "later in a clock period than its data"},
+      // A path into an array of checkers.
+      {"echo e [1:0] (posedge clk, a, {q, r}); assign w = e[0].z;", "a path into its instance 'e'"}};
+  for (size_t i = 0; i < std::size(refused); ++i) {
+    auto* library = NLLibrary::create(library_->getDB(), NLName("REFUSED" + std::to_string(i)));
+    SNLSVConstructor refusing(library);
+    SCOPED_TRACE(refused[i].first);
+    expectUnsupportedConstruct(refusing,
+        writeSVTestFile("order_refused_" + std::to_string(i),
+                        head + "  " + refused[i].first + "\nendmodule\n"),
+        {refused[i].second}, options);
+  }
+}
+
+TEST_F(SNLSVConstructorTestSimple, ConditionBesideAWholeEventIsRefused) {
+  // An argument that stands for a whole event can only be used where an event
+  // can be written (IEEE 1800-2017, 16.8.1). The parser drops an `iff` that
+  // follows one, in a list too: it is refused, not lost. An `iff` of another
+  // event, which a condition holds, is not lost.
+  const std::string checker = R"(
+checker watch(event clock, logic en, rst, x, output logic y);
+)";
+  const std::string instance = R"(
+endchecker
+module top(input logic clk, en, rst, x, output logic y);
+  watch w(posedge clk iff rst, en, rst, x, y);
+endmodule
+)";
+  SNLSVConstructor::ConstructOptions options;
+  options.preserveAssertions = true;
+  SNLSVConstructor(library_).construct(writeSVTestFile("event_argument",
+      checker + "  always_ff @clock y <= x;\n  a_x: assert property (@(clock) x);\n"
+        "  a_y: assert property (@(posedge x iff $past(en, 1, , @(posedge rst iff y))) y);" +
+        instance),
+      options);
+  ASSERT_NE(nullptr, library_->getSNLDesign(NLName("top")));
+  const char* const refused[] = {
+      "always_ff @(clock iff en) y <= x;",
+      "always_ff @(clock iff en or posedge rst) if (rst) y <= 1'b0; else y <= x;",
+      "a_x: assert property (@(clock iff en) x);",
+      "default clocking c @(clock iff en); endclocking a_x: assert property (x);",
+      "sequence s(event e); @(e iff en) x; endsequence a_x: assert property (s(clock));"};
+  for (size_t i = 0; i < std::size(refused); ++i) {
+    auto* library = NLLibrary::create(library_->getDB(), NLName("REFUSED" + std::to_string(i)));
+    SNLSVConstructor refusing(library);
+    expectUnsupportedConstruct(refusing,
+        writeSVTestFile("event_argument_refused_" + std::to_string(i),
+                        checker + "  " + refused[i] + instance),
+        {"an `iff` beside an argument that stands for a whole event"}, options);
   }
 }
 

@@ -4,6 +4,7 @@
 
 set(SOURCES
   frontend/SNLSVConstructor.cpp
+  frontend/SNLSVConstructorClocking.cpp
   frontend/SNLSVConstructorCombinational.cpp
   frontend/SNLSVConstructorDiagnostics.cpp
   frontend/SNLSVConstructorExpression.cpp

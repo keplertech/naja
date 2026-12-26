@@ -4,6 +4,8 @@
 
 #include "SNLSVConstructorImpl.h"
 
+#include "slang/syntax/SyntaxVisitor.h"
+
 namespace naja::NL {
 
 using namespace svconstructor;
@@ -254,6 +256,19 @@ void SNLSVConstructorImpl::construct(const SNLSVConstructor::Paths& paths) {
   warnedUninferredMemorySymbols_.clear();
   handledInitialBlocks_.clear();
   resolvedEventControls_.clear();
+  waitedClockingBlocks_.clear();
+  clockingBlocks_.clear();
+  clockingSamples_.clear();
+  clockingClocks_.clear();
+  waitingRegisters_.clear();
+  conditionedRegisters_.clear();
+  conditionalLists_.clear();
+  clockingConditions_.clear();
+  checkerNets_.clear();
+  currentReads_.clear();
+  checkerOutputOffsets_.clear();
+  ownSymbolNames_.clear();
+  sharedSymbolNames_.clear();
   readMemoryImages_.clear();
   readValueSymbols_.reset();
   unpackedValuesReadByPath_.reset();
@@ -293,6 +308,7 @@ void SNLSVConstructorImpl::construct(const SNLSVConstructor::Paths& paths) {
     maybeWriteSVPerfReportSnapshot();
 #endif
 
+    connectCheckerArrays();
     if (const auto* sourceManager = compilation_->getSourceManager()) {
       recordSlangDiagnostics(getStructuredDiagnostics(
         *sourceManager, compilation_->getAllDiagnostics()));
@@ -349,6 +365,7 @@ void SNLSVConstructorImpl::construct(const SNLSVConstructor::Paths& paths) {
       }
     }
     connectUpperFormalReferences();
+    checkClockingBlocks();
 #ifdef NAJA_ENABLE_SV_CONSTRUCTOR_PERF_REPORT
     maybeWriteSVPerfReportSnapshot();
 #endif
@@ -1003,6 +1020,7 @@ SNLDesign* SNLSVConstructorImpl::buildDesign(const InstanceBodySymbol& body, boo
       svPerfReport_.createSequentialLogicDuration);
 #endif
     createSequentialLogic(design, body);
+    createClockingBlockRegisters(design, body);
     createFormalProperties(design, body);
     // An assertion of another module can read a memory of this one by its
     // path (IEEE 1800-2017, 23.6), once the ports of the memory are made.
@@ -1032,6 +1050,7 @@ SNLDesign* SNLSVConstructorImpl::buildDesign(const InstanceBodySymbol& body, boo
 #endif
   validateLoweringCoverage(
     design, body, defName, LoweringCoverageScope::ModuleBody);
+  orderClockingBlocks(design, body);
 
   if (options_.blackboxDetection and design->isStandard()) {
     if (design->getInstances().empty() and allNetsArePortNets(design)) {
@@ -1226,6 +1245,9 @@ SNLNet* SNLSVConstructorImpl::resolveExpressionNet(SNLDesign* design, const Expr
       reportUnsupportedError(reason.str(), getSourceRange(expr));
       return nullptr;
     }
+    if (symbol.kind == SymbolKind::ClockVar)
+      return createClockingBlockValue(
+        design, symbol.as<slang::ast::ClockVarSymbol>(), getSourceRange(expr));
     auto loweredName = getLoweredSymbolName(symbol);
     if (isInterfaceMember(symbol)) {
       const auto baseName = loweredName;
@@ -1372,6 +1394,7 @@ void SNLSVConstructorImpl::createTerms(SNLDesign* design, const InstanceBodySymb
 
 void SNLSVConstructorImpl::createNets(SNLDesign* design, const InstanceBodySymbol& body) {
   const auto moduleName = design->getName().getString();
+  std::unordered_set<const SNLNet*> created;
   std::function<void(const slang::ast::Scope&)> visitScope;
   visitScope = [&](const slang::ast::Scope& scope) {
     for (const auto& sym : scope.members()) {
@@ -1393,15 +1416,12 @@ void SNLSVConstructorImpl::createNets(SNLDesign* design, const InstanceBodySymbo
         }
         continue;
       }
-      if (sym.kind == SymbolKind::CheckerInstance && options_.preserveAssertions) {
-        visitScope(sym.as<slang::ast::CheckerInstanceSymbol>().body);
-        continue;
-      }
+      const auto visitChecker = [&](const slang::ast::CheckerInstanceSymbol& checker) {
+        visitScope(checker.body);
+      };
+      if (options_.preserveAssertions && visitCheckers(sym, visitChecker)) continue;
       if (sym.kind == SymbolKind::StatementBlock && options_.preserveAssertions) {
-        visitBlockCheckers(sym.as<slang::ast::StatementBlockSymbol>(), [&](const Symbol& held) {
-          if (held.kind == SymbolKind::CheckerInstance)
-            visitScope(held.as<slang::ast::CheckerInstanceSymbol>().body);
-        });
+        visitBlockCheckers(sym.as<slang::ast::StatementBlockSymbol>(), visitChecker);
         continue;
       }
       // An output of a checker is a variable of the checker (IEEE 1800-2017,
@@ -1418,7 +1438,8 @@ void SNLSVConstructorImpl::createNets(SNLDesign* design, const InstanceBodySymbo
       const auto& valueSym = sym.as<ValueSymbol>();
       auto loweredName = getLoweredSymbolName(valueSym);
       // Port terms are materialized first; let connectTermsToNets own their net creation.
-      if (!isInsideGenerateScope(valueSym) && design->getTerm(NLName(loweredName))) {
+      if (!isInsideGenerateScope(valueSym) && !isInChecker(valueSym) &&
+          design->getTerm(NLName(loweredName))) {
         continue;
       }
       bool deferredInferredMemorySymbol = false;
@@ -1432,6 +1453,19 @@ void SNLSVConstructorImpl::createNets(SNLDesign* design, const InstanceBodySymbo
       }
       if (deferredInferredMemorySymbol) {
         continue;
+      }
+      // Two paths can give one name, such as `u[1].r` and `u_1.r`: each checker
+      // instance, as each block, has variables of its own (IEEE 1800-2017,
+      // 17.3 and 27.4).
+      const auto isTaken = [&](const std::string& name) {
+        return created.contains(design->getNet(NLName(name))) || design->getTerm(NLName(name));
+      };
+      if (isTaken(loweredName)) {
+        const auto shared = loweredName;
+        sharedSymbolNames_.emplace(design, shared);
+        for (size_t suffix = 0; isTaken(loweredName); ++suffix)
+          loweredName = shared + "_" + std::to_string(suffix);
+        ownSymbolNames_[&valueSym] = loweredName;
       }
       // LCOV_EXCL_START
       // Parser-backed net creation currently reaches this loop before any
@@ -1455,6 +1489,7 @@ void SNLSVConstructorImpl::createNets(SNLDesign* design, const InstanceBodySymbo
         continue;
       }
       auto net = getOrCreateNet(design, loweredName, valueSym.getType());
+      created.insert(net);
       setLoweredValueSymbolNet(design, valueSym, net);
       annotateSourceInfo(net, getSourceRange(valueSym), true);
       bindLiveASTLink(net, valueSym);
@@ -1525,6 +1560,260 @@ void SNLSVConstructorImpl::createInstance(SNLDesign* design, const InstanceSymbo
 #endif
 }
 
+namespace {
+
+// A name with a path into an element of `array`, as `u[0].q` for the array `u`.
+struct ElementPathVisitor: slang::syntax::SyntaxVisitor<ElementPathVisitor> {
+  explicit ElementPathVisitor(std::string_view array): array(array) {}
+  std::string_view array;
+  const slang::syntax::SyntaxNode* path = nullptr;
+  void handle(const slang::syntax::ScopedNameSyntax& name) {
+    using namespace slang::syntax;
+    if (name.left->kind == SyntaxKind::IdentifierSelectName &&
+        name.left->as<IdentifierSelectNameSyntax>().identifier.valueText() == array)
+      path = &name;
+    visitDefault(name);
+  }
+};
+
+}  // namespace
+
+void SNLSVConstructorImpl::connectCheckerArrays() {
+  // Nothing is elaborated ahead of the parser when no source has a checker.
+  const auto* sources = compilation_->getSourceManager();
+  if (!sources || !options_.preserveAssertions) return;
+  const auto buffers = sources->getAllBuffers();
+  if (std::none_of(buffers.begin(), buffers.end(), [&](const auto& buffer) {
+        return sources->getSourceText(buffer).find("endchecker") != std::string_view::npos;
+      })) {
+    return;
+  }
+  // No path leads into a checker (IEEE 1800-2017, 23.6). The parser reports one
+  // into a single instance and does not survive one into an element of an array:
+  // the load stops here.
+  bool stops = false;
+  std::set<std::pair<const slang::syntax::SyntaxNode*, std::string_view>> looked;
+  const auto refusePaths = [&](const slang::ast::CheckerInstanceSymbol& checker) {
+    const auto* holder = checker.getParentScope()->getContainingInstanceOrChecker();
+    const auto* syntax = holder->kind == SymbolKind::InstanceBody
+      ? holder->as<InstanceBodySymbol>().getDefinition().getSyntax()
+      : holder->as<slang::ast::CheckerInstanceBodySymbol>().checker.getSyntax();
+    if (!syntax || !looked.emplace(syntax, checker.getArrayName()).second) return;
+    ElementPathVisitor visitor(checker.getArrayName());
+    syntax->visit(visitor);
+    if (!visitor.path) return;
+    stops = true;
+    reportUnsupportedError("Unsupported checker '" + std::string(checker.body.checker.name) +
+      "': a path into its instance '" + std::string(checker.getArrayName()) +
+      "' (IEEE 1800-2017 23.6)", visitor.path->sourceRange());
+  };
+  const std::function<void(const slang::ast::Scope&)> visit = [&](const slang::ast::Scope& scope) {
+    const auto connect = [&](const slang::ast::CheckerInstanceSymbol& checker) {
+      if (!checker.arrayPath.empty()) refusePaths(checker);
+      connectCheckerArrayElement(checker);
+      visit(checker.body);
+    };
+    for (const auto& member : scope.members()) {
+      if (visitCheckers(member, connect)) continue;
+      switch (member.kind) {
+        case SymbolKind::Instance:
+          visit(member.as<slang::ast::InstanceSymbol>().body);
+          break;
+        case SymbolKind::InstanceArray:
+          visit(member.as<slang::ast::InstanceArraySymbol>());
+          break;
+        case SymbolKind::GenerateBlock:
+          if (!member.as<slang::ast::GenerateBlockSymbol>().isUninstantiated)
+            visit(member.as<slang::ast::GenerateBlockSymbol>());
+          break;
+        case SymbolKind::GenerateBlockArray:
+          visit(member.as<slang::ast::GenerateBlockArraySymbol>());
+          break;
+        case SymbolKind::StatementBlock:
+          visitBlockCheckers(member.as<slang::ast::StatementBlockSymbol>(), connect);
+          break;
+        default:
+          break;
+      }
+    }
+  };
+  for (const auto* top : compilation_->getRoot().topInstances) visit(top->body);
+  if (stops) throwIfUnsupportedElements();
+}
+
+void SNLSVConstructorImpl::connectCheckerArrayElement(
+  const slang::ast::CheckerInstanceSymbol& checker) {
+  using namespace slang::syntax;
+  using slang::parsing::Token;
+  using slang::parsing::TokenKind;
+  if (checker.arrayPath.empty()) return;
+  slang::SmallVector<slang::ConstantRange> dimensions;
+  checker.getArrayDimensions(dimensions);
+  auto& nodes = *compilation_;
+  auto& arguments = const_cast<slang::ast::AssertionInstanceDetails&>(
+    checker.body.assertionDetails).argumentMap;
+  // In the order of the declaration. The contents of the checker are not looked
+  // at: to build them would already give the conditions of its generate blocks
+  // and its default disable condition the whole connections (IEEE 1800-2017,
+  // F.4.2.1: the arguments are replaced in all of the body).
+  std::vector<const Symbol*> formals;
+  for (const auto& [formal, argument] : arguments) formals.push_back(formal);
+  std::sort(formals.begin(), formals.end(), [](const auto* left, const auto* right) {
+    return left->getIndex() < right->getIndex();
+  });
+  for (const auto* port : formals) {
+    const auto& formal = *port;
+    auto& [argument, context] = arguments.find(&formal)->second;
+    const bool output = formal.kind == SymbolKind::FormalArgument;
+    const auto& type = output
+      ? formal.as<slang::ast::FormalArgumentSymbol>().getType().getCanonicalType()
+      : formal.as<slang::ast::AssertionPortSymbol>().declaredType.getType().getCanonicalType();
+    // An event, a sequence, a property and an argument without a type have no
+    // size to compare: each element has the whole argument, as one instance
+    // has it, and so the default value of the declaration (IEEE 1800-2017,
+    // F.4.2.1).
+    if (!argument || type.isUntypedType() || type.isEvent() || type.isSequenceType() ||
+        type.isPropertyType() ||
+        (!output && formal.as<slang::ast::AssertionPortSymbol>().defaultValueSyntax == argument)) {
+      continue;
+    }
+    const auto* actual = context.requireSimpleExpr(*argument);
+    if (!actual) continue;
+    const auto& expression = Expression::bind(*actual, context);
+    if (expression.bad()) continue;
+
+    const auto location = actual->getFirstToken().location();
+    const auto token = [&](TokenKind kind, std::string_view text) {
+      return Token(nodes, kind, {}, text, location);
+    };
+    const auto number = [&](int64_t value) -> ExpressionSyntax& {
+      const auto text = std::to_string(value);
+      return *nodes.emplace<LiteralExpressionSyntax>(
+        SyntaxKind::IntegerLiteralExpression,
+        Token(nodes, TokenKind::IntegerLiteral, {},
+              std::string_view(nodes.copyFrom(std::span<const char>(text)).data(), text.size()),
+              location, slang::SVInt(32, static_cast<uint64_t>(value), true)));
+    };
+    auto* value = deepClone(*actual, nodes);
+    const auto select = [&](SelectorSyntax& selector) {
+      value = nodes.emplace<ElementSelectExpressionSyntax>(
+        *value, *nodes.emplace<ElementSelectSyntax>(
+                  token(TokenKind::OpenBracket, "["), &selector,
+                  token(TokenKind::CloseBracket, "]")));
+    };
+    const auto refuse = [&](const char* reason) {
+      reportUnsupportedError("Unsupported checker '" + std::string(checker.body.checker.name) +
+          "': the connection of the port '" + std::string(formal.name) +
+          "' of an array of instances " + reason, getSourceRange(expression));
+    };
+
+    // IEEE 1800-2017, 23.3.3.5 and 28.3.6: a connection of the type or the
+    // size of the port goes to each element.
+    const auto* connected = &expression.type->getCanonicalType();
+    const auto whole = [&] {
+      return connected->isEquivalent(type) || (connected->isIntegral() && type.isIntegral() &&
+                                               connected->getBitWidth() == type.getBitWidth());
+    };
+    // A select can follow a name, and not a range select (A.8.4). An unpacked
+    // array that no select can follow is left out.
+    const bool selectable = NameSyntax::isKind(actual->kind) &&
+      expression.kind != slang::ast::ExpressionKind::RangeSelect;
+    if (!whole() && !selectable && connected->isUnpackedArray()) {
+      refuse("is an unpacked array that is not named whole");
+      continue;
+    }
+    // How many elements of a dimension stand to the left of this one:
+    // arrayPath counts from the lower bound.
+    const auto fromLeft = [&](size_t level) {
+      const auto index = checker.arrayPath[level];
+      return dimensions[level].isDescending() ? dimensions[level].width() - 1 - index : index;
+    };
+    size_t level = 0;
+    // The dimensions of an unpacked array stand for those of the instances,
+    // left index to left index: for all of them, or for none (23.3.3.5).
+    while (!whole() && level < dimensions.size() &&
+           connected->kind == SymbolKind::FixedSizeUnpackedArrayType) {
+      const auto& array = connected->as<slang::ast::FixedSizeUnpackedArrayType>();
+      if (array.range.width() != dimensions[level].width()) break;
+      const auto step = static_cast<int32_t>(fromLeft(level));
+      select(*nodes.emplace<BitSelectSyntax>(
+        number(array.range.isDescending() ? array.range.left - step : array.range.left + step)));
+      connected = &array.elementType.getCanonicalType();
+      ++level;
+    }
+    const bool matched = level == 0 || level == dimensions.size();
+    // The parts of a packed value go to the elements from the right (23.3.3.5
+    // and 28.3.6).
+    uint64_t instances = 1;
+    uint64_t offset = 0;
+    for (size_t i = level; i < dimensions.size(); ++i) {
+      const auto width = dimensions[i].width();
+      instances *= width;
+      offset = offset * width + (width - 1 - fromLeft(i));
+    }
+    if (matched && whole()) {
+      // One continuous assignment drives a variable (10.3.2 and 23.3.3.2). A
+      // net may have more than one: that is left out.
+      if (output && instances > 1) {
+        refuse("is driven by several of them");
+        continue;
+      }
+    } else if (matched && connected->isIntegral() && type.isIntegral() &&
+               connected->getBitWidth() == instances * type.getBitWidth()) {
+      // 28.3.6 gives the rule for any expression, with a concatenation in its
+      // third example. A shift to the right (11.4.10) and a cast to the size of
+      // the port leave the part of one that no select can follow.
+      const auto width = type.getBitWidth();
+      offset *= width;
+      if (output) {
+        checkerOutputOffsets_[&formal] = offset;
+      } else {
+        const auto range = connected->isArray() || connected->isPredefinedInteger()
+          ? std::optional(connected->getFixedRange()) : std::nullopt;
+        const uint64_t element = range ? connected->getBitWidth() / range->width() : 0;
+        auto* const every = value;
+        bool taken = selectable && element && width % element == 0;
+        if (taken) {
+          const auto at = [&](uint64_t bit) {
+            const auto step = static_cast<int32_t>(bit / element);
+            return range->isDescending() ? range->right + step : range->right - step;
+          };
+          if (width == element) {
+            select(*nodes.emplace<BitSelectSyntax>(number(at(offset))));
+          } else {
+            select(*nodes.emplace<RangeSelectSyntax>(
+              SyntaxKind::SimpleRangeSelect, number(at(offset + width - element)),
+              token(TokenKind::Colon, ":"), number(at(offset))));
+            // The checker can select a bit of its port (F.4), and the parser
+            // takes no select after this one when it has the type of the port.
+            taken = !Expression::bind(*value, context).type->isMatching(type);
+          }
+        }
+        if (!taken) {
+          value = every;
+          const auto inside = [&](ExpressionSyntax& expr) -> ParenthesizedExpressionSyntax& {
+            return *nodes.emplace<ParenthesizedExpressionSyntax>(
+              token(TokenKind::OpenParenthesis, "("), expr, token(TokenKind::CloseParenthesis, ")"));
+          };
+          auto& shifted = *nodes.emplace<BinaryExpressionSyntax>(
+            SyntaxKind::LogicalShiftRightExpression, inside(*value),
+            token(TokenKind::RightShift, ">>"),
+            *nodes.emplace<SyntaxList<AttributeInstanceSyntax>>(nullptr),
+            number(static_cast<int64_t>(offset)));
+          value = nodes.emplace<CastExpressionSyntax>(
+            number(width), token(TokenKind::Apostrophe, "'"), inside(shifted));
+        }
+      }
+    } else {
+      refuse("does not have the size of the port, or of the port for each of them "
+             "(IEEE 1800-2017, 23.3.3.5)");
+      continue;
+    }
+    argument = nodes.emplace<SimplePropertyExprSyntax>(
+      *nodes.emplace<SimpleSequenceExprSyntax>(*value, nullptr));
+  }
+}
+
 void SNLSVConstructorImpl::createInstanceArray(
   SNLDesign* design,
   const slang::ast::InstanceArraySymbol& instanceArray) {
@@ -1566,15 +1855,12 @@ void SNLSVConstructorImpl::createInstances(SNLDesign* design, const InstanceBody
         }
         continue;
       }
-      if (sym.kind == SymbolKind::CheckerInstance && options_.preserveAssertions) {
-        visitScope(sym.as<slang::ast::CheckerInstanceSymbol>().body);
-        continue;
-      }
+      const auto visitChecker = [&](const slang::ast::CheckerInstanceSymbol& checker) {
+        visitScope(checker.body);
+      };
+      if (options_.preserveAssertions && visitCheckers(sym, visitChecker)) continue;
       if (sym.kind == SymbolKind::StatementBlock && options_.preserveAssertions) {
-        visitBlockCheckers(sym.as<slang::ast::StatementBlockSymbol>(), [&](const Symbol& held) {
-          if (held.kind == SymbolKind::CheckerInstance)
-            visitScope(held.as<slang::ast::CheckerInstanceSymbol>().body);
-        });
+        visitBlockCheckers(sym.as<slang::ast::StatementBlockSymbol>(), visitChecker);
         continue;
       }
       if (sym.kind == SymbolKind::InstanceArray) {

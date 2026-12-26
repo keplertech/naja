@@ -31,8 +31,16 @@ std::vector<SNLBitNet*> SNLSVConstructorImpl::getFormalReferenceBits(
     scope = owner.parentInstance->getParentScope();
   }
   const auto bitsIn = [&](SNLDesign* owner) {
+    // A name that two signals of the module share is that of the port, if one
+    // of them is a port, and does not tell which otherwise.
+    const auto getNamedNet = [&](const std::string& name) {
+      const bool isPort = owner->getTerm(NLName(name)) &&
+        value.getParentScope()->asSymbol().kind == SymbolKind::InstanceBody;
+      return isPort || !sharedSymbolNames_.contains({owner, name})
+        ? owner->getNet(NLName(name)) : nullptr;
+    };
     auto* net = getLoweredValueSymbolNet(owner, value);
-    if (!net) net = owner->getNet(NLName(getLoweredSymbolName(value)));
+    if (!net) net = getNamedNet(getLoweredSymbolName(value));
     if (!net && declaring) {
       // The model can be built from another instance of the same module,
       // whose nets in generate blocks carry the path of that instance.
@@ -40,8 +48,8 @@ std::vector<SNLBitNet*> SNLSVConstructorImpl::getFormalReferenceBits(
       const auto prefix = declaring->getHierarchicalPath();
       for (const auto& [built, model] : bodyToDesign_) {
         if (net || model != owner || built == declaring || !name.starts_with(prefix)) continue;
-        net = owner->getNet(NLName(
-            sanitizeName(built->getHierarchicalPath() + name.substr(prefix.size()))));
+        net = getNamedNet(
+          sanitizeName(built->getHierarchicalPath() + name.substr(prefix.size())));
       }
     }
     return net ? collectBits(net) : std::vector<SNLBitNet*>();
@@ -239,23 +247,29 @@ void visitAssigned(const Statement& statement, bool blocking, const Callback& as
     }));
 }
 
+// Visits the variables that an assignment to `target` writes, without those
+// that its indices read.
+template<typename Callback>
+void visitWritten(const Expression& target, const Callback& written) {
+  target.visit(slang::ast::makeVisitor(
+    [&](auto&, const slang::ast::NamedValueExpression& value) { written(value.symbol); },
+    [&](auto&, const slang::ast::HierarchicalValueExpression& value) { written(value.symbol); },
+    [&](auto& self, const slang::ast::ElementSelectExpression& select) {
+      select.value().visit(self);
+    },
+    [&](auto& self, const slang::ast::RangeSelectExpression& select) {
+      select.value().visit(self);
+    }));
+}
+
 // Whether the body of a loop writes a variable of the header of the loop.
 bool writesLoopVariable(const Statement& body, const std::vector<const Symbol*>& variables) {
   bool written = false;
-  const auto check = [&](const slang::ast::ValueExpressionBase& value) {
-    written = written ||
-      std::find(variables.begin(), variables.end(), &value.symbol) != variables.end();
-  };
   visitAssigned(body, false, [&](const Expression& target, slang::SourceLocation) {
-    target.visit(slang::ast::makeVisitor(
-      [&](auto&, const slang::ast::NamedValueExpression& value) { check(value); },
-      [&](auto&, const slang::ast::HierarchicalValueExpression& value) { check(value); },
-      [&](auto& self, const slang::ast::ElementSelectExpression& select) {
-        select.value().visit(self);
-      },
-      [&](auto& self, const slang::ast::RangeSelectExpression& select) {
-        select.value().visit(self);
-      }));
+    visitWritten(target, [&](const slang::ast::ValueSymbol& value) {
+      written = written ||
+        std::find(variables.begin(), variables.end(), &value) != variables.end();
+    });
   });
   return written;
 }
@@ -398,6 +412,48 @@ size_t getReferenceWidth(const Type& type) {
 }
 
 }  // namespace
+
+std::unordered_set<const slang::ast::ValueSymbol*> SNLSVConstructorImpl::collectDelayedSignals(
+  const InstanceBodySymbol& body) const {
+  std::unordered_set<const slang::ast::ValueSymbol*> delayed;
+  const auto note = [&](const Expression& target) {
+    visitWritten(target, [&](const slang::ast::ValueSymbol& value) { delayed.insert(&value); });
+  };
+  const auto collect = [&](const Symbol& symbol) {
+    if (symbol.kind == SymbolKind::Net) {
+      if (symbol.as<slang::ast::NetSymbol>().getDelay())
+        delayed.insert(&symbol.as<slang::ast::ValueSymbol>());
+    } else if (symbol.kind == SymbolKind::ContinuousAssign) {
+      const auto& assign = symbol.as<slang::ast::ContinuousAssignSymbol>();
+      const auto& assignment = assign.getAssignment();
+      if (assign.getDelay() && assignment.kind == slang::ast::ExpressionKind::Assignment)
+        note(assignment.as<slang::ast::AssignmentExpression>().left());
+    } else if (symbol.kind == SymbolKind::PrimitiveInstance) {
+      const auto& gate = symbol.as<slang::ast::PrimitiveInstanceSymbol>();
+      if (gate.getDelay())
+        for (const auto* connection : gate.getPortConnections())
+          if (connection && connection->kind == slang::ast::ExpressionKind::Assignment)
+            note(connection->as<slang::ast::AssignmentExpression>().left());
+    } else if (symbol.kind == SymbolKind::ProceduralBlock) {
+      const auto& statement = symbol.as<slang::ast::ProceduralBlockSymbol>().getBody();
+      bool waits = false;
+      statement.visit(slang::ast::makeVisitor(
+        [&](auto& self, const slang::ast::TimedStatement& timed) {
+          waits = waits || timed.timing.kind == slang::ast::TimingControlKind::Delay;
+          self.visitDefault(timed);
+        },
+        [&](auto& self, const slang::ast::AssignmentExpression& assignment) {
+          if (assignment.timingControl) note(assignment.left());
+          self.visitDefault(assignment);
+        }));
+      if (waits) visitAssigned(statement, false, [&](const Expression& target, slang::SourceLocation) {
+        note(target);
+      });
+    }
+  };
+  visitElaboratedNonGenerateMembers(body, collect);
+  return delayed;
+}
 
 const std::unordered_set<const slang::syntax::SyntaxNode*>&
 SNLSVConstructorImpl::getUnpackedValuesReadByPath() {
@@ -549,7 +605,7 @@ void SNLSVConstructorImpl::createFormalProperties(SNLDesign* design, const Insta
       if (property.originalText.empty()) property.originalText = property.statementText;
       std::vector<SNLBitNet*> data;
       std::unordered_set<const Symbol*> declarations;
-      std::unordered_set<const Symbol*> references;
+      std::unordered_map<const Symbol*, std::vector<SNLBitNet*>> references;
       const auto declaration = [&](const Symbol& declared) {
         if (!declarations.insert(&declared).second) return;
         if (declared.kind == SymbolKind::Parameter) {
@@ -573,8 +629,39 @@ void SNLSVConstructorImpl::createFormalProperties(SNLDesign* design, const Insta
       for (const auto* statement : around)
         for (const auto* variable : getLoopVariables(*statement)) loopVariables.insert(variable);
       FormalSourceVisitor visitor;
+      // The statements of a block read the values that they find when its event
+      // comes, and in a checker sampled values (IEEE 1800-2017, 17.5).
+      using Reading = FormalSourceVisitor::Reading;
+      if (block.getBody().kind == slang::ast::StatementKind::Timed && !isInChecker(block)) {
+        const auto& timing = block.getBody().template as<slang::ast::TimedStatement>().timing;
+        auto events = slang::ast::makeVisitor(
+          [&](auto&, const slang::ast::SignalEventControl& event) {
+            if (&event == &timing || event.edge != slang::ast::EdgeKind::None)
+              visitor.ofTheBlock = Reading::AtEvent;
+          });
+        timing.visit(events);
+      }
+      CurrentReads reads;
+      if constexpr (immediate) {
+        // Without a clock it runs at each change of what it reads (16.3 and
+        // 16.4), but for a final one, at the end of the time step (16.4.1).
+        if (visitor.ofTheBlock == Reading::Sampled && !isInChecker(block) &&
+            !(assertion->isDeferred && assertion->isFinal)) {
+          visitor.ofTheBlock = Reading::AnyTime;
+          reads.atEachChange = true;
+        }
+      }
+      const auto note = [&](const std::vector<SNLBitNet*>& bits) {
+        for (const auto* bit : bits) {
+          if (visitor.reading == Reading::Event) reads.events.emplace_back(bit, visitor.edge);
+          else if (visitor.reading == Reading::AtEvent) reads.atEvent.insert(bit);
+          else if (visitor.reading == Reading::AnyTime) reads.anyTime.insert(bit);
+        }
+      };
       visitor.declaration = declaration;
-      visitor.unsupported = fail;
+      visitor.unsupported = [&](const std::string& reason) {
+        reportUnsupportedError("Cannot capture assertion: " + reason, getSourceRange(*assertion));
+      };
       for (const auto* scope = own.getParentScope(); scope && !visitor.globalClocking;
            scope = scope->asSymbol().getHierarchicalParent()) {
         for (const auto& member : scope->membersOfType<slang::ast::ClockingBlockSymbol>())
@@ -596,7 +683,10 @@ void SNLSVConstructorImpl::createFormalProperties(SNLDesign* design, const Insta
           if (scope->asSymbol().kind == SymbolKind::Subroutine) return;
           if (scope->asSymbol().kind == SymbolKind::InstanceBody) break;
         }
-        if (!references.insert(&value).second) return;
+        if (const auto [known, isNew] = references.try_emplace(&value); !isNew) {
+          note(known->second);
+          return;
+        }
         if (value.kind == SymbolKind::ClockVar) {
           // A signal read through a clocking block. With the default input
           // skew, what the block samples at its event is what a property on
@@ -605,6 +695,11 @@ void SNLSVConstructorImpl::createFormalProperties(SNLDesign* design, const Insta
           const auto& sampled = value.as<slang::ast::ClockVarSymbol>();
           const auto& clocking =
             sampled.getParentScope()->asSymbol().as<slang::ast::ClockingBlockSymbol>();
+          if (!isDeclaredInModule(clocking, body)) {
+            // Its signal is a name of the other module (IEEE 1800-2017, 14.7).
+            fail("signal of a clocking block of another module: " + std::string(value.name));
+            return;
+          }
           visitor.clocking(clocking);
           const auto skew = sampled.inputSkew.hasValue()
             ? sampled.inputSkew : clocking.getDefaultInputSkew();
@@ -614,6 +709,11 @@ void SNLSVConstructorImpl::createFormalProperties(SNLDesign* design, const Insta
           if (skew.edge != slang::ast::EdgeKind::None ||
               (skew.delay && skew.delay->kind != slang::ast::TimingControlKind::OneStepDelay)) {
             fail("signal of a clocking block with another input skew than #1step: " +
+                 std::string(value.name));
+            return;
+          }
+          if (signal && getWaitFailure(*signal, body)) {
+            fail("signal of a clocking block that is a path into another module: " +
                  std::string(value.name));
             return;
           }
@@ -630,6 +730,7 @@ void SNLSVConstructorImpl::createFormalProperties(SNLDesign* design, const Insta
           property.bindings.push_back({name, specializationType(value.getType()), data.size(),
               bits.size(), value.getType().isSigned(), value.getType().isFourState()});
           appendBitStream(value.getType(), bits, data);
+          note(references[&value] = bits);
           return;
         }
         // An output of a checker is a variable of the checker.
@@ -641,8 +742,11 @@ void SNLSVConstructorImpl::createFormalProperties(SNLDesign* design, const Insta
           fail("reference cannot be bound to a local net: " + std::string(value.name)); return;
         }
         createInferredMemoryNet(design, value);
+        // The event of a clocking block of another module names the signals of
+        // that module (14.10 and 14.14).
         auto bits = getFormalReferenceBits(design, body, value,
-            expr.kind == slang::ast::ExpressionKind::HierarchicalValue);
+            expr.kind == slang::ast::ExpressionKind::HierarchicalValue ||
+              !isDeclaredInModule(value, body));
         // A variable that lives for one run of a block has no net: a reader
         // runs the block for its value.
         if (bits.empty() && value.kind == SymbolKind::Variable &&
@@ -659,6 +763,7 @@ void SNLSVConstructorImpl::createFormalProperties(SNLDesign* design, const Insta
         property.bindings.push_back({name, specializationType(value.getType()), data.size(),
             bits.size(), value.getType().isSigned(), value.getType().isFourState()});
         appendBitStream(value.getType(), bits, data);
+        note(references[&value] = bits);
       };
       std::unordered_map<std::string, const Expression*> operands;
       visitor.operand = [&](const Expression& expr) {
@@ -738,6 +843,7 @@ void SNLSVConstructorImpl::createFormalProperties(SNLDesign* design, const Insta
         property.bindings.push_back({name, specializationType(*expr.type), data.size(),
             bits.size(), expr.type->isSigned(), expr.type->isFourState()});
         data.insert(data.end(), bits.begin(), bits.end());
+        note(bits);
         if (liveASTLink_) liveASTLink_->bindOperand(expr, name);
         for (const auto* index : indices) visitor.visit(*index);
         return true;
@@ -914,6 +1020,7 @@ void SNLSVConstructorImpl::createFormalProperties(SNLDesign* design, const Insta
               visitor.visit(statement.expr);
           }));
       };
+      visitor.reading = visitor.ofTheBlock;
       if constexpr (immediate) {
         // No default clocking or disable condition applies.
         context();
@@ -930,6 +1037,7 @@ void SNLSVConstructorImpl::createFormalProperties(SNLDesign* design, const Insta
       // 1800-2017, 16.14.6).
       if (!block.isFromAssertion) context();
       if (!block.isFromAssertion && !initial) follow();
+      visitor.reading = Reading::Sampled;
       // Preserve inherited contexts as text and connect their signal references.
       if (const auto* clocking = compilation_->getDefaultClocking(*own.getParentScope())) {
         if (clocking->kind == SymbolKind::ClockingBlock)
@@ -941,7 +1049,7 @@ void SNLSVConstructorImpl::createFormalProperties(SNLDesign* design, const Insta
         if (disable->syntax)
           property.contextText += "default disable iff (" +
               verbatim(*disable->syntax).value_or(print(*disable->syntax, true)) + ");\n";
-        visitor.visit(*disable);
+        visitor.visitAs(Reading::AnyTime, *disable);
       }
       // An inferred value function that is the default value of an argument
       // of a checker is read where the checker is instantiated (IEEE
@@ -964,7 +1072,8 @@ void SNLSVConstructorImpl::createFormalProperties(SNLDesign* design, const Insta
         if (const auto* clocking = compilation_->getDefaultClocking(*outside);
             clocking && clocking->kind == SymbolKind::ClockingBlock)
           visitor.visit(clocking->template as<slang::ast::ClockingBlockSymbol>().getEvent());
-        if (const auto* disable = compilation_->getDefaultDisable(*outside)) visitor.visit(*disable);
+        if (const auto* disable = compilation_->getDefaultDisable(*outside))
+          visitor.visitAs(Reading::AnyTime, *disable);
       }
       visitor.visit(*assertion);
       }
@@ -992,6 +1101,8 @@ void SNLSVConstructorImpl::createFormalProperties(SNLDesign* design, const Insta
         auto* instance = SNLInstance::create(design, model, name);
         NLDB0::setFormalProperty(instance, property);
         connectInstanceTermBits(instance, NLDB0::getFormalPropertyData(model), data);
+        if (!reads.events.empty() || !reads.anyTime.empty())
+          currentReads_.emplace(instance, reads);
         // An assertion of a function stands where the function is called.
         annotateSourceInfo(instance,
             site.caller ? getSourceRange(*site.caller) : getSourceRange(*assertion));
@@ -1081,6 +1192,21 @@ bool SNLSVConstructorImpl::evaluateSelfContainedInitialBlock(
   for (const auto* variable : assigned)
     context.createLocal(variable, variable->getType().getDefaultValue());
   return block.getBody().eval(context) == Statement::EvalResult::Success;
+}
+
+SNLBitNet* SNLSVConstructorImpl::resolveClockNet(SNLDesign* design, const Expression& clock) {
+  if (auto* net = getSingleBitNet(resolveExpressionNet(design, clock))) return net;
+  // Any other clock, such as v[2] or a & b, is a wire that carries the value
+  // of the expression (IEEE 1800-2017, 10.3.2; A. Lööw, "The Simulation
+  // Semantics of Synthesisable Verilog", 2025, 3.1). An edge is detected on
+  // the lowest bit of the expression (9.4.2).
+  const auto width = getIntegralExpressionBitWidth(clock);
+  std::vector<SNLBitNet*> bits;
+  if (width && *width && resolveExpressionBits(design, clock, *width, bits) &&
+      bits.size() == *width) {
+    return bits.front();
+  }
+  return nullptr;
 }
 
 void SNLSVConstructorImpl::createSequentialLogic(SNLDesign* design, const InstanceBodySymbol& body) {
@@ -1230,6 +1356,10 @@ void SNLSVConstructorImpl::createSequentialLogic(SNLDesign* design, const Instan
       if (!extractAlwaysLatchPattern(latchStmt, pattern)) {
         return lowerIndependentLatchWrites(
           design, latchStmt, latchSourceRange, latchFailureReason);
+      }
+      if (isInChecker(block) && readsOwnLatch(pattern)) {
+        latchFailureReason = "a latch block of a checker reads a variable that it assigns";
+        return false;
       }
 
       auto* lhsNet = resolveExpressionNet(design, *pattern.lhs);
@@ -1767,10 +1897,100 @@ void SNLSVConstructorImpl::createSequentialLogic(SNLDesign* design, const Instan
 
     const Statement* stmt = &getBlockBody(block);
     const TimingControl* timing = nullptr;
+    ClockingBlockWait wait;
+    bool conditionalList = false;
+    std::unordered_set<const Symbol*> conditions;
     if (stmt) {
       if (const auto* timed = findTimedStatement(*stmt)) {
         timing = &timed->timing;
         stmt = &timed->stmt;
+        wait.checker = isInChecker(block);
+        if (const auto waited = waitedClockingBlocks_.find(timed);
+            waited != waitedClockingBlocks_.end()) {
+          wait.clocking = waited->second;
+          wait.sourceRange = blockSourceRange;
+          visitAssigned(*stmt, true, [&](const Expression& target, slang::SourceLocation) {
+            visitWritten(target, [&](const slang::ast::ValueSymbol& value) {
+              wait.assignedAtOnce.insert(&value);
+            });
+          });
+        }
+        if (wait.checker) {
+          auto named = slang::ast::makeVisitor(
+            [&](auto&, const slang::ast::NamedValueExpression& value) {
+              conditions.insert(&value.symbol);
+            },
+            [&](auto&, const slang::ast::HierarchicalValueExpression& value) {
+              conditions.insert(&value.symbol);
+            });
+          auto events = slang::ast::makeVisitor(
+            [&](auto&, const slang::ast::SignalEventControl& event) {
+              if (event.iffCondition) event.iffCondition->visit(named);
+            });
+          timing->visit(events);
+        }
+        if (timing->kind == slang::ast::TimingControlKind::EventList) {
+          for (const auto* event : timing->as<slang::ast::EventListControl>().events)
+            conditionalList = conditionalList ||
+              (event->kind == slang::ast::TimingControlKind::SignalEvent &&
+               event->as<slang::ast::SignalEventControl>().iffCondition);
+        }
+        if (wait.clocking || conditionalList || !conditions.empty())
+          createdRegisters_ = &wait.registers;
+      }
+    }
+    const auto endWait = slang::ScopeGuard([&] {
+      createdRegisters_ = nullptr;
+      if (!conditions.empty())
+        conditionedRegisters_.insert(wait.registers.begin(), wait.registers.end());
+      if (conditionalList) conditionalLists_.emplace_back(wait.registers, blockSourceRange);
+      if (wait.clocking) clockingBlocks_[design].waits.push_back(std::move(wait));
+    });
+    if (wait.clocking && !isDeclaredInModule(*wait.clocking, body)) {
+      reportUnsupportedError("Unsupported event control: the name of a clocking block of "
+        "another module", blockSourceRange);
+      continue;
+    }
+    if (wait.clocking && !conditions.empty()) {
+      // IEEE 1800-2017, 14.13 and 9.4.2.3: the condition is read as the
+      // clocking block triggers its event, after the registers of the edge
+      // have changed, and the rest of a checker's block before (17.5).
+      reportUnsupportedError("Unsupported event control: the name of a clocking block with `iff` "
+        "in a checker", blockSourceRange);
+      continue;
+    }
+    if (wait.clocking) {
+      const char* failure = wait.checker ? nullptr : getWaitFailure(*stmt, body);
+      if (const auto edge = getClockingEdge(*wait.clocking))
+        for (const auto* read : {edge->clock, edge->condition})
+          if (read && !failure) failure = getWaitFailure(*read, body);
+      if (failure) {
+        reportUnsupportedError(
+          std::string("Unsupported block that waits for a clocking block: it has ") + failure,
+          blockSourceRange);
+        continue;
+      }
+    }
+    if (!conditions.empty()) {
+      // 17.5: what the event control of a checker's block reads is not
+      // sampled, in the block neither. It has changed when the block runs
+      // (17.7.3), where the netlist gives the value before the edge.
+      const slang::ast::ValueSymbol* read = nullptr;
+      auto reads = slang::ast::makeVisitor(
+        [](auto&, const slang::ast::ConcurrentAssertionStatement&) {},
+        [&](auto&, const slang::ast::NamedValueExpression& value) {
+          if (conditions.contains(&value.symbol)) read = &value.symbol;
+        },
+        [&](auto&, const slang::ast::HierarchicalValueExpression& value) {
+          if (conditions.contains(&value.symbol)) read = &value.symbol;
+        });
+      if (block.getBody().kind == slang::ast::StatementKind::Timed)
+        block.getBody().as<slang::ast::TimedStatement>().stmt.visit(reads);
+      if (read) {
+        reportUnsupportedError("Unsupported checker block: it reads '" + std::string(read->name) +
+          "', which the condition of its event also reads (IEEE 1800-2017 17.5)",
+          blockSourceRange);
+        continue;
       }
     }
     stmt = stmt ? unwrapStatement(*stmt) : nullptr;
@@ -1834,20 +2054,7 @@ void SNLSVConstructorImpl::createSequentialLogic(SNLDesign* design, const Instan
       auto clockEvent = getSequentialClockEventInfo(*timing, stmt);
       if (clockEvent) {
         clockEdge = clockEvent->edge;
-        clkNet = getSingleBitNet(resolveExpressionNet(design, *clockEvent->expr));
-        if (!clkNet) {
-          // Any other clock, such as v[2] or a & b, is a wire that carries the
-          // value of the expression (IEEE 1800-2017, 10.3.2; A. Lööw, "The
-          // Simulation Semantics of Synthesisable Verilog", 2025, 3.1). An edge
-          // is detected on the lowest bit of the expression (9.4.2).
-          const auto clockWidth = getIntegralExpressionBitWidth(*clockEvent->expr);
-          std::vector<SNLBitNet*> clockBits;
-          if (clockWidth && *clockWidth &&
-              resolveExpressionBits(design, *clockEvent->expr, *clockWidth, clockBits) &&
-              clockBits.size() == *clockWidth) {
-            clkNet = clockBits.front();
-          }
-        }
+        clkNet = resolveClockNet(design, *clockEvent->expr);
         auto asyncEvent = getSingleAsyncEventExpression(*timing, *clockEvent->expr, clockEvent->edge);
         if (asyncEvent.multiple) {
           std::ostringstream reason;
@@ -2784,15 +2991,12 @@ void SNLSVConstructorImpl::createContinuousAssigns(SNLDesign* design, const Inst
         }
         continue;
       }
-      if (sym.kind == SymbolKind::CheckerInstance && options_.preserveAssertions) {
-        visitScope(sym.as<slang::ast::CheckerInstanceSymbol>().body);
-        continue;
-      }
+      const auto visitChecker = [&](const slang::ast::CheckerInstanceSymbol& checker) {
+        visitScope(checker.body);
+      };
+      if (options_.preserveAssertions && visitCheckers(sym, visitChecker)) continue;
       if (sym.kind == SymbolKind::StatementBlock && options_.preserveAssertions) {
-        visitBlockCheckers(sym.as<slang::ast::StatementBlockSymbol>(), [&](const Symbol& held) {
-          if (held.kind == SymbolKind::CheckerInstance)
-            visitScope(held.as<slang::ast::CheckerInstanceSymbol>().body);
-        });
+        visitBlockCheckers(sym.as<slang::ast::StatementBlockSymbol>(), visitChecker);
         continue;
       }
       std::optional<slang::ast::NamedValueExpression> netInitializerLhs;

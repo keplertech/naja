@@ -1562,7 +1562,7 @@ bool SNLSVConstructorImpl::tryResolveExpressionBits(
 
   if (stripped->kind == slang::ast::ExpressionKind::ElementSelect) {
     const auto& elementExpr = stripped->as<slang::ast::ElementSelectExpression>();
-    const auto* valueExpr = stripConversions(elementExpr.value());
+    const auto* valueExpr = getSelectedValue(elementExpr.value());
     if (valueExpr) {
       const auto& valueType = valueExpr->type->getCanonicalType();
       if (valueType.hasFixedRange()) {
@@ -1838,7 +1838,7 @@ bool SNLSVConstructorImpl::tryResolveExpressionBits(
     const auto selectionKind = rangeExpr.getSelectionKind();
     if (selectionKind == slang::ast::RangeSelectionKind::IndexedUp ||
         selectionKind == slang::ast::RangeSelectionKind::IndexedDown) {
-      const auto* valueExpr = stripConversions(rangeExpr.value());
+      const auto* valueExpr = getSelectedValue(rangeExpr.value());
       if (valueExpr) {
         SNLNet* valueNet = nullptr;
         std::vector<SNLBitNet*> valueBits;
@@ -2161,14 +2161,17 @@ bool SNLSVConstructorImpl::tryResolveExpressionBits(
   if (stripped->kind == slang::ast::ExpressionKind::MemberAccess) {
     const auto& memberExpr = stripped->as<slang::ast::MemberAccessExpression>();
     auto memberWidth = getRepresentableExpressionBitWidth(*stripped);
-    auto valueWidth = getRepresentableExpressionBitWidth(memberExpr.value());
+    const auto* valueExpr = getSelectedValue(memberExpr.value());
+    auto valueWidth = valueExpr->kind == slang::ast::ExpressionKind::Conversion
+      ? std::optional<size_t>(valueExpr->type->getBitstreamWidth())
+      : getRepresentableExpressionBitWidth(*valueExpr);
     const slang::ast::FieldSymbol* field = nullptr;
     if (memberExpr.member.kind == SymbolKind::Field) {
       field = &memberExpr.member.as<slang::ast::FieldSymbol>();
     }
     if (memberWidth && valueWidth && field) {
       std::vector<SNLBitNet*> valueBits;
-      if (resolveExpressionBits(design, memberExpr.value(), *valueWidth, valueBits)) {
+      if (resolveExpressionBits(design, *valueExpr, *valueWidth, valueBits)) {
         const auto offset = static_cast<size_t>(field->bitOffset);
         if (offset + *memberWidth <= valueBits.size()) {
           bits.assign(

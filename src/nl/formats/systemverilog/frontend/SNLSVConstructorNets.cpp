@@ -745,6 +745,14 @@ SNLBitNet* SNLSVConstructorImpl::resolveConditionNet(
   const Expression& conditionExpr,
   const std::string& condBaseName,
   const std::optional<slang::SourceRange>& sourceRange) {
+  // IEEE 1800-2017, 12.4 and 6.24.1: a condition tests the value of the whole
+  // expression, without the bits that a cast around it drops.
+  if (dropsBits(conditionExpr)) {
+    const auto width = static_cast<size_t>(conditionExpr.type->getBitWidth());
+    std::vector<SNLBitNet*> bits;
+    return resolveExpressionBits(design, conditionExpr, width, bits) && bits.size() == width
+      ? reduceBitsToTruthBit(design, bits, sourceRange) : nullptr;
+  }
   const auto* stripped = stripConversions(conditionExpr);
   if (!stripped) {
     return nullptr; // LCOV_EXCL_LINE
@@ -1334,6 +1342,8 @@ bool SNLSVConstructorImpl::isInterfaceMember(const Symbol& symbol) const {
 }
 
 std::string SNLSVConstructorImpl::getLoweredSymbolName(const Symbol& symbol) const {
+  if (const auto own = ownSymbolNames_.find(&symbol); own != ownSymbolNames_.end())
+    return own->second;
   const auto* parentScope = symbol.getParentScope();
   const bool useHierarchicalName =
     isInsideGenerateScope(symbol) ||
@@ -1362,7 +1372,7 @@ std::string SNLSVConstructorImpl::getLoweredSymbolName(const Symbol& symbol) con
 
 std::string SNLSVConstructorImpl::getInferredMemoryBaseName(const Symbol& symbol) const {
   // Preserve existing memory names outside generate scopes for downstream matching.
-  return isInsideGenerateScope(symbol) ? getLoweredSymbolName(symbol) :
+  return isInsideGenerateScope(symbol) || isInChecker(symbol) ? getLoweredSymbolName(symbol) :
     std::string(symbol.name);
 }
 

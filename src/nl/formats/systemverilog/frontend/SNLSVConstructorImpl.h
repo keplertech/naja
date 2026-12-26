@@ -74,6 +74,7 @@
 
 #include "SNLSVConstructorException.h"
 
+#include "slang/ast/ValuePath.h"
 #include "slang/ast/Compilation.h"
 #include "slang/ast/ASTSerializer.h"
 #include "slang/ast/ASTVisitor.h"
@@ -201,6 +202,15 @@ bool isUnpackedStructBitstreamConversion(const Expression& expr);
 bool hasSizingConversionToPreserve(const Expression& expr);
 
 const Expression* stripConversions(const Expression& expr);
+
+// Whether a conversion around the value of `expr` drops some of its bits.
+bool dropsBits(const Expression& expr);
+
+// The value that a select or a member access reads, without the conversions
+// around it. An argument of a checker or of a `let` stands for the actual one
+// cast to the type of the formal one (IEEE 1800-2017, F.4, F.4.2.1 and 11.12):
+// the select counts in the range of that type, so such a cast is kept.
+const Expression* getSelectedValue(const Expression& value);
 
 void collectBinaryOperands(const Expression& expr, slang::ast::BinaryOperator op,
                            std::vector<const Expression*>& operands);
@@ -959,6 +969,23 @@ class SNLSVConstructorImpl {
       const std::string& moduleName,
       LoweringCoverageScope coverageScope);
 
+    // The checker instances that `sym` stands for: one instance, or each
+    // element of an array of them (IEEE 1800-2017, 28.3.5, which 23.3.2 takes
+    // over for modules and 17.3 refers to for checkers). False for any other
+    // symbol.
+    template <typename Visitor>
+    static bool visitCheckers(const Symbol& sym, Visitor&& visitor) {
+      if (sym.kind == SymbolKind::CheckerInstance) {
+        visitor(sym.as<slang::ast::CheckerInstanceSymbol>());
+        return true;
+      }
+      if (sym.kind != SymbolKind::InstanceArray) return false;
+      bool checkers = false;
+      for (const auto* element : sym.as<slang::ast::InstanceArraySymbol>().elements)
+        checkers = (element && visitCheckers(*element, visitor)) || checkers;
+      return checkers;
+    }
+
     // The checker instances that the blocks of a procedure hold. The contents
     // of such an instance exist in every time step, as those of an instance
     // outside a procedure do (IEEE 1800-2017, 17.3): each is elaborated in
@@ -968,8 +995,8 @@ class SNLSVConstructorImpl {
       for (const auto& sym : block.members()) {
         if (sym.kind == SymbolKind::StatementBlock)
           visitBlockCheckers(sym.as<slang::ast::StatementBlockSymbol>(), visitor);
-        else if (sym.kind == SymbolKind::CheckerInstance || sym.kind == SymbolKind::InstanceArray)
-          visitor(sym);
+        else
+          visitCheckers(sym, visitor);
       }
     }
 
@@ -999,18 +1026,12 @@ class SNLSVConstructorImpl {
         // The body of a checker instance is elaborated in place, like a
         // generate block: its variables, procedures and assertions become
         // those of the module that holds the instance.
-        if (sym.kind == SymbolKind::CheckerInstance && options_.preserveAssertions) {
-          visitElaboratedNonGenerateMembers(
-            sym.as<slang::ast::CheckerInstanceSymbol>().body, visitor);
-          continue;
-        }
-        if (sym.kind == SymbolKind::StatementBlock && options_.preserveAssertions) {
-          visitBlockCheckers(sym.as<slang::ast::StatementBlockSymbol>(), [&](const Symbol& held) {
-            if (held.kind == SymbolKind::CheckerInstance)
-              visitElaboratedNonGenerateMembers(
-                held.as<slang::ast::CheckerInstanceSymbol>().body, visitor);
-          });
-        }
+        const auto visitChecker = [&](const slang::ast::CheckerInstanceSymbol& checker) {
+          visitElaboratedNonGenerateMembers(checker.body, visitor);
+        };
+        if (options_.preserveAssertions && visitCheckers(sym, visitChecker)) continue;
+        if (sym.kind == SymbolKind::StatementBlock && options_.preserveAssertions)
+          visitBlockCheckers(sym.as<slang::ast::StatementBlockSymbol>(), visitChecker);
         visitor(sym);
       }
     }
@@ -1269,6 +1290,9 @@ class SNLSVConstructorImpl {
     slang::analysis::AnalysisManager& getDriverAnalysis();
 
     bool hasMixedInitializerDrivers(const slang::ast::VariableSymbol& variable);
+    // Whether a procedure of the kind assigns the variable.
+    bool isAssignedIn(
+      const slang::ast::ValueSymbol& variable, slang::ast::ProceduralBlockKind kind);
 
     // Keeps what the declaration of a free variable of a checker says about
     // its value as an assumption on the bits of the variable, named after
@@ -2741,9 +2765,71 @@ class SNLSVConstructorImpl {
     const slang::ast::TimedStatement* findTimedStatement(const Statement& stmt);
     // The timed statement as IEEE 1800-2017 reads its event control: an edge
     // with `iff` runs the statement only when the condition is true
-    // (9.4.2.3). The name of a clocking block is refused (14.13).
+    // (9.4.2.3), and the name of a clocking block is its clocking event
+    // (14.10), which waitedClockingBlocks_ then holds.
     const slang::ast::TimedStatement* resolveEventControl(
       const slang::ast::TimedStatement& timed);
+
+    // The clock edge of a clocking block, with the condition of the event.
+    // None when the event is not one edge of a signal.
+    struct ClockingEdge {
+      const Expression* clock = nullptr;
+      slang::ast::EdgeKind edge = slang::ast::EdgeKind::None;
+      const Expression* condition = nullptr;
+    };
+    static std::optional<ClockingEdge> getClockingEdge(
+      const slang::ast::ClockingBlockSymbol& clocking);
+    // The clocking block that `event` names, or null.
+    static const slang::ast::ClockingBlockSymbol* getWaitedClockingBlock(
+      const slang::ast::SignalEventControl& event);
+    // Whether the parser lost a condition of the event control: it drops an
+    // `iff` that follows an argument which stands for a whole event. Such an
+    // argument has no place there (IEEE 1800-2017, 16.8.1).
+    static bool losesCondition(const TimingControl& timing);
+    // Whether the nets of `body` are those that `symbol` stands for.
+    static bool isDeclaredInModule(const Symbol& symbol, const InstanceBodySymbol& body);
+    static bool isInChecker(const Symbol& symbol);
+    // Why a block cannot wait for a clocking block with this statement or
+    // expression, or null.
+    static const char* getWaitFailure(
+      const Statement& stmt, const InstanceBodySymbol& body);
+    static const char* getWaitFailure(
+      const Expression& expr, const InstanceBodySymbol& body);
+    // The signals of a module that a delay holds back.
+    std::unordered_set<const slang::ast::ValueSymbol*> collectDelayedSignals(
+      const InstanceBodySymbol& body) const;
+    // The bits of a variable or net that the module declares, ports included.
+    std::vector<SNLBitNet*> getDeclaredBits(
+      SNLDesign* design, const slang::ast::ValueSymbol& value);
+    // The net of a signal that the design reads through a clocking block.
+    SNLNet* createClockingBlockValue(
+      SNLDesign* design,
+      const slang::ast::ClockVarSymbol& value,
+      const std::optional<slang::SourceRange>& sourceRange);
+    // The registers behind those nets.
+    void createClockingBlockRegisters(SNLDesign* design, const InstanceBodySymbol& body);
+    // What the registers of the blocks that wait for a clocking block load.
+    // Runs once every signal of the module has its driver.
+    void orderClockingBlocks(SNLDesign* design, const InstanceBodySymbol& body);
+    SNLBitNet* getClockingConditionNet(SNLDesign* design, const ClockingEdge& edge);
+    // Refuses what reads a clocking block, a checker or a block that waits for
+    // a clocking block at a moment that the netlist does not tell apart from
+    // another one of the same time step. Runs once every module is connected.
+    void checkClockingBlocks();
+    SNLBitNet* resolveClockNet(SNLDesign* design, const Expression& clock);
+    // `stmt` run at an edge with `iff` beside the edge of one asynchronous
+    // control. Either event runs the statement, and the condition belongs to
+    // its own event (IEEE 1800-2017, 9.4.2.1 and 9.4.2.3): it runs as `if
+    // (control) stmt else if (condition) stmt`, each copy with the value that
+    // the control has there. Null when what it assigns while the control is
+    // active is not made of constants: that form is left out.
+    const Statement* runWithConditionalEvent(
+      std::span<const TimingControl* const> events,
+      const slang::ast::SignalEventControl& conditional, const Statement& stmt);
+    // `stmt` with the branches that it takes when `control` has the value
+    // `level`.
+    const Statement* runUnderControl(
+      const Statement& stmt, const Expression& control, bool level);
 
     bool extractAssignment(const Statement& stmt, const Expression*& lhs, AssignAction& action) const;
 
@@ -3026,6 +3112,8 @@ class SNLSVConstructorImpl {
     bool extractAlwaysLatchPattern(
       const Statement& stmt,
       AlwaysLatchPattern& pattern) const;
+
+    bool readsOwnLatch(const AlwaysLatchPattern& pattern) const;
 
     bool isConstantOneExpression(const Expression& expr) const;
 
@@ -3923,6 +4011,18 @@ class SNLSVConstructorImpl {
         block.getEvent().visit(*this);
       }
       std::unordered_set<const slang::ast::ClockingBlockSymbol*> clockings;
+      // How the value that is visited is read: sampled, as the signal of an
+      // event, at the moment of that event, or at any time.
+      enum class Reading { Sampled, Event, AtEvent, AnyTime };
+      Reading reading = Reading::Sampled;
+      slang::ast::EdgeKind edge = slang::ast::EdgeKind::None;
+      // What a `const'` reads: the values of the block around the assertion.
+      Reading ofTheBlock = Reading::Sampled;
+      template<typename T> void visitAs(Reading as, const T& node) {
+        const auto saved = std::exchange(reading, as);
+        node.visit(*this);
+        reading = saved;
+      }
       template<typename T> void visit(const T& node) {
         if constexpr (std::is_same_v<T, Expression> || std::is_same_v<T, Statement> ||
             std::is_same_v<T, TimingControl> || std::is_same_v<T, slang::ast::AssertionExpr>) {
@@ -3949,6 +4049,35 @@ class SNLSVConstructorImpl {
             // has no net: the select is left to the reader of the property.
             if (operand && !inFunction && !node.value().type->isIntegral() &&
                 operand(node)) return;
+          }
+          if constexpr (std::is_base_of_v<TimingControl, T>) {
+            if (losesCondition(node))
+              unsupported("an `iff` beside an argument that stands for a whole event");
+          }
+          // IEEE 1800-2017, 9.4.2.3, 16.12 and 16.14.6.1: conditions that are
+          // read at their current value.
+          if constexpr (std::is_same_v<T, slang::ast::SignalEventControl>) {
+            const auto saved = std::exchange(edge, node.edge);
+            visitAs(Reading::Event, node.expr);
+            if (node.iffCondition) visitAs(Reading::AtEvent, *node.iffCondition);
+            edge = saved;
+            return;
+          }
+          if constexpr (std::is_same_v<T, slang::ast::DisableIffAssertionExpr>) {
+            visitAs(Reading::AnyTime, node.condition);
+            node.expr.visit(*this);
+            return;
+          }
+          if constexpr (std::is_same_v<T, slang::ast::AbortAssertionExpr>) {
+            visitAs(node.isSync ? Reading::Sampled : Reading::AnyTime, node.condition);
+            node.expr.visit(*this);
+            return;
+          }
+          if constexpr (std::is_same_v<T, slang::ast::ConversionExpression>) {
+            if (node.isConstCast) {
+              visitAs(ofTheBlock, node.operand());
+              return;
+            }
           }
           // The start value of a variable declared in a called function.
           if constexpr (std::is_same_v<T, slang::ast::VariableDeclStatement>) {
@@ -4049,6 +4178,18 @@ class SNLSVConstructorImpl {
 
     void createInstance(SNLDesign* design, const InstanceSymbol& instance);
 
+    // Gives each element of an array of checker instances its part of the
+    // connections, as an element of an array of module instances has it (IEEE
+    // 1800-2017, 23.3.3.5 and 28.3.6). That this holds for checkers is a
+    // reading of 17.3, which connects them like modules and refers to 23.3.2.
+    // Runs before the parser reads the bodies of the checkers, where the
+    // arguments take the place of the formals (F.4.2.1).
+    void connectCheckerArrays();
+    void connectCheckerArrayElement(const slang::ast::CheckerInstanceSymbol& checker);
+    // The first bit, in the signal connected to it, of an output of an element
+    // of an array of checker instances.
+    std::unordered_map<const Symbol*, size_t> checkerOutputOffsets_ {};
+
     void createInstanceArray(
       SNLDesign* design,
       const slang::ast::InstanceArraySymbol& instanceArray);
@@ -4089,6 +4230,53 @@ class SNLSVConstructorImpl {
     // The answers of resolveEventControl(), and the statements it builds.
     std::unordered_map<const slang::ast::TimedStatement*, const slang::ast::TimedStatement*>
       resolvedEventControls_ {};
+    std::unordered_map<const slang::ast::TimedStatement*, const slang::ast::ClockingBlockSymbol*>
+      waitedClockingBlocks_ {};
+    // What each module has of clocking blocks: the signals that the design
+    // reads through one, before and after they have their registers, and the
+    // registers of each block that waits for one, with the variables that it
+    // assigns with `=`. A block of a checker reads sampled values.
+    struct ClockingBlockSample {
+      const slang::ast::ClockVarSymbol* value = nullptr;
+      const SNLBitNet* clock = nullptr;
+      std::vector<SNLBitNet*> data {};
+      std::vector<SNLBitNet*> held {};
+    };
+    struct ClockingBlockWait {
+      const slang::ast::ClockingBlockSymbol* clocking = nullptr;
+      std::optional<slang::SourceRange> sourceRange {};
+      std::vector<SNLInstance*> registers {};
+      std::unordered_set<const slang::ast::ValueSymbol*> assignedAtOnce {};
+      bool checker = false;
+    };
+    struct ClockingBlocks {
+      std::vector<const slang::ast::ClockVarSymbol*> values {};
+      std::vector<ClockingBlockSample> sampled {};
+      std::vector<ClockingBlockWait> waits {};
+    };
+    std::unordered_map<SNLDesign*, ClockingBlocks> clockingBlocks_ {};
+    // The same for all modules, for checkClockingBlocks(), with the conditions
+    // of the clocking events and the variables of the checkers.
+    std::vector<ClockingBlockSample> clockingSamples_ {};
+    std::vector<std::pair<const SNLBitNet*, std::optional<slang::SourceRange>>> clockingClocks_ {};
+    std::unordered_set<const SNLInstance*> waitingRegisters_ {};
+    std::unordered_set<const SNLBitNet*> clockingConditions_ {};
+    std::unordered_set<const SNLBitNet*> checkerNets_ {};
+    // The registers of the checker blocks whose event has a condition.
+    std::unordered_set<const SNLInstance*> conditionedRegisters_ {};
+    // The registers of each block with a condition in its event list.
+    std::vector<std::pair<std::vector<SNLInstance*>, std::optional<slang::SourceRange>>>
+      conditionalLists_ {};
+    // The events of an assertion, and what it reads at their moment and at any
+    // time. An immediate assertion without a clock runs at each change.
+    struct CurrentReads {
+      std::vector<std::pair<const SNLBitNet*, slang::ast::EdgeKind>> events {};
+      std::unordered_set<const SNLBitNet*> atEvent {};
+      std::unordered_set<const SNLBitNet*> anyTime {};
+      bool atEachChange = false;
+    };
+    std::unordered_map<const SNLInstance*, CurrentReads> currentReads_ {};
+    std::vector<SNLInstance*>* createdRegisters_ = nullptr;
     mutable slang::BumpAllocator resolvedEventControlNodes_ {};
     // The answers of getBlockBody() and writesOutside(), and why a call could
     // not run in place.
@@ -4128,6 +4316,11 @@ class SNLSVConstructorImpl {
       const slang::ast::ValueSymbol*,
       std::unordered_map<SNLDesign*, SNLNet*>>
       loweredValueSymbolNets_ {};
+    // The signals whose flat name another one of their module has already, as
+    // `u[1].r` and `u_1.r`, with the name that each has instead, and those
+    // names that do not tell one signal.
+    std::unordered_map<const Symbol*, std::string> ownSymbolNames_ {};
+    std::set<std::pair<const SNLDesign*, std::string>> sharedSymbolNames_ {};
     std::unordered_map<
       DynamicElementSelectCacheKey,
       std::vector<SNLBitNet*>,

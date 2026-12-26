@@ -1156,11 +1156,11 @@ bool SNLSVConstructorImpl::isIgnorableLoweringCoverageMember(const Symbol& sym) 
     case SymbolKind::AssertionPort:
       return options_.preserveAssertions;
     case SymbolKind::ClockingBlock:
-      // An event-only block is assertion context, not executable RTL. So are
-      // the signals of a block when assertions are kept: a property reads
-      // them through the block.
-      return options_.preserveAssertions ||
-             sym.as<slang::ast::ClockingBlockSymbol>().members().empty();
+      // A clocking block builds nothing by itself (IEEE 1800-2017, 14.13):
+      // createClockingBlockValue() makes a register for each of its signals
+      // that the design reads, and a property reads the others through the
+      // block.
+      return true;
     default:
       return false;
   }
@@ -1239,22 +1239,6 @@ void SNLSVConstructorImpl::validateLoweringCoverage(
     // contents exist as those of an instance outside a procedure do (IEEE
     // 1800-2017, 17.3).
     const auto checkerInstance = [&](const Symbol& sym) {
-      if (sym.kind == SymbolKind::InstanceArray) {
-        // An array of checker instances is not elaborated: it is refused
-        // rather than left out.
-        const Symbol* element = &sym;
-        while (element && element->kind == SymbolKind::InstanceArray) {
-          const auto& elements = element->as<slang::ast::InstanceArraySymbol>().elements;
-          element = elements.empty() ? nullptr : elements.front();
-        }
-        if (element && element->kind == SymbolKind::CheckerInstance) {
-          reportUnsupportedError("Unsupported checker '" +
-              std::string(element->as<slang::ast::CheckerInstanceSymbol>().body.checker.name) +
-              "' in module '" + moduleName + "': an array of instances", getSourceRange(sym));
-          return true;
-        }
-      }
-
       if (sym.kind == SymbolKind::CheckerInstance && options_.preserveAssertions) {
         const auto& checker = sym.as<slang::ast::CheckerInstanceSymbol>().body;
         // What the elaboration in place does not give its meaning to.
@@ -1289,11 +1273,11 @@ void SNLSVConstructorImpl::validateLoweringCoverage(
             } else {
               refused = "a `rand const` variable with an initial value that is not a constant";
             }
-          } else if (member.kind == SymbolKind::ProceduralBlock &&
-                   member.as<slang::ast::ProceduralBlockSymbol>().procedureKind ==
-                     slang::ast::ProceduralBlockKind::AlwaysLatch)
-            refused = "an always_latch procedure";
-          else if (member.kind == SymbolKind::ProceduralBlock) {
+          } else if (member.kind == SymbolKind::ProceduralBlock) {
+            // Its procedures are built as those of a module, an always_latch
+            // one as a latch (IEEE 1800-2017, 17.5 and 9.2.2.3). What they
+            // assign changes after the design (17.7.3): checkClockingBlocks()
+            // refuses the clocks where that would show.
             // An action block runs in a simulation only: an output that one
             // assigns has no value where no simulation runs.
             bool assigned = false;
@@ -1332,6 +1316,12 @@ void SNLSVConstructorImpl::validateLoweringCoverage(
         // the net connected to it as a continuous assignment does.
         for (const auto& connection :
              sym.as<slang::ast::CheckerInstanceSymbol>().getPortConnections()) {
+          if (const auto* const* event = std::get_if<const TimingControl*>(&connection.actual);
+              event && *event && losesCondition(**event)) {
+            reportUnsupportedError("Unsupported checker '" + std::string(checker.checker.name) +
+                "' in module '" + moduleName + "': an `iff` beside an argument that stands for a "
+                "whole event", getSourceRange(**event));
+          }
           if (connection.formal.kind != SymbolKind::FormalArgument) continue;
           const auto* const* bound = std::get_if<const Expression*>(&connection.actual);
           const Expression* actual = bound ? *bound : nullptr;
@@ -1343,8 +1333,29 @@ void SNLSVConstructorImpl::validateLoweringCoverage(
           std::vector<SNLBitNet*> driven;
           std::string reason;
           if (!actual) continue;
-          if (bits.empty() || !resolveAssignmentLHSBits(design, *actual, driven, &reason, true) ||
-              driven.size() != bits.size()) {
+          const bool resolved = resolveAssignmentLHSBits(design, *actual, driven, &reason, true);
+          // An element of an array of instances drives its part of the signal
+          // (28.3.6, whose second example connects an output).
+          if (const auto part = checkerOutputOffsets_.find(&connection.formal);
+              part != checkerOutputOffsets_.end() && driven.size() >= part->second + bits.size()) {
+            driven.erase(driven.begin(), driven.begin() + part->second);
+            driven.resize(bits.size());
+          }
+          // The start value of a port is an initialization of its variable
+          // (17.2). A latch has none in the netlist: it would be lost.
+          if (connection.getOutputInitialExpr() &&
+              std::any_of(bits.begin(), bits.end(), [](SNLBitNet* bit) {
+                const auto terms = bit->getInstTerms();
+                return std::any_of(terms.begin(), terms.end(), [](const SNLInstTerm* term) {
+                  return term->getDirection() == SNLTerm::Direction::Output &&
+                    NLDB0::isDLatch(term->getInstance()->getModel());
+                });
+              })) {
+            reportUnsupportedError("Unsupported checker '" + std::string(checker.checker.name) +
+                "' in module '" + moduleName + "': an output port with an initial value that an "
+                "always_latch procedure assigns", getSourceRange(connection.formal));
+          }
+          if (bits.empty() || !resolved || driven.size() != bits.size()) {
             reportUnsupportedError("Unsupported checker '" + std::string(checker.checker.name) +
                 "' in module '" + moduleName + "': an output port connected to what is not a "
                 "packed variable or net of its width", getSourceRange(connection.formal));
@@ -1358,7 +1369,7 @@ void SNLSVConstructorImpl::validateLoweringCoverage(
       }
       return false;
     };
-    if (checkerInstance(sym)) continue;
+    if (options_.preserveAssertions && visitCheckers(sym, checkerInstance)) continue;
     if (sym.kind == SymbolKind::StatementBlock) {
       if (options_.preserveAssertions)
         visitBlockCheckers(sym.as<slang::ast::StatementBlockSymbol>(), checkerInstance);
@@ -1424,7 +1435,8 @@ void SNLSVConstructorImpl::validateLoweringCoverage(
       }
     }
 
-    if (isLoweredInCoverageScope(sym.kind, coverageScope)) {
+    if (isLoweredInCoverageScope(sym.kind, coverageScope) &&
+        !visitCheckers(sym, [](const Symbol&) {})) {
       continue;
     }
 

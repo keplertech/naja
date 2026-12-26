@@ -1705,13 +1705,14 @@ bool SNLSVConstructorImpl::resolveStaticSelectableExpressionBits(
 
   if (stripped->kind == slang::ast::ExpressionKind::ElementSelect) {
     const auto& elementExpr = stripped->as<slang::ast::ElementSelectExpression>();
-    const auto* valueExpr = stripConversions(elementExpr.value());
-    if (!valueExpr) {
-      return false; // LCOV_EXCL_LINE
-    }
+    const auto* valueExpr = getSelectedValue(elementExpr.value());
 
     std::vector<SNLBitNet*> valueBits;
-    if (!resolveStaticSelectableExpressionBits(design, *valueExpr, valueBits) &&
+    if (valueExpr->kind == slang::ast::ExpressionKind::Conversion) {
+      SNLNet* valueNet = nullptr;
+      resolveSelectionBaseBits(design, *valueExpr, valueNet, valueBits);
+      if (valueBits.empty()) return false;
+    } else if (!resolveStaticSelectableExpressionBits(design, *valueExpr, valueBits) &&
         !resolveConstantBaseBits(*valueExpr, valueBits) &&
         !resolveBaseBits(*valueExpr, valueBits)) {
       return false;
@@ -1754,13 +1755,14 @@ bool SNLSVConstructorImpl::resolveStaticSelectableExpressionBits(
 
   if (stripped->kind == slang::ast::ExpressionKind::RangeSelect) {
     const auto& rangeExpr = stripped->as<slang::ast::RangeSelectExpression>();
-    const auto* valueExpr = stripConversions(rangeExpr.value());
-    if (!valueExpr) {
-      return false; // LCOV_EXCL_LINE
-    }
+    const auto* valueExpr = getSelectedValue(rangeExpr.value());
 
     std::vector<SNLBitNet*> valueBits;
-    if (auto valueWidth = getRepresentableExpressionBitWidth(*valueExpr);
+    if (valueExpr->kind == slang::ast::ExpressionKind::Conversion) {
+      SNLNet* valueNet = nullptr;
+      resolveSelectionBaseBits(design, *valueExpr, valueNet, valueBits);
+      if (valueBits.empty()) return false;
+    } else if (auto valueWidth = getRepresentableExpressionBitWidth(*valueExpr);
         valueWidth && *valueWidth > 0 &&
         (valueExpr->kind == slang::ast::ExpressionKind::ElementSelect ||
          valueExpr->kind == slang::ast::ExpressionKind::RangeSelect ||
@@ -1903,15 +1905,15 @@ bool SNLSVConstructorImpl::resolveSelectableExpressionBits(
   const Expression* baseExpr = current;
   while (baseExpr) {
     if (baseExpr->kind == slang::ast::ExpressionKind::ElementSelect) {
-      baseExpr = stripConversions(baseExpr->as<slang::ast::ElementSelectExpression>().value());
+      baseExpr = getSelectedValue(baseExpr->as<slang::ast::ElementSelectExpression>().value());
       continue;
     }
     if (baseExpr->kind == slang::ast::ExpressionKind::RangeSelect) {
-      baseExpr = stripConversions(baseExpr->as<slang::ast::RangeSelectExpression>().value());
+      baseExpr = getSelectedValue(baseExpr->as<slang::ast::RangeSelectExpression>().value());
       continue;
     }
     if (baseExpr->kind == slang::ast::ExpressionKind::MemberAccess) {
-      baseExpr = stripConversions(baseExpr->as<slang::ast::MemberAccessExpression>().value());
+      baseExpr = getSelectedValue(baseExpr->as<slang::ast::MemberAccessExpression>().value());
       continue;
     }
     break;
@@ -4554,7 +4556,7 @@ bool SNLSVConstructorImpl::resolveProceduralReplayEnvBits(
     return false;
   }
 
-  const auto* baseExpr = stripConversions(
+  const auto* baseExpr = getSelectedValue(
     stripped->kind == slang::ast::ExpressionKind::ElementSelect
       ? stripped->as<slang::ast::ElementSelectExpression>().value()
       : stripped->as<slang::ast::RangeSelectExpression>().value());
@@ -4617,6 +4619,15 @@ void SNLSVConstructorImpl::resolveSelectionBaseBits(
   std::vector<SNLBitNet*>& valueBits) {
   valueNet = nullptr;
   valueBits.clear();
+
+  // The cast of an argument, see getSelectedValue(): its bits are counted in
+  // its own type, not in the one of its net.
+  if (valueExpr.kind == slang::ast::ExpressionKind::Conversion) {
+    const auto width = static_cast<size_t>(valueExpr.type->getBitstreamWidth());
+    if (!resolveExpressionBits(design, valueExpr, width, valueBits) || valueBits.size() != width)
+      valueBits.clear();
+    return;
+  }
 
   // Procedural locals are represented by their current replay bits, not by
   // a stable design net. Include flattened unpacked aggregates as well as
