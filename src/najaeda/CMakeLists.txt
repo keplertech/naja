@@ -15,7 +15,20 @@ if(BUILD_NAJA_PYTHON)
     ${PROJECT_SOURCE_DIR}/thirdparty/naja-verilog/src/VerilogTypes.h
     DESTINATION najaeda/sdk/include/naja/verilog)
   install(DIRECTORY ${SPDLOG_DIR}/spdlog ${ARGPARSE_DIR}/argparse
+    DESTINATION najaeda/sdk/include
+    PATTERN "bundled" EXCLUDE
+    PATTERN "tweakme.h" EXCLUDE)
+  install(DIRECTORY "$<TARGET_PROPERTY:fmt::fmt,INTERFACE_INCLUDE_DIRECTORIES>/fmt"
     DESTINATION najaeda/sdk/include)
+  # Native consumers use the wheel's fmt headers with spdlog, without having
+  # to link a separate fmt library.
+  file(READ "${SPDLOG_DIR}/spdlog/tweakme.h" spdlog_tweakme)
+  string(REPLACE "// #define SPDLOG_FMT_EXTERNAL"
+    "#ifndef SPDLOG_FMT_EXTERNAL\n#define SPDLOG_FMT_EXTERNAL\n#endif\n#ifndef FMT_HEADER_ONLY\n#define FMT_HEADER_ONLY\n#endif"
+    spdlog_tweakme "${spdlog_tweakme}")
+  file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/spdlog-tweakme.h" "${spdlog_tweakme}")
+  install(FILES "${CMAKE_CURRENT_BINARY_DIR}/spdlog-tweakme.h"
+    DESTINATION najaeda/sdk/include/spdlog RENAME tweakme.h)
   if(NOT WIN32 AND CMAKE_VERSION VERSION_GREATER_EQUAL 3.24)
     # slang's headers and the definitions it was built with, for a consumer of
     # the elaborated design the SystemVerilog frontend keeps (keepASTLink).

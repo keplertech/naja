@@ -70,7 +70,7 @@ if(MSVC)
   target_compile_options(naja_core PUBLIC /utf-8)
 endif()
 
-target_include_directories(naja_core SYSTEM BEFORE PUBLIC ${Boost_INCLUDE_DIR})
+target_include_directories(naja_core SYSTEM PUBLIC ${Boost_INCLUDE_DIR})
 target_include_directories(naja_core PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}
   ${CMAKE_CURRENT_BINARY_DIR}

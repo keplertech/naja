@@ -5,10 +5,9 @@
 # Mirrors this directory's own CMakeLists.txt: builds the `naja_core`
 # library. See internal/bazel-migration-plan.md (Phase 4, task #15/#18).
 #
-# `naja_fmt` (linked by CMake) is an empty INTERFACE library outside the
-# BUILD_NAJA_PYTHON-on-Windows case (CMakeLists.txt:166-176), so it's
-# skipped here entirely rather than ported. `coverage_config`/
-# `sanitizers_config` are also empty unless CODE_COVERAGE/
+# The spdlog module selects its formatting backend. If it uses fmt, Bazel
+# resolves the same fmt module for both spdlog and slang. `coverage_config`/
+# `sanitizers_config` are empty unless CODE_COVERAGE/
 # ENABLE_SANITIZERS are set, and NAJA_CXX_WARNINGS is never actually
 # defined anywhere in the CMake tree (a no-op variable expansion) --
 # neither is ported either.
