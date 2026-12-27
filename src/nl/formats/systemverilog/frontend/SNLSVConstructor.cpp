@@ -4,6 +4,8 @@
 
 #include "SNLSVConstructorImpl.h"
 
+#include <cmath>
+
 namespace naja::NL {
 
 using namespace svconstructor;
@@ -64,6 +66,66 @@ NLDB* getObjectDB(const NLObject* object) {
     return designObject->getDB();
   }
   return nullptr;
+}
+
+void writePrimitiveString(std::ostream& source, std::string_view value) {
+  source << '"';
+  for (unsigned char c : value) {
+    if (c == '"' || c == '\\') {
+      source << '\\' << char(c);
+    } else if (c < 32 || c == 127) {
+      source << '\\' << char('0' + (c >> 6)) << char('0' + ((c >> 3) & 7)) << char('0' + (c & 7));
+    } else {
+      source << char(c);
+    }
+  }
+  source << '"';
+}
+
+std::string primitiveParameterValue(
+    const SNLParameter& parameter, const slang::ast::ParameterSymbol& symbol) {
+  const auto& value = symbol.getValue();
+  const bool stringValue = value.isString() ||
+      (value.isInteger() && symbol.isImplicitString({}));
+  using Type = SNLParameter::Type;
+  switch (parameter.getType()) {
+    case Type::Binary:
+      if (value.isInteger() && !stringValue) {
+        const auto& bits = value.integer();
+        std::string literal = std::to_string(bits.getBitWidth()) + "'b";
+        for (auto bit = bits.getBitWidth(); bit > 0; --bit) {
+          literal += bits[static_cast<int32_t>(bit - 1)].toChar();
+        }
+        return literal;
+      }
+      break;
+    case Type::Decimal:
+      if (value.isInteger() && !value.integer().hasUnknown() && !stringValue) {
+        return value.integer().toString(slang::LiteralBase::Decimal, false);
+      }
+      if ((value.isReal() && std::isfinite(double(value.real()))) ||
+          (value.isShortReal() && std::isfinite(float(value.shortReal())))) {
+        auto literal = value.toString();
+        if (literal.find_first_of(".eE") == std::string::npos) literal += ".0";
+        return literal;
+      }
+      break;
+    case Type::Boolean:
+      if (stringValue) {
+        const auto text = value.convertToStr();
+        if (text.str() == "TRUE") return "1";
+        if (text.str() == "FALSE") return "0";
+      } else if (value.isInteger()) {
+        if (value.integer() == slang::SVInt(1, 0, false)) return "0";
+        if (value.integer() == slang::SVInt(1, 1, false)) return "1";
+      }
+      break;
+    case Type::String:
+      if (value.isString()) return value.str();
+      break;
+  }
+  throw NLException("SystemVerilog value does not match primitive parameter: " +
+      parameter.getDesign()->getName().getString() + "." + parameter.getName().getString());
 }
 }  // namespace
 
@@ -257,6 +319,7 @@ void SNLSVConstructorImpl::construct(const SNLSVConstructor::Paths& paths) {
   loweredCombinationalBlocks_.clear();
   driver_.reset();
   syntaxTrees_.clear();
+  primitiveTrees_.clear();
   warnings_.clear();
   emittedWarnings_.clear();
   loggedWarningCodes_.clear();
@@ -558,7 +621,33 @@ void SNLSVConstructorImpl::constructWithSlangDriver(const SNLSVConstructor::Path
       return "\\" + value + " ";
     };
     std::ostringstream source;
-    source << "module " << identifier(name) << "(";
+    source << "module " << identifier(name);
+    if (!model->getParameters().empty()) {
+      source << "#(";
+      bool first = true;
+      for (const auto* parameter : model->getParameters()) {
+        if (!first) source << ", ";
+        first = false;
+        const auto type = parameter->getType();
+        source << "parameter ";
+        // SNL stores binary values as literals, without a separate declared width.
+        // Let slang infer the width from each actual instead of resizing it to the default.
+        if (type == SNLParameter::Type::String) source << "string ";
+        source << identifier(parameter->getName().getString());
+        if (!parameter->hasDefaultValue()) continue;
+        source << "= ";
+        const auto value = parameter->getValue();
+        if (type == SNLParameter::Type::String) {
+          writePrimitiveString(source, value);
+        } else if (type == SNLParameter::Type::Boolean && (value == "TRUE" || value == "FALSE")) {
+          writePrimitiveString(source, value);
+        } else {
+          source << value;
+        }
+      }
+      source << ") ";
+    }
+    source << "(";
     bool first = true;
     for (auto* term : model->getTerms()) {
       if (!dynamic_cast<SNLScalarTerm*>(term) && !dynamic_cast<SNLBusTerm*>(term))
@@ -789,7 +878,7 @@ SNLDesign* SNLSVConstructorImpl::buildDesign(const InstanceBodySymbol& body, boo
   if (primitives_) {
     if (auto* primitive = primitives_->find(defName)) {
       SNLHDLPrimitives::validateInterface(primitive);
-      if (!definition.parameters.empty())
+      if (!primitiveTrees_.contains(definition.syntaxTree) && !definition.parameters.empty())
         throw NLException("primitive parameter declarations/overrides are unsupported: " + defName);
       const auto* syntax = definition.getSyntax();
       if (!syntax || syntax->kind != slang::syntax::SyntaxKind::ModuleDeclaration)
@@ -1536,6 +1625,7 @@ void SNLSVConstructorImpl::createInstance(SNLDesign* design, const InstanceSymbo
 #endif
   const auto* canonicalBody = instance.getCanonicalBody();
   auto modelDesign = buildDesign(canonicalBody ? *canonicalBody : instance.body);
+  std::vector<std::pair<SNLParameter*, std::string>> overrides;
   if (modelDesign->isPrimitive() && primitiveTrees_.contains(instance.getDefinition().syntaxTree)) {
     if (const auto* syntax = instance.getSyntax(); syntax &&
         syntax->kind == slang::syntax::SyntaxKind::HierarchicalInstance) {
@@ -1544,12 +1634,38 @@ void SNLSVConstructorImpl::createInstance(SNLDesign* design, const InstanceSymbo
             connection->kind == slang::syntax::SyntaxKind::EmptyPortConnection)
           throw NLException("positional primitive connections require an explicit HDL declaration: " +
               modelDesign->getName().getString());
+      const auto* parent = syntax->parent.get();
+      if (parent && parent->kind == slang::syntax::SyntaxKind::HierarchyInstantiation) {
+        if (const auto* assignment = parent->as<slang::syntax::HierarchyInstantiationSyntax>().parameters) {
+          for (const auto* actual : assignment->parameters) {
+            if (actual->kind != slang::syntax::SyntaxKind::NamedParamAssignment)
+              throw NLException("positional primitive parameter overrides are unsupported: " +
+                  modelDesign->getName().getString());
+            const auto name = std::string(actual->as<slang::syntax::NamedParamAssignmentSyntax>().name.valueText());
+            if (!modelDesign->getParameter(NLName(name)))
+              throw NLException("unknown primitive parameter: " + modelDesign->getName().getString() + "." + name);
+          }
+        }
+      }
+    }
+    // The canonical body may be shared by an instance that used the default.
+    // Read override metadata from this instance's own elaborated parameters.
+    for (const auto* declaration : instance.body.getParameters()) {
+      const auto& symbol = declaration->symbol.as<slang::ast::ParameterSymbol>();
+      if (!symbol.isOverridden()) continue;
+      auto* parameter = modelDesign->getParameter(NLName(std::string(symbol.name)));
+      if (!parameter)
+        throw NLException("unknown primitive parameter: " +
+            modelDesign->getName().getString() + "." + std::string(symbol.name));
+      overrides.emplace_back(parameter, primitiveParameterValue(*parameter, symbol));
     }
   }
   auto inst = SNLInstance::create(
     design,
     modelDesign,
     NLName(getLoweredSymbolName(instance)));
+  for (const auto& [parameter, value] : overrides)
+    SNLInstParameter::create(inst, parameter, value);
   annotateSourceInfo(inst, getSourceRange(instance), true);
   bindLiveASTLink(inst, instance);
   connectInstance(inst, instance);
