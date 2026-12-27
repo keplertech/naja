@@ -16,6 +16,84 @@ class NajaEDAVHDLTest(unittest.TestCase):
     def tearDown(self):
         netlist.reset()
 
+    def test_unbound_package_component(self):
+        from najaeda import naja
+
+        with tempfile.TemporaryDirectory() as directory:
+            package = Path(directory) / "parts.vhd"
+            package.write_text("""
+library ieee;
+use ieee.std_logic_1164.all;
+package parts is
+  constant idle : std_logic := '0';
+  component SourceCell is
+    generic (Mask : bit_vector(3 downto 0) := "1000"; Enable : bit := '1');
+    port (A : in std_logic; B : in std_logic := idle;
+          Y : out std_logic_vector(2 to 3));
+  end component;
+end;
+""", encoding="utf-8")
+            source = Path(directory) / "top.vhd"
+            source.write_text("""
+library ieee;
+use ieee.std_logic_1164.all;
+library cells;
+use cells.parts.all;
+entity top is port(a : in std_logic; q : out std_logic); end;
+architecture rtl of top is
+  signal clocks : std_logic_vector(2 to 3);
+begin
+  first_i: sourcecell generic map(mask => "0011", enable => '0')
+    port map(a => a, y => clocks);
+  second_i: SourceCell generic map("0110") port map(a, open, open);
+  third_i: sourcecell port map(a, open, open);
+  process(clocks(2)) begin
+    if rising_edge(clocks(2)) then q <= a; end if;
+  end process;
+end;
+""", encoding="utf-8")
+            db = naja.NLDB.create(naja.NLUniverse.create())
+            db.loadVHDL(str(package), library="cells")
+            with self.assertRaisesRegex(RuntimeError, "missing entity: sourcecell"):
+                db.loadVHDL(str(source), library="work")
+            report = Path(directory) / "warnings.log"
+            top = db.loadVHDL(files=[str(source)], library="work", blackbox_unknown_components=True,
+                              diagnostics_report_path=str(report))
+            first = top.getInstance("first_i")
+            model = first.getModel()
+            self.assertTrue(model.isBlackBox())
+            self.assertTrue(model.isLeaf())
+            self.assertEqual(model.getName(), "SourceCell")
+            self.assertEqual(model.getLibrary().getName(), "cells")
+            self.assertEqual((model.getTerm("Y").getMSB(), model.getTerm("Y").getLSB()), (2, 3))
+            self.assertEqual(first.getInstTerm(model.getTerm("Y").getBusTermBit(2)).getNet(),
+                             top.getNet("clocks").getBit(2))
+            self.assertEqual({p.getName(): p.getValue() for p in model.getParameters()},
+                             {"Mask": "4'b1000", "Enable": "1'b1"})
+            for name, expected in (("first_i", {"Mask": "4'b0011", "Enable": "1'b0"}),
+                                   ("second_i", {"Mask": "4'b0110"}), ("third_i", {})):
+                instance = top.getInstance(name)
+                self.assertEqual(instance.getModel(), model)
+                self.assertEqual({p.getName(): p.getValue() for p in instance.getInstParameters()}, expected)
+                self.assertTrue(instance.getInstTerm(model.getTerm("B")).getNet().isConstant0())
+            self.assertNotIn("undriven", report.read_text().lower())
+            with self.assertRaisesRegex(RuntimeError, "missing entity: sourcecell"):
+                db.loadVHDL(str(source), library="work", diagnostics_report_path=None)
+
+    def test_unbound_local_component(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "top.vhd"
+            source.write_text("""
+entity top is port(a : in bit; y : out bit); end;
+architecture rtl of top is
+  component device is port(x : in bit; z : out bit); end component;
+begin
+  u: device port map(a, y);
+end;
+""", encoding="utf-8")
+            top = netlist.load_vhdl(source, blackbox_unknown_components=True, diagnostics_report_path=None)
+            self.assertTrue(top.get_child_instance("u").is_blackbox())
+
     def test_component_generic_defaults(self):
         from najaeda import naja
 

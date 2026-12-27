@@ -359,7 +359,7 @@ SNLDesign* VHDLConstructor::constructInputs(
         warn(code, message, compilationMap.reference(span).range);
       };
       design = constructVHDLRTL(library_, all.syntax, selected, compilation, libraries, compilationMap,
-          warnRTL, intentSession, progress_ ? &progress_ : nullptr);
+          warnRTL, intentSession, progress_ ? &progress_ : nullptr, options_.blackboxUnknownComponents);
     } catch (const VHDLRTLException& exception) {
       const auto offset = exception.span.start.offset;
       size_t start = 0;

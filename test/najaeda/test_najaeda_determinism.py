@@ -575,8 +575,20 @@ def worker(kind, source, output, run):
             obj.addAttribute(naja.SNLAttribute("tag", "23"))
             obj.addAttribute(naja.SNLAttribute("tag", 23))
             obj.addAttribute(naja.SNLAttribute("marker"))
-    elif kind in ("vhd", "vhd_intent", "vhd_lowered"):
-        db.loadVHDL(source, top="top", diagnostics_report_path=None, keep_ast_link=kind == "vhd_intent")
+    elif kind in ("vhd", "vhd_intent", "vhd_lowered", "vhd_blackbox"):
+        db.loadVHDL(source, top="top", diagnostics_report_path=None, keep_ast_link=kind == "vhd_intent",
+                    blackbox_unknown_components=kind == "vhd_blackbox")
+        if kind == "vhd_blackbox":
+            top = universe.getTopDesign()
+            first = top.getInstance("first_i")
+            second = top.getInstance("second_i")
+            model = first.getModel()
+            assert model.isAutoBlackBox() and second.getModel() == model
+            assert not model.getParameter("Count").hasDefaultValue()
+            assert model.getParameter("Offset").getValue() == "3"
+            assert first.getInstParameter("Count").getValue() == "2"
+            assert second.getInstParameter("Count").getValue() == "5"
+            assert second.getInstParameter("Offset").getValue() == "6"
         if kind == "vhd_lowered":
             top = universe.getTopDesign()
             assert top.lowerArithmetic() == 3
@@ -865,6 +877,20 @@ library (timing_cells) {
     def test_liberty_vhdl(self):
         from test_najaeda_hdl_primitives import LIBERTY, VHDL_COMPONENT
         self.check_determinism("vhd_liberty", VHDL_COMPONENT, {"cells.lib": LIBERTY})
+
+    def test_vhdl_blackbox_components(self):
+        self.check_determinism("vhd_blackbox", """
+entity top is port(a : in bit; y : out bit_vector(0 to 1)); end;
+architecture rtl of top is
+  component Cell is
+    generic (Count : positive; Offset : natural := Count + 1; Flag : boolean := false);
+    port (I : in bit; J : in bit := '1'; O : out bit);
+  end component;
+begin
+  first_i: cell generic map(2) port map(a, open, y(0));
+  second_i: cell generic map(Count => 5, Flag => true) port map(I => a, O => y(1));
+end;
+""")
 
     def test_vhdl_primitive_generics(self):
         from test_najaeda_hdl_primitives import LIBERTY, VHDL_PRIMITIVE_GENERICS
