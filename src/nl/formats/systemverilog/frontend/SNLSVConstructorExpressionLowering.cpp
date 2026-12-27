@@ -377,6 +377,34 @@ bool SNLSVConstructorImpl::tryResolveExpressionBits(
   if (stripped->kind == slang::ast::ExpressionKind::Call) {
     const auto& callExpr = stripped->as<slang::ast::CallExpression>();
     const auto subroutineName = callExpr.getSubroutineName();
+    if (subroutineName == "$rose" || subroutineName == "$fell" ||
+        subroutineName == "$stable" || subroutineName == "$changed" ||
+        subroutineName == "$past" || subroutineName == "$sampled") {
+      return resolveSampledValueFunctionBits(design, callExpr, targetWidth, bits);
+    }
+    if (subroutineName == "$inferred_disable") {
+      // IEEE 1800-2017, 16.14.7 and 17.4: as the default value of an argument
+      // of a checker, the condition of the default disable declaration in
+      // force where the checker is instantiated, or 0 without one.
+      const auto reader = inferredDisableReaders_.find(stripped);
+      if (reader == inferredDisableReaders_.end() || !reader->second->parentInstance) {
+        return false;
+      }
+      const auto* outside = reader->second->parentInstance->getParentScope();
+      const auto* condition = outside ? compilation_->getDefaultDisable(*outside) : nullptr;
+      auto* const0 = static_cast<SNLBitNet*>(getConstNet(design, false));
+      auto* disabled = const0;
+      if (condition) {
+        disabled = resolveConditionNet(design, *condition, "inferred_disable",
+          getSourceRange(*condition));
+        if (!disabled) {
+          return false;
+        }
+      }
+      bits.assign(targetWidth, const0);
+      bits.front() = disabled;
+      return true;
+    }
     const bool isSignedCast =
       (subroutineName == "$signed" || subroutineName == "signed");
     const bool isUnsignedCast =
@@ -467,6 +495,88 @@ bool SNLSVConstructorImpl::tryResolveExpressionBits(
         addendBits[0] = argBit;
         std::vector<SNLBitNet*> sumBits;
         if (!addBitVectors(design, accBits, addendBits, sumBits, getSourceRange(*stripped))) {
+          return false; // LCOV_EXCL_LINE
+        }
+        accBits = std::move(sumBits);
+      }
+      bits = std::move(accBits);
+      resizeBitsToWidth(bits, targetWidth, const0);
+      return true;
+    }
+
+    if (subroutineName == "$onehot" || subroutineName == "$onehot0" ||
+        subroutineName == "$isunknown" || subroutineName == "$countbits") {
+      // IEEE 1800-2017, 20.9: $countbits counts the bits that are equal to
+      // the low bit of one of its control arguments; $onehot has one bit at
+      // 1, $onehot0 at most one, and $isunknown a bit at x or z. A bit of
+      // the netlist is 0 or 1, so a control bit at x or z counts nothing.
+      auto args = callExpr.arguments();
+      if (args.empty() || !args[0]) {
+        return false; // LCOV_EXCL_LINE
+      }
+      auto argWidth = getIntegralExpressionBitWidth(*args[0]);
+      if (!argWidth || !*argWidth) {
+        return false;
+      }
+      std::vector<SNLBitNet*> argBits;
+      if (!resolveExpressionBits(design, *args[0], *argWidth, argBits) ||
+          argBits.size() != *argWidth) {
+        return false;
+      }
+      const auto source = getSourceRange(*stripped);
+      auto* const0 = static_cast<SNLBitNet*>(getConstNet(design, false));
+      if (subroutineName == "$isunknown") {
+        bits.assign(targetWidth, const0);
+        return true;
+      }
+      if (subroutineName != "$countbits") {
+        SNLBitNet* one = const0;
+        SNLBitNet* several = const0;
+        for (auto* argBit : argBits) {
+          auto* both = combineConditionAnd(design, one, argBit, source);
+          several = both ? combineConditionOr(design, several, both, source) : nullptr;
+          one = combineConditionOr(design, one, argBit, source);
+          if (!several || !one) {
+            return false; // LCOV_EXCL_LINE
+          }
+        }
+        auto* none = negateCondition(design, several, source);
+        auto* result = none && subroutineName == "$onehot"
+          ? combineConditionAnd(design, one, none, source)
+          : none;
+        if (!result) {
+          return false; // LCOV_EXCL_LINE
+        }
+        bits.assign(targetWidth, const0);
+        bits.front() = result;
+        return true;
+      }
+      bool countOnes = false;
+      bool countZeros = false;
+      for (size_t i = 1; i < args.size(); ++i) {
+        const auto* control = args[i] ? stripConversions(*args[i]) : nullptr;
+        slang::logic_t low;
+        if (control && control->kind == slang::ast::ExpressionKind::UnbasedUnsizedIntegerLiteral) {
+          low = control->as<slang::ast::UnbasedUnsizedIntegerLiteral>().getLiteralValue();
+        } else if (control && control->kind == slang::ast::ExpressionKind::IntegerLiteral) {
+          low = control->as<slang::ast::IntegerLiteral>().getValue()[0];
+        } else {
+          return false;
+        }
+        if (!low.isUnknown()) {
+          (low.value == 1 ? countOnes : countZeros) = true;
+        }
+      }
+      const auto sumWidth = std::bit_width(argBits.size());
+      std::vector<SNLBitNet*> accBits(sumWidth, const0);
+      for (auto* argBit : argBits) {
+        std::vector<SNLBitNet*> addendBits(sumWidth, const0);
+        addendBits[0] = countOnes && countZeros ? static_cast<SNLBitNet*>(getConstNet(design, true))
+                        : countOnes ? argBit
+                        : countZeros ? negateCondition(design, argBit, source)
+                        : const0;
+        std::vector<SNLBitNet*> sumBits;
+        if (!addendBits[0] || !addBitVectors(design, accBits, addendBits, sumBits, source)) {
           return false; // LCOV_EXCL_LINE
         }
         accBits = std::move(sumBits);
@@ -2530,6 +2640,150 @@ bool SNLSVConstructorImpl::createBitwiseGateAssign(
     setFailureReason("failed to create word bitwise gate");
     return false;
   }
+  return true;
+}
+
+bool SNLSVConstructorImpl::resolveSampledValueFunctionBits(
+  SNLDesign* design,
+  const slang::ast::CallExpression& call,
+  size_t targetWidth,
+  std::vector<SNLBitNet*>& bits) {
+  const auto name = call.getSubroutineName();
+  const auto args = call.arguments();
+  if (!sampledValueClock_ || args.empty() || !args[0]) {
+    return false;
+  }
+  const auto given = [&](size_t index) {
+    return index < args.size() && args[index] &&
+      args[index]->kind != slang::ast::ExpressionKind::EmptyArgument;
+  };
+  int64_t ticks = 1;
+  if (name == "$past" && given(1) &&
+      (!getConstantInt64(*args[1], ticks) || ticks < 1 || ticks > 1024)) {
+    return false;
+  }
+  for (size_t index = name == "$past" ? 2 : 1; index < args.size(); ++index) {
+    if (given(index)) {
+      return false;
+    }
+  }
+  // The argument: a variable or a net, or a part of one.
+  const Expression* root = args[0];
+  bool whole = true;
+  for (;;) {
+    if (root->kind == slang::ast::ExpressionKind::ElementSelect) {
+      root = &root->as<slang::ast::ElementSelectExpression>().value();
+    } else if (root->kind == slang::ast::ExpressionKind::RangeSelect) {
+      root = &root->as<slang::ast::RangeSelectExpression>().value();
+    } else if (root->kind == slang::ast::ExpressionKind::MemberAccess) {
+      root = &root->as<slang::ast::MemberAccessExpression>().value();
+    } else {
+      break;
+    }
+    whole = false;
+  }
+  if (!slang::ast::ValueExpressionBase::isKind(root->kind)) {
+    return false;
+  }
+  const auto& symbol = root->as<slang::ast::ValueExpressionBase>().symbol;
+  if (symbol.kind != SymbolKind::Variable && symbol.kind != SymbolKind::Net) {
+    return false;
+  }
+  const auto width = getIntegralExpressionBitWidth(*args[0]);
+  if (!width || !*width) {
+    return false;
+  }
+  // The default sampled value, bit 0 first: the value of the declaration of
+  // a static variable, or else that of the type.
+  std::string defaults(*width, args[0]->type->isFourState() ? 'x' : '0');
+  if (symbol.kind == SymbolKind::Variable) {
+    const auto& variable = symbol.as<slang::ast::VariableSymbol>();
+    if (variable.lifetime != slang::ast::VariableLifetime::Static) {
+      return false;
+    }
+    if (const auto* initializer = variable.getInitializer()) {
+      int64_t value = 0;
+      if (!whole || *width > 63 || !getConstantInt64(*initializer, value)) {
+        return false;
+      }
+      for (size_t bit = 0; bit < *width; ++bit) {
+        defaults[bit] = (value >> bit) & 1 ? '1' : '0';
+      }
+    }
+  }
+  // The sampled value is the one before the time step: not what the block
+  // has assigned so far.
+  std::vector<SNLBitNet*> sampled;
+  {
+    const auto* savedLHS = std::exchange(activeProceduralReplayLHS_, nullptr);
+    const auto* savedBits = std::exchange(activeProceduralReplayBits_, nullptr);
+    auto* savedEnv = std::exchange(activeProceduralReplayEnv_, nullptr);
+    const bool resolved = resolveExpressionBits(design, *args[0], *width, sampled);
+    activeProceduralReplayLHS_ = savedLHS;
+    activeProceduralReplayBits_ = savedBits;
+    activeProceduralReplayEnv_ = savedEnv;
+    if (!resolved || sampled.size() != *width) {
+      return false;
+    }
+  }
+  const auto source = getSourceRange(call);
+  auto* const0 = static_cast<SNLBitNet*>(getConstNet(design, false));
+  auto* const1 = static_cast<SNLBitNet*>(getConstNet(design, true));
+  // A register on the clock that loads `data` and starts with `start`: any
+  // value for x.
+  SNLBitNet* clock = nullptr;
+  const auto held = [&](SNLBitNet* data, char start) {
+    if (!clock) {
+      clock = sampledValueClockFalls_
+        ? createNotBitGate(design, sampledValueClock_, source) : sampledValueClock_;
+    }
+    auto* output = SNLScalarNet::create(design);
+    if (start != 'x') {
+      dffInitDigitByOutputBit_[output] = DFFInitBit {start};
+    }
+    createDFFInstance(design, clock, data, output, source);
+    return static_cast<SNLBitNet*>(output);
+  };
+  if (name == "$sampled") {
+    bits = std::move(sampled);
+  } else if (name == "$past") {
+    bits = std::move(sampled);
+    for (int64_t tick = 0; tick < ticks; ++tick) {
+      for (size_t bit = 0; bit < bits.size(); ++bit) {
+        bits[bit] = held(bits[bit], defaults[bit]);
+      }
+    }
+  } else if (name == "$rose" || name == "$fell") {
+    // A change to 1 from 0, x or z, and to 0 from 1, x or z.
+    const bool rose = name == "$rose";
+    auto* before = held(sampled.front(), rose ? (defaults.front() == '1' ? '1' : '0')
+                                              : (defaults.front() == '0' ? '0' : '1'));
+    auto* result = rose
+      ? combineConditionAnd(design, sampled.front(), negateCondition(design, before, source), source)
+      : combineConditionAnd(design, negateCondition(design, sampled.front(), source), before, source);
+    if (!result) {
+      return false; // LCOV_EXCL_LINE
+    }
+    bits.assign(1, result);
+  } else {
+    // A value of 0 and 1 bits differs from a default with an x or a z.
+    std::vector<SNLBitNet*> before;
+    bool unknown = false;
+    for (size_t bit = 0; bit < sampled.size(); ++bit) {
+      unknown = unknown || defaults[bit] == 'x';
+      before.push_back(held(sampled[bit], defaults[bit] == 'x' ? '0' : defaults[bit]));
+    }
+    auto* stable = buildBitVectorEqualityBit(design, sampled, before, source);
+    if (stable && unknown) {
+      stable = combineConditionAnd(design, stable, held(const1, '0'), source);
+    }
+    auto* result = stable && name == "$changed" ? negateCondition(design, stable, source) : stable;
+    if (!result) {
+      return false; // LCOV_EXCL_LINE
+    }
+    bits.assign(1, result);
+  }
+  resizeBitsToWidth(bits, targetWidth, const0);
   return true;
 }
 

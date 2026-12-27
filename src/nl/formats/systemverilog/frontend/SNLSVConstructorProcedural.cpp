@@ -116,8 +116,7 @@ bool SNLSVConstructorImpl::isDiscardedInputOnlyFunctionCall(const Expression& ex
     return false; // LCOV_EXCL_LINE
   }
   const auto* subroutine = std::get<0>(callExpr.subroutine);
-  if (!subroutine ||
-      subroutine->subroutineKind != slang::ast::SubroutineKind::Function) {
+  if (!subroutine || !returnsAtOnce(*subroutine)) {
     return false;
   }
   auto formalArgs = subroutine->getArguments();
@@ -495,11 +494,34 @@ const Statement& SNLSVConstructorImpl::getBlockBody(
   return *known->second;
 }
 
+bool SNLSVConstructorImpl::returnsAtOnce(const slang::ast::SubroutineSymbol& subroutine) const {
+  if (subroutine.subroutineKind == slang::ast::SubroutineKind::Function) return true;
+  const auto known = returnsAtOnce_.find(&subroutine);
+  if (known != returnsAtOnce_.end()) return known->second;
+  // A task that calls itself is given up by runInPlace().
+  returnsAtOnce_[&subroutine] = true;
+  bool waits = false;
+  subroutine.getBody().visit(slang::ast::makeVisitor(
+    [&](auto&, const slang::ast::TimedStatement&) { waits = true; },
+    [&](auto&, const slang::ast::WaitStatement&) { waits = true; },
+    [&](auto&, const slang::ast::WaitForkStatement&) { waits = true; },
+    [&](auto&, const slang::ast::WaitOrderStatement&) { waits = true; },
+    [&](auto&, const slang::ast::EventTriggerStatement&) { waits = true; },
+    [&](auto& self, const slang::ast::BlockStatement& block) {
+      waits = waits || block.blockKind != slang::ast::StatementBlockKind::Sequential;
+      self.visitDefault(block);
+    },
+    [&](auto& self, const slang::ast::CallExpression& call) {
+      waits = waits || (!call.isSystemCall() && !returnsAtOnce(*std::get<0>(call.subroutine)));
+      self.visitDefault(call);
+    }));
+  return returnsAtOnce_[&subroutine] = !waits;
+}
+
 bool SNLSVConstructorImpl::isWritingCall(const slang::ast::CallExpression& call) const {
   if (call.isSystemCall()) return false;
   const auto& subroutine = *std::get<0>(call.subroutine);
-  return subroutine.subroutineKind == slang::ast::SubroutineKind::Function &&
-    !subroutine.hasOutputArgs() && writesOutside(subroutine);
+  return returnsAtOnce(subroutine) && !subroutine.hasOutputArgs() && writesOutside(subroutine);
 }
 
 bool SNLSVConstructorImpl::hasWritingCall(const Expression& expr) const {
@@ -1891,6 +1913,73 @@ const Statement* SNLSVConstructorImpl::runWithConditionalEvent(
     choose(*conditional.iffCondition, *runUnderControl(stmt, control.expr, !level), nullptr));
 }
 
+void SNLSVConstructorImpl::noteInferredDisable(
+  const slang::ast::CheckerInstanceBodySymbol& body) const {
+  if (!inferredDisableNoted_.insert(&body).second) return;
+  body.visit(slang::ast::makeVisitor(
+    [&](auto& self, const slang::ast::CallExpression& call) {
+      if (call.isSystemCall() && call.getSubroutineName() == "$inferred_disable") {
+        const auto* declared = &std::get<1>(call.subroutine).scope->asSymbol();
+        if (declared == &body || declared == &body.checker)
+          inferredDisableReaders_.emplace(&call, &body);
+      }
+      self.visitDefault(call);
+    }));
+}
+
+const slang::ast::SignalEventControl* SNLSVConstructorImpl::getInferredClockingEvent(
+  const slang::ast::SignalEventControl& event, const slang::ast::Scope* from) const {
+  if (event.edge != slang::ast::EdgeKind::None || event.iffCondition ||
+      event.expr.kind != slang::ast::ExpressionKind::Call)
+    return nullptr;
+  const auto& call = event.expr.as<slang::ast::CallExpression>();
+  if (!call.isSystemCall() || call.getSubroutineName() != "$inferred_clock") return nullptr;
+  // The instance of the checker whose declaration has the call.
+  const auto* declared = &std::get<1>(call.subroutine).scope->asSymbol();
+  const slang::ast::CheckerInstanceBodySymbol* checker = nullptr;
+  for (const auto* scope = from; scope && !checker;
+       scope = scope->asSymbol().getHierarchicalParent()) {
+    if (scope->asSymbol().kind != SymbolKind::CheckerInstanceBody) continue;
+    const auto& body = scope->asSymbol().as<slang::ast::CheckerInstanceBodySymbol>();
+    if (&scope->asSymbol() == declared || &body.checker == declared) checker = &body;
+  }
+  if (!checker || !checker->parentInstance) return nullptr;
+  const auto* outside = checker->parentInstance->getParentScope();
+  const TimingControl* found = nullptr;
+  if (checker->isProcedural) {
+    for (const auto* around = outside; around && !found;
+         around = around->asSymbol().getParentScope()) {
+      for (const auto& block : around->membersOfType<slang::ast::ProceduralBlockSymbol>()) {
+        bool holds = false;
+        block.getBody().visit(slang::ast::makeVisitor(
+          [&](auto& self, const slang::ast::ProceduralCheckerStatement& statement) {
+            for (const auto* held : statement.instances)
+              holds = holds || held == checker->parentInstance;
+            self.visitDefault(statement);
+          }));
+        if (!holds) continue;
+        if (block.getBody().kind == slang::ast::StatementKind::Timed)
+          found = &block.getBody().as<slang::ast::TimedStatement>().timing;
+        break;
+      }
+      if (around->asSymbol().kind == SymbolKind::InstanceBody ||
+          around->asSymbol().kind == SymbolKind::CheckerInstanceBody)
+        break;
+    }
+  } else if (outside) {
+    if (const auto* clocking = compilation_->getDefaultClocking(*outside);
+        clocking && clocking->kind == SymbolKind::ClockingBlock)
+      found = &clocking->as<slang::ast::ClockingBlockSymbol>().getEvent();
+  }
+  if (!found || found->kind != slang::ast::TimingControlKind::SignalEvent) return nullptr;
+  const auto& inferred = found->as<slang::ast::SignalEventControl>();
+  // The event found can be the inferred one of a checker around.
+  if (inferred.expr.kind == slang::ast::ExpressionKind::Call &&
+      inferred.expr.as<slang::ast::CallExpression>().getSubroutineName() == "$inferred_clock")
+    return getInferredClockingEvent(inferred, outside);
+  return &inferred;
+}
+
 const slang::ast::TimedStatement* SNLSVConstructorImpl::resolveEventControl(
   const slang::ast::TimedStatement& timed) {
   const auto [resolved, isNew] = resolvedEventControls_.emplace(&timed, &timed);
@@ -1911,6 +2000,23 @@ const slang::ast::TimedStatement* SNLSVConstructorImpl::resolveEventControl(
   }
   if (timing.kind == slang::ast::TimingControlKind::SignalEvent) {
     const auto* event = &timing.as<slang::ast::SignalEventControl>();
+    if (event->edge == slang::ast::EdgeKind::None &&
+        event->expr.kind == slang::ast::ExpressionKind::Call) {
+      // The block of the statement tells the instance of the checker.
+      const slang::ast::Scope* from = nullptr;
+      for (const auto& [block, body] : blockBodies_) {
+        bool holds = false;
+        body->visit(slang::ast::makeVisitor(
+          [&](auto& self, const slang::ast::TimedStatement& other) {
+            holds = holds || &other == &timed;
+            self.visitDefault(other);
+          }));
+        if (!holds) continue;
+        from = block->getParentScope();
+        break;
+      }
+      if (const auto* inferred = getInferredClockingEvent(*event, from)) event = inferred;
+    }
     if (const auto* clocking = getWaitedClockingBlock(*event)) {
       const auto edge = getClockingEdge(*clocking);
       if (!edge) {
@@ -1938,7 +2044,7 @@ const slang::ast::TimedStatement* SNLSVConstructorImpl::resolveEventControl(
         nullptr,
         timed.stmt.sourceRange);
     }
-    if (body != &timed.stmt || waited)
+    if (body != &timed.stmt || waited || event != &timing)
       resolved->second = nodes.emplace<slang::ast::TimedStatement>(
         *event, *body, timed.sourceRange);
   } else if (timing.kind == slang::ast::TimingControlKind::EventList) {

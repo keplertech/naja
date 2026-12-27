@@ -35310,7 +35310,7 @@ module top(input logic clk, d, input logic [5:0] a, output logic q);
     }
   }
 
-  const char* refused[] = {"posedge $onehot(a)", "negedge outside(a[0])"};
+  const char* refused[] = {"posedge $countbits(a, d)", "negedge outside(a[0])"};
   for (size_t n = 0; n < std::size(refused); ++n) {
     SCOPED_TRACE(refused[n]);
     auto* library = NLLibrary::create(library_->getDB(), NLName("NOCLOCK" + std::to_string(n)));
@@ -35334,14 +35334,14 @@ module top(input logic clk, rst, d, input logic [3:0] v, output logic q);
   always_ff @(posedge clk)
 )";
   const char* refused[] = {
-      "if (rst) q <= 0; else if ($onehot(v)) q <= 1;",
-      "if (rst) q <= 0; else if ($isunknown(v)) q <= 1;",
-      "if (rst) q <= 0; else if ($past(d)) q <= 1;",
+      "if (rst) q <= 0; else if ($countbits(v, d)) q <= 1;",
+      "if (rst) q <= 0; else if ($rose(d, @(negedge clk))) q <= 1;",
+      "if (rst) q <= 0; else if ($past(d, 1, rst)) q <= 1;",
       "if (rst) q <= 0; else if (outside(d)) q <= 1;",
-      "if (rst) q <= 0; else if (!$onehot(v)) q <= 1;",
-      "if (rst) q <= 0; else if (d && $onehot(v)) q <= 1;",
-      "if (rst) q <= 0; else if ($onehot(v) || d) q <= 1;",
-      "if ($onehot(v)) q <= 0; else q <= d;"};
+      "if (rst) q <= 0; else if (!$countbits(v, d)) q <= 1;",
+      "if (rst) q <= 0; else if (d && $countbits(v, d)) q <= 1;",
+      "if (rst) q <= 0; else if ($countbits(v, d) || d) q <= 1;",
+      "if ($countbits(v, d)) q <= 0; else q <= d;"};
   for (size_t n = 0; n < std::size(refused); ++n) {
     SCOPED_TRACE(refused[n]);
     auto* library = NLLibrary::create(library_->getDB(), NLName("NOCALL" + std::to_string(n)));
@@ -35357,8 +35357,9 @@ module top(input logic clk, rst, d, input logic [3:0] v, output logic q);
   const char* kept[] = {
       "if (rst) q <= 0; else if (any(v)) q <= 1;",
       "if (rst) q <= 0; else if ($countones(v) == 1) q <= 1;",
-      "if (rst) q <= 0; else if (1'b0 && $onehot(v)) q <= 1;",
-      "begin q <= d; if ($onehot(v)) $display(\"one\"); end"};
+      "if (rst) q <= 0; else if ($onehot(v) && !$isunknown(v) && $past(d)) q <= 1;",
+      "if (rst) q <= 0; else if (1'b0 && $countbits(v, d)) q <= 1;",
+      "begin q <= d; if ($countbits(v, d)) $display(\"one\"); end"};
   for (size_t n = 0; n < std::size(kept); ++n) {
     SCOPED_TRACE(kept[n]);
     auto* library = NLLibrary::create(library_->getDB(), NLName("CALL" + std::to_string(n)));
@@ -44148,7 +44149,7 @@ TEST_F(SNLSVConstructorTestSimple, priorityLoopReturnUnsupportedArgumentsAndBoun
       "for (int i = 0; i < " +
       (std::string(variant) == "dynamic_bound" ? "n" : "4") +
       "; i++) if (v[i]) return " +
-      (std::string(variant) == "unsupported_return" ? "$countbits(v, 1'b0)" : "1'b1") + ";\n"
+      (std::string(variant) == "unsupported_return" ? "$countbits(v, |v)" : "1'b1") + ";\n"
       "return 1'b0; endfunction\nassign y = f(" +
       (std::string(variant) == "unresolved_argument" ? "a ** a" : "a") +
       (std::string(variant) == "const_ref" ? "" :
@@ -44340,7 +44341,7 @@ TEST_F(SNLSVConstructorTestSimple, rejectReturnOnlyFunctionExpressionCoverage) {
 module top(input logic [3:0] a, output wire [3:0] y);
   function automatic logic [3:0] f(input logic [3:0] v);
     if (v[0]) return 4'b0011;
-    return $countbits(v, 1'b0);
+    return $countbits(v, |v);
   endfunction
   assign y = f(a);
 endmodule
@@ -44356,7 +44357,7 @@ TEST_F(SNLSVConstructorTestSimple, rejectContinuousStreamingRHSCoverage) {
   const auto path = directory / "top.sv";
   std::ofstream(path) << R"sv(
 module top(input logic [3:0] a, output wire [3:0] y);
-  assign {>>{y}} = $countbits(a, 1'b0);
+  assign {>>{y}} = $countbits(a, |a);
 endmodule
 )sv";
   SNLSVConstructor constructor(library_);
@@ -44529,11 +44530,11 @@ INSTANTIATE_TEST_SUITE_P(
 
 TEST_F(SNLSVConstructorTestSimple, proceduralConcatResolutionFailuresCoverage) {
   const std::vector<std::pair<std::string, std::string>> cases {
-    {"rhs", "hi=0; lo=0; {hi,lo}=$countbits(a, 1'b0);"},
-    {"selector", "hi=0; lo=0; {hi[$countbits(a, 1'b0)],lo[0]}=a[1:0];"},
+    {"rhs", "hi=0; lo=0; {hi,lo}=$countbits(a, |a);"},
+    {"selector", "hi=0; lo=0; {hi[$countbits(a, |a)],lo[0]}=a[1:0];"},
     // Track lo first, then reach the failing hi selector while replaying lo's
     // dependency, before lowering hi as its own tracked target.
-    {"replay_selector", "lo=0; hi=0; {hi[$countbits(a, 1'b0)],lo[0]}=a[1:0]; lo=hi;"}
+    {"replay_selector", "lo=0; hi=0; {hi[$countbits(a, |a)],lo[0]}=a[1:0]; lo=hi;"}
   };
   for (const auto& [name, body] : cases) {
     SCOPED_TRACE(name);
@@ -45089,8 +45090,8 @@ endmodule
 
 TEST_F(SNLSVConstructorTestSimple, nestedPackedWriteFailuresCoverage) {
   const std::vector<std::pair<std::string, std::string>> cases {
-    {"outer_index", "q[$countbits(row, 1'b0)][col] <= data;"},
-    {"inner_index", "q[row][$countbits(col, 1'b0)] <= data;"}
+    {"outer_index", "q[$countbits(row, |row)][col] <= data;"},
+    {"inner_index", "q[row][$countbits(col, |col)] <= data;"}
   };
   for (const auto& [name, assignment] : cases) {
     SCOPED_TRACE(name);
@@ -47564,7 +47565,7 @@ TEST_F(SNLSVConstructorTestSimple, unreadLocalDoesNotHideUnsupportedSystemCall) 
 module top(input [3:0] a, output logic [3:0] y);
   always_comb begin
     logic [3:0] temporary;
-    temporary = $countbits(a, 1'b0);
+    temporary = $countbits(a, |a);
     y = a;
   end
 endmodule
@@ -47581,7 +47582,7 @@ module top(input [3:0] a, output logic [3:0] y);
   endfunction
   always_comb begin
     y = '0;
-    copy(a[0], y[$countbits(a, 1'b0)]);
+    copy(a[0], y[$countbits(a, |a)]);
   end
 endmodule
 )");
@@ -47650,7 +47651,7 @@ module top(input [3:0] a, output logic [3:0] y);
   endfunction
   always_comb begin
     y = '0;
-    copy(a[0], y[$countbits(a, 1'b0)]);
+    copy(a[0], y[$countbits(a, |a)]);
   end
 endmodule
 )");
@@ -48681,4 +48682,173 @@ TEST_F(SNLSVConstructorTestSimple, blocksOnTwoEdges) {
     SNLSVConstructor constructor(library_);
     expectUnsupportedConstruct(constructor, writeSVTestFile(top, text(top, body)), {reason});
   }
+}
+
+// IEEE 1800-2017, 20.9: the functions that count bits, in the code of the
+// design. A bit of the netlist is 0 or 1: none is unknown, and a control bit
+// at x counts nothing.
+TEST_F(SNLSVConstructorTestSimple, bitCountFunctionsInTheCodeOfTheDesign) {
+  const auto source = writeSVTestFile("bit_counts", R"(
+module bit_counts(input logic [3:0] a, output logic one, output logic most,
+                  output logic none, output logic [2:0] zeros,
+                  output logic [2:0] either, output logic [2:0] hidden);
+  assign one = $onehot(a);
+  always_comb most = $onehot0(a);
+  assign none = $isunknown(a);
+  assign zeros = $countbits(a, '0);
+  assign either = $countbits(a, 1'b1, '0);
+  assign hidden = $countbits(a, 'x, 'z);
+endmodule
+)");
+  SNLSVConstructor(library_).construct(source);
+  auto* top = library_->getSNLDesign(NLName("bit_counts"));
+  ASSERT_NE(nullptr, top);
+  const auto bit = [&](const char* name, unsigned input) {
+    return evaluateFunctionResultBit(top, top->getScalarTerm(NLName(name))->getNet(), input);
+  };
+  const auto word = [&](const char* name, unsigned input) {
+    unsigned value = 0;
+    for (auto* term : top->getBusTerm(NLName(name))->getBusBits())
+      value |= unsigned(evaluateFunctionResultBit(top, term->getNet(), input)) << term->getBit();
+    return value;
+  };
+  for (unsigned input = 0; input < 16; ++input) {
+    SCOPED_TRACE(input);
+    const unsigned ones = std::popcount(input);
+    EXPECT_EQ(ones == 1, bit("one", input));
+    EXPECT_EQ(ones <= 1, bit("most", input));
+    EXPECT_FALSE(bit("none", input));
+    EXPECT_EQ(4 - ones, word("zeros", input));
+    EXPECT_EQ(4u, word("either", input));
+    EXPECT_EQ(0u, word("hidden", input));
+  }
+  SNLSVConstructor constructor(library_);
+  expectUnsupportedConstruct(constructor, writeSVTestFile("bit_counts_refused", R"(
+module bit_counts_refused(input logic [3:0] a, input logic b, output logic [2:0] y);
+  assign y = $countbits(a, b);
+endmodule
+)"), {"Unsupported RHS in continuous assign"});
+}
+
+// IEEE 1800-2017, 13.3: a task without a statement that waits returns in the
+// time step of its call, so its statements run where it is called.
+TEST_F(SNLSVConstructorTestSimple, taskWithoutAWaitRunsWhereItIsCalled) {
+  const auto source = writeSVTestFile("task_in_place", R"(
+module task_in_place(input logic clk, input logic [2:0] a, output logic [1:0] q);
+  task load(input logic [1:0] value);
+    q <= value;
+  endtask
+  task pick(input logic [1:0] value);
+    if (a[2]) load(value);
+  endtask
+  always_ff @(posedge clk) pick(a[1:0]);
+endmodule
+)");
+  SNLSVConstructor(library_).construct(source);
+  auto* top = library_->getSNLDesign(NLName("task_in_place"));
+  ASSERT_NE(nullptr, top);
+  EXPECT_EQ(2u, countPrimitiveBits(top, isSequentialDFFPrimitive));
+  SNLSVConstructor constructor(library_);
+  expectUnsupportedConstruct(constructor, writeSVTestFile("task_that_waits", R"(
+module task_that_waits(input logic clk, input logic [1:0] a, output logic [1:0] q);
+  task load(input logic [1:0] value);
+    #1 q <= value;
+  endtask
+  always_ff @(posedge clk) load(a);
+endmodule
+)"), {"Unsupported sequential block"});
+}
+
+// IEEE 1800-2017, 16.9.3: a sampled value function in a block on one clock
+// edge takes the clock of the block, and a register on it holds each earlier
+// sample. The register starts with the default sampled value (16.5.1): x for
+// a variable of four-state bits without a start value.
+TEST_F(SNLSVConstructorTestSimple, sampledValueFunctionsInABlockOnOneClockEdge) {
+  const auto source = writeSVTestFile("sampled_in_block", R"(
+module sampled_in_block(input logic clk, input logic [3:0] a, input bit t,
+                        output logic r, output logic f, output logic s,
+                        output logic [3:0] p, output logic n);
+  logic kept = 1'b1;
+  always_ff @(posedge clk) begin
+    kept <= a[0];
+    r <= $rose(a[1]);
+    f <= $fell(kept);
+    s <= $stable(t);
+    p <= $past(a, 2);
+  end
+  always_ff @(negedge clk) n <= $changed(a[3:2]);
+endmodule
+)");
+  SNLSVConstructor(library_).construct(source);
+  auto* top = library_->getSNLDesign(NLName("sampled_in_block"));
+  ASSERT_NE(nullptr, top);
+  // The registers of the block: kept, r, f, s, p and n. Those of the samples:
+  // one each for $rose, $fell and $stable, two words for $past, and for
+  // $changed two bits and the one that tells the first tick.
+  EXPECT_EQ(9u + 1u + 1u + 1u + 8u + 3u, countPrimitiveBits(top, isSequentialDFFPrimitive));
+  size_t ones = 0;
+  size_t zeros = 0;
+  for (auto* instance : top->getInstances()) {
+    if (!isSequentialDFFPrimitive(instance->getModel())) continue;
+    const auto* init = instance->getInstParameter(NLName("INIT"));
+    if (!init) continue;
+    ones += init->getValue() == "1'b1";
+    zeros += init->getValue() == "1'b0";
+  }
+  // At 1: kept, and the sample of $fell, whose variable starts at 1. At 0:
+  // the sample of $rose, that of $stable, and the three of $changed.
+  EXPECT_EQ(2u, ones);
+  EXPECT_EQ(5u, zeros);
+  const std::vector<std::pair<const char*, const char*>> refused = {
+    {"outside_a_block", "assign y = $rose(a);"},
+    {"expression", "always_ff @(posedge clk) y <= $rose(a & b);"},
+    {"own_clock", "always_ff @(posedge clk) y <= $rose(a, @(negedge clk));"},
+    {"second_edge", "always_ff @(posedge clk or posedge b) if (b) y <= 0; else y <= $rose(a);"},
+  };
+  for (const auto& [name, body] : refused) {
+    SCOPED_TRACE(name);
+    const auto module = std::string("sampled_refused_") + name;
+    SNLSVConstructor constructor(library_);
+    expectUnsupportedConstruct(constructor, writeSVTestFile(module,
+      "module " + module + "(input logic clk, a, b, output logic y); " + body + "\nendmodule\n"),
+      {"Unsupported"});
+  }
+}
+
+// IEEE 1800-2017, 17.4: `$inferred_clock` and `$inferred_disable` as the
+// default values of the arguments of a checker are read where the checker is
+// instantiated, also by the blocks of the checker.
+TEST_F(SNLSVConstructorTestSimple, checkerBlocksReadTheContextOfTheInstance) {
+  const auto source = writeSVTestFile("checker_context", R"(
+checker context_user(logic a, event ck = $inferred_clock, logic off = $inferred_disable);
+  default clocking @ck; endclocking
+  default disable iff off;
+  logic seen = 1'b0;
+  logic held;
+  always_ff @ck seen <= a;
+  always_comb held = off ? 1'b0 : a;
+  holds: assert property (held |-> a);
+endchecker
+module checker_context(input logic clk, input logic rst, input logic a);
+  default clocking @(negedge clk); endclocking
+  default disable iff rst;
+  context_user u(a);
+endmodule
+)");
+  SNLSVConstructor::ConstructOptions options;
+  options.preserveAssertions = true;
+  SNLSVConstructor constructor(library_);
+  constructor.construct(source, options);
+  auto* top = library_->getSNLDesign(NLName("checker_context"));
+  ASSERT_NE(nullptr, top);
+  // The register of the checker is on the falling edge of the clock of the
+  // module.
+  EXPECT_EQ(1u, countPrimitiveBits(top, isSequentialDFFPrimitive));
+  SNLInstance* property = nullptr;
+  for (auto* instance : top->getInstances())
+    if (NLDB0::isFormalProperty(instance->getModel())) property = instance;
+  ASSERT_NE(nullptr, property);
+  const auto names = formalBindingNames(property);
+  EXPECT_TRUE(names.contains("clk"));
+  EXPECT_TRUE(names.contains("rst"));
 }

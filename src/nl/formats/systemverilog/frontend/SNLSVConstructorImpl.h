@@ -1027,6 +1027,7 @@ class SNLSVConstructorImpl {
         // generate block: its variables, procedures and assertions become
         // those of the module that holds the instance.
         const auto visitChecker = [&](const slang::ast::CheckerInstanceSymbol& checker) {
+          noteInferredDisable(checker.body);
           visitElaboratedNonGenerateMembers(checker.body, visitor);
         };
         if (options_.preserveAssertions && visitCheckers(sym, visitChecker)) continue;
@@ -1035,6 +1036,11 @@ class SNLSVConstructorImpl {
         visitor(sym);
       }
     }
+
+    // Notes the instance of a checker for each `$inferred_disable` that its
+    // body reads as the default value of one of its arguments: the function
+    // is read where that instance stands (IEEE 1800-2017, 17.4).
+    void noteInferredDisable(const slang::ast::CheckerInstanceBodySymbol& body) const;
 
     SNLRTLInfos* getOrCreateRTLInfos(SNLDesignObject* designObject) const;
 
@@ -1983,6 +1989,21 @@ class SNLSVConstructorImpl {
       size_t targetWidth,
       std::vector<SNLBitNet*>& bits);
 
+    // A sampled value function in a block on one clock edge (IEEE 1800-2017,
+    // 16.9.3): the clock of the block samples its argument (16.14.6), and a
+    // register on that clock holds each earlier sample, as CIRCT's
+    // `lib/Conversion/LTLToCore/LTLToCore.cpp` and EBMC's
+    // `src/ebmc/instrument_past.cpp` build them. A register starts with the
+    // default sampled value of the argument (16.5.1). False where the call is
+    // left out: outside such a block, with a clocking event or a gating
+    // expression of its own, or with an argument that is not a variable, a
+    // net or a part of one.
+    bool resolveSampledValueFunctionBits(
+      SNLDesign* design,
+      const slang::ast::CallExpression& call,
+      size_t targetWidth,
+      std::vector<SNLBitNet*>& bits);
+
     bool resolveGateOperandBits(
       SNLDesign* design,
       const Expression& expr,
@@ -2657,6 +2678,10 @@ class SNLSVConstructorImpl {
     // Whether a call of the function writes a variable of the design that is
     // not one of the function, also through a call in it.
     bool writesOutside(const slang::ast::SubroutineSymbol& subroutine) const;
+    // Whether the subroutine returns in the time step of its call: a function,
+    // or a task without a statement that waits, also through the tasks that
+    // it calls (IEEE 1800-2017, 13.3).
+    bool returnsAtOnce(const slang::ast::SubroutineSymbol& subroutine) const;
     // Such a call of a function with inputs only, and one within an expression.
     bool isWritingCall(const slang::ast::CallExpression& call) const;
     bool hasWritingCall(const Expression& expr) const;
@@ -2786,6 +2811,14 @@ class SNLSVConstructorImpl {
     // `iff` that follows an argument which stands for a whole event. Such an
     // argument has no place there (IEEE 1800-2017, 16.8.1).
     static bool losesCondition(const TimingControl& timing);
+    // The clocking event that `$inferred_clock` stands for in `event`, as the
+    // default value of an argument of a checker, or null: the event of the
+    // procedure that holds the instance of the checker, when that event is
+    // one edge of a signal, or else the default clocking where the instance
+    // stands (IEEE 1800-2017, 17.4).
+    // `from` is the scope of what reads the event.
+    const slang::ast::SignalEventControl* getInferredClockingEvent(
+      const slang::ast::SignalEventControl& event, const slang::ast::Scope* from) const;
     // Whether the nets of `body` are those that `symbol` stands for.
     static bool isDeclaredInModule(const Symbol& symbol, const InstanceBodySymbol& body);
     static bool isInChecker(const Symbol& symbol);
@@ -4241,6 +4274,16 @@ class SNLSVConstructorImpl {
       waitedClockingBlocks_ {};
     // The reads that followEventControl() knows the value of.
     std::unordered_map<const Expression*, int64_t> eventControlReads_ {};
+    // The clock of the block in work, for the sampled value functions that
+    // its statements call, and whether its falling edge is meant. Null
+    // outside a block on one edge of a clock.
+    SNLBitNet* sampledValueClock_ {nullptr};
+    bool sampledValueClockFalls_ {false};
+    // The answers of noteInferredDisable().
+    mutable std::unordered_map<const Expression*, const slang::ast::CheckerInstanceBodySymbol*>
+      inferredDisableReaders_ {};
+    mutable std::unordered_set<const slang::ast::CheckerInstanceBodySymbol*>
+      inferredDisableNoted_ {};
     // What each module has of clocking blocks: the signals that the design
     // reads through one, before and after they have their registers, and the
     // registers of each block that waits for one, with the variables that it
@@ -4300,6 +4343,7 @@ class SNLSVConstructorImpl {
     // not run in place.
     mutable std::unordered_map<const slang::ast::ProceduralBlockSymbol*, const Statement*> blockBodies_ {};
     mutable std::unordered_map<const slang::ast::SubroutineSymbol*, bool> writesOutside_ {};
+    mutable std::unordered_map<const slang::ast::SubroutineSymbol*, bool> returnsAtOnce_ {};
     mutable std::unordered_map<const slang::ast::CallExpression*, const char*> callsNotRun_ {};
     // The immediate assertions of initial blocks that are not decided at load
     // time: with preserveAssertions they are captured as formal properties.

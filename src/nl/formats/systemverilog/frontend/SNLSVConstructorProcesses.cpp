@@ -1063,8 +1063,26 @@ void SNLSVConstructorImpl::createFormalProperties(SNLDesign* design, const Insta
           self.visitDefault(call);
         });
       assertion->propertySpec.visit(calls);
+      // The function can also stand in the default clocking or in the default
+      // disable condition of the checker. A checker inside another checker
+      // is followed through its instance (17.3).
+      if (const auto* clocking = compilation_->getDefaultClocking(*own.getParentScope());
+          clocking && clocking->kind == SymbolKind::ClockingBlock)
+        clocking->template as<slang::ast::ClockingBlockSymbol>().getEvent().visit(calls);
+      if (const auto* disable = compilation_->getDefaultDisable(*own.getParentScope()))
+        disable->visit(calls);
+      if (!block.isFromAssertion && block.getBody().kind == slang::ast::StatementKind::Timed) {
+        const auto& timing = block.getBody().template as<slang::ast::TimedStatement>().timing;
+        timing.visit(calls);
+        // The clock of a block of the checker can be the one of the procedure
+        // that holds the instance.
+        if (timing.kind == slang::ast::TimingControlKind::SignalEvent)
+          if (const auto* event = getInferredClockingEvent(
+                timing.template as<slang::ast::SignalEventControl>(), block.getParentScope()))
+            visitor.visit(*event);
+      }
       for (const auto* scope = own.getParentScope(); inferred && scope;
-           scope = scope->asSymbol().getParentScope()) {
+           scope = scope->asSymbol().getHierarchicalParent()) {
         if (scope->asSymbol().kind != SymbolKind::CheckerInstanceBody) continue;
         const auto& checker = scope->asSymbol().template as<slang::ast::CheckerInstanceBodySymbol>();
         if (!checker.parentInstance) continue;
@@ -2064,6 +2082,16 @@ void SNLSVConstructorImpl::createSequentialLogic(SNLDesign* design, const Instan
       reportUnsupportedError(reason.str(), blockSourceRange);
       continue;
     }
+    // The clock of the sampled value functions of the block (IEEE 1800-2017,
+    // 16.9.3 and 16.14.6): the one edge that the block waits for.
+    sampledValueClock_ = nullptr;
+    sampledValueClockFalls_ = clockEdge == slang::ast::EdgeKind::NegEdge;
+    if (!asyncResetEventExpr && timing->kind == slang::ast::TimingControlKind::SignalEvent &&
+        !timing->as<slang::ast::SignalEventControl>().iffCondition)
+      sampledValueClock_ = clkNet;
+    const auto sampledValueClockGuard = slang::ScopeGuard([&]() {
+      sampledValueClock_ = nullptr;
+    });
 
     auto markSequentialBlockLowered = [&]() {
 #ifdef NAJA_ENABLE_SV_CONSTRUCTOR_PERF_REPORT
