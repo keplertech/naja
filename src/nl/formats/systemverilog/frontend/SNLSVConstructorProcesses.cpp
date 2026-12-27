@@ -1971,25 +1971,15 @@ void SNLSVConstructorImpl::createSequentialLogic(SNLDesign* design, const Instan
         continue;
       }
     }
-    if (!conditions.empty()) {
-      // 17.5: what the event control of a checker's block reads is not
+    if (wait.checker && !wait.clocking) {
+      // 17.5: what the event control of a checker's block uses is not
       // sampled, in the block neither. It has changed when the block runs
       // (17.7.3), where the netlist gives the value before the edge.
-      const slang::ast::ValueSymbol* read = nullptr;
-      auto reads = slang::ast::makeVisitor(
-        [](auto&, const slang::ast::ConcurrentAssertionStatement&) {},
-        [&](auto&, const slang::ast::NamedValueExpression& value) {
-          if (conditions.contains(&value.symbol)) read = &value.symbol;
-        },
-        [&](auto&, const slang::ast::HierarchicalValueExpression& value) {
-          if (conditions.contains(&value.symbol)) read = &value.symbol;
-        });
-      if (block.getBody().kind == slang::ast::StatementKind::Timed)
-        block.getBody().as<slang::ast::TimedStatement>().stmt.visit(reads);
-      if (read) {
-        reportUnsupportedError("Unsupported checker block: it reads '" + std::string(read->name) +
-          "', which the condition of its event also reads (IEEE 1800-2017 17.5)",
-          blockSourceRange);
+      bool assigns = false;
+      if (const auto* read = followEventControl(*timing, *stmt, assigns)) {
+        reportUnsupportedError(std::string("Unsupported checker block: it ") +
+          (assigns ? "assigns '" : "reads '") + std::string(read->name) +
+          "', which its event control also uses (IEEE 1800-2017 17.5)", blockSourceRange);
         continue;
       }
     }

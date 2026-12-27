@@ -78,6 +78,31 @@ class NLDB0 {
     static void setFormalProperty(SNLInstance* instance, const FormalProperty& property);
     static FormalProperty getFormalProperty(const SNLInstance* instance);
 
+    /// When in the time step of a clock edge a register or a latch takes its
+    /// value (IEEE 1800-2017, 4.4.2 and 4.5). A netlist with formal properties
+    /// has a mark on each one that does not follow the registers of the design.
+    enum class UpdateRegion {
+      /// With the registers of the design: no mark.
+      Design,
+      /// A signal of a clocking block (14.4 and 14.13): it loads the value
+      /// from before the time step. Its enable is the condition of the clocking
+      /// event, which counts at the event.
+      Sample,
+      /// A register of a block that waits for a clocking block (14.13): it
+      /// loads what its logic gives after the registers of the design and the
+      /// signals of the clocking blocks have changed.
+      ClockingEvent,
+      /// Of a checker (17.5 and 17.7.3): it changes after all the others. A
+      /// register loads what its logic gives for the values from before the
+      /// time step.
+      Checker,
+      /// The same with a condition in the event control of its block, which
+      /// counts at the event (9.4.2.3 and 17.5).
+      ConditionalChecker
+    };
+    static void setUpdateRegion(SNLInstance* instance, UpdateRegion region);
+    static UpdateRegion getUpdateRegion(const SNLInstance* instance);
+
     enum class MemoryResetMode {
       None,
       AsyncLow,

@@ -26,6 +26,9 @@ bool SNLSVConstructorImpl::sameSymbolIdentity(const Symbol& left, const Symbol& 
 }
 
 std::optional<int64_t> SNLSVConstructorImpl::getActiveForLoopConstant(const Expression& expr) const {
+  if (const auto read = eventControlReads_.find(&expr); read != eventControlReads_.end()) {
+    return read->second;
+  }
   if (activeForLoopConstants_.empty() && activeForLoopNameConstants_.empty()) {
     return std::nullopt;
   }

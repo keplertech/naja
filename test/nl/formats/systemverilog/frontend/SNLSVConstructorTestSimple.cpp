@@ -34962,6 +34962,17 @@ endmodule
 module holder(input logic clk);
   clocking cb @(posedge clk); endclocking
 endmodule
+module slow(input logic x, output logic y);
+  assign #1 y = x;
+endmodule
+module passed(input logic x, output logic y);
+  assign y = x;
+endmodule
+module watched(input logic clk, x, output logic y);
+  logic z;
+  echo e(posedge clk, x, z);
+  assign y = !z;
+endmodule
 module top(input logic clk, en, rst, a, b, output logic q, r, w);
   clocking cb @(posedge clk); input a; endclocking
   clocking early @(posedge clk); input #0 a; endclocking
@@ -34978,6 +34989,13 @@ module top(input logic clk, en, rst, a, b, output logic q, r, w);
       // Late values where they have one value.
       "always @(cb) d <= one; a_x: assert final (d == one);",
       "always @(cb) d <= one; always_ff @(posedge clk or posedge d) if (d) q <= 0; else q <= b;",
+      // What is there after the event: an input, a register of another clock or
+      // another module, a latch, a memory.
+      "always @(cb) q <= b;",
+      "always @(cb) q <= low;",
+      "always @(cb) q <= c;",
+      "always_latch if (clk) n = one; always @(cb) q <= n;",
+      "logic m [2]; always_ff @(posedge clk) m[a] <= b; always @(cb) q <= m[a];",
       // Latches of a checker.
       "keep k(one, low, q);",
       "keep k(one, b, q);",
@@ -34985,7 +35003,12 @@ module top(input logic clk, en, rst, a, b, output logic q, r, w);
       "keep k(clk & low, one, q);",
       "keep k(!clk & one, low, q);",
       "keep k(b, a, q);",
-      "always_ff @(posedge clk or posedge rst) if (rst) d <= 0; else d <= b; keep k(d, one, q);"};
+      "always_ff @(posedge clk or posedge rst) if (rst) d <= 0; else d <= b; keep k(d, one, q);",
+      // What an event control tells about the signals behind it (17.5).
+      "checker own(input logic x); logic p; always_ff @(posedge (clk & x)) p <= x; endchecker "
+      "own o(a);",
+      "checker own(input logic x); logic p; always_ff @(posedge x) p <= x; endchecker "
+      "own o(!clk);"};
   for (size_t i = 0; i < std::size(read); ++i) {
     auto* library = NLLibrary::create(library_->getDB(), NLName("READ" + std::to_string(i)));
     EXPECT_NO_THROW(SNLSVConstructor(library).construct(
@@ -35005,7 +35028,9 @@ module top(input logic clk, en, rst, a, b, output logic q, r, w);
       {"always_ff @(posedge clk) out.w <= one;", "drives it through the clocking block"},
       {"wire #1 slow = one; always @(cb) q <= slow;", "a signal that a delay holds back"},
       {"assign n = cb.a; always @(cb) q <= n;", "a signal that follows one of a clocking block"},
-      {"always @(cb) q <= c;", "a latch, a memory or an output of another module"},
+      {"slow late(one, n); always @(cb) q <= n;", "a signal that a delay holds back"},
+      {"watched w0(clk, one, n); always @(cb) q <= n;", "what a checker of another module computes"},
+      {"passed p0(cb.a, n); always @(cb) q <= n;", "a signal that follows one of a clocking block"},
       // Its readers.
       {"echo e(posedge clk, cb.a, q);", "a register of a checker"},
       {"below u(clk, cb.a, q);", "a register of another module"},
@@ -35022,7 +35047,23 @@ module top(input logic clk, en, rst, a, b, output logic q, r, w);
       {"checker own(input logic x); logic p; always_ff @(cb iff x) p <= x; endchecker own o(a);",
        "with `iff` in a checker"},
       {"checker own(input logic x); logic p; always_ff @(posedge clk iff x) p <= x; endchecker "
-       "own o(a);", "it reads 'a', which the condition of its event also reads"},
+       "own o(a);", "it reads 'a', which its event control also uses"},
+      {"checker own(input logic [1:0] x); logic p; always_ff @(posedge x[0]) p <= x[1]; "
+       "endchecker own o({a, clk});", "which its event control also uses"},
+      {"checker own(input logic x); logic p = 0; always_ff @(posedge clk or posedge p) "
+       "if (p) p <= 0; else p <= x; endchecker own o(a);",
+       "it assigns 'p', which its event control also uses"},
+      {"checker own(input logic r); logic p, s; always_ff @(posedge clk or posedge r) begin "
+       "if (r) p <= 0; else p <= b; s <= r; end endchecker own o(a);",
+       "it reads 'a', which its event control also uses"},
+      // What a checker computes from the registers of the design, read after
+      // the edge of the clock input.
+      {"checker pass(logic x, output logic y); assign y = x; endchecker pass p0(one, n); "
+       "always_ff @(posedge clk or posedge n) if (n) q <= 0; else q <= b;",
+       "a checker computes it from registers of the design"},
+      {"checker pass(logic x, output logic y); assign y = x; endchecker pass p0(one, n); "
+       "always_ff @(posedge clk) d <= !d; always_ff @(posedge d) q <= n;",
+       "a checker computes it from registers of the design"},
       // Latches of a checker.
       {"checker own(input logic x); logic p; always_latch if (x) p = !p; endchecker own o(a);",
        "reads a variable that it assigns"},
@@ -35046,6 +35087,68 @@ module top(input logic clk, en, rst, a, b, output logic q, r, w);
                         head + "  " + refused[i].first + "\nendmodule\n"),
         {refused[i].second}, options);
   }
+}
+
+TEST_F(SNLSVConstructorTestSimple, WhatChangesAfterTheDesignHasAMark) {
+  // The parts of a time step (IEEE 1800-2017, 4.4.2, 14.13, 17.5 and 17.7.3).
+  const std::string checker = R"(
+checker watch(event clock, logic en, x, output logic one, two, open);
+  logic p, r;
+  always_ff @clock p <= x;
+  always_ff @(posedge en iff x) r <= !r;
+  always_latch if (en) open = p;
+  assign one = p;
+  assign two = r;
+endchecker)";
+  const std::string design = R"(
+module top(input logic clk, en, a, at, output logic plain, sampled, waits, one, two, open, word);
+  logic early;
+  clocking cb @(posedge clk); input a; endclocking
+  always_ff @(posedge clk) plain <= a;
+  assign sampled = cb.a;
+  always @(cb) waits <= plain;
+)";
+  const std::string rest = R"(
+  watch w(posedge clk, en, a, one, two, open);
+  logic m [2];
+  always_ff @(posedge clk) begin m[at] <= a; early <= m[at]; end
+  always @(cb) word <= m[at];
+)";
+  using Region = NLDB0::UpdateRegion;
+  const auto regionOf = [](SNLDesign* top, const char* name) {
+    auto* net = getSourceThroughAssigns(top->getScalarNet(NLName(name)));
+    for (auto* pin : net->getInstTerms())
+      if (pin->getDirection() == SNLTerm::Direction::Output)
+        return std::make_pair(pin->getInstance(), NLDB0::getUpdateRegion(pin->getInstance()));
+    return std::make_pair(static_cast<SNLInstance*>(nullptr), Region::Design);
+  };
+  SNLSVConstructor::ConstructOptions options;
+  options.preserveAssertions = true;
+  SNLSVConstructor(library_).construct(
+      writeSVTestFile("update_regions", checker + design + rest + "endmodule\n"), options);
+  auto* top = library_->getSNLDesign(NLName("top"));
+  ASSERT_NE(nullptr, top);
+  for (const auto& [name, region] : std::initializer_list<std::pair<const char*, Region>>{
+           {"plain", Region::Design},
+           {"sampled", Region::Sample},
+           {"waits", Region::ClockingEvent},
+           {"word", Region::ClockingEvent},
+           {"one", Region::Checker},
+           {"open", Region::Checker},
+           {"two", Region::ConditionalChecker}})
+    EXPECT_EQ(region, regionOf(top, name).second) << name;
+  // The memory takes the register that reads it with the others of the design,
+  // and leaves the one that reads it after them.
+  EXPECT_TRUE(NLDB0::isMemory(regionOf(top, "early").first->getModel()));
+  EXPECT_FALSE(NLDB0::isMemory(regionOf(top, "word").first->getModel()));
+
+  // Without assertions there are no marks.
+  auto* library = NLLibrary::create(library_->getDB(), NLName("PLAIN"));
+  SNLSVConstructor(library).construct(writeSVTestFile("no_update_regions", design + "endmodule\n"));
+  top = library->getSNLDesign(NLName("top"));
+  ASSERT_NE(nullptr, top);
+  for (auto* instance : top->getInstances())
+    EXPECT_EQ(Region::Design, NLDB0::getUpdateRegion(instance));
 }
 
 TEST_F(SNLSVConstructorTestSimple, ConditionBesideAWholeEventIsRefused) {

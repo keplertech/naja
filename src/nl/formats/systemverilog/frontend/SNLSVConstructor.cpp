@@ -257,6 +257,7 @@ void SNLSVConstructorImpl::construct(const SNLSVConstructor::Paths& paths) {
   handledInitialBlocks_.clear();
   resolvedEventControls_.clear();
   waitedClockingBlocks_.clear();
+  eventControlReads_.clear();
   clockingBlocks_.clear();
   clockingSamples_.clear();
   clockingClocks_.clear();
@@ -264,6 +265,8 @@ void SNLSVConstructorImpl::construct(const SNLSVConstructor::Paths& paths) {
   conditionedRegisters_.clear();
   conditionalLists_.clear();
   clockingConditions_.clear();
+  moduleBodies_.clear();
+  waitingBlocks_.clear();
   checkerNets_.clear();
   currentReads_.clear();
   checkerOutputOffsets_.clear();
@@ -1212,7 +1215,7 @@ SNLNet* SNLSVConstructorImpl::resolveExpressionNet(SNLDesign* design, const Expr
   const Expression* current = stripConnectionLValueArgConversions(expr);
   // Constants must go through expression-bit lowering, like literals.
   // Materializing a named constant as a signal creates an undriven net.
-  if (current && current->getConstant()) {
+  if (current && (current->getConstant() || eventControlReads_.contains(current))) {
     return nullptr;
   }
   if (current && slang::ast::ValueExpressionBase::isKind(current->kind)) {

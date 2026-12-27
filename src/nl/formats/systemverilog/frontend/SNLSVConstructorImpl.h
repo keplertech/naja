@@ -2789,6 +2789,13 @@ class SNLSVConstructorImpl {
     // Whether the nets of `body` are those that `symbol` stands for.
     static bool isDeclaredInModule(const Symbol& symbol, const InstanceBodySymbol& body);
     static bool isInChecker(const Symbol& symbol);
+    // A block of a checker reads sampled values, but the variables that its
+    // event control uses as they are when it runs (IEEE 1800-2017, 17.5).
+    // Gives such reads the value that the event tells, and returns a variable
+    // that is read where the event does not tell it, or that the block
+    // assigns (`assigns`), or null.
+    const slang::ast::ValueSymbol* followEventControl(
+      const TimingControl& timing, const Statement& body, bool& assigns);
     // Why a block cannot wait for a clocking block with this statement or
     // expression, or null.
     static const char* getWaitFailure(
@@ -4232,6 +4239,8 @@ class SNLSVConstructorImpl {
       resolvedEventControls_ {};
     std::unordered_map<const slang::ast::TimedStatement*, const slang::ast::ClockingBlockSymbol*>
       waitedClockingBlocks_ {};
+    // The reads that followEventControl() knows the value of.
+    std::unordered_map<const Expression*, int64_t> eventControlReads_ {};
     // What each module has of clocking blocks: the signals that the design
     // reads through one, before and after they have their registers, and the
     // registers of each block that waits for one, with the variables that it
@@ -4261,6 +4270,15 @@ class SNLSVConstructorImpl {
     std::vector<std::pair<const SNLBitNet*, std::optional<slang::SourceRange>>> clockingClocks_ {};
     std::unordered_set<const SNLInstance*> waitingRegisters_ {};
     std::unordered_set<const SNLBitNet*> clockingConditions_ {};
+    // With assertions: the modules, and the blocks that wait for a clocking
+    // block, for checkClockingBlocks().
+    struct WaitingBlock {
+      std::vector<SNLInstance*> registers {};
+      std::optional<slang::SourceRange> sourceRange {};
+      std::unordered_set<const SNLBitNet*> assignedAtOnce {};
+    };
+    std::vector<std::pair<SNLDesign*, const InstanceBodySymbol*>> moduleBodies_ {};
+    std::vector<WaitingBlock> waitingBlocks_ {};
     std::unordered_set<const SNLBitNet*> checkerNets_ {};
     // The registers of the checker blocks whose event has a condition.
     std::unordered_set<const SNLInstance*> conditionedRegisters_ {};

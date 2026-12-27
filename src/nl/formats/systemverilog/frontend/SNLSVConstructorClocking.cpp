@@ -120,6 +120,28 @@ Nets getFollowedNets(
   return followed;
 }
 
+// The nets that `nets` follow without a register in between, in all modules:
+// also through the inputs of their module, in the modules above.
+Nets getFollowedNetsOfDesign(std::vector<const SNLBitNet*> nets) {
+  Nets all;
+  while (nets.size() != 0) {
+    Nets inside;
+    getFollowedNets(nets, {}, &inside);
+    nets.clear();
+    for (const auto* net : inside) {
+      if (!all.insert(net).second) continue;
+      for (const auto* term : net->getBitTerms()) {
+        if (term->getDirection() == SNLTerm::Direction::Output) continue;
+        for (const auto* instance : net->getDesign()->getSlaveInstances())
+          if (const auto* outside = instance->getInstTerm(term)->getNet();
+              outside && !all.contains(outside))
+            nets.push_back(outside);
+      }
+    }
+  }
+  return all;
+}
+
 // Whether one of `data` follows a signal that also makes `clocks` change, in
 // their module or, through its ports, in a module above.
 bool followClocks(
@@ -199,6 +221,158 @@ bool SNLSVConstructorImpl::isInChecker(const Symbol& symbol) {
        scope = scope->asSymbol().getHierarchicalParent())
     if (scope->asSymbol().kind == SymbolKind::CheckerInstanceBody) return true;
   return false;
+}
+
+const slang::ast::ValueSymbol* SNLSVConstructorImpl::followEventControl(
+  const TimingControl& timing, const Statement& body, bool& assigns) {
+  using slang::ast::ValueExpressionBase;
+  using slang::ast::ExpressionKind;
+  const auto visitReads = [](const auto& part, const auto& visit) {
+    part.visit(slang::ast::makeVisitor(
+      [](auto&, const slang::ast::ConcurrentAssertionStatement&) {},
+      [&](auto&, const slang::ast::NamedValueExpression& value) { visit(value); },
+      [&](auto&, const slang::ast::HierarchicalValueExpression& value) { visit(value); }));
+  };
+  // By event, the signals with the level that they have when it wakes the
+  // block; what the event control uses, and the reads of the tests that it
+  // stands for.
+  using Known = std::vector<std::pair<const Expression*, bool>>;
+  std::vector<Known> events;
+  std::unordered_set<const Symbol*> used;
+  std::unordered_set<const Expression*> tests;
+  // What an edge says about the signals behind it (11.4.7 and 11.4.8): when
+  // `a & b` has risen both are 1, when `a | b` has fallen both are 0, and
+  // `!a` has the other level than `a`.
+  const std::function<void(const Expression*, bool, Known&)> learn =
+    [&](const Expression* signal, bool level, Known& known) {
+      signal = signal ? stripConversions(*signal) : nullptr;
+      if (!signal || signal->type->isSigned() || signal->type->getBitWidth() != 1) return;
+      if (signal->kind == ExpressionKind::UnaryOp) {
+        const auto& unary = signal->as<slang::ast::UnaryExpression>();
+        if (unary.op == slang::ast::UnaryOperator::LogicalNot ||
+            unary.op == slang::ast::UnaryOperator::BitwiseNot)
+          learn(&unary.operand(), !level, known);
+      } else if (signal->kind == ExpressionKind::BinaryOp) {
+        using Operator = slang::ast::BinaryOperator;
+        const auto& binary = signal->as<slang::ast::BinaryExpression>();
+        const bool both = level
+          ? binary.op == Operator::BinaryAnd || binary.op == Operator::LogicalAnd
+          : binary.op == Operator::BinaryOr || binary.op == Operator::LogicalOr;
+        if (both)
+          for (const auto* operand : {&binary.left(), &binary.right()})
+            learn(operand, level, known);
+      } else if (ValueExpressionBase::isKind(signal->kind) ||
+                 signal->kind == ExpressionKind::ElementSelect ||
+                 signal->kind == ExpressionKind::MemberAccess) {
+        known.emplace_back(signal, level);
+      }
+    };
+  auto visitEvents = slang::ast::makeVisitor(
+    [&](auto&, const slang::ast::SignalEventControl& event) {
+      const auto use = [&](const ValueExpressionBase& value) { used.insert(&value.symbol); };
+      visitReads(event.expr, use);
+      if (event.iffCondition)
+        visitReads(*event.iffCondition, [&](const ValueExpressionBase& value) {
+          use(value);
+          tests.insert(&value);
+        });
+      Known& known = events.emplace_back();
+      if (event.edge == slang::ast::EdgeKind::PosEdge ||
+          event.edge == slang::ast::EdgeKind::NegEdge)
+        learn(&event.expr, event.edge == slang::ast::EdgeKind::PosEdge, known);
+    });
+  timing.visit(visitEvents);
+  // A signal of two events has the level of neither for sure.
+  const auto count = [&](const Expression* signal) {
+    size_t found = 0;
+    for (const Known& known : events)
+      found += std::any_of(known.begin(), known.end(),
+        [&](const auto& other) { return sameLhs(other.first, signal); });
+    return found;
+  };
+  std::vector<const Expression*> twice;
+  for (const Known& known : events)
+    for (const auto& [signal, _] : known)
+      if (count(signal) > 1) twice.push_back(signal);
+  for (Known& known : events)
+    std::erase_if(known, [&](const auto& entry) {
+      return std::find(twice.begin(), twice.end(), entry.first) != twice.end();
+    });
+  // The reads of a part that are the signal get its level. A selected bit or
+  // member is the signal only where the same one is read.
+  std::unordered_set<const Expression*> given;
+  const auto give = [&](const Statement& part, const Expression& signal, bool level) {
+    if (ValueExpressionBase::isKind(signal.kind)) {
+      visitReads(part, [&](const ValueExpressionBase& value) {
+        if (&value.symbol == &signal.as<ValueExpressionBase>().symbol)
+          eventControlReads_.emplace(&value, level);
+      });
+      return;
+    }
+    const auto same = [&](const Expression& read) {
+      if (!sameLhs(&read, &signal)) return false;
+      eventControlReads_.emplace(&read, level);
+      visitReads(read, [&](const ValueExpressionBase& value) { given.insert(&value); });
+      return true;
+    };
+    part.visit(slang::ast::makeVisitor(
+      [](auto&, const slang::ast::ConcurrentAssertionStatement&) {},
+      [&](auto& self, const slang::ast::ElementSelectExpression& read) {
+        if (!same(read)) self.visitDefault(read);
+      },
+      [&](auto& self, const slang::ast::MemberAccessExpression& read) {
+        if (!same(read)) self.visitDefault(read);
+      }));
+  };
+  // The first test of a block with two events is the one of its clear: the
+  // clock wakes what stands behind it.
+  const slang::ast::ConditionalStatement* first = nullptr;
+  if (events.size() == 1) {
+    for (const auto& [signal, level] : events.front()) give(body, *signal, level);
+  } else {
+    body.visit(slang::ast::makeVisitor(
+      [&](auto&, const slang::ast::ConditionalStatement& statement) {
+        if (!first) first = &statement;
+      }));
+    for (size_t i = 0; i < events.size(); ++i) {
+      if (events[i].size() != 1) continue;
+      const auto& [clear, level] = events[i].front();
+      if (!first || first->conditions.size() != 1 ||
+          getControlConditionActiveLevel(*first->conditions.front().expr, *clear) != level)
+        continue;
+      visitReads(*first->conditions.front().expr,
+        [&](const ValueExpressionBase& value) { tests.insert(&value); });
+      give(first->ifTrue, *clear, level);
+      if (!first->ifFalse) continue;
+      give(*first->ifFalse, *clear, !level);
+      // With two events the other one has woken that branch. With more, which
+      // of them is not known there.
+      if (events.size() == 2)
+        for (const auto& [signal, risen] : events[1 - i]) give(*first->ifFalse, *signal, risen);
+    }
+  }
+  const slang::ast::ValueSymbol* unknown = nullptr;
+  // 9.4.2: a block that assigns what wakes it runs again from its own
+  // assignment. The values that the reads get above are not those of a target.
+  assigns = false;
+  body.visit(slang::ast::makeVisitor(
+    [](auto&, const slang::ast::ConcurrentAssertionStatement&) {},
+    [&](auto& self, const slang::ast::AssignmentExpression& assignment) {
+      visitReads(assignment.left(), [&](const ValueExpressionBase& value) {
+        if (used.contains(&value.symbol)) {
+          unknown = &value.symbol;
+          assigns = true;
+        }
+      });
+      self.visitDefault(assignment);
+    }));
+  if (unknown) return unknown;
+  visitReads(body, [&](const ValueExpressionBase& value) {
+    if (used.contains(&value.symbol) && !eventControlReads_.contains(&value) &&
+        !given.contains(&value) && !tests.contains(&value))
+      unknown = &value.symbol;
+  });
+  return unknown;
 }
 
 bool SNLSVConstructorImpl::isDeclaredInModule(
@@ -400,6 +574,10 @@ void SNLSVConstructorImpl::orderClockingBlocks(
       if (port.dataNet)
         for (const auto* bit : port.dataNet->getBits()) checkerNets_.insert(bit);
   }
+  // With assertions the registers of these blocks have a mark, and the model of
+  // the netlist gives them the values of their moment (NLDB0::UpdateRegion).
+  const bool marked = options_.preserveAssertions;
+  if (marked) moduleBodies_.emplace_back(design, &body);
   const auto found = clockingBlocks_.find(design);
   if (found == clockingBlocks_.end()) return;
   auto blocks = std::move(found->second);
@@ -418,7 +596,7 @@ void SNLSVConstructorImpl::orderClockingBlocks(
   // the others, and itself, before that update. Two clocking blocks on the
   // same event share it (14.6). An input, a register of another clock, a
   // latch, a memory and a module below also have a value after the edge: these
-  // are left out.
+  // are left out where the registers have no mark.
   std::unordered_map<const SNLInstance*, const slang::ast::ClockingBlockSymbol*> samplers;
   for (const auto& sampled : blocks.sampled)
     for (const auto* held : sampled.held)
@@ -464,8 +642,8 @@ void SNLSVConstructorImpl::orderClockingBlocks(
   for (const auto& wait : blocks.waits) {
     const auto edge = getClockingEdge(*wait.clocking);
     if (wait.registers.size() == 0 || !edge) continue;
-    if (const auto* clock = getTermOfRole(wait.registers.front(), Role::Clock))
-      clockingClocks_.emplace_back(clock->getNet(), wait.sourceRange);
+    const auto* clockTerm = getTermOfRole(wait.registers.front(), Role::Clock);
+    if (clockTerm) clockingClocks_.emplace_back(clockTerm->getNet(), wait.sourceRange);
     const auto sameEvent = [&](const slang::ast::ClockingBlockSymbol& clocking) {
       const auto other = getClockingEdge(clocking);
       return &clocking == wait.clocking ||
@@ -474,6 +652,8 @@ void SNLSVConstructorImpl::orderClockingBlocks(
     };
     std::string failure;
     ClockSource source;
+    // A net that rises at the clocking event.
+    SNLBitNet* clock = nullptr;
     std::unordered_map<SNLBitNet*, SNLBitNet*> after;
     Nets open;
     const auto fail = [&](const std::string& reason, const SNLBitNet* net) -> SNLBitNet* {
@@ -526,23 +706,33 @@ void SNLSVConstructorImpl::orderClockingBlocks(
     getAfter = [&](SNLBitNet* net) -> SNLBitNet* {
       // What a checker computes changes in the Reactive regions, after such a
       // block has run (17.7.3 and 4.5).
-      if (!net || net->isConstant() || wait.checker || checkerNets_.contains(net)) return net;
+      if (!net || net->isConstant() || wait.checker) return net;
       if (const auto known = after.find(net); known != after.end()) return known->second;
-      if (delayed.contains(net)) return fail("a signal that a delay holds back", net);
       auto* driver = getDrivingTerm(net);
+      auto* instance = driver ? driver->getInstance() : nullptr;
+      auto* model = instance ? instance->getModel() : nullptr;
+      if (checkerNets_.contains(net)) {
+        if (!marked || (model && isRegister(model))) return net;
+        auto* before = SNLScalarNet::create(design);
+        createDFFInstance(design, clock, net, before, wait.sourceRange);
+        NLDB0::setUpdateRegion(
+          getDrivingTerm(before)->getInstance(), NLDB0::UpdateRegion::Sample);
+        return after[net] = before;
+      }
+      if (delayed.contains(net)) return fail("a signal that a delay holds back", net);
+      if (marked && (!model || (!isRegister(model) && !isLogic(model)))) return net;
       if (!driver) return fail("an input of the module, or a signal without one driver", net);
-      auto* instance = driver->getInstance();
-      auto* model = instance->getModel();
       if (!isRegister(model) && !isLogic(model))
         return fail("a latch, a memory or an output of another module", net);
-      if (!open.insert(net).second) return fail("a loop without a clock", net);
+      if (!open.insert(net).second) return marked ? net : fail("a loop without a clock", net);
       // 14.13 gives the new value to a block that reads the clocking block
       // itself. What another signal makes of it is a further event, before or
       // after the block (4.7 and 4.9.1).
       if (isLogic(model) && declared.contains(net) && followsSample(net))
         return fail("a signal that follows one of a clocking block", net);
       if (isRegister(model)) {
-        if (getRegisterClock(instance) != source) return fail("a register of another clock", net);
+        if (!marked && getRegisterClock(instance) != source)
+          return fail("a register of another clock", net);
         if (waitingRegisters_.contains(instance)) {
           // 4.7: the order of two processes is open, and `=` writes at once.
           for (size_t other = 0; other < blocks.waits.size(); ++other)
@@ -550,6 +740,7 @@ void SNLSVConstructorImpl::orderClockingBlocks(
               return fail("a variable that another such block assigns with `=`", net);
           return after[net] = net;
         }
+        if (marked) return net;
         if (const auto sampler = samplers.find(instance);
             sampler != samplers.end() && !sameEvent(*sampler->second))
           return fail("a signal of another clocking block, whose event is not the same", net);
@@ -584,9 +775,25 @@ void SNLSVConstructorImpl::orderClockingBlocks(
       return after[net];
     };
 
+    if (clockTerm && marked && !wait.checker) {
+      clock = clockTerm->getNet();
+      if (NLDB0::isDFFN(wait.registers.front()->getModel()))
+        clock = createNotBitGate(design, clock, wait.sourceRange);
+    }
     SNLBitNet* condition = nullptr;
     if (edge->condition && !(condition = getClockingConditionNet(design, *edge)))
       fail("a condition of the clocking event that cannot be resolved", nullptr);
+    if (condition && marked) {
+      if (wait.checker) {
+        conditionedRegisters_.insert(wait.registers.begin(), wait.registers.end());
+      } else {
+        // What the condition was at the event, for the registers that change
+        // after it.
+        auto* atEvent = SNLScalarNet::create(design);
+        createDFFInstance(design, clock, condition, atEvent, wait.sourceRange);
+        condition = atEvent;
+      }
+    }
     for (auto* instance : wait.registers) {
       if (failure.size() != 0) break;
       source = getRegisterClock(instance);
@@ -623,6 +830,10 @@ void SNLSVConstructorImpl::orderClockingBlocks(
       reportUnsupportedError(
         "Unsupported block that waits for a clocking block: its values after the clocking event "
         "(IEEE 1800-2017 14.13) depend on " + failure, wait.sourceRange);
+    } else if (marked && !wait.checker) {
+      auto& block = waitingBlocks_.emplace_back(WaitingBlock{wait.registers, wait.sourceRange, {}});
+      for (const auto* value : wait.assignedAtOnce)
+        for (const auto* bit : getDeclaredBits(design, *value)) block.assignedAtOnce.insert(bit);
     }
   }
   clockingSamples_.insert(clockingSamples_.end(),
@@ -762,6 +973,57 @@ void SNLSVConstructorImpl::checkClockingBlocks() {
         "sampled value of an assertion can read it");
   }
 
+  // What a block that waits for a clocking block reads through other modules,
+  // a latch or a memory: see orderClockingBlocks().
+  Nets delayed;
+  Nets declared;
+  if (waitingBlocks_.size() != 0) {
+    for (const auto& [design, body] : moduleBodies_)
+      for (const auto* value : collectDelayedSignals(*body))
+        for (const auto* bit : getDeclaredBits(design, *value)) delayed.insert(bit);
+    for (const auto& [value, nets] : loweredValueSymbolNets_)
+      if (value->kind != SymbolKind::ClockVar)
+        for (const auto& [_, net] : nets)
+          for (const auto* bit : collectBits(net)) declared.insert(bit);
+    for (auto* design : library_->getSNLDesigns())
+      for (const auto* term : design->getBitTerms())
+        if (term->getNet()) declared.insert(term->getNet());
+  }
+  for (const auto& block : waitingBlocks_) {
+    std::vector<const SNLBitNet*> data;
+    for (const auto* instance : block.registers)
+      for (const auto* term : instance->getInstTerms())
+        if (term->getDirection() == SNLTerm::Direction::Input && term->getNet() &&
+            Modeling::getTermRole(term->getBitTerm()) != Role::Clock)
+          data.push_back(term->getNet());
+    const auto followed = getFollowedNetsOfDesign(data);
+    const bool followsSample = std::any_of(followed.begin(), followed.end(),
+      [&](const auto* net) { return held.contains(net); });
+    const char* failure = nullptr;
+    for (const auto* net : followed) {
+      if (net->isConstant() || held.contains(net)) continue;
+      if (delayed.contains(net)) failure = "a signal that a delay holds back";
+      if (checkerNets_.contains(net)) {
+        const auto* driver = getDrivingTerm(net);
+        if (!driver || !isRegister(driver->getInstance()->getModel()))
+          failure = "what a checker of another module computes";
+      }
+      for (const auto& other : waitingBlocks_)
+        if (&other != &block && other.assignedAtOnce.contains(net))
+          failure = "a variable that another such block assigns with `=`";
+      if (followsSample && declared.contains(net)) {
+        const auto sources = getFollowedNetsOfDesign({net});
+        if (std::any_of(sources.begin(), sources.end(),
+                        [&](const auto* source) { return held.contains(source); }))
+          failure = "a signal that follows one of a clocking block";
+      }
+    }
+    if (failure)
+      reportUnsupportedError(std::string("Unsupported block that waits for a clocking block: its "
+        "values after the clocking event (IEEE 1800-2017 14.13) depend on ") + failure,
+        block.sourceRange);
+  }
+
   // IEEE 1800-2017, 4.5: what changes at a clock edge changes in this order,
   // in one time step.
   enum Moment : unsigned {
@@ -778,7 +1040,9 @@ void SNLSVConstructorImpl::checkClockingBlocks() {
     WithCheckers = 16,
     WithCheckerRegisters = 32,
     // Not a moment: the value comes through a latch of a checker.
-    ThroughLatch = 64
+    ThroughLatch = 64,
+    // Not a moment: a checker computes the value from registers of the design.
+    OfDesignRegisters = 128
   };
   constexpr unsigned afterRegisters = WithWaiting | WithCheckers | WithCheckerRegisters;
   // A net, and whether a checker computes the value that is followed from it.
@@ -823,7 +1087,7 @@ void SNLSVConstructorImpl::checkClockingBlocks() {
       const bool stored = isRegister(model) || NLDB0::isMemory(model);
       if (stored) {
         reach.moments |= ofChecker ? WithCheckerRegisters
-          : computed ? WithCheckers
+          : computed ? WithCheckers | OfDesignRegisters
           : waitingRegisters_.contains(instance) ? WithWaiting
           : held.contains(net) ? WithSamples : WithRegisters;
       } else if (isLatch(model) && ofChecker) {
@@ -1025,7 +1289,7 @@ void SNLSVConstructorImpl::checkClockingBlocks() {
   // Whether a value can change more than once in the time step, one of the
   // changes being of `kinds`.
   const auto changesTwice = [](unsigned moments, unsigned kinds) {
-    moments &= ~static_cast<unsigned>(ThroughLatch);
+    moments &= ~static_cast<unsigned>(ThroughLatch | OfDesignRegisters);
     return (moments & kinds) != 0 && (moments & (moments - 1)) != 0;
   };
   constexpr unsigned ofClockingBlocks = WithSamples | WithWaiting;
@@ -1060,6 +1324,32 @@ void SNLSVConstructorImpl::checkClockingBlocks() {
       refuse("clock or latch enable", net, reader, twice);
     }
   };
+  // What a checker computes from the registers of the design changes after
+  // them (17.7.3). A reader outside the checkers that comes later than the
+  // edge of the clock input, in the same time step, still finds the value from
+  // before (4.5): a register or a memory on a clock that the design makes, a
+  // latch, an asynchronous control. The netlist gives it the new value.
+  const auto checkLateReads = [&](const SNLInstance* instance) {
+    bool late = isLatch(instance->getModel());
+    for (const auto* term : instance->getInstTerms())
+      if (Modeling::getTermRole(term->getBitTerm()) == Role::Clock)
+        for (const auto& root : getClockRoots({term->getNet(), true}))
+          late = late || !isClock(root);
+    for (const auto* term : instance->getInstTerms()) {
+      const auto role = Modeling::getTermRole(term->getBitTerm());
+      const bool asynchronous = role == Role::AsyncReset || role == Role::AsyncSet ||
+        role == Role::AsyncLoad || role == Role::AsyncLoadData;
+      if (term->getDirection() == SNLTerm::Direction::Output || role == Role::Clock ||
+          (role == Role::Enable && isLatch(instance->getModel())) ||
+          !term->getNet() || term->getNet()->isConstant() || !(late || asynchronous))
+        continue;
+      if (getMoments({term->getNet(), false}) & OfDesignRegisters)
+        refuse("signal", term->getNet(), instance,
+          "a checker computes it from registers of the design, so it changes after them, and "
+          "what reads it here comes after the edge of the clock input in the same time step "
+          "(IEEE 1800-2017 17.7.3 and 4.5)");
+    }
+  };
   for (const auto& [registers, sourceRange] : conditionalLists_) {
     // A register of the netlist has its reset value as long as its control is
     // active. When the clock makes that control too, the edge that ends the
@@ -1088,7 +1378,7 @@ void SNLSVConstructorImpl::checkClockingBlocks() {
             Modeling::getTermRole(term->getBitTerm()) == Role::Clock)
           for (const auto& root : getClockRoots({term->getNet(), true})) clocks.insert(root.net);
   for (auto* design : library_->getSNLDesigns()) {
-    for (const auto* instance : design->getInstances()) {
+    for (auto* instance : design->getInstances()) {
       const auto* model = instance->getModel();
       if (!model->isPrimitive()) continue;
       if (const auto reads = currentReads_.find(instance); reads != currentReads_.end()) {
@@ -1110,10 +1400,19 @@ void SNLSVConstructorImpl::checkClockingBlocks() {
       if (!isRegister(model) && !isLatch(model)) {
         if (const auto* clock = getTermOfRole(instance, Role::Clock))
           check(clock->getNet(), false, instance);
+        if (NLDB0::isMemory(model) && !drives(instance, checkerNets_)) checkLateReads(instance);
         continue;
       }
       const bool ofChecker = drives(instance, checkerNets_);
+      if (!ofChecker) checkLateReads(instance);
       const bool ofClocking = drives(instance, held);
+      using Region = NLDB0::UpdateRegion;
+      const auto region = ofChecker
+        ? conditionedRegisters_.contains(instance) ? Region::ConditionalChecker : Region::Checker
+        : waitingRegisters_.contains(instance) ? Region::ClockingEvent
+        : ofClocking ? Region::Sample : Region::Design;
+      if (options_.preserveAssertions && region != Region::Design)
+        NLDB0::setUpdateRegion(instance, region);
       const auto* condition = ofClocking ? getTermOfRole(instance, Role::Enable) : nullptr;
       const bool conditioned = conditionedRegisters_.contains(instance) ||
         (condition && (getMoments({condition->getNet(), false}) & ~static_cast<unsigned>(AtOnce)));

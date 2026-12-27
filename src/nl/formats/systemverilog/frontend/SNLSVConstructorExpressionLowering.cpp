@@ -225,7 +225,8 @@ bool SNLSVConstructorImpl::tryResolveExpressionBits(
     }
   }
 
-  if (!activeForLoopConstants_.empty() || !activeForLoopNameConstants_.empty()) {
+  if (!activeForLoopConstants_.empty() || !activeForLoopNameConstants_.empty() ||
+      !eventControlReads_.empty()) {
     if (auto loopValue = getActiveForLoopConstant(expr)) {
       const auto unsignedValue = static_cast<uint64_t>(*loopValue);
       const bool fillBit = *loopValue < 0;

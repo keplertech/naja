@@ -2898,6 +2898,8 @@ void NLDB0::registerMemoryReads(SNLDesign* design,
     const bool asyncLow = isDFFRN(model);
     const bool asyncHigh = isDFFR(model) || isDFFRE(model) || isDFFS(model) || isDFFSE(model);
     if (!(isDFF(model) || isDFFE(model) || syncLow || syncHigh || asyncLow || asyncHigh)) continue;
+    // The read register of a memory changes with the design's registers.
+    if (getUpdateRegion(instance) != UpdateRegion::Design) continue;
     Register reg {instance, nets(instance, "D"), nets(instance, "Q"), control(instance, "C"),
       control(instance, "E"), nullptr, {}, {}, '0'};
     reg.config.clocked = true;
@@ -4363,6 +4365,24 @@ NLDB0::FormalProperty NLDB0::getFormalProperty(const SNLInstance* instance) {
   if (encodeFormalBindings(property) != bindings)
     throw NLException("Noncanonical formal property BINDINGS");
   return property;
+}
+
+namespace {
+
+constexpr const char* UpdateRegionMark = "naja_update_region";
+
+}
+
+void NLDB0::setUpdateRegion(SNLInstance* instance, UpdateRegion region) {
+  SNLAttributes::addAttribute(instance, SNLAttribute(NLName(UpdateRegionMark),
+      SNLAttributeValue(SNLAttributeValue::Type::NUMBER, std::to_string(unsigned(region)))));
+}
+
+NLDB0::UpdateRegion NLDB0::getUpdateRegion(const SNLInstance* instance) {
+  for (const auto& attribute : SNLAttributes::getAttributes(instance))
+    if (attribute.getName() == NLName(UpdateRegionMark))
+      return UpdateRegion(attribute.getValue().getString()[0] - '0');
+  return UpdateRegion::Design;
 }
 
 SNLDesign* NLDB0::getOrCreatePrimitive(
