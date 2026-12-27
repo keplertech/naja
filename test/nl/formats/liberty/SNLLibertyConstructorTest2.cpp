@@ -736,3 +736,27 @@ TEST_F(SNLLibertyConstructorTest2, LiteralGateIntent) {
   for (auto name : {"cell8", "cell10", "cell11"})
     EXPECT_FALSE(SNLDesignModeling::getInvertedInputGate(library_->getSNLDesign(NLName(name))));
 }
+
+TEST_F(SNLLibertyConstructorTest2, AdderCellRecognition) {
+  SNLLibertyConstructor constructor(library_);
+  constructor.construct(std::filesystem::path(SNL_LIBERTY_BENCHMARKS) / "benchmarks/tests/adder_cells.lib");
+  using Kind = SNLDesignModeling::AdderCell::Kind;
+  for (const auto* name : {"half", "full_factored", "full_expanded", "carry_inverted", "sum_inverted", "carry_first"}) {
+    auto* design = library_->getSNLDesign(NLName(name));
+    auto adder = SNLDesignModeling::getAdderCell(design);
+    ASSERT_TRUE(adder) << name;
+    const bool half = std::string(name) == "half";
+    EXPECT_EQ(half ? Kind::HalfAdder : Kind::FullAdder, adder->kind);
+    ASSERT_EQ(half ? 2 : 3, adder->inputs.size());
+    EXPECT_EQ(design->getScalarTerm(NLName("P")), adder->inputs[0]);
+    EXPECT_EQ(design->getScalarTerm(NLName("Q")), adder->inputs[1]);
+    if (!half) EXPECT_EQ(design->getScalarTerm(NLName("R")), adder->inputs[2]);
+    EXPECT_EQ(design->getScalarTerm(NLName("Y")), adder->sum);
+    EXPECT_EQ(design->getScalarTerm(NLName("Z")), adder->carry);
+    EXPECT_EQ(std::string(name) == "sum_inverted", adder->sumInverted);
+    EXPECT_EQ(std::string(name) == "carry_inverted", adder->carryInverted);
+  }
+  for (const auto* name : {"other", "unused", "single", "sequential", "inverted_input"}) {
+    EXPECT_FALSE(SNLDesignModeling::getAdderCell(library_->getSNLDesign(NLName(name)))) << name;
+  }
+}

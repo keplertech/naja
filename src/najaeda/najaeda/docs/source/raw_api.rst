@@ -1314,7 +1314,8 @@ The C++ SNL API remains the semantic source of truth.
       :meth:`isBuf <najaeda.naja.SNLDesign.isBuf>`,
       :meth:`isInv <najaeda.naja.SNLDesign.isInv>`.
 
-    * :meth:`getInvertedInputGate <najaeda.naja.SNLDesign.getInvertedInputGate>`,
+    * :meth:`getAdderCell <najaeda.naja.SNLDesign.getAdderCell>`,
+      :meth:`getInvertedInputGate <najaeda.naja.SNLDesign.getInvertedInputGate>`,
       :meth:`getGatePolarity <najaeda.naja.SNLDesign.getGatePolarity>`,
       :meth:`isAnd <najaeda.naja.SNLDesign.isAnd>`,
       :meth:`isNand <najaeda.naja.SNLDesign.isNand>`,
@@ -3308,3 +3309,24 @@ for loading or dumping these operators. Formal consumers use the per-output
 modeling metadata to obtain the operation, width, signedness and ordered input
 dependencies; the supplied Verilog models also preserve comparison operators
 for downstream synthesis. NajaIF snapshots preserve the canonical models.
+
+Adder-cell recognition
+~~~~~~~~~~~~~~~~~~~~~~
+
+:meth:`SNLDesign.getAdderCell() <najaeda.naja.SNLDesign.getAdderCell>` returns
+``None`` or a dictionary with ``kind`` (``"half"`` or ``"full"``),
+``inputs`` (raw terms in design input-term order), ``sum``, ``sum_inverted``,
+``carry``, and ``carry_inverted``. Recognition uses both output truth tables,
+so equivalent Liberty carry expressions produce the same result. Output
+pins may be declared in either order, and either output may be complemented.
+It also recognizes the built-in full-adder primitive.
+
+A match requires two scalar outputs with independent, non-parameter truth
+tables and two or three inputs, all used by both functions. Sequential cells
+and cells with extra unused inputs do not match. The sum must be parity and
+the carry AND2 or three-input majority, up to output complementation.
+Input inversions are not recognized. Extending this would require checking
+a shared input-inversion mask against both functions and exposing the input
+polarities in the result. This raw query is useful to schematic viewers and
+experts inspecting primitive libraries; existing gate predicates and
+``getGatePolarity()`` retain their behavior.

@@ -740,6 +740,28 @@ GetBoolAttributeWithFunction(SNLDesign, isConst1, SNLDesignModeling::isConst1)
 GetBoolAttributeWithFunction(SNLDesign, isConst, SNLDesignModeling::isConst)
 GetBoolAttributeWithFunction(SNLDesign, isBuf, SNLDesignModeling::isBuf)
 GetBoolAttributeWithFunction(SNLDesign, isInv, SNLDesignModeling::isInv)
+static PyObject* PySNLDesign_getAdderCell(PySNLDesign* self) {
+  METHOD_HEAD("SNLDesign.getAdderCell()")
+  TRY
+  auto adder = SNLDesignModeling::getAdderCell(selfObject);
+  if (!adder) Py_RETURN_NONE;
+  auto* inputs = PyList_New(adder->inputs.size());
+  if (!inputs) return nullptr;
+  for (size_t i = 0; i < adder->inputs.size(); ++i) {
+    auto* term = PySNLBitTerm_Link(adder->inputs[i]);
+    if (!term) { Py_DECREF(inputs); return nullptr; }
+    PyList_SET_ITEM(inputs, i, term);
+  }
+  return Py_BuildValue("{s:s,s:N,s:N,s:O,s:N,s:O}",
+      "kind", adder->kind == SNLDesignModeling::AdderCell::Kind::HalfAdder ? "half" : "full",
+      "inputs", inputs,
+      "sum", PySNLBitTerm_Link(adder->sum),
+      "sum_inverted", adder->sumInverted ? Py_True : Py_False,
+      "carry", PySNLBitTerm_Link(adder->carry),
+      "carry_inverted", adder->carryInverted ? Py_True : Py_False);
+  NLCATCH
+}
+
 static PyObject* linkGatePolarity(
     const std::optional<SNLDesignModeling::GatePolarity>& polarity) {
   if (!polarity) {
@@ -1108,6 +1130,8 @@ PyMethodDef PySNLDesign_Methods[] = {
     "Returns True if this design is an inverter primitive"},
   { "getInvertedInputGate", (PyCFunction)PySNLDesign_getInvertedInputGate, METH_NOARGS,
     "Return (base gate, inverted bit terms), or None." },
+  { "getAdderCell", (PyCFunction)PySNLDesign_getAdderCell, METH_NOARGS,
+    "Recognize a half/full adder and its output polarities, or return None."},
   { "getGatePolarity", (PyCFunction)PySNLDesign_getGatePolarity, METH_NOARGS,
     "Return None or (gate type name, inverted input terms in design order)."},
   { "isAnd", (PyCFunction)PySNLDesign_isAnd, METH_NOARGS,
