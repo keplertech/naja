@@ -43,6 +43,15 @@ VHDL_DIRECT = VHDL_HEADER.replace('entity top', 'library cell_lib;\nentity top')
 architecture rtl of top is begin
   u: entity CELL_LIB.cell_a port map(a => a, y => y);
 end;'''
+SV_PRIMITIVE_PARAMETERS = r'''
+module top(input a, output y, z, w);
+  localparam [3:0] code = 4'b0010 ^ 4'b0001;
+  CELL_A #(.PATTERN(code), .FLAG(1'bx), .DEPTH(6 - 1),
+           .LABEL_TEXT("a\"b"), .ACTIVE("TRUE")) u (.A(a), .Y(y));
+  CELL_A defaults (.A(a), .Y(z));
+  CELL_A #(.PATTERN(0)) explicit_default (.A(a), .Y(w));
+endmodule
+'''
 VHDL_PRIMITIVE_GENERICS = '''library ieee; use ieee.std_logic_1164.all;
 entity wrapper is
   generic (code : bit_vector(4 to 7));
@@ -127,6 +136,44 @@ class HDLPrimitiveTest(unittest.TestCase):
         self.assert_cell(self.load(
             'module CELL_A(output Y, input A); endmodule\n' +
             SV.replace('.A(a), .Y(y)', 'y, a')))
+
+    def test_sv_primitive_parameters(self):
+        model = self.cells.getSNLDesign('CELL_A')
+        add_cell_parameters(model)
+        top = self.load(SV_PRIMITIVE_PARAMETERS)
+        for name, expected in [
+                ('u', {'PATTERN': "4'b0011", 'FLAG': "1'bx", 'DEPTH': '5',
+                       'LABEL_TEXT': 'a"b', 'ACTIVE': '1'}),
+                ('defaults', {}),
+                ('explicit_default', {'PATTERN': "32'b" + '0' * 32})]:
+            with self.subTest(instance=name):
+                instance = top.getInstance(name)
+                self.assertEqual(instance.getModel(), model)
+                self.assertEqual({p.getName(): p.getValue() for p in instance.getInstParameters()},
+                                 expected)
+        self.assert_cell(top)
+
+    def test_sv_primitive_parameter_errors(self):
+        for override, diagnostic in [
+                ('.MISSING(1)', r'unknown primitive parameter: CELL_A\.MISSING'),
+                ('1', 'positional primitive parameter overrides'),
+                ('.PATTERN("text")', r'value does not match primitive parameter: CELL_A\.PATTERN')]:
+            with self.subTest(override=override):
+                self.reset()
+                add_cell_parameters(self.cells.getSNLDesign('CELL_A'))
+                with self.assertRaisesRegex(RuntimeError, diagnostic):
+                    self.load(SV.replace('CELL_A u', f'CELL_A #({override}) u'))
+
+    def test_sv_required_primitive_parameter(self):
+        model = self.cells.getSNLDesign('CELL_A')
+        naja.SNLParameter.createBinary(model, 'REQUIRED', 4)
+        top = self.load(SV.replace('CELL_A u', "CELL_A #(.REQUIRED(4'b0101)) u"))
+        self.assertEqual(top.getInstance('u').getInstParameter('REQUIRED').getValue(), "4'b0101")
+        self.reset()
+        model = self.cells.getSNLDesign('CELL_A')
+        naja.SNLParameter.createBinary(model, 'REQUIRED', 4)
+        with self.assertRaisesRegex(RuntimeError, 'REQUIRED'):
+            self.load(SV)
 
     def test_vhdl_explicit_entity_interface(self):
         self.assert_cell(self.load(VHDL_COMPONENT.replace('architecture rtl',

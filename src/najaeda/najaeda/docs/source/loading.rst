@@ -1890,6 +1890,13 @@ collisions and unsupported bundle interfaces are errors.
 Library declarations synthesized for elaboration never
 become inferred top modules.
 
+For a SystemVerilog primitive instantiated without an HDL stub, named
+``#(.PARAM(value))`` overrides bind to the corresponding primitive parameters
+by exact name. The loader stores the elaborated values on the instance.
+Binary overrides retain the width of the elaborated expression and are stored
+as sized binary literals. Omitted overrides use the model defaults. Unknown
+names and positional overrides are errors.
+
 For a VHDL primitive instance, a component or entity generic declaration
 provides the type and default for each generic. Static actuals and effective
 HDL defaults are stored on the instance as parameters. Each generic must
