@@ -4,6 +4,7 @@
 
 """Cross-process determinism contract shared by CMake, Bazel and stress CI."""
 
+from concurrent.futures import ThreadPoolExecutor
 import difflib
 import hashlib
 import json
@@ -2947,6 +2948,42 @@ def load_tests(loader, tests, pattern):
     return tests
 
 
+def run_test_method(name):
+    environment = os.environ.copy()
+    environment.pop("NAJA_DETERMINISM_WORKERS", None)
+    return subprocess.run(
+        [sys.executable, str(Path(__file__).resolve()), "-v", name],
+        cwd=Path.cwd(), env=environment,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+
+
+def run_suite():
+    # Keep unittest's CLI for targeted runs and its other command-line options.
+    if sys.argv[1:] not in ([], ["-v"]):
+        unittest.main()
+        return
+
+    try:
+        workers = int(os.environ.get("NAJA_DETERMINISM_WORKERS", "1"))
+    except ValueError:
+        workers = 0
+    if workers < 1:
+        raise SystemExit("NAJA_DETERMINISM_WORKERS must be a positive integer")
+    if workers == 1:
+        unittest.main()
+        return
+
+    suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
+    names = [test.id().removeprefix("__main__.") for group in suite for test in group]
+    failed = False
+    # Run whole methods in separate processes and keep each method's output together.
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for result in pool.map(run_test_method, names):
+            print(result.stdout, end="", flush=True)
+            failed |= result.returncode != 0
+    raise SystemExit(int(failed))
+
+
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "--worker":
         worker(*sys.argv[2:])
@@ -2966,4 +3003,4 @@ if __name__ == "__main__":
                    cones=len(sys.argv) > 4 and sys.argv[4] == "liberty_cones",
                    partial=len(sys.argv) > 4 and sys.argv[4] == "liberty_timing")
     else:
-        unittest.main()
+        run_suite()

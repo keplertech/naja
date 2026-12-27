@@ -61,6 +61,16 @@ ctest --test-dir build -L determinism --no-tests=error --output-on-failure
 bazel test //test/najaeda:najaeda_determinism_tests --test_output=errors
 ```
 
+The macOS CMake CI job runs two determinism test methods at a time in separate
+processes. To use the same setting locally, run:
+
+```sh
+NAJA_DETERMINISM_WORKERS=2 ctest --test-dir build -L determinism --no-tests=error --output-on-failure
+```
+
+The worker setting defaults to one. Each method still performs its full
+cross-process checks, and any failing method fails the suite.
+
 Linux and macOS source-build CI explicitly runs the dedicated check for both
 CMake and Bazel. CMake CI sets `NAJA_DETERMINISM_RUN_SEPARATELY=1` for general
 unittest discovery when the dedicated check is also scheduled. Standalone
