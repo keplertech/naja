@@ -59,6 +59,41 @@ class VHDLConstructorTest : public ::testing::Test {
   NLLibrary* library_ {};
 };
 
+TEST_F(VHDLConstructorTest, BlackboxComponentBindingAndRollback) {
+  VHDLConstructor::ConstructOptions options;
+  options.blackboxUnknownComponents = true;
+  VHDLConstructor constructor(library_, options);
+  for (const auto* source : {
+      R"(entity top is port(a : in bit; y : out bit); end;
+         architecture rtl of top is begin
+           u: entity work.device port map(a, y);
+         end;)",
+      R"(entity top is port(a : in bit; y : out bit); end;
+         architecture rtl of top is begin
+           u: device port map(a, y);
+         end;)",
+      R"(entity top is port(y : out bit_vector(2 downto 0)); end;
+         architecture rtl of top is
+           component device is generic(n : positive); port(z : out bit_vector(n-1 downto 0)); end component;
+         begin
+           u: device generic map(1) port map(y(0 downto 0));
+           v: device generic map(2) port map(y(2 downto 1));
+         end;)"}) {
+    EXPECT_THROW(constructor.construct(source, "top"), NLException);
+    EXPECT_TRUE(library_->getSNLDesigns().empty());
+  }
+  auto* top = constructor.construct(R"(
+    entity device is port(x : in bit; z : out bit); end;
+    architecture rtl of device is begin z <= x; end;
+    entity top is port(a : in bit; y : out bit); end;
+    architecture rtl of top is
+      component device is port(x : in bit; z : out bit); end component;
+    begin
+      u: device port map(a, y);
+    end;)", "top");
+  EXPECT_FALSE(top->getInstance(NLName("u"))->getModel()->isBlackBox());
+}
+
 namespace {
 using naja::NL::test::evaluateRTL;
 using naja::NL::test::dffBits;

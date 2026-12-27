@@ -286,13 +286,15 @@ struct State {
 class RTLSourceProperty final : public naja::NajaPrivateProperty {
  public:
   std::string signature;
+  std::string unboundComponent;
   std::map<std::string, std::string> initializationFiles;
   std::string getName() const override { return "VHDLRTLSource"; }
   std::string getString() const override { return getName(); }
   static void attach(SNLDesign* design, const std::string& signature,
-      const std::map<std::string, std::string>& initializationFiles) {
+      const std::map<std::string, std::string>& initializationFiles, const std::string& unboundComponent = {}) {
     auto* property = new RTLSourceProperty;
     property->signature = signature;
+    property->unboundComponent = unboundComponent;
     property->initializationFiles = initializationFiles;
     property->postCreate(design);
   }
@@ -308,6 +310,8 @@ class LibraryContext {
   std::string_view source;
   VHDLIntent::SessionPtr intentSession;
   NajaProgressReporter* progress = nullptr;
+  bool blackboxUnknownComponents;
+  std::vector<SNLDesign*>& created;
   SNLHDLPrimitives primitives{destination->getDB()};
   NLLibrary* owner(size_t offset) const {
     for (const auto& source : sources)
@@ -770,6 +774,7 @@ class RTLConstructor {
   }
 
   const auto& getInitializationFiles() const { return *initializationFiles_; }
+  const auto& getUnboundComponent() const { return unboundComponent_; }
 
   void retainPackages(NLLibrary* library) {
     if (!libraryContext_.intentSession) return;
@@ -2577,18 +2582,23 @@ class RTLConstructor {
     return parameter;
   }
 
-  static std::string primitiveParameterValue(const SNLParameter* parameter, const GenericValue& value) {
+  static std::string parameterValue(SNLParameter::Type type, const GenericValue& value, const NLName& name,
+                                    bool primitive = false) {
     using Type = SNLParameter::Type;
-    const auto type = parameter->getType();
     if (value.bits && !value.bits->empty() && type == Type::Binary)
       return std::to_string(value.bits->size()) + "'b" + foldNameCase(*value.bits);
     if (value.text && type == Type::String) return *value.text;
     if (value.real && type == Type::Decimal) return realLiteral(*value.real);
     if (!value.bits && !value.text && !value.real) {
-      if (value.scalar.boolean && type == Type::Boolean) return value.scalar.value ? "TRUE" : "FALSE";
+      if (value.scalar.boolean && type == Type::Boolean) {
+        // The Verilog dumper expects numeric Boolean defaults on model parameters.
+        if (primitive) return value.scalar.value ? "TRUE" : "FALSE";
+        return value.scalar.value ? "1" : "0";
+      }
       if (!value.scalar.boolean && type == Type::Decimal) return std::to_string(value.scalar.value);
     }
-    fail("generic value type does not match primitive parameter: " + parameter->getName().getString());
+    fail(std::string("generic value type does not match ") + (primitive ? "primitive " : "") +
+        "parameter: " + name.getString());
   }
 
   GenericValue undeclaredPrimitiveActual(const SNLParameter* parameter, const Expr& actual) {
@@ -2602,6 +2612,99 @@ class RTLConstructor {
         !type.declarations.empty() || type.ranges.size() > 1)
       fail("binary primitive parameter requires static logic: " + parameter->getName().getString());
     return {{}, staticGenericBits(value, false)};
+  }
+
+  std::unique_ptr<RTLConstructor> componentScope(const vhdl::EntityDeclaration& component,
+      const vhdl::PackageDeclaration* owner, const GenericValues& overrides) {
+    auto scope = std::make_unique<RTLConstructor>(
+        design_, component, architecture_, syntax_, libraryContext_, overrides, build_);
+    if (owner) {
+      scope->context(owner->context);
+      for (const auto& function : owner->functions)
+        scope->functions_.emplace(key(function.name), FunctionBinding{owner, &function});
+      scope->declarations(owner->arrayTypes, owner->constants, owner->recordTypes,
+          {}, owner->enumerationTypes, {}, owner->subtypes);
+    } else {
+      scope->inheritStaticScope(*this);
+    }
+    return scope;
+  }
+
+  SNLDesign* componentBlackbox(const vhdl::EntityDeclaration& component,
+      const vhdl::PackageDeclaration* owner, const RTLConstructor& effective,
+      const std::map<std::string, Shape>& shapes) {
+    auto* library = libraryContext_.owner(component.span.start.offset);
+    const NLName modelName(component.name.spelling);
+    const auto signature = "component:" + (owner ? "package:" + key(owner->name) :
+        "architecture:" + key(architecture_.entity) + ":" + key(architecture_.name)) + ":" +
+        std::string(libraryContext_.source.substr(component.span.start.offset,
+            component.span.end.offset - component.span.start.offset));
+    auto* model = extendedName(component.name) ? library->getSNLDesign(modelName) :
+        library->getSNLDesignCaseInsensitive(modelName);
+    const bool create = !model;
+    if (create) {
+      model = SNLDesign::create(library, SNLDesign::Type::AutoBlackBox, modelName);
+      libraryContext_.created.push_back(model);
+      libraryContext_.sourceMap.annotate(model, component.span, true);
+      RTLSourceProperty::attach(model, signature, {});
+      // Resolve declaration defaults independently of explicit instance actuals.
+      // Required generics are available to later defaults but have no model default.
+      GenericValues required;
+      for (const auto& generic : component.generics) if (!generic.defaultValue)
+        for (const auto& name : generic.names)
+          required.emplace(key(name), effective.resolvedGenerics_.at(key(name)));
+      std::unique_ptr<RTLConstructor> defaults;
+      if (!effective.genericOverrides_.empty()) {
+        defaults = componentScope(component, owner, required);
+        defaults->prepareEntity();
+      }
+      const auto& declared = defaults ? defaults->resolvedGenerics_ : effective.resolvedGenerics_;
+      for (const auto& generic : component.generics) for (const auto& name : generic.names) {
+        const auto& value = declared.at(key(name));
+        const auto type = key(generic.type.name);
+        if (value.bits && !logicVectorType(type) && type != "bit" && type != "std_logic" && type != "std_ulogic")
+          fail("unsupported black-box generic type: " + type);
+        using Type = SNLParameter::Type;
+        const auto parameterType = value.bits ? Type::Binary : value.text ? Type::String :
+            value.scalar.boolean ? Type::Boolean : Type::Decimal;
+        const NLName parameterName(name.spelling);
+        if (generic.defaultValue)
+          SNLParameter::create(model, parameterName, parameterType, parameterValue(parameterType, value, parameterName));
+        else
+          SNLParameter::create(model, parameterName, parameterType);
+      }
+    } else {
+      const auto* property = dynamic_cast<RTLSourceProperty*>(model->getProperty("VHDLRTLSource"));
+      if (!model->isAutoBlackBox() || !property || property->signature != signature)
+        fail("conflicting black-box component: " + component.name.spelling);
+    }
+    for (const auto& port : component.ports) for (const auto& name : port.names) {
+      DiagnosticScope location(name.span);
+      const auto& shape = shapes.at(key(name));
+      if (port.mode == vhdl::PortMode::Linkage || shape.integerWidth || shape.enumeration ||
+          !shape.fields.empty() || shape.ranges.size() > 1 || shape.dynamicBounds || !shape.size())
+        fail("unsupported black-box port type or shape: " + name.spelling);
+      const auto direction = port.mode == vhdl::PortMode::In ? SNLTerm::Direction::Input :
+          port.mode == vhdl::PortMode::InOut ? SNLTerm::Direction::InOut : SNLTerm::Direction::Output;
+      const NLName termName(name.spelling);
+      if (create) {
+        if (shape.ranges.empty())
+          declaration(SNLScalarTerm::create(model, direction, termName), name.span);
+        else {
+          const auto& bounds = shape.ranges.front();
+          if (!std::in_range<NLID::Bit>(bounds.left) || !std::in_range<NLID::Bit>(bounds.right))
+            fail("black-box port bounds out of range: " + name.spelling);
+          declaration(SNLBusTerm::create(model, direction, bounds.left, bounds.right, termName), name.span);
+        }
+      } else {
+        auto* term = model->getTerm(termName);
+        auto* bus = dynamic_cast<SNLBusTerm*>(term);
+        if (!term || term->getDirection() != direction || bool(bus) != !shape.ranges.empty() ||
+            (bus && (bus->getMSB() != shape.ranges.front().left || bus->getLSB() != shape.ranges.front().right)))
+          fail("black-box port interface mismatch: " + name.spelling);
+      }
+    }
+    return model;
   }
 
   void lowerInstance(const vhdl::EntityInstantiation& instance, const std::string& prefix = "") {
@@ -2666,6 +2769,8 @@ class RTLConstructor {
           [](const auto& formal) { return !formal.has_value(); })))
         fail("positional primitive associations require an explicit VHDL declaration");
     }
+    const bool blackbox = !entity && instance.component && libraryContext_.blackboxUnknownComponents;
+    if (blackbox) entity = components_.at(key(instance.entity));
     if (!entity) fail("missing entity: " + key(instance.entity));
     const auto& interface = instance.component ? *components_.at(key(instance.entity)) : *entity;
     std::vector<std::string> genericNames;
@@ -2673,12 +2778,12 @@ class RTLConstructor {
       for (const auto& name : generic.names) genericNames.push_back(key(name));
     GenericValues overrides;
     std::map<std::string, const Expr*> actuals;
-    std::vector<std::pair<SNLParameter*, std::string>> primitiveParameters;
+    std::vector<std::pair<SNLParameter*, std::string>> instanceParameters;
     std::set<NLName> boundParameters;
     const auto bindParameter = [&](SNLParameter* parameter, const GenericValue& value) {
       if (!boundParameters.insert(parameter->getName()).second)
         fail("duplicate primitive parameter association: " + parameter->getName().getString());
-      primitiveParameters.emplace_back(parameter, primitiveParameterValue(parameter, value));
+      instanceParameters.emplace_back(parameter, parameterValue(parameter->getType(), value, parameter->getName(), true));
     };
     bool named = false;
     for (size_t i = 0; i < instance.generics.size(); ++i) {
@@ -2699,31 +2804,20 @@ class RTLConstructor {
       overrides.emplace(name, GenericValue{});
     }
     std::unique_ptr<RTLConstructor> componentDefaultScope;
+    const vhdl::PackageDeclaration* owner = nullptr;
     if (instance.component) {
       // Resolve the component interface before default binding by name. Actuals
       // belong to the caller; defaults belong to the component declaration.
-      componentDefaultScope = std::make_unique<RTLConstructor>(
-          design_, interface, architecture_, syntax_, libraryContext_, overrides, build_);
-      auto& componentScope = *componentDefaultScope;
-      const vhdl::PackageDeclaration* owner = nullptr;
       for (const auto& package : syntax_.packages)
         for (const auto& component : package.components)
           if (&component == &interface) owner = &package;
-      if (owner) {
-        componentScope.context(owner->context);
-        for (const auto& function : owner->functions)
-          componentScope.functions_.emplace(key(function.name), FunctionBinding{owner, &function});
-        componentScope.declarations(owner->arrayTypes, owner->constants, owner->recordTypes,
-            {}, owner->enumerationTypes, {}, owner->subtypes);
-      } else {
-        componentScope.inheritStaticScope(*this);
-      }
-      componentScope.genericActual_ = [&](const std::string& name, const Shape* expected,
+      componentDefaultScope = componentScope(interface, owner, overrides);
+      componentDefaultScope->genericActual_ = [&](const std::string& name, const Shape* expected,
                                          const vhdl::ArrayTypeDeclaration* openArray) {
         return genericValue(*actuals.at(name), expected, openArray);
       };
-      componentScope.prepareEntity();
-      overrides = componentScope.resolvedGenerics_;
+      componentDefaultScope->prepareEntity();
+      overrides = componentDefaultScope->resolvedGenerics_;
     }
     RTLConstructor childScope(design_, *entity, architecture_, syntax_, libraryContext_, overrides, build_);
     if (!instance.component) childScope.genericActual_ = [&](const std::string& name, const Shape* expected,
@@ -2739,14 +2833,14 @@ class RTLConstructor {
       childScope.signed_ = signed_;
       childScope.work_ = work_;
     }
-    auto& entityScope = primitive && instance.component && entity == &interface ?
+    auto& entityScope = instance.component && entity == &interface ?
         *componentDefaultScope : childScope;
     if (&entityScope == &childScope) childScope.prepareEntity();
-    if (!primitive) overrides = childScope.genericOverrides_;
+    if (!primitive && !blackbox) overrides = childScope.genericOverrides_;
     std::map<std::string, Shape> formalShapes;
     for (const auto& port : entity->ports)
       for (const auto& name : port.names) formalShapes.emplace(key(name), entityScope.shape(port.type));
-    if (instance.component) {
+    if (instance.component && !blackbox) {
       const auto& component = *components_.at(key(instance.entity));
       std::map<std::string, vhdl::PortMode> modes;
       for (const auto& port : entity->ports)
@@ -2784,12 +2878,28 @@ class RTLConstructor {
         bindParameter(parameter, value);
       }
     }
-    auto* model = primitive ? primitive : build_(targetLibrary, key(instance.entity), overrides);
-    if (const auto* property = dynamic_cast<RTLSourceProperty*>(model->getProperty("VHDLRTLSource")))
+    auto* model = primitive;
+    if (blackbox) {
+      model = componentBlackbox(interface, owner, entityScope, formalShapes);
+      unboundComponent_ = key(instance.entity);
+      for (const auto& generic : interface.generics) for (const auto& name : generic.names) {
+        auto* parameter = model->getParameter(NLName(name.spelling));
+        const auto& value = overrides.at(key(name));
+        if (!parameter) fail("missing black-box parameter: " + name.spelling);
+        const auto literal = parameterValue(parameter->getType(), value, parameter->getName());
+        if (actuals.contains(key(name)) || !parameter->hasDefaultValue() || literal != parameter->getValue())
+          instanceParameters.emplace_back(parameter, literal);
+      }
+    } else if (!primitive) {
+      model = build_(targetLibrary, key(instance.entity), overrides);
+    }
+    if (const auto* property = dynamic_cast<RTLSourceProperty*>(model->getProperty("VHDLRTLSource"))) {
+      if (!property->unboundComponent.empty()) unboundComponent_ = property->unboundComponent;
       for (const auto& [path, content] : property->initializationFiles) {
         const auto [dependency, inserted] = initializationFiles_->emplace(path, content);
         if (!inserted && dependency->second != content) fail("initialization file changed during elaboration: " + path);
       }
+    }
     std::vector<SNLTerm*> ports;
     std::map<SNLTerm*, std::string> portKeys;
     for (const auto& declaration : interface.ports) for (const auto& name : declaration.names) {
@@ -2820,7 +2930,7 @@ class RTLConstructor {
     const auto instanceName = prefix + instance.label.spelling;
     if (!instanceNames_.insert(prefix + key(instance.label)).second) fail("duplicate instance label");
     auto* child = declaration(SNLInstance::create(design_, model, NLName(instanceName)), instance.span);
-    for (const auto& [parameter, value] : primitiveParameters)
+    for (const auto& [parameter, value] : instanceParameters)
       SNLInstParameter::create(child, parameter, value);
     if (retainingIntent()) {
       if (const auto* modelIntent = VHDLIntent::get(model)) {
@@ -8249,6 +8359,7 @@ class RTLConstructor {
   NLLibrary* work_;
   GenericValues genericOverrides_;
   GenericValues resolvedGenerics_;
+  std::string unboundComponent_;
   std::vector<SNLHDLParameter> specializationParameters_;
   std::function<GenericValue(const std::string&, const Shape*, const vhdl::ArrayTypeDeclaration*)> genericActual_;
   std::function<SNLDesign*(NLLibrary*, const std::string&, const GenericValues&)> build_;
@@ -8422,8 +8533,10 @@ SNLDesign* constructVHDLRTL(NLLibrary* library, const vhdl::DesignFile& syntax,
                           const std::vector<VHDLLibrarySource>& libraries,
                           const VHDLSourceMap& sourceMap, const VHDLRTLWarning& warn,
                           const VHDLIntent::SessionPtr& intentSession,
-                          NajaProgressReporter* progress) {
-  const LibraryContext context{library, libraries, syntax, sourceMap, warn, source, intentSession, progress};
+                          NajaProgressReporter* progress, bool blackboxUnknownComponents) {
+  std::vector<SNLDesign*> created;
+  const LibraryContext context{library, libraries, syntax, sourceMap, warn, source, intentSession, progress,
+      blackboxUnknownComponents, created};
   std::set<std::pair<NLLibrary*, std::string>> packages, bodies;
   for (const auto& package : syntax.packages) {
     DiagnosticScope location(package.name.span);
@@ -8507,7 +8620,6 @@ SNLDesign* constructVHDLRTL(NLLibrary* library, const vhdl::DesignFile& syntax,
       fail("cannot infer a unique RTL top entity; specify an explicit top");
     selected = *candidates.begin();
   }
-  std::vector<SNLDesign*> created;
   std::vector<NLLibrary*> namingLibraries;
   std::set<std::pair<NLLibrary*, std::string>> active;
   std::function<SNLDesign*(NLLibrary*, const std::string&, const GenericValues&)> build;
@@ -8562,6 +8674,8 @@ SNLDesign* constructVHDLRTL(NLLibrary* library, const vhdl::DesignFile& syntax,
     if (auto* existing = owner->getSNLDesign(NLName(modelName))) {
       auto* property = dynamic_cast<RTLSourceProperty*>(existing->getProperty("VHDLRTLSource"));
       if (!property || property->signature != signature) fail("conflicting RTL design: " + modelName);
+      if (!blackboxUnknownComponents && !property->unboundComponent.empty())
+        fail("missing entity: " + property->unboundComponent);
       for (const auto& [path, previous] : property->initializationFiles) {
         std::ifstream file(path, std::ios::binary);
         if (!file.is_open()) fail("cannot open initialization file for cached design: " + path);
@@ -8581,7 +8695,7 @@ SNLDesign* constructVHDLRTL(NLLibrary* library, const vhdl::DesignFile& syntax,
     constructor.run();
     if (progress) progress->advance(name);
     SNLUtils::mergeRepeatedMuxSelections(design);
-    RTLSourceProperty::attach(design, signature, constructor.getInitializationFiles());
+    RTLSourceProperty::attach(design, signature, constructor.getInitializationFiles(), constructor.getUnboundComponent());
     active.erase({owner, name});
     return design;
   };

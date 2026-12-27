@@ -43,5 +43,6 @@ SNLDesign* constructVHDLRTL(NLLibrary* library, const vhdl::DesignFile& syntax,
                           const VHDLSourceMap& sourceMap,
                           const VHDLRTLWarning& warn,
                           const VHDLIntent::SessionPtr& intentSession = {},
-                          NajaProgressReporter* progress = nullptr);
+                          NajaProgressReporter* progress = nullptr,
+                          bool blackboxUnknownComponents = false);
 }

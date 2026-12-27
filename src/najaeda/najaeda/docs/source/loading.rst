@@ -912,6 +912,25 @@ top entity explicitly:
 
    top = netlist.load_vhdl("hierarchy.vhd", top="soc_top")
 
+To load a design that declares external cells as VHDL components, enable
+``blackbox_unknown_components`` on the load that elaborates the instances.
+By default an unbound component raises a missing-entity error.
+
+.. code-block:: python
+
+   top = netlist.load_vhdl(["parts.vhd", "top.vhd"], blackbox_unknown_components=True)
+
+The loader first looks for an entity or a primitive. If neither matches, it
+creates a leaf black box in the library that owns the visible component
+declaration. Direct entity references still require a binding.
+
+Instances of the same component share a model. Its scalar and one-dimensional
+logic ports preserve the declared directions and bounds. Omitted or explicitly
+open inputs use their declared defaults. Generic defaults become model
+parameters and generic map actuals become instance parameters. Required
+generics still require actuals. If instances resolve to different port bounds,
+the loader reports an interface mismatch.
+
 Python VHDL loading emits a :class:`RuntimeWarning` on each parser invocation
 because the frontend is in Beta mode. Its supported language subset and behavior
 may change between releases.

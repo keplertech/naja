@@ -2656,7 +2656,8 @@ def load_system_verilog(
 def load_vhdl(file: Union[str, os.PathLike, List[Union[str, os.PathLike]]],
               top: Optional[str] = None, *,
               diagnostics_report_path: Optional[Union[str, os.PathLike]] =
-              "naja_vhdl_diagnostics.log", library: str = "DESIGN", progress=None) -> Instance:
+              "naja_vhdl_diagnostics.log", library: str = "DESIGN", progress=None,
+              blackbox_unknown_components: bool = False) -> Instance:
     """Load VHDL source files into the top design, in any order.
 
     VHDL loading is experimental and currently supports the bounded ``bit`` and
@@ -2670,6 +2671,8 @@ def load_vhdl(file: Union[str, os.PathLike, List[Union[str, os.PathLike]]],
         as keyword arguments on the loading thread; False cancels the load.
     :param file: one VHDL source path or a list of paths, in any order.
     :param top: optional top entity name for structural hierarchy.
+    :param blackbox_unknown_components: create black boxes for declared components
+        with no matching entity or primitive. Defaults to False.
     :param diagnostics_report_path: report for all warning occurrences, overwritten
         per load; None selects console-only. Console warnings appear once per code.
     :param library: destination root library name (default "DESIGN").
@@ -2729,7 +2732,8 @@ def load_vhdl(file: Union[str, os.PathLike, List[Union[str, os.PathLike]]],
         logger.info(f"VHDL loading top override requested: {top}")
     __get_top_db().loadVHDL(
         paths if batch else paths[0], top=top,
-        diagnostics_report_path=diagnostics_report_path, library=library, progress=progress)
+        diagnostics_report_path=diagnostics_report_path, library=library, progress=progress,
+        blackbox_unknown_components=blackbox_unknown_components)
     execution_time = time.time() - start_time
     loaded_top = get_top()
     logger.info(

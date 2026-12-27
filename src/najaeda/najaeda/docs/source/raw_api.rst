@@ -1736,7 +1736,7 @@ using the raw API is not required. See :doc:`loading` for matching semantics.
    the library owning the source unit, including imported packages. SV uses
    this option for destination storage, without cross-library source binding.
 
-   :meth:`NLDB.loadVHDL(file, top=None, diagnostics_report_path="naja_vhdl_diagnostics.log", library="DESIGN", keep_ast_link=False) <najaeda.naja.NLDB.loadVHDL>` accepts a single path or a ``list[str]`` and returns the selected top's
+   :meth:`NLDB.loadVHDL(file, top=None, diagnostics_report_path="naja_vhdl_diagnostics.log", library="DESIGN", keep_ast_link=False, progress=None, blackbox_unknown_components=False) <najaeda.naja.NLDB.loadVHDL>` accepts a single path or a ``list[str]`` and returns the selected top's
    :class:`SNLDesign <najaeda.naja.SNLDesign>`. ``files=`` is an alias for the legacy ``file=`` keyword; the
    legacy positional argument order is unchanged. All files are parsed before
    elaboration, and packages, entities, and architectures resolve independently
@@ -1744,6 +1744,12 @@ using the raw API is not required. See :doc:`loading` for matching semantics.
    in the destination library; multiple roots require an explicit ``top``.
    Missing dependencies and dependency cycles report the referencing file, line,
    and column after all inputs have been considered.
+   With ``blackbox_unknown_components=True``, a visible component declaration
+   without a matching entity or primitive creates a shared automatic black box.
+   Use ``instance.getModel().getParameters()`` to inspect declared defaults and
+   ``instance.getInstParameters()`` to inspect overrides. Logic values use
+   width-qualified binary literals in declaration order. The high-level
+   ``netlist.load_vhdl`` accepts the same option.
    A package-only load returns ``None`` and preserves the current top design.
    A file containing one entity with required generic values also returns
    ``None`` when ``top`` is omitted: its source is retained until a parent

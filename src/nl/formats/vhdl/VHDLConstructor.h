@@ -29,6 +29,8 @@ class VHDLConstructor {
       bool keepASTLink {false};
       /// All warning occurrences, overwritten per load; nullopt is console-only.
       std::optional<std::filesystem::path> diagnosticsReportPath {"naja_vhdl_diagnostics.log"};
+      /// Create black boxes for declared components with no entity or primitive binding.
+      bool blackboxUnknownComponents {false};
     };
 
     void setProgressCallback(NajaProgressCallback callback) { progress_.setCallback(std::move(callback)); }
