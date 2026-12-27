@@ -4,6 +4,8 @@
 
 #include "SNLSVConstructorImpl.h"
 
+#include <cmath>
+
 namespace naja::NL {
 
 using namespace svconstructor;
@@ -628,6 +630,65 @@ std::string SNLSVConstructorImpl::nominalTypeIdentity(const Type& type) {
   return identity;
 }
 
+namespace {
+
+std::string svStringLiteral(std::string_view value) {
+  // ConstantValue's display formatter does not escape source strings.
+  std::string literal = "\"";
+  for (unsigned char c : value) {
+    if (c == '\\' || c == '"') literal += '\\';
+    if (c == '\n') literal += "\\n";
+    else if (c == '\r') literal += "\\r";
+    else if (c == '\t') literal += "\\t";
+    else if (c < 32 || c >= 127) {
+      literal += '\\';
+      literal += char('0' + ((c >> 6) & 7));
+      literal += char('0' + ((c >> 3) & 7));
+      literal += char('0' + (c & 7));
+    } else literal += c;
+  }
+  literal += '"';
+  return literal;
+}
+
+std::optional<std::string> unknownModuleParameterLiteral(
+  const Expression& expression, const Symbol& instance) {
+  if (expression.kind == slang::ast::ExpressionKind::StringLiteral) {
+    return svStringLiteral(expression.as<slang::ast::StringLiteral>().getValue());
+  }
+  if (expression.kind == slang::ast::ExpressionKind::UnbasedUnsizedIntegerLiteral) {
+    return std::string("'") +
+      expression.as<slang::ast::UnbasedUnsizedIntegerLiteral>().getLiteralValue().toChar();
+  }
+  if (expression.bad() || expression.kind == slang::ast::ExpressionKind::DataType) {
+    return std::nullopt;
+  }
+  slang::ast::EvalContext context(instance);
+  const auto value = expression.eval(context);
+  if (value.isInteger()) {
+    const auto& integer = value.integer();
+    if (integer.isSigned() && integer.getBitWidth() == 32 && !integer.hasUnknown()) {
+      return integer.toString(slang::LiteralBase::Decimal, false);
+    }
+    auto literal = std::to_string(integer.getBitWidth()) + (integer.isSigned() ? "'sb" : "'b");
+    for (auto bit = integer.getBitWidth(); bit > 0; --bit) {
+      literal += integer[int32_t(bit - 1)].toChar();
+    }
+    return literal;
+  }
+  if (value.isString()) {
+    return svStringLiteral(value.str());
+  }
+  if (value.isReal() && std::isfinite(double(value.real()))) {
+    auto literal = value.toString();
+    if (literal.find_first_of(".eE") == std::string::npos) literal += ".0";
+    return literal;
+  }
+  return std::nullopt;
+}
+
+}  // namespace
+
 std::vector<SNLHDLParameter> SNLSVConstructorImpl::specializationParameters(const InstanceBodySymbol& body) {
   const auto& definition = body.getDefinition();
   const InstanceBodySymbol* defaults = nullptr;
@@ -684,21 +745,7 @@ std::vector<SNLHDLParameter> SNLSVConstructorImpl::specializationParameters(cons
       } else if (value.isString()) {
         const auto readableString = SNLHDLSpecialization::identifierValue(value.str());
         if (readableString == value.str()) record.nameValue = readableString;
-        // ConstantValue's display formatter does not escape source strings.
-        record.literal = "\"";
-        for (unsigned char c : value.str()) {
-          if (c == '\\' || c == '"') record.literal += '\\';
-          if (c == '\n') record.literal += "\\n";
-          else if (c == '\r') record.literal += "\\r";
-          else if (c == '\t') record.literal += "\\t";
-          else if (c < 32 || c >= 127) {
-            record.literal += '\\';
-            record.literal += char('0' + ((c >> 6) & 7));
-            record.literal += char('0' + ((c >> 3) & 7));
-            record.literal += char('0' + (c & 7));
-          } else record.literal += c;
-        }
-        record.literal += '"';
+        record.literal = svStringLiteral(value.str());
         record.identity = specializationType(type) + ":" + record.literal;
       } else if (value.isReal() || value.isShortReal()) {
         record.nameValue = SNLHDLSpecialization::integerValue(record.literal);
@@ -1685,6 +1732,49 @@ void SNLSVConstructorImpl::createUnknownModuleBlackbox(
   auto inst = SNLInstance::create(
     design, model, NLName(getLoweredSymbolName(uninst)));
   annotateSourceInfo(inst, getSourceRange(uninst), true);
+
+  using namespace slang::syntax;
+  const auto* syntax = uninst.getSyntax();
+  const auto* hierarchy = syntax && syntax->parent
+    ? syntax->parent->as_if<HierarchyInstantiationSyntax>() : nullptr;
+  if (hierarchy && hierarchy->parameters) {
+    size_t expressionIndex = 0;
+    for (const auto* assignment : hierarchy->parameters->parameters) {
+      const auto* named = assignment->as_if<NamedParamAssignmentSyntax>();
+      if (!named) {
+        const auto* ordered = assignment->as_if<OrderedParamAssignmentSyntax>();
+        if (ordered && !ordered->expr) continue;
+        reportUnsupportedError(
+          "Ordered parameter override on unknown module '" + modelName + "' requires its declaration",
+          getSourceRange(uninst));
+        break;
+      }
+      if (!named->expr) continue;  // Empty assignments use the unknown default.
+      // Slang omits empty assignments from the bound expression list.
+      const auto* expression = uninst.paramExpressions[expressionIndex++];
+      // Slang binds against an error type for the absent declaration and
+      // wraps the original, self-determined expression.
+      if (const auto* invalid = expression->as_if<slang::ast::InvalidExpression>()) {
+        expression = invalid->child;
+      }
+      const NLName name(std::string(named->name.valueText()));
+      const auto literal = expression ? unknownModuleParameterLiteral(*expression, uninst) : std::nullopt;
+      if (!literal || inst->getInstParameter(name)) {
+        reportUnsupportedError(
+          "Unsupported or duplicate parameter override '" + name.getString() +
+            "' on unknown module '" + modelName + "'",
+          expression ? getSourceRange(*expression) : getSourceRange(uninst));
+        continue;
+      }
+      auto* parameter = model->getParameter(name);
+      if (!parameter) {
+        // Keep a Verilog literal as-is. The missing declaration provides
+        // neither a destination type nor a default.
+        parameter = SNLParameter::create(model, name, SNLParameter::Type::Decimal);
+      }
+      SNLInstParameter::create(inst, parameter, *literal);
+    }
+  }
 
   // Wire the connections we can resolve; unresolved actuals are left
   // dangling rather than failing the load.

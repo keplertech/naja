@@ -1867,6 +1867,10 @@ void SNLVRLDumper::dumpInstParameters(
   // Replacing a specialized primitive with a generic module can change its defaults.
   for (auto* parameter: instance->getModel()->getParameters()) {
     const auto* instParameter = instance->getInstParameter(parameter->getName());
+    if (!instParameter && !parameter->hasDefaultValue()) {
+      // An inferred auto black box parameter can be omitted on this instance.
+      continue;
+    }
     const auto value = instParameter ? instParameter->getValue() : parameter->getValue();
     if (shouldDumpParameter(instance, parameter, value)) {
       dumpedParameters.emplace_back(parameter, value);
@@ -1886,7 +1890,7 @@ void SNLVRLDumper::dumpInstParameters(
         o << "," << '\n';
       }
       first = false;
-      o << "  ." << parameter->getName().getString();
+      o << "  ." << dumpName(parameter->getName().getString());
       o << "(";
       if (parameter->getType() == SNLParameter::Type::String) {
         dumpStringLiteral(o, value);
@@ -1948,7 +1952,8 @@ bool SNLVRLDumper::dumpInstance(
   std::ostream& o,
   DesignInsideAnonymousNaming& naming) {
   for (auto parameter: instance->getModel()->getParameters()) {
-    if (not parameter->hasDefaultValue() &&
+    if (not instance->getModel()->isAutoBlackBox() &&
+        not parameter->hasDefaultValue() &&
         not instance->getInstParameter(parameter->getName())) {
       throw SNLVRLDumperException(
         "Missing value for required parameter " + parameter->getName().getString() +
@@ -2544,7 +2549,13 @@ void SNLVRLDumper::dumpParameters(const SNLDesign* design, std::ostream& o) {
   bool atLeastOne = false;
   for (auto parameter: parameters) {
     atLeastOne = true;
-    dumpParameter(parameter, o);
+    if (design->isAutoBlackBox() && !parameter->hasDefaultValue()) {
+      // The stub needs a Verilog default even though the source declaration
+      // and its actual default are unknown.
+      o << "parameter " << dumpName(parameter->getName().getString()) << " = 1'bx ;\n";
+    } else {
+      dumpParameter(parameter, o);
+    }
   }
   if (atLeastOne) {
     o << '\n';
