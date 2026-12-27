@@ -531,6 +531,38 @@ def worker(kind, source, output, run):
                 assert driver.getInstTerm(model.getTerm("Y")).getNet() == pad.getBit(index)
     elif kind == "v_graph":
         db.loadGateLevelVerilog([source])
+    elif kind == "v_black_boxes":
+        top = db.loadGateLevelVerilog([source], blackbox_unknown_modules=True)
+        first = top.getInstance("first")
+        auto_model = first.getModel()
+        assert auto_model.isAutoBlackBox()
+        assert not auto_model.getParameter("MASK").hasDefaultValue()
+        assert not auto_model.getParameter("LABEL").hasDefaultValue()
+        for name, indices in (("first", (2, 3, 4)), ("second", (4, 3, 2)),
+                              ("third", (3, 4, 2)), ("unconfigured", (2, 3, 4))):
+            instance = top.getInstance(name)
+            assert instance.getModel() == auto_model
+            port = auto_model.getTerm("pins")
+            assert port.getWidth() == 3
+            assert port.getDirection() == naja.SNLTerm.Direction.Undefined
+            for position, index in enumerate(indices):
+                actual = instance.getInstTerm(port.getBusTermBit(2 - position)).getNet()
+                assert actual == top.getNet("data").getBit(index)
+        for name, value in (("first", "5'b11010"), ("second", "5'b11010"),
+                            ("third", "5'b00011")):
+            assert top.getInstance(name).getInstParameter("MASK").getValue() == value
+        assert first.getInstParameter("LABEL").getValue() == "sample"
+        assert top.getInstance("second").getInstParameter("LABEL").getValue() == "sample"
+        assert top.getInstance("unconfigured").getInstParameter("MASK") is None
+
+        instance = top.getInstance("declared")
+        model = instance.getModel()
+        assert model.isUserBlackBox()
+        assert model.getParameter("MASK").getValue() == "5'b10001"
+        assert model.getParameter("OFFSET").getValue() == "-3"
+        assert model.getParameter("LABEL").getValue() == "default"
+        assert instance.getInstParameter("MASK").getValue() == "5'b00110"
+        assert instance.getInstParameter("LABEL").getValue() == "custom"
     elif kind == "v":
         db.loadGateLevelVerilog([source])
         from najaeda import naja
@@ -572,6 +604,13 @@ def worker(kind, source, output, run):
         verilog = (output / "original" / "design.v").read_text(encoding="utf-8")
         for override in (".MASK(4'b01xz)", ".MASK(2'b01)", ".WIDTH(9)", r'.LABEL("a\"b")'):
             assert override in verilog
+    if kind == "v_black_boxes":
+        verilog = (output / "original" / "design.v").read_text(encoding="utf-8")
+        assert verilog.count(".MASK(5'b11010)") == 2
+        assert verilog.count('.LABEL("sample")') == 2
+        assert ".MASK(5'b00011)" in verilog
+        assert ".MASK(5'b00110)" in verilog
+        assert '.LABEL("custom")' in verilog
     universe.destroy()
     if kind in EXTERNAL_CELL_CASES:
         universe = naja.NLUniverse.create()
@@ -627,7 +666,7 @@ class NajaEDADeterminismTest(unittest.TestCase):
             directory = Path(directory)
             source_kind = ("sv" if kind in ("sv_timing", "sv_resets", "sv_top", "sv_recursive_top",
                                             "sv_formal", "sv_tristate", "sv_auto_blackbox")
-                           else "v" if kind == "v_graph" else kind)
+                           else "v" if kind in ("v_graph", "v_black_boxes") else kind)
             source_path = directory / ("source." + source_kind)
             for name, contents in (files or {}).items():
                 (directory / name).write_text(contents, encoding="utf-8")
@@ -2102,6 +2141,22 @@ endmodule
 
     def test_verilog(self):
         self.check_determinism("v", VERILOG)
+
+    def test_verilog_black_box_ports_and_parameters(self):
+        self.check_determinism("v_black_boxes", """
+module top(input [2:4] data);
+  inferred #(.MASK(5'h1a), .LABEL("sample")) first (.pins(data)),
+                                         second (.pins({data[4], data[3], data[2]}));
+  inferred #(.MASK(5'o3)) third (.pins({data[3:4], data[2]}));
+  inferred unconfigured (.pins(data));
+  stub #(.MASK(5'h6), .LABEL("custom")) declared (.pins(data));
+endmodule
+module stub(pins);
+  parameter MASK = 5'h11, OFFSET = -3;
+  parameter LABEL = "default";
+  input [2:0] pins;
+endmodule
+""")
 
     def test_reset_views_across_processes(self):
         self.check_determinism("sv_resets", """

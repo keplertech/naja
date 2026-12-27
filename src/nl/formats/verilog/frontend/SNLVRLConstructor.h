@@ -14,6 +14,7 @@
 #include "NLDB0.h"
 #include "SNLInstance.h"
 #include "SNLNet.h"
+#include "SNLParameter.h"
 #include "SNLTerm.h"
 
 namespace naja::NL {
@@ -140,6 +141,9 @@ class SNLVRLConstructor: public naja::verilog::VerilogConstructor {
     void collectConcatenationBitNets(
       const naja::verilog::Concatenation& concatenation,
       SNLInstance::Nets& bitNets);
+    void collectExpressionBitNets(
+      const naja::verilog::Expression& expression,
+      SNLInstance::Nets& bitNets);
     void collectIdentifierNets(
       const naja::verilog::RangeIdentifier& identifier,
       SNLInstance::Nets& bitNets);
@@ -178,6 +182,7 @@ class SNLVRLConstructor: public naja::verilog::VerilogConstructor {
     struct ParameterValue {
       std::string                source;     // original source text
       std::optional<std::string> canonical;  // canonical sized-binary form
+      std::optional<SNLParameter::Type> inferredType;
     };
     using ParameterValues = std::map<std::string, ParameterValue>;
     ParameterValues     currentInstanceParameterValues_ {};

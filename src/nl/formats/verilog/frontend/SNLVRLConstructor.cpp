@@ -459,6 +459,11 @@ naja::NL::SNLNet* SNLVRLConstructor::getNetOrCreateImplicitNet(
   naja::NL::NLName netName(identifier.identifier_.name_);
   auto net = design->getNet(netName);
   if (not net) {
+    if (design->getParameter(netName)) {
+      throw SNLVRLConstructorException(
+        getLocationString() + ": parameter " + identifier.identifier_.getString() +
+        " cannot be used as a structural net");
+    }
     if (identifier.range_.valid_) {
       std::ostringstream reason;
       reason << getLocationString()
@@ -1067,6 +1072,35 @@ void SNLVRLConstructor::addInstance(const naja::verilog::Identifier& instance) {
     NAJA_LOG_TRACE("Current Instance: {}", currentInstance_->getDescription());
     populateSource(currentInstance_, instantiationAttributes_);
     collectAttributes(currentInstance_, instantiationAttributes_);
+    for (const auto& [name, value]: currentInstanceParameterValues_) {
+      auto parameterName = NLName(name);
+      auto parameter = model->getParameter(parameterName);
+      if (model->isAutoBlackBox()) {
+        if (not value.inferredType) {
+          throw SNLVRLConstructorException(
+            getLocationString() + ": unsupported non-literal override for auto black box parameter " + name);
+        }
+        if (not parameter) {
+          // The override gives us a name and a value type, but no model default.
+          parameter = SNLParameter::create(model, parameterName, *value.inferredType);
+        } else if ((*value.inferredType == SNLParameter::Type::String) !=
+                   (parameter->getType() == SNLParameter::Type::String)) {
+          throw SNLVRLConstructorException(
+            getLocationString() + ": inconsistent value type for auto black box parameter " + name);
+        }
+      }
+      if (not parameter) {
+        throw SNLVRLConstructorException(
+          getLocationString() + ": " + currentModelName_ +
+          " does not contain any Parameter named " + name);
+      }
+      // For an inferred parameter, each override supplies its own literal width.
+      const bool useBinary = model->isAutoBlackBox() or parameter->getType() == SNLParameter::Type::Binary;
+      SNLInstParameter::create(currentInstance_, parameter,
+        useBinary and value.canonical
+          ? *value.canonical
+          : value.source);
+    }
   }
   nextObjectAttributes_.clear();
 }
@@ -1098,10 +1132,17 @@ void SNLVRLConstructor::addParameterAssignment(
   const naja::verilog::Identifier& parameter,
   const naja::verilog::Expression& expression) {
   if (skipCurrentModule_) { nextObjectAttributes_.clear(); return; }
-  if (not inFirstPass()) {
+  if (not inFirstPass() and expression.valid_) {
     auto& stored = currentInstanceParameterValues_[parameter.name_];
     stored.source = parameterExpressionText(expression);
     stored.canonical = canonicalizeParameterExpression(expression);
+    if (expression.value_.index() == naja::verilog::Expression::Type::STRING) {
+      stored.inferredType = SNLParameter::Type::String;
+    } else if (expression.value_.index() == naja::verilog::Expression::Type::NUMBER) {
+      stored.inferredType = stored.canonical ? SNLParameter::Type::Binary : SNLParameter::Type::Decimal;
+    } else {
+      stored.inferredType.reset();
+    }
   }
 }
 
@@ -1110,27 +1151,6 @@ void SNLVRLConstructor::endInstantiation() {
   if (not inFirstPass()) {
     assert(currentInstance_);
     NAJA_LOG_TRACE("End {} instantiation", currentInstance_->getString());
-    //Save current Parameter assignments
-    for (auto parameterValue: currentInstanceParameterValues_) {
-      auto parameterName = NLName(parameterValue.first);
-      auto parameter = currentInstance_->getModel()->getParameter(parameterName);
-      if (not parameter) {
-        std::ostringstream reason;
-        reason << getLocationString();
-        reason << ": " << currentModelName_
-          << " does not contain any Parameter named " << parameterValue.first;
-        throw SNLVRLConstructorException(reason.str());
-      }
-      SNLInstParameter::create(
-          currentInstance_,
-          parameter,
-          // Canonicalize only bit-typed parameters; numeric parameters keep
-          // the source form for consumers that read them as numbers.
-          (parameter->getType() == naja::NL::SNLParameter::Type::Binary &&
-           parameterValue.second.canonical.has_value())
-              ? *parameterValue.second.canonical
-              : parameterValue.second.source);
-    }
     currentInstanceParameterValues_.clear();
     currentInstance_ = nullptr;
     currentModelName_ = std::string();
@@ -1240,22 +1260,29 @@ void SNLVRLConstructor::addInstanceConnection(
     assert(currentInstance_);
     SNLDesign* model = currentInstance_->getModel();
     SNLTerm* term = model->getTerm(NLName(port.name_));
-    if (not term) {
-      if (model->isAutoBlackBox()) {
-        if (not expression.valid_ or expression.getSize() <= 1) {
-          term = SNLScalarTerm::create(
-            model,
-            SNLTerm::Direction::Undefined,
-            NLName(port.name_));
-        } else {
-          term = SNLBusTerm::create(
-            model,
-            SNLTerm::Direction::Undefined,
-            expression.getSize()-1,
-            0,
-            NLName(port.name_));
+    if (model->isAutoBlackBox()) {
+      SNLInstance::Nets bitNets;
+      if (expression.valid_) {
+        collectExpressionBitNets(expression, bitNets);
+      }
+      if (not term) {
+        term = bitNets.size() <= 1
+          ? static_cast<SNLTerm*>(SNLScalarTerm::create(
+              model, SNLTerm::Direction::Undefined, NLName(port.name_)))
+          : static_cast<SNLTerm*>(SNLBusTerm::create(
+              model, SNLTerm::Direction::Undefined, bitNets.size() - 1, 0, NLName(port.name_)));
+      }
+      if (expression.valid_) {
+        if (bitNets.size() != static_cast<size_t>(term->getWidth())) {
+          throw SNLVRLConstructorException(
+            getLocationString() + ": inconsistent width for auto black box port " + port.getString());
         }
-      } else if (config_.ignorePowerGroundConnections_ and
+        currentInstance_->setTermsNets({term->getBits().begin(), term->getBits().end()}, bitNets);
+      }
+      return;
+    }
+    if (not term) {
+      if (config_.ignorePowerGroundConnections_ and
                  SNLDesignModeling::isPowerGroundTerm(model, port.name_)) {
         NAJA_LOG_TRACE("Ignoring power/ground connection {} of {}",
           port.getString(), currentInstance_->getString());
@@ -1488,62 +1515,33 @@ void SNLVRLConstructor::endModule() {
 void SNLVRLConstructor::collectConcatenationBitNets(
   const naja::verilog::Concatenation& concatenation,
   SNLInstance::Nets& bitNets) {
-  for (auto expression: concatenation.expressions_) {
-    if (not expression.supported_ or not expression.valid_) {
-      //LCOV_EXCL_START
-      std::ostringstream reason;
-      reason << naja::NL::SNLVRLConstructor::getLocationString()
-        << ": " << expression.getString() << " is not supported in concatenation";
-      throw SNLVRLConstructorException(reason.str());
-      //LCOV_EXCL_STOP
-    }
-    switch (expression.value_.index()) {
-      case naja::verilog::Expression::NUMBER: {
-        auto number =
-          std::get<naja::verilog::Expression::Type::NUMBER>(expression.value_);
-        createConstantNets(number, bitNets);
-        break;
-      }
-      case naja::verilog::Expression::RANGEIDENTIFIER: {
-        auto identifier =
-          std::get<naja::verilog::Expression::Type::RANGEIDENTIFIER>(expression.value_);
-        auto net = getNetOrCreateImplicitNet(currentModule_, identifier);
-        if (auto scalarNet = dynamic_cast<SNLScalarNet*>(net)) {
-          if (identifier.range_.valid_) {
-            std::ostringstream reason;
-            reason << getLocationString() << ": "
-              << expression.getString() << ", wrong range connection to a scalar net";
-            throw SNLVRLConstructorException(reason.str());
-          }
-          bitNets.push_back(scalarNet);
-        } else {
-          auto busNet = static_cast<SNLBusNet*>(net);
-          if (not identifier.range_.valid_) {
-            bitNets.insert(bitNets.end(), busNet->getBits().begin(), busNet->getBits().end());
-          } else {
-            int msb = identifier.range_.msb_;
-            if (identifier.range_.singleValue_) {
-              bitNets.push_back(busNet->getBit(msb));
-            } else {
-              int lsb = identifier.range_.lsb_;
-              int incr = msb<lsb?+1:-1;
-              for (int i=msb; i!=lsb+incr; i+=incr) {
-                auto bit = busNet->getBit(i);
-                bitNets.push_back(bit);
-              }
-            }
-          }
-        }
-        break;
-      }
-      default: {
-        std::ostringstream reason;
-        reason << getLocationString()
-          << ": "
-          << expression.getString() << " is not supported in concatenation";
-        throw SNLVRLConstructorException(reason.str());
-      }
-    }
+  for (const auto& expression: concatenation.expressions_) {
+    collectExpressionBitNets(expression, bitNets);
+  }
+}
+
+void SNLVRLConstructor::collectExpressionBitNets(
+  const naja::verilog::Expression& expression,
+  SNLInstance::Nets& bitNets) {
+  using Expression = naja::verilog::Expression;
+  if (not expression.supported_ or not expression.valid_) {
+    throw SNLVRLConstructorException(
+      getLocationString() + ": " + expression.getString() + " is not currently supported");
+  }
+  switch (expression.value_.index()) {
+    case Expression::NUMBER:
+      createConstantNets(std::get<naja::verilog::Number>(expression.value_), bitNets);
+      break;
+    case Expression::RANGEIDENTIFIER:
+      collectIdentifierNets(std::get<naja::verilog::RangeIdentifier>(expression.value_), bitNets);
+      break;
+    case Expression::CONCATENATION:
+      collectConcatenationBitNets(
+        *std::get<std::shared_ptr<naja::verilog::Concatenation>>(expression.value_), bitNets);
+      break;
+    default:
+      throw SNLVRLConstructorException(
+        getLocationString() + ": " + expression.getString() + " is not supported in instance connection");
   }
 }
 
@@ -1551,22 +1549,25 @@ void SNLVRLConstructor::collectIdentifierNets(
   const naja::verilog::RangeIdentifier& identifier,
   SNLInstance::Nets& bitNets) {
   auto net = getNetOrCreateImplicitNet(currentModule_, identifier);
-  if (identifier.range_.valid_) {
-    SNLBusNet* busNet = dynamic_cast<SNLBusNet*>(net);
-    if (not busNet) {
-      std::ostringstream reason;
-      reason << getLocationString() << " NOT BUSNET"; 
-      throw SNLVRLConstructorException(reason.str());
+  if (not identifier.range_.valid_) {
+    bitNets.insert(bitNets.end(), net->getBits().begin(), net->getBits().end());
+    return;
+  }
+  auto bus = dynamic_cast<SNLBusNet*>(net);
+  const auto first = identifier.range_.msb_;
+  const auto last = identifier.range_.singleValue_ ? first : identifier.range_.lsb_;
+  if (not bus or
+      bus->getBitPosition(first) >= static_cast<size_t>(bus->getWidth()) or
+      bus->getBitPosition(last) >= static_cast<size_t>(bus->getWidth())) {
+    throw SNLVRLConstructorException(
+      getLocationString() + ": invalid net selection " + identifier.getString());
+  }
+  const auto step = first <= last ? 1 : -1;
+  for (auto index = first;; index += step) {
+    bitNets.push_back(bus->getBit(index));
+    if (index == last) {
+      return;
     }
-    int netMSB = identifier.range_.msb_;
-    int netLSB = netMSB;
-    if (not identifier.range_.singleValue_) {
-      netLSB = identifier.range_.lsb_;
-    }
-    busNet->insertBits(bitNets, bitNets.end(), netMSB, netLSB);
-  } else {
-    bitNets.insert(bitNets.end(),
-      net->getBits().begin(), net->getBits().end());
   }
 }
 

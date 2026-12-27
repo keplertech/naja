@@ -3186,10 +3186,18 @@ User and auto black boxes
 A user black box is a module the design declares, with its ports and their
 directions, and no contents. An auto black box is what a loader creates, with
 ``blackbox_unknown_modules=True``, for an instance of a module nothing
-defines: its terms are known by name only, so the structural Verilog loader
+defines. The structural Verilog loader infers the widths of named terms from
+their connections, including whole buses, slices, and concatenations, and
 leaves their direction ``SNLTerm.Direction.Undefined`` (a term tied to a
 constant becomes an input). Tools that draw or traverse such a netlist should
 check for it rather than read ``Undefined`` as an input.
+
+For an auto black box, ``getParameter()`` exposes parameters inferred from
+named overrides. Their defaults are unknown, and ``getInstParameter()``
+returns any override on the selected instance. The Verilog dumper uses
+placeholder defaults when it emits the inferred module as a stub. A port-only
+module with literal ``parameter`` declarations in its body loads as a user
+black box with those declared defaults.
 
 Structural Verilog provenance
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
