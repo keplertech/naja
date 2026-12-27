@@ -109,6 +109,8 @@ jobs:
       run: cmake --build ${{github.workspace}}/build --config ${{env.BUILD_TYPE}} --parallel $(sysctl -n hw.logicalcpu) --verbose
 
     - name: Check netlist determinism
+      env:
+        NAJA_DETERMINISM_WORKERS: '2'
       run: ctest --test-dir build -L determinism --no-tests=error --output-on-failure
 
     - name: Test
