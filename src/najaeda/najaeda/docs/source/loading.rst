@@ -316,6 +316,12 @@ acceptance, without adding Naja lowering support for unsupported constructs.
 Common loader settings such as ``top``, ``flist``, ``defines``, warning suppression,
 blackboxing and diagnostic routing retain their typed fields.
 
+When ``blackbox_unknown_modules=True``, SystemVerilog loading preserves named
+integer, real, and string parameter overrides on each instance of an unresolved
+module. The inferred model records the parameter names without defaults. Empty named
+assignments leave the parameter unoverridden. Ordered overrides require the
+module declaration so the loader can resolve their names.
+
 Strict SystemVerilog checks remain the default. For Slang, the following options
 are useful when loading sources written for more permissive tools:
 

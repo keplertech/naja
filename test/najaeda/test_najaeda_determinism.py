@@ -493,14 +493,33 @@ def worker(kind, source, output, run):
             naja.SNLInstance.create(top, cell, cell.getName())
         gate = db.getLibrary("gate_polarity").getSNLDesign("cell6").getInvertedInputGate()
         assert gate[0] == "nand" and [t.getName() for t in gate[1]] == ["P", "Q"]
-    elif kind in ("sv", "sv_timing", "sv_resets", "sv_top", "sv_recursive_top", "sv_formal", "sv_tristate"):
+    elif kind in ("sv", "sv_timing", "sv_resets", "sv_top", "sv_recursive_top", "sv_formal",
+                  "sv_tristate", "sv_auto_blackbox"):
         options = None
         if kind == "sv_top":
             options = {"slang": ["-GWIDTH=5"]}
         elif kind == "sv_recursive_top":
             options = {"slang": ["--top=top", "-GN=2"]}
         db.loadSystemVerilog([source], diagnostics_report_path=None, frontend_options=options,
-                             preserve_assertions=kind == "sv_formal")
+                             preserve_assertions=kind == "sv_formal",
+                             blackbox_unknown_modules=kind == "sv_auto_blackbox")
+        if kind == "sv_auto_blackbox":
+            top = universe.getTopDesign()
+            first = top.getInstance("first")
+            second = top.getInstance("second")
+            third = top.getInstance("third")
+            model = first.getModel()
+            assert model.isAutoBlackBox()
+            assert model == second.getModel() == third.getModel()
+            assert {p.getName(): p.getValue() for p in model.getParameters()} == {
+                "FILL": None, "LABEL": None, "MASK": None, "SCALE": None, "WIDTH": None}
+            first_overrides = {p.getName(): p.getValue() for p in first.getInstParameters()}
+            assert first_overrides == {"MASK": "4'b01xz", "WIDTH": "9"}, first_overrides
+            second_overrides = {p.getName(): p.getValue() for p in second.getInstParameters()}
+            assert second_overrides == {
+                "FILL": "'1", "LABEL": r'"a\"b"', "MASK": "2'b01", "SCALE": "2.0"
+            }, second_overrides
+            assert not list(third.getInstParameters())
         if kind == "sv_tristate":
             top = universe.getTopDesign()
             pad = top.getNet("shared_bus")
@@ -549,6 +568,10 @@ def worker(kind, source, output, run):
                 for instance in design.getInstances():
                     assert not instance.getModel().isScalarGate()
     dump_state(output / "original", timing=kind in ("sv_timing", "sv_resets", "liberty_timing"), resets=kind == "sv_resets", graphs=kind == "v_graph", cones=kind == "liberty_cones", partial=kind == "liberty_timing")
+    if kind == "sv_auto_blackbox":
+        verilog = (output / "original" / "design.v").read_text(encoding="utf-8")
+        for override in (".MASK(4'b01xz)", ".MASK(2'b01)", ".WIDTH(9)", r'.LABEL("a\"b")'):
+            assert override in verilog
     universe.destroy()
     if kind in EXTERNAL_CELL_CASES:
         universe = naja.NLUniverse.create()
@@ -602,7 +625,10 @@ class NajaEDADeterminismTest(unittest.TestCase):
         self.assertGreaterEqual(runs, 5, "determinism requires at least five fresh processes")
         with tempfile.TemporaryDirectory(dir=os.environ.get("NAJAEDA_TEST_PATH")) as directory:
             directory = Path(directory)
-            source_path = directory / ("source." + ("sv" if kind in ("sv_timing", "sv_resets", "sv_top", "sv_recursive_top", "sv_formal", "sv_tristate") else "v" if kind == "v_graph" else kind))
+            source_kind = ("sv" if kind in ("sv_timing", "sv_resets", "sv_top", "sv_recursive_top",
+                                            "sv_formal", "sv_tristate", "sv_auto_blackbox")
+                           else "v" if kind == "v_graph" else kind)
+            source_path = directory / ("source." + source_kind)
             for name, contents in (files or {}).items():
                 (directory / name).write_text(contents, encoding="utf-8")
             source_path.write_text(source.replace("__DATA_DIRECTORY__", str(directory)), encoding="utf-8")
@@ -668,6 +694,33 @@ module top(input logic [2:0] p, q, output logic [15:0] total,
   assign below = int'(q) <= 3;
 endmodule
 """)
+
+    def test_systemverilog_auto_blackbox_parameters(self):
+        self.check_determinism("sv_auto_blackbox", r"""
+module top(input a);
+  localparam int N = 8;
+  missing #(.MASK(4'b01xz), .LABEL(), .WIDTH(N + 1)) first (.A(a));
+  missing #(.LABEL("a\"b"), .MASK(2'b01), .FILL('1), .SCALE(2.0)) second (.A(a));
+  missing third (.A(a));
+endmodule
+""")
+
+    def test_systemverilog_auto_blackbox_rejects_ordered_parameter_override(self):
+        from najaeda import naja
+
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "ordered.sv"
+            source.write_text("module top(input a); missing #(2) u (.A(a)); endmodule\n",
+                              encoding="utf-8")
+            universe = naja.NLUniverse.create()
+            try:
+                db = naja.NLDB.create(universe)
+                with self.assertRaisesRegex(naja.SystemVerilogUnsupportedError,
+                                            "Ordered parameter override"):
+                    db.loadSystemVerilog([str(source)], blackbox_unknown_modules=True,
+                                         diagnostics_report_path=None)
+            finally:
+                universe.destroy()
 
     def test_multi_output_constant_propagation(self):
         self.check_determinism("liberty_cp", """

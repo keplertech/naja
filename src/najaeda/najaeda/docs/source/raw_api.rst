@@ -1678,6 +1678,12 @@ list of dictionaries with ``file``, ``line``, ``column``, ``caller`` and ``conte
 Locations use one-based lines and columns. The high-level loader propagates
 the exception, so callers can use these fields at either API level.
 
+With ``blackbox_unknown_modules=True``, use ``SNLInstance.getInstParameters()``
+to inspect a missing module's named constant overrides. Each instance
+parameter's ``getValue()`` returns a Verilog literal. The inferred model
+parameters have no known default, so their ``getValue()`` returns ``None``.
+The Verilog dumper uses ``1'bx`` as the default in the generated stub.
+
 :meth:`NLDB.loadSystemVerilog <najaeda.naja.NLDB.loadSystemVerilog>` infers shared memories for direct nonblocking indexed
 writes from multiple clocked processes, with the same supported forms and
 collision restrictions as :doc:`loading`. No opt-in flag is required. Experts
