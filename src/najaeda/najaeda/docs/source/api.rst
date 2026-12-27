@@ -62,6 +62,8 @@ Lowering efficiency audit
 ``Instance.get_lowering_efficiency_report(warn_threshold=256)`` (also available
 as ``najaeda.stats.analyze_lowering_efficiency(instance, warn_threshold=256)``)
 inspects reachable model connectivity independently of the loading frontend.
+It uses modeled mux inputs, including Liberty cells with arbitrary pin names
+and declaration order.
 It returns a JSON-compatible dictionary with model-local and hierarchy-expanded
 mux instance/bit counts, and per-model findings grouped by code and first source
 origin (or ``None`` when unavailable). Codes are ``identical_mux_inputs``,

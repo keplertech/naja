@@ -136,6 +136,26 @@ class SNLDesignTruthTablesTest(unittest.TestCase):
     self.assertTrue(prim.isMux())
     self.assertFalse(prim.isXor())
 
+  def testMuxInputs(self):
+    top = naja.SNLDesign.create(self.designs, "top")
+    for mask, select, data0, data1 in (
+        (0xCA, 2, 0, 1), (0xAC, 2, 1, 0), (0xE2, 1, 0, 2),
+        (0xB8, 1, 2, 0), (0xE4, 0, 1, 2), (0xD8, 0, 2, 1)):
+      with self.subTest(mask=mask):
+        cell = naja.SNLDesign.createPrimitive(self.primitives)
+        inputs = [naja.SNLScalarTerm.create(cell, naja.SNLTerm.Direction.Input)]
+        naja.SNLScalarTerm.create(cell, naja.SNLTerm.Direction.Output)
+        inputs.extend(naja.SNLScalarTerm.create(cell, naja.SNLTerm.Direction.Input)
+                      for _ in range(2))
+        cell.setTruthTable(mask)
+        self.assertTrue(cell.isMux())
+        self.assertEqual((inputs[select], [inputs[data0]], [inputs[data1]]),
+                         cell.getMuxInputs())
+        instance = naja.SNLInstance.create(top, cell)
+        for term in cell.getBitTerms():
+          self.assertEqual(term == inputs[select], term.isMuxSelect())
+          self.assertEqual(term.isMuxSelect(), instance.getInstTerm(term).isMuxSelect())
+
   def testGateFamilyPredicates(self):
     def create_gate(name, mask):
       prim = naja.SNLDesign.createPrimitive(self.primitives, name)
@@ -169,6 +189,11 @@ class SNLDesignTruthTablesTest(unittest.TestCase):
     self.assertTrue(xnor2.isXnor())
     self.assertFalse(xnor2.isXor())
     self.assertFalse(xnor2.isMux())
+    self.assertIsNone(xnor2.getMuxInputs())
+    instance = naja.SNLInstance.create(naja.SNLDesign.create(self.designs), xnor2)
+    for term in xnor2.getBitTerms():
+      self.assertFalse(term.isMuxSelect())
+      self.assertFalse(instance.getInstTerm(term).isMuxSelect())
 
   def testFullAdderPredicates(self):
     with tempfile.TemporaryDirectory() as directory:

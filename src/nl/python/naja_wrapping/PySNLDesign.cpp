@@ -740,18 +740,37 @@ GetBoolAttributeWithFunction(SNLDesign, isConst1, SNLDesignModeling::isConst1)
 GetBoolAttributeWithFunction(SNLDesign, isConst, SNLDesignModeling::isConst)
 GetBoolAttributeWithFunction(SNLDesign, isBuf, SNLDesignModeling::isBuf)
 GetBoolAttributeWithFunction(SNLDesign, isInv, SNLDesignModeling::isInv)
+static PyObject* linkBitTerms(const std::vector<SNLBitTerm*>& bits) {
+  auto* terms = PyList_New(bits.size());
+  if (!terms) return nullptr;
+  for (size_t i = 0; i < bits.size(); ++i) {
+    auto* term = PySNLBitTerm_Link(bits[i]);
+    if (!term) {
+      Py_DECREF(terms);
+      return nullptr;
+    }
+    PyList_SET_ITEM(terms, i, term);
+  }
+  return terms;
+}
+
+static PyObject* PySNLDesign_getMuxInputs(PySNLDesign* self) {
+  METHOD_HEAD("SNLDesign.getMuxInputs()")
+  TRY
+  auto mux = SNLDesignModeling::getMuxInputs(selfObject);
+  if (!mux) Py_RETURN_NONE;
+  return Py_BuildValue("(NNN)", PySNLBitTerm_Link(mux->select),
+                       linkBitTerms(mux->data0), linkBitTerms(mux->data1));
+  NLCATCH
+}
+
 static PyObject* PySNLDesign_getAdderCell(PySNLDesign* self) {
   METHOD_HEAD("SNLDesign.getAdderCell()")
   TRY
   auto adder = SNLDesignModeling::getAdderCell(selfObject);
   if (!adder) Py_RETURN_NONE;
-  auto* inputs = PyList_New(adder->inputs.size());
+  auto* inputs = linkBitTerms(adder->inputs);
   if (!inputs) return nullptr;
-  for (size_t i = 0; i < adder->inputs.size(); ++i) {
-    auto* term = PySNLBitTerm_Link(adder->inputs[i]);
-    if (!term) { Py_DECREF(inputs); return nullptr; }
-    PyList_SET_ITEM(inputs, i, term);
-  }
   return Py_BuildValue("{s:s,s:N,s:N,s:O,s:N,s:O}",
       "kind", adder->kind == SNLDesignModeling::AdderCell::Kind::HalfAdder ? "half" : "full",
       "inputs", inputs,
@@ -778,16 +797,8 @@ static PyObject* linkGatePolarity(
     case Gate::XNOR: name = "xnor"; break;
     default: Py_RETURN_NONE;
   }
-  PyObject* inputs = PyList_New(polarity->invertedInputs.size());
+  PyObject* inputs = linkBitTerms(polarity->invertedInputs);
   if (!inputs) return nullptr;
-  for (size_t i = 0; i < polarity->invertedInputs.size(); ++i) {
-    PyObject* term = PySNLBitTerm_Link(polarity->invertedInputs[i]);
-    if (!term) {
-      Py_DECREF(inputs);
-      return nullptr;
-    }
-    PyList_SET_ITEM(inputs, i, term);
-  }
   return Py_BuildValue("sN", name, inputs);
 }
 
@@ -1148,6 +1159,8 @@ PyMethodDef PySNLDesign_Methods[] = {
     "Returns True if this design is an XNOR primitive"},
   { "isMux", (PyCFunction)PySNLDesign_isMux, METH_NOARGS,
     "Returns True if this design is a mux primitive"},
+  { "getMuxInputs", (PyCFunction)PySNLDesign_getMuxInputs, METH_NOARGS,
+    "Returns (select, data0, data1) with data bits in output order, or None for a non-mux."},
   { "isAddSub", (PyCFunction)PySNLDesign_isAddSub, METH_NOARGS,
     "Returns True if this design is an NLDB0 add or subtract primitive"},
   { "isSubtract", (PyCFunction)PySNLDesign_isSubtract, METH_NOARGS,
