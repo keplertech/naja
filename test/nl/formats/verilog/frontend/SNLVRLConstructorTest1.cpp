@@ -25,6 +25,8 @@
 #include "SNLBusNet.h"
 #include "SNLBusNetBit.h"
 #include "SNLInstTerm.h"
+#include "SNLInstParameter.h"
+#include "SNLParameter.h"
 #include "SNLUtils.h"
 #include "SNLDesignModeling.h"
 
@@ -54,6 +56,55 @@ class SNLVRLConstructorTest1: public ::testing::Test {
   protected:
     NLLibrary*  library_;
 };
+
+TEST_F(SNLVRLConstructorTest1, parameterizedUserBlackBox) {
+  const auto path = std::filesystem::path(SNL_VRL_DUMPER_TEST_PATH)
+    / "parameterized_user_blackbox.v";
+  {
+    std::ofstream output(path);
+    ASSERT_TRUE(output.good());
+    output << R"(module top(clk, o);
+  input clk;
+  output [1:0] o;
+  HARD_MACRO #(.DIV(3'h3)) u_macro (.CLK(clk), .O(o));
+endmodule
+
+module HARD_MACRO(CLK, O);
+  parameter DIV = 3'b000;
+  parameter MODE = 1'b0, OFFSET = -2, LABEL = "macro";
+  input CLK;
+  output [1:0] O;
+endmodule
+)";
+  }
+
+  SNLVRLConstructor constructor(library_);
+  constructor.construct(path);
+
+  auto* model = library_->getSNLDesign(NLName("HARD_MACRO"));
+  ASSERT_NE(nullptr, model);
+  EXPECT_TRUE(model->isUserBlackBox());
+  EXPECT_EQ(2, model->getTerms().size());
+  const auto expectDefault = [&](const char* name, SNLParameter::Type type, const char* value) {
+    auto* parameter = model->getParameter(NLName(name));
+    ASSERT_NE(nullptr, parameter);
+    EXPECT_EQ(type, parameter->getType());
+    EXPECT_EQ(value, parameter->getValue());
+  };
+  expectDefault("DIV", SNLParameter::Type::Binary, "3'b000");
+  expectDefault("MODE", SNLParameter::Type::Binary, "1'b0");
+  expectDefault("OFFSET", SNLParameter::Type::Decimal, "-2");
+  expectDefault("LABEL", SNLParameter::Type::String, "macro");
+
+  auto* top = library_->getSNLDesign(NLName("top"));
+  ASSERT_NE(nullptr, top);
+  auto* instance = top->getInstance(NLName("u_macro"));
+  ASSERT_NE(nullptr, instance);
+  EXPECT_EQ(model, instance->getModel());
+  auto* override = instance->getInstParameter(NLName("DIV"));
+  ASSERT_NE(nullptr, override);
+  EXPECT_EQ("3'b011", override->getValue());
+}
 
 TEST_F(SNLVRLConstructorTest1, syntaxErrorIdentifiesSecondInputFile) {
   const auto outPath = std::filesystem::path(SNL_VRL_DUMPER_TEST_PATH)

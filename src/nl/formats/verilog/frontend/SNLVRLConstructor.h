@@ -85,6 +85,9 @@ class SNLVRLConstructor: public naja::verilog::VerilogConstructor {
       const naja::verilog::RangeIdentifiers& identifiers,
       const naja::verilog::Expression& expression) override;
     void startInstantiation(const naja::verilog::Identifier& model) override;
+    void addParameterDeclaration(
+      const naja::verilog::Identifier& parameter,
+      const naja::verilog::ConstantExpression& defaultValue) override;
     void addParameterAssignment(
       const naja::verilog::Identifier& parameter,
       const naja::verilog::Expression& expression) override;
