@@ -3844,8 +3844,55 @@ bool SNLDesignModeling::isXnor(const SNLDesign* design) {
 }
 
 bool SNLDesignModeling::isMux(const SNLDesign* design) {
-  return NLDB0::isMux2(design) ||
-         isTruthTableFamily(design, &SNLTruthTable::isMux);
+  return NLDB0::isMux2(design) || getMuxInputs(design).has_value();
+}
+
+std::optional<SNLDesignModeling::MuxInputs>
+SNLDesignModeling::getMuxInputs(const SNLDesign* design) {
+  if (!design) return std::nullopt;
+  if (NLDB0::isMux2(design)) {
+    const auto a = NLDB0::getMux2InputA(design)->getBits();
+    const auto b = NLDB0::getMux2InputB(design)->getBits();
+    return MuxInputs{NLDB0::getMux2Select(design),
+                     {a.begin(), a.end()}, {b.begin(), b.end()}};
+  }
+  SNLTruthTable table;
+  try {
+    table = getTruthTable(design);
+  } catch (const NLException&) {
+    return std::nullopt;
+  }
+  const auto indices = table.getMuxInputIndices();
+  if (!indices) return std::nullopt;
+
+  // Row bits enumerate dependencies, which can skip outputs and unused pins.
+  const auto dependencies = NLBitDependencies::decodeBits(table.getDependencies());
+  if (dependencies.size() != 3) return std::nullopt;
+  std::vector<SNLBitTerm*> inputs;
+  size_t outputs = 0;
+  for (auto* term : design->getBitTerms()) {
+    if (term->getDirection() == SNLTerm::Direction::Output) ++outputs;
+    if (inputs.size() < dependencies.size() &&
+        term->getOrderID() == dependencies[inputs.size()]) {
+      if (term->getDirection() != SNLTerm::Direction::Input) return std::nullopt;
+      inputs.push_back(term);
+    }
+  }
+  if (outputs != 1 || inputs.size() != dependencies.size()) return std::nullopt;
+  return MuxInputs{inputs[indices->select],
+                   {inputs[indices->data0]}, {inputs[indices->data1]}};
+}
+
+bool SNLDesignModeling::isMuxSelect(const SNLBitTerm* term) {
+  if (!term || term->getDirection() != SNLTerm::Direction::Input) return false;
+  const auto* design = term->getDesign();
+  if (NLDB0::isMux2(design)) return term == NLDB0::getMux2Select(design);
+  const auto inputs = getMuxInputs(design);
+  return inputs && term == inputs->select;
+}
+
+bool SNLDesignModeling::isMuxSelect(const SNLInstTerm* term) {
+  return term && isMuxSelect(term->getBitTerm());
 }
 
 }  // namespace naja::NL

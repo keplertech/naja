@@ -359,6 +359,16 @@ class SNLDesignModeling {
     static bool isXor(const SNLDesign* design);
     static bool isXnor(const SNLDesign* design);
     static bool isMux(const SNLDesign* design);
+    struct MuxInputs {
+      SNLBitTerm* select;
+      std::vector<SNLBitTerm*> data0;
+      std::vector<SNLBitTerm*> data1;
+    };
+    /// Data bits selected at 0 and 1, respectively, in output bit order.
+    static std::optional<MuxInputs> getMuxInputs(const SNLDesign* design);
+    /// True only for the select input of a design recognized by isMux().
+    static bool isMuxSelect(const SNLBitTerm* term);
+    static bool isMuxSelect(const SNLInstTerm* term);
     static size_t getTruthTableCount(const SNLDesign* design);
     static bool areDependenciesDefined(const SNLBitTerm* term);
     SNLDesignModeling(Type type);

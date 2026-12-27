@@ -3,7 +3,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import os
+import tempfile
 import unittest
+from pathlib import Path
 from najaeda import netlist
 
 pythonpath = os.environ.get('PYTHONPATH')
@@ -20,6 +22,32 @@ class NajaNetlistModeling(unittest.TestCase):
     def tearDown(self):
         netlist.reset()
     
+    def test_liberty_mux_inputs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "cells.lib"
+            path.write_text("""library (cells) {
+              cell (choose) {
+                pin (S) { direction : input; }
+                pin (P) { direction : input; }
+                pin (F) { direction : output; function : "P * R + !P * Q"; }
+                pin (Q) { direction : input; }
+                pin (R) { direction : input; }
+              }
+            }""")
+            netlist.load_liberty(str(path))
+        top = netlist.create_top("top")
+        child = top.create_child_instance("choose", "u")
+        data = top.create_net("data")
+        for name in ("Q", "R"):
+            child.get_term(name).connect_upper_net(data)
+        model = child._Instance__get_snl_model()
+        self.assertTrue(model.isMux())
+        self.assertTrue(model.getScalarTerm("P").isMuxSelect())
+        self.assertFalse(model.getScalarTerm("S").isMuxSelect())
+        report = top.get_lowering_efficiency_report(warn_threshold=None)
+        self.assertEqual(1, report["mux_bits"])
+        self.assertIn("identical_mux_inputs", [f["code"] for f in report["models"][0]["findings"]])
+
     def test(self):
         top = netlist.create_top('top')
         i0 = top.create_term('i0', netlist.Term.Direction.INPUT)

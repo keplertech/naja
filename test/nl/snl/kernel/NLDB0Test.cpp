@@ -589,6 +589,28 @@ TEST_F(NLDB0Test, testPrimitiveTruthTableFallbacksAndErrors) {
       NLException);
 }
 
+TEST_F(NLDB0Test, testMux2Select) {
+  using Modeling = SNLDesignModeling;
+  auto* db = NLDB::create(NLUniverse::create());
+  auto* top = SNLDesign::create(NLLibrary::create(db));
+  for (size_t width : {1, 32}) {
+    auto* mux = NLDB0::getOrCreateMux2(width);
+    auto* instance = SNLInstance::create(top, mux);
+    auto inputs = Modeling::getMuxInputs(mux);
+    ASSERT_TRUE(inputs);
+    EXPECT_EQ(NLDB0::getMux2Select(mux), inputs->select);
+    ASSERT_EQ(width, inputs->data0.size());
+    ASSERT_EQ(width, inputs->data1.size());
+    for (auto* term : mux->getBitTerms()) {
+      const bool select = term == inputs->select;
+      EXPECT_EQ(select, Modeling::isMuxSelect(term));
+      EXPECT_EQ(select, Modeling::isMuxSelect(instance->getInstTerm(term)));
+    }
+  }
+  EXPECT_FALSE(Modeling::isMuxSelect(static_cast<const SNLBitTerm*>(nullptr)));
+  EXPECT_FALSE(Modeling::isMuxSelect(static_cast<const SNLInstTerm*>(nullptr)));
+}
+
 TEST_F(NLDB0Test, testMux2TruthTable) {
   NLUniverse::create();
   ASSERT_NE(nullptr, NLUniverse::get());

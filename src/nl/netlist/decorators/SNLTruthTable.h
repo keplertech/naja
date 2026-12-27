@@ -558,10 +558,31 @@ class SNLTruthTable {
     return isGenericOrEquivalent(GenericType::XNOR);
   }
 
+  struct MuxInputIndices {
+    size_t select;
+    size_t data0;
+    size_t data1;
+  };
+
+  /// Input indices are row bit positions, with input 0 the least significant bit.
+  std::optional<MuxInputIndices> getMuxInputIndices() const {
+    if (genericType_ != GenericType::NONE || !isInitialized() ||
+        size_ != 3 || bits_.size() != 8) {
+      return std::nullopt;
+    }
+    switch (static_cast<uint64_t>(bits_)) {
+      case 0xCA: return MuxInputIndices{2, 0, 1};
+      case 0xAC: return MuxInputIndices{2, 1, 0};
+      case 0xE2: return MuxInputIndices{1, 0, 2};
+      case 0xB8: return MuxInputIndices{1, 2, 0};
+      case 0xE4: return MuxInputIndices{0, 1, 2};
+      case 0xD8: return MuxInputIndices{0, 2, 1};
+      default: return std::nullopt;
+    }
+  }
+
   bool isMux() const {
-    return genericType_ == GenericType::NONE && isInitialized() &&
-           !isGeneric() && size_ == 3 && bits_.size() == 8 &&
-           static_cast<uint64_t>(bits_) == 0xCA;
+    return getMuxInputIndices().has_value();
   }
 
   uint32_t getTableSelectAddressSize() const {

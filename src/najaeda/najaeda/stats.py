@@ -464,15 +464,18 @@ def analyze_lowering_efficiency(instance, *, warn_threshold=256):
             roots.add(net_key(term.getNet()))
         for child in model.getInstances():
             primitive = child.getModel()
-            terms = {term.getName(): term for term in primitive.getTerms()}
-            if primitive.isMux() and all(name in terms for name in ("A", "B", "S", "Y")):
-                pins = {name: tuple(net_key(child.getInstTerm(bit).getNet())
-                                    for bit in terms[name].getBits())
-                        for name in ("A", "B", "S", "Y")}
-                # Ignore incomplete/unrecognized mux signatures.
-                if len(pins["A"]) == len(pins["B"]) == len(pins["Y"]) and len(pins["S"]) == 1:
-                    muxes.append((child, pins))
-                    continue
+            inputs = primitive.getMuxInputs()
+            if inputs is not None:
+                select, data0, data1 = inputs
+                pins = {
+                    "A": tuple(net_key(child.getInstTerm(bit).getNet()) for bit in data0),
+                    "B": tuple(net_key(child.getInstTerm(bit).getNet()) for bit in data1),
+                    "S": (net_key(child.getInstTerm(select).getNet()),),
+                    "Y": tuple(net_key(term.getNet()) for term in child.getInstTerms()
+                               if term.getDirection() == naja.SNLTerm.Direction.Output),
+                }
+                muxes.append((child, pins))
+                continue
             for term in child.getInstTerms():
                 if term.getDirection() != naja.SNLTerm.Direction.Output:
                     roots.add(net_key(term.getNet()))

@@ -1315,6 +1315,7 @@ The C++ SNL API remains the semantic source of truth.
       :meth:`isInv <najaeda.naja.SNLDesign.isInv>`.
 
     * :meth:`getAdderCell <najaeda.naja.SNLDesign.getAdderCell>`,
+      :meth:`getMuxInputs <najaeda.naja.SNLDesign.getMuxInputs>`,
       :meth:`getInvertedInputGate <najaeda.naja.SNLDesign.getInvertedInputGate>`,
       :meth:`getGatePolarity <najaeda.naja.SNLDesign.getGatePolarity>`,
       :meth:`isAnd <najaeda.naja.SNLDesign.isAnd>`,
@@ -1393,6 +1394,7 @@ The C++ SNL API remains the semantic source of truth.
       :meth:`getResetActiveLevel <najaeda.naja.SNLBitTerm.getResetActiveLevel>`.
 
     * :meth:`isInvertedInput <najaeda.naja.SNLBitTerm.isInvertedInput>`,
+      :meth:`isMuxSelect <najaeda.naja.SNLBitTerm.isMuxSelect>`,
       :meth:`isClock <najaeda.naja.SNLBitTerm.isClock>`,
       :meth:`isAsyncReset <najaeda.naja.SNLBitTerm.isAsyncReset>`,
       :meth:`isAsyncSet <najaeda.naja.SNLBitTerm.isAsyncSet>`,
@@ -1439,6 +1441,7 @@ The C++ SNL API remains the semantic source of truth.
       :meth:`getActiveLevel <najaeda.naja.SNLInstTerm.getActiveLevel>`,
       :meth:`getResetActiveLevel <najaeda.naja.SNLInstTerm.getResetActiveLevel>`,
       :meth:`isInvertedInput <najaeda.naja.SNLInstTerm.isInvertedInput>`,
+      :meth:`isMuxSelect <najaeda.naja.SNLInstTerm.isMuxSelect>`,
       :meth:`isClock <najaeda.naja.SNLInstTerm.isClock>`,
       :meth:`isAsyncReset <najaeda.naja.SNLInstTerm.isAsyncReset>`,
       :meth:`isAsyncSet <najaeda.naja.SNLInstTerm.isAsyncSet>`.
@@ -3054,6 +3057,22 @@ outside two through six inputs, XOR, AO/OA and mux functions return ``None``.
 inverted-input list. Output pins return ``False``. Experts should use these raw
 queries to select schematic symbols and bubbles; there is currently no high-level
 :mod:`najaeda.netlist <najaeda.netlist>` wrapper.
+
+
+Mux inputs
+----------
+
+:meth:`SNLDesign.isMux() <najaeda.naja.SNLDesign.isMux>` recognizes built-in
+``mux2`` models of any width and single-output truth tables implementing a
+2:1 mux in any input order. The table dependencies identify the actual pins.
+
+:meth:`SNLBitTerm.isMuxSelect() <najaeda.naja.SNLBitTerm.isMuxSelect>` and
+:meth:`SNLInstTerm.isMuxSelect() <najaeda.naja.SNLInstTerm.isMuxSelect>` return
+``True`` only for the select bit of a recognized mux. For schematic labels or
+connectivity analysis, use the raw :meth:`SNLDesign.getMuxInputs() <najaeda.naja.SNLDesign.getMuxInputs>`
+to get ``(select, data0, data1)`` or ``None`` for a non-mux. Each data list contains
+the bits selected at the corresponding select value, in output bit order.
+The high-level lowering efficiency report uses these roles automatically.
 
 
 Language-neutral source references
