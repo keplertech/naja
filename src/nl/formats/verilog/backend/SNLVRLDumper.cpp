@@ -2508,7 +2508,7 @@ void SNLVRLDumper::dumpParameter(const SNLParameter* parameter, std::ostream& o)
       " in design " + parameter->getDesign()->getString() +
       ": Verilog parameter declarations require a default value");
   }
-  o << "parameter " << parameter->getName().getString() << " = ";
+  o << "parameter " << dumpName(parameter->getName().getString()) << " = ";
   if (parameter->getType()==SNLParameter::Type::String) {
     dumpStringLiteral(o, parameter->getValue());
   } else if (parameter->getType()==SNLParameter::Type::Boolean) {

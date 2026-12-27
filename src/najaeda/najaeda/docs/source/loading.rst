@@ -92,6 +92,12 @@ Verilog**: modules, cell instances, nets, ports, and structural connections.
 This loader does not provide general behavioral Verilog RTL support, such as
 procedural ``always`` blocks or RTL arithmetic expressions.
 
+With ``GateLevelVerilogConfig(blackbox_unknown_modules=True)``, the loader
+infers the widths of named ports on unresolved cells from the connected nets,
+including whole buses, slices, and concatenations. Named parameter overrides
+are recorded on each instance. A port-only module can declare parameter defaults
+in its body using numeric or string literals.
+
 For Verilog or SystemVerilog RTL, use ``load_system_verilog`` with
 ``SystemVerilogConfig``, including for ``.v`` files. That frontend elaborates a
 supported RTL subset through slang; it is not a full language implementation or
