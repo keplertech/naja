@@ -1071,6 +1071,29 @@ void SNLVRLConstructor::addInstance(const naja::verilog::Identifier& instance) {
   nextObjectAttributes_.clear();
 }
 
+void SNLVRLConstructor::addParameterDeclaration(
+  const naja::verilog::Identifier& parameter,
+  const naja::verilog::ConstantExpression& defaultValue) {
+  nextObjectAttributes_.clear();
+  if (skipCurrentModule_ or not inFirstPass()) {
+    return;
+  }
+
+  auto type = SNLParameter::Type::String;
+  auto value = parameterConstantExpressionText(defaultValue);
+  if (defaultValue.getType() == naja::verilog::ConstantExpression::Type::NUMBER) {
+    const auto& number = std::get<naja::verilog::Number>(defaultValue.value_);
+    type = SNLParameter::Type::Decimal;
+    if (std::holds_alternative<naja::verilog::BasedNumber>(number.value_)) {
+      type = SNLParameter::Type::Binary;
+      if (auto canonical = canonicalizeBasedNumber(number)) {
+        value = std::move(*canonical);
+      }
+    }
+  }
+  SNLParameter::create(currentModule_, NLName(parameter.name_), type, value);
+}
+
 void SNLVRLConstructor::addParameterAssignment(
   const naja::verilog::Identifier& parameter,
   const naja::verilog::Expression& expression) {
