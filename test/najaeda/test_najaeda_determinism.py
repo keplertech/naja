@@ -507,10 +507,12 @@ def worker(kind, source, output, run):
             assert model == second.getModel() == third.getModel()
             assert {p.getName(): p.getValue() for p in model.getParameters()} == {
                 "FILL": None, "LABEL": None, "MASK": None, "SCALE": None, "WIDTH": None}
-            assert {p.getName(): p.getValue() for p in first.getInstParameters()} == {
-                "MASK": "4'b01xz", "WIDTH": "9"}
-            assert {p.getName(): p.getValue() for p in second.getInstParameters()} == {
-                "FILL": "'1", "LABEL": r'"a\"b"', "MASK": "2'b01", "SCALE": "2.0"}
+            first_overrides = {p.getName(): p.getValue() for p in first.getInstParameters()}
+            assert first_overrides == {"MASK": "4'b01xz", "WIDTH": "9"}, first_overrides
+            second_overrides = {p.getName(): p.getValue() for p in second.getInstParameters()}
+            assert second_overrides == {
+                "FILL": "'1", "LABEL": r'"a\"b"', "MASK": "2'b01", "SCALE": "2.0"
+            }, second_overrides
             assert not list(third.getInstParameters())
         if kind == "sv_tristate":
             top = universe.getTopDesign()
