@@ -508,8 +508,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"unsupported statement kind while collecting assignments",
-     "constant-selected branch"});
+    {"a loop that is not known to end after"});
 }
 
 TEST_F(
@@ -2072,7 +2071,7 @@ endmodule
   expectUnsupportedConstruct(
     constructor,
     svPath,
-    {"unsupported statement kind while collecting assignments"});
+    {"requires latch inference", "loop in a block that models latches"});
 }
 
 TEST_F(
@@ -2711,7 +2710,7 @@ TEST_F(SNLSVConstructorTestAlwaysComb, parsePriorityReturnFunctionNestedStatemen
     std::ofstream(source)
       << "module top(input logic [3:0] a, output logic y);\n"
       << "function automatic logic f(input logic [3:0] a);\n"
-      << body << "\nreturn " << (std::string(body) == "logic t; ;" ? "$countbits(a, 1'b0)" : "1'b0")
+      << body << "\nreturn " << (std::string(body) == "logic t; ;" ? "$urandom" : "1'b0")
       << "; endfunction\n"
       << "assign y = f(a); endmodule\n";
     SNLSVConstructor constructor(library_);
@@ -3350,7 +3349,11 @@ TEST_F(SNLSVConstructorTestAlwaysComb, inferredLatchesRejectFunctionEffects) {
       << (index == 1 ? "f(a, other)" : "f(a)") << ";\nendmodule\n";
     auto* library = NLLibrary::create(library_->getDB(), NLName("TEST" + std::to_string(index)));
     SNLSVConstructor constructor(library);
-    expectUnsupportedConstruct(constructor, source, {"requires latch inference"});
+    // A function that writes a variable outside itself is refused where it
+    // is called inside an expression, before the latch is looked at.
+    expectUnsupportedConstruct(constructor, source,
+      {index == 0 || index == 3 ? "which writes a variable outside the function"
+                                : "requires latch inference"});
   }
 }
 

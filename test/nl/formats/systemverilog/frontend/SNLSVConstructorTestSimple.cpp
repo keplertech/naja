@@ -35008,7 +35008,11 @@ module top(input logic clk, en, rst, a, b, output logic q, r, w);
       "checker own(input logic x); logic p; always_ff @(posedge (clk & x)) p <= x; endchecker "
       "own o(a);",
       "checker own(input logic x); logic p; always_ff @(posedge x) p <= x; endchecker "
-      "own o(!clk);"};
+      "own o(!clk);",
+      // A block with two events is built at both levels of the one signal of
+      // them that it reads, as the printed example of 17.5.
+      "checker own(input logic r); logic p; always_ff @(posedge clk or negedge r) p <= r; "
+      "endchecker own o(a);"};
   for (size_t i = 0; i < std::size(read); ++i) {
     auto* library = NLLibrary::create(library_->getDB(), NLName("READ" + std::to_string(i)));
     EXPECT_NO_THROW(SNLSVConstructor(library).construct(
@@ -35056,6 +35060,9 @@ module top(input logic clk, en, rst, a, b, output logic q, r, w);
       {"checker own(input logic r); logic p, s; always_ff @(posedge clk or posedge r) begin "
        "if (r) p <= 0; else p <= b; s <= r; end endchecker own o(a);",
        "it reads 'a', which its event control also uses"},
+      {"checker own(input logic r, x); logic p; always_ff @(posedge clk or negedge r) "
+       "if (r) p <= x; endchecker own o(a, b);",
+       "where the register does not get a constant while that signal is active"},
       // What a checker computes from the registers of the design, read after
       // the edge of the clock input.
       {"checker pass(logic x, output logic y); assign y = x; endchecker pass p0(one, n); "
@@ -35335,8 +35342,8 @@ module top(input logic clk, rst, d, input logic [3:0] v, output logic q);
 )";
   const char* refused[] = {
       "if (rst) q <= 0; else if ($countbits(v, d)) q <= 1;",
-      "if (rst) q <= 0; else if ($rose(d, @(negedge clk))) q <= 1;",
-      "if (rst) q <= 0; else if ($past(d, 1, rst)) q <= 1;",
+      "if (rst) q <= 0; else if ($rose(d, @(clk))) q <= 1;",
+      "if (rst) q <= 0; else if ($past(d, 1, v)) q <= 1;",
       "if (rst) q <= 0; else if (outside(d)) q <= 1;",
       "if (rst) q <= 0; else if (!$countbits(v, d)) q <= 1;",
       "if (rst) q <= 0; else if (d && $countbits(v, d)) q <= 1;",
@@ -35507,6 +35514,48 @@ endmodule
   expectUnsupportedConstruct(refusing, writeSVTestFile("formal_checker_output_acted", acted),
       {"Unsupported checker 'chk' in module 'top'", "an output port that an action block assigns"},
       options);
+}
+
+// The connection of a checker output is a continuous assignment (IEEE
+// 1800-2017, 17.3): a signal of another width takes the low bits, or is
+// filled with zeros, or with the sign bit of a signed port (10.7).
+TEST_F(SNLSVConstructorTestSimple, CheckerOutputOfAnotherWidth) {
+  const std::string text = R"(
+checker pair(event c, logic x, output logic [1:0] q, output logic signed [1:0] s);
+  always_ff @c q <= {x, !x};
+  always_ff @c s <= {x, !x};
+endchecker
+module checker_output_widths(input logic clk, a);
+  logic [3:0] wide, swide;
+  logic one, sone;
+  pair u(posedge clk, a, wide, swide);
+  pair v(posedge clk, a, one, sone);
+endmodule
+)";
+  SNLSVConstructor::ConstructOptions options;
+  options.preserveAssertions = true;
+  SNLSVConstructor(library_).construct(writeSVTestFile("checker_output_widths", text), options);
+  auto* top = library_->getSNLDesign(NLName("checker_output_widths"));
+  ASSERT_NE(nullptr, top);
+  const auto source = [&](const char* name, int bit) {
+    auto* bus = top->getBusNet(NLName(name));
+    EXPECT_NE(nullptr, bus) << name;
+    return bus ? getSingleAssignInputDriving(bus->getBit(bit)) : nullptr;
+  };
+  // Zeros above the two bits of the port.
+  ASSERT_NE(nullptr, source("wide", 3));
+  EXPECT_TRUE(source("wide", 3)->isConstant0());
+  EXPECT_TRUE(source("wide", 2)->isConstant0());
+  EXPECT_FALSE(source("wide", 1)->isConstant0());
+  EXPECT_NE(source("wide", 1), source("wide", 0));
+  // The sign bit above the two bits of the signed port.
+  EXPECT_EQ(source("swide", 1), source("swide", 2));
+  EXPECT_EQ(source("swide", 1), source("swide", 3));
+  EXPECT_NE(source("swide", 1), source("swide", 0));
+  EXPECT_FALSE(source("swide", 3)->isConstant0());
+  // The low bit alone.
+  for (const char* name : {"one", "sone"})
+    EXPECT_NE(nullptr, getSingleAssignInputDriving(top->getScalarNet(NLName(name)))) << name;
 }
 
 TEST_F(SNLSVConstructorTestSimple, FormalPropertiesFromSystemVerilog) {
@@ -48799,10 +48848,33 @@ endmodule
   // the sample of $rose, that of $stable, and the three of $changed.
   EXPECT_EQ(2u, ones);
   EXPECT_EQ(5u, zeros);
+  // A clock of the call, the gating expression of `$past`, and the default
+  // clocking outside a block with an event control (16.9.3).
+  const auto more = writeSVTestFile("sampled_more", R"(
+module sampled_more(input logic clk, clk2, a, b, output logic y, z, w, v);
+  default clocking at_clk @(posedge clk); endclocking
+  always_ff @(posedge clk) y <= $rose(a, @(negedge clk2));
+  always_ff @(posedge clk) z <= $past(a, 2, b);
+  assign w = $fell(a);
+  always_comb v = $past(a);
+endmodule
+)");
+  SNLSVConstructor(library_).construct(more);
+  auto* moreTop = library_->getSNLDesign(NLName("sampled_more"));
+  ASSERT_NE(nullptr, moreTop);
+  // y and z, and of the samples: one for $rose, two for $past with a gate,
+  // one for $fell and one for $past.
+  EXPECT_EQ(2u + 1u + 2u + 1u + 1u, countPrimitiveBits(moreTop, isSequentialDFFPrimitive));
+  size_t gated = 0;
+  for (auto* instance : moreTop->getInstances()) {
+    gated += instance->getModel() == NLDB0::getDFFE();
+  }
+  EXPECT_EQ(2u, gated);
   const std::vector<std::pair<const char*, const char*>> refused = {
     {"outside_a_block", "assign y = $rose(a);"},
     {"expression", "always_ff @(posedge clk) y <= $rose(a & b);"},
-    {"own_clock", "always_ff @(posedge clk) y <= $rose(a, @(negedge clk));"},
+    {"own_clock_without_an_edge", "always_ff @(posedge clk) y <= $rose(a, @(clk));"},
+    {"gate_of_more_bits", "logic [1:0] g; always_ff @(posedge clk) y <= $past(a, 1, g);"},
     {"second_edge", "always_ff @(posedge clk or posedge b) if (b) y <= 0; else y <= $rose(a);"},
   };
   for (const auto& [name, body] : refused) {
@@ -48851,4 +48923,452 @@ endmodule
   const auto names = formalBindingNames(property);
   EXPECT_TRUE(names.contains("clk"));
   EXPECT_TRUE(names.contains("rst"));
+}
+
+// IEEE 1800-2017, 25.3 and 25.5: the signals of an interface are nets of the
+// module that holds the instance. The instance has one port for each signal,
+// an output where the interface drives the signal, and a module port of the
+// interface type without a modport has every signal of the interface.
+TEST_F(SNLSVConstructorTestSimple, interfaceSignalsAreNetsOfTheModuleThatHoldsTheInstance) {
+  const auto source = writeSVTestFile("interface_nets", R"(
+interface link(input logic clk, input logic on);
+  logic ask, give, seen;
+  assign give = ask & on;
+  always_ff @(posedge clk) seen <= give;
+endinterface
+module loader(link port, input logic go, output logic done);
+  always_ff @(posedge port.clk) port.ask <= go;
+  assign done = port.seen;
+endmodule
+module interface_nets(input logic clk, input logic on, input logic go,
+                      output logic done, output logic also);
+  link one(clk, on), two(clk, on);
+  loader l(one, go, done);
+  assign two.ask = go;
+  assign also = two.give;
+endmodule
+)");
+  SNLSVConstructor(library_).construct(source);
+  auto* top = library_->getSNLDesign(NLName("interface_nets"));
+  ASSERT_NE(nullptr, top);
+  auto* one = top->getInstance(NLName("one"));
+  auto* two = top->getInstance(NLName("two"));
+  auto* user = top->getInstance(NLName("l"));
+  ASSERT_NE(nullptr, one);
+  ASSERT_NE(nullptr, two);
+  ASSERT_NE(nullptr, user);
+  // Both instances share the model, which has a port for each signal.
+  auto* model = one->getModel();
+  EXPECT_EQ(model, two->getModel());
+  const auto port = [](SNLDesign* design, const char* name) {
+    return design->getScalarTerm(NLName(name));
+  };
+  auto* ask = port(model, "ask_interface_ref");
+  auto* give = port(model, "give_interface_ref");
+  auto* seen = port(model, "seen_interface_ref");
+  ASSERT_NE(nullptr, ask);
+  ASSERT_NE(nullptr, give);
+  ASSERT_NE(nullptr, seen);
+  EXPECT_EQ(SNLTerm::Direction::Input, ask->getDirection());
+  EXPECT_EQ(SNLTerm::Direction::Output, give->getDirection());
+  EXPECT_EQ(SNLTerm::Direction::Output, seen->getDirection());
+  // The module with the port drives one signal and reads another.
+  auto* drives = port(user->getModel(), "port__ask");
+  auto* reads = port(user->getModel(), "port__seen");
+  ASSERT_NE(nullptr, drives);
+  ASSERT_NE(nullptr, reads);
+  EXPECT_EQ(SNLTerm::Direction::Output, drives->getDirection());
+  EXPECT_EQ(SNLTerm::Direction::Input, reads->getDirection());
+  // The nets of the module join the interface and the module with the port.
+  ASSERT_NE(nullptr, one->getInstTerm(ask)->getNet());
+  EXPECT_EQ(one->getInstTerm(ask)->getNet(), user->getInstTerm(drives)->getNet());
+  EXPECT_EQ(one->getInstTerm(seen)->getNet(), user->getInstTerm(reads)->getNet());
+  ASSERT_NE(nullptr, two->getInstTerm(give)->getNet());
+  EXPECT_NE(one->getInstTerm(give)->getNet(), two->getInstTerm(give)->getNet());
+}
+
+// IEEE 1800-2017, 9.4.2: a block with a clock and the edges of a reset and of
+// a set runs at each of the three edges only. Its register is built for
+// property checking: one on the clock, and what the two other edges do.
+TEST_F(SNLSVConstructorTestSimple, registerWithASetAndAReset) {
+  const auto text = R"(
+module set_and_reset(input logic clk, input logic rst, input logic set_n,
+                     input logic [1:0] a, output logic [1:0] q);
+  always_ff @(negedge set_n or posedge clk or posedge rst)
+    if (rst) q <= 2'd0; else if (!set_n) q <= 2'd3; else q <= a;
+endmodule
+)";
+  SNLSVConstructor::ConstructOptions options;
+  options.preserveAssertions = true;
+  SNLSVConstructor(library_).construct(writeSVTestFile("set_and_reset", text), options);
+  auto* top = library_->getSNLDesign(NLName("set_and_reset"));
+  ASSERT_NE(nullptr, top);
+  // Two registers tell that a branch has run since the last edge of the
+  // clock, and two latches keep what the branches have left.
+  EXPECT_EQ(2u, countPrimitiveBits(top, NLDB0::isDFFS));
+  EXPECT_EQ(2u, countPrimitiveBits(top, NLDB0::isDLatch));
+  SNLSVConstructor constructor(library_);
+  expectUnsupportedConstruct(constructor, writeSVTestFile("set_with_a_signal", R"(
+module set_with_a_signal(input logic clk, input logic rst, input logic set,
+                         input logic a, input logic b, output logic q);
+  always_ff @(posedge clk or posedge rst or posedge set)
+    if (rst) q <= 1'b0; else if (set) q <= b; else q <= a;
+endmodule
+)"), {"multiple async events"}, options);
+  SNLSVConstructor plain(library_);
+  expectUnsupportedConstruct(plain, writeSVTestFile("set_and_reset_plain", R"(
+module set_and_reset_plain(input logic clk, input logic rst, input logic set,
+                           input logic a, output logic q);
+  always_ff @(posedge clk or posedge rst or posedge set)
+    if (rst) q <= 1'b0; else if (set) q <= 1'b1; else q <= a;
+endmodule
+)"), {"multiple async events"});
+}
+
+// A variable of a type without a form in the netlist stops the run only when
+// something that is built names it: an action block runs in a simulation only
+// (IEEE 1800-2017, 16.14.1).
+TEST_F(SNLSVConstructorTestSimple, variableThatOnlyActionBlocksName) {
+  SNLSVConstructor::ConstructOptions options;
+  options.preserveAssertions = true;
+  EXPECT_NO_THROW(SNLSVConstructor(library_).construct(writeSVTestFile("note_only", R"(
+module note_only(input logic clk, input logic a);
+  string note = "text";
+  int waiting [$];
+  p: assert property (@(posedge clk) a) else $error("%s", note);
+endmodule
+)"), options));
+  ASSERT_NE(nullptr, library_->getSNLDesign(NLName("note_only")));
+  SNLSVConstructor constructor(library_);
+  expectUnsupportedConstruct(constructor, writeSVTestFile("note_in_logic", R"(
+module note_in_logic(input logic clk, input logic a, output logic y);
+  int waiting [$];
+  assign y = waiting.size() != 0;
+endmodule
+)"), {"for net/variable: waiting"}, options);
+}
+
+// A bit that nothing assigns keeps the start value of the declaration (IEEE
+// 1800-2017, 6.8 and 10.5), also where a register or logic writes the other
+// bits. A variable that only an action block writes stays without a driver
+// when assertions are kept.
+TEST_F(SNLSVConstructorTestSimple, startValueOfAPartlyAssignedVariable) {
+  SNLSVConstructor(library_).construct(writeSVTestFile("start_part", R"(
+module start_part(input logic clk, input logic a, output logic [2:0] y, output logic [1:0] z);
+  logic [2:0] k = 3'b101;
+  always_ff @(posedge clk) k[0] <= a;
+  assign y = k;
+  logic [1:0] m = 2'b10;
+  always_comb m[0] = a;
+  assign z = m;
+endmodule
+)"));
+  auto* top = library_->getSNLDesign(NLName("start_part"));
+  ASSERT_NE(nullptr, top);
+  EXPECT_EQ(1u, countPrimitiveBits(top, isSequentialDFFPrimitive));
+  size_t ones = 0;
+  for (auto* instance : top->getInstances()) {
+    if (!isSequentialDFFPrimitive(instance->getModel())) continue;
+    const auto* init = instance->getInstParameter(NLName("INIT"));
+    ones += init && init->getValue() == "1'b1";
+  }
+  EXPECT_EQ(1u, ones);
+  SNLSVConstructor::ConstructOptions options;
+  options.preserveAssertions = true;
+  EXPECT_NO_THROW(SNLSVConstructor(library_).construct(writeSVTestFile("start_noted", R"(
+module start_noted(input logic clk, input logic a);
+  logic seen = 1'b0;
+  p: assert property (@(posedge clk) a) else seen = 1'b1;
+  q: assert property (@(posedge clk) !seen);
+endmodule
+)"), options));
+  SNLSVConstructor constructor(library_);
+  expectUnsupportedConstruct(constructor, writeSVTestFile("start_mixed", R"(
+module start_mixed(input logic clk, input logic a, output logic y);
+  logic [1:0] k = 2'b10;
+  always_ff @(posedge clk) k[0] <= a;
+  always_latch if (clk) k[1] <= a;
+  assign y = ^k;
+endmodule
+)"), {"Unsupported"});
+}
+
+// `$global_clock` as the event of a block is the event of the global
+// clocking declaration of the module (IEEE 1800-2017, 14.14), also with an
+// `iff` condition. One that is not an edge of a signal stays unsupported.
+TEST_F(SNLSVConstructorTestSimple, globalClockAsTheEventOfABlock) {
+  EXPECT_NO_THROW(SNLSVConstructor(library_).construct(writeSVTestFile("global_event", R"(
+module global_event(input logic clk, a, en, output logic q, r);
+  global clocking gc @(posedge clk); endclocking
+  always @($global_clock) q <= a;
+  always @($global_clock iff en) r <= a;
+endmodule
+)")));
+  auto* top = library_->getSNLDesign(NLName("global_event"));
+  ASSERT_NE(nullptr, top);
+  EXPECT_EQ(2u, countPrimitiveBits(top, isSequentialDFFPrimitive));
+  SNLSVConstructor constructor(library_);
+  expectUnsupportedConstruct(constructor, writeSVTestFile("global_event_any", R"(
+module global_event_any(input logic clk, a, output logic q);
+  global clocking gc @(clk); endclocking
+  always_ff @($global_clock) q <= a;
+endmodule
+)"), {"Unsupported"});
+}
+
+// A covergroup counts what a simulation samples and gives the design no
+// value (IEEE 1800-2017, 19.8): a run that keeps the assertions does not
+// build it, where one that does not stops on its type.
+TEST_F(SNLSVConstructorTestSimple, covergroupIsNotBuiltWhereAssertionsAreKept) {
+  const auto text = [](const std::string& name) {
+    return "module " + name + R"((input logic clk, a, b, output logic q);
+  always_ff @(posedge clk) q <= a;
+  covergroup hits with function sample(logic x);
+    coverpoint x;
+  endgroup
+  hits seen = new;
+  counted: assert property (@(posedge clk) (a, seen.sample(b)) |=> q);
+endmodule
+)";
+  };
+  {
+    SNLSVConstructor constructor(library_);
+    expectUnsupportedConstruct(
+      constructor, writeSVTestFile("covergroup_plain", text("covergroup_plain")),
+      {"not representable in SNL"});
+  }
+  SNLSVConstructor::ConstructOptions options;
+  options.preserveAssertions = true;
+  SNLSVConstructor constructor(library_);
+  EXPECT_NO_THROW(constructor.construct(
+    writeSVTestFile("covergroup_kept", text("covergroup_kept")), options));
+  auto* kept = library_->getSNLDesign(NLName("covergroup_kept"));
+  ASSERT_NE(nullptr, kept);
+  EXPECT_EQ(nullptr, kept->getNet(NLName("seen")));
+}
+
+// A loop of an initial block goes on while its condition is not zero (IEEE
+// 1800-2017, 12.7.1 and 12.4): the variable alone and a negation are
+// conditions as a comparison is. A check of an initial block whose condition
+// is a constant 0 stops a run that does not keep the assertions, and is a
+// property of one that does.
+TEST_F(SNLSVConstructorTestSimple, initialLoopConditionsAndConstantChecks) {
+  EXPECT_NO_THROW(SNLSVConstructor(library_).construct(writeSVTestFile("init_loops", R"(
+module init_loops(input logic clk, we, input logic [1:0] wa, ra, input logic [3:0] d,
+                  output logic [3:0] q);
+  logic [3:0] store [0:3];
+  initial begin
+    for (int i = 3; i; i--) store[i] = 4'd5;
+    for (int j = 0; !(j == 1); j++) store[j] = 4'd9;
+  end
+  always_ff @(posedge clk) if (we) store[wa] <= d;
+  assign q = store[ra];
+endmodule
+)")));
+  auto* loops = library_->getSNLDesign(NLName("init_loops"));
+  ASSERT_NE(nullptr, loops);
+  std::string image;
+  for (auto* inst : loops->getInstances()) {
+    if (!NLDB0::isMemory(inst->getModel())) continue;
+    auto* init = inst->getInstParameter(NLName("INIT"));
+    ASSERT_NE(nullptr, init);
+    image = init->getValue();
+  }
+  EXPECT_EQ("16'b0101010101011001", image);
+  const auto text = [](const std::string& name) {
+    return "module " + name + R"( #(parameter int P = 2)(input logic clk, a, output logic q);
+  always_ff @(posedge clk) q <= a;
+  initial never: assert (P == 3);
+endmodule
+)";
+  };
+  {
+    SNLSVConstructor constructor(library_);
+    expectUnsupportedConstruct(
+      constructor, writeSVTestFile("init_check_plain", text("init_check_plain")),
+      {"statically failed immediate assertion"});
+  }
+  SNLSVConstructor::ConstructOptions options;
+  options.preserveAssertions = true;
+  SNLSVConstructor constructor(library_);
+  EXPECT_NO_THROW(constructor.construct(
+    writeSVTestFile("init_check_kept", text("init_check_kept")), options));
+  ASSERT_NE(nullptr, library_->getSNLDesign(NLName("init_check_kept")));
+}
+
+// A past function of the global clock in the code of the design is the plain
+// one on the event of the global clocking (IEEE 1800-2017, 16.9.4): one
+// register for the value before.
+TEST_F(SNLSVConstructorTestSimple, pastFunctionsOfTheGlobalClockInABlock) {
+  EXPECT_NO_THROW(SNLSVConstructor(library_).construct(writeSVTestFile("global_past", R"(
+module global_past(input logic clk, clk2, a, input logic [1:0] v,
+                   output logic q, r, output logic [1:0] w);
+  global clocking gc @(posedge clk); endclocking
+  always_ff @(posedge clk) q <= $rose_gclk(a);
+  always_ff @(posedge clk2) w <= $past_gclk(v);
+  assign r = $changed_gclk(a);
+endmodule
+)")));
+  auto* top = library_->getSNLDesign(NLName("global_past"));
+  ASSERT_NE(nullptr, top);
+  // A part of a variable with a start value begins with its own bits of it.
+  EXPECT_NO_THROW(SNLSVConstructor(library_).construct(writeSVTestFile("part_past", R"(
+module part_past(input logic clk, output logic q, output logic [1:0] w);
+  logic [2:0] t = 3'd5;
+  always_ff @(posedge clk) begin
+    t <= t + 3'd1;
+    q <= $rose(t[0]);
+    w <= $past(t[2:1]);
+  end
+endmodule
+)")));
+  ASSERT_NE(nullptr, library_->getSNLDesign(NLName("part_past")));
+  // q and w, one for the old value of `a` in each of two uses, two for `v`,
+  // and one that tells the first step, where the old value of `a` is x.
+  EXPECT_EQ(8u, countPrimitiveBits(top, isSequentialDFFPrimitive));
+  SNLSVConstructor constructor(library_);
+  expectUnsupportedConstruct(constructor, writeSVTestFile("global_past_any", R"(
+module global_past_any(input logic clk, a, output logic q);
+  global clocking gc @(clk); endclocking
+  always_ff @(posedge clk) q <= $rose_gclk(a);
+endmodule
+)"), {"Unsupported"});
+}
+
+// The entries of a memory are counted from its lowest declared index, and
+// an index outside the declared range selects none (IEEE 1800-2017, 7.4.6):
+// the address is the index less the lowest one, and a write is held back
+// where the index is out of range. The whole memory can be read as one
+// value whatever its range.
+TEST_F(SNLSVConstructorTestSimple, memoryIndexedFromAnotherBoundThanZero) {
+  const auto count = [](const SNLDesign* design, bool (*is)(const SNLDesign*)) {
+    size_t found = 0;
+    for (auto* instance : design->getInstances()) found += is(instance->getModel());
+    return found;
+  };
+  EXPECT_NO_THROW(SNLSVConstructor(library_).construct(writeSVTestFile("mem_from_one", R"(
+module mem_from_one(input logic clk, we, input logic [2:0] wa, ra, input logic [3:0] d,
+                    output logic [3:0] q, output logic [3:0] all [1:5]);
+  logic [3:0] store [1:5];
+  always_ff @(posedge clk) begin
+    if (we) store[wa] <= d;
+    q <= store[ra];
+  end
+  assign all = store;
+endmodule
+)")));
+  auto* fromOne = library_->getSNLDesign(NLName("mem_from_one"));
+  ASSERT_NE(nullptr, fromOne);
+  EXPECT_EQ(1u, count(fromOne, NLDB0::isMemory));
+  EXPECT_LE(2u, count(fromOne, NLDB0::isSubtract));
+  EXPECT_LE(2u, count(fromOne, NLDB0::isCompare));
+  // An index that cannot leave a range from 0 is the address as it is.
+  EXPECT_NO_THROW(SNLSVConstructor(library_).construct(writeSVTestFile("mem_from_zero", R"(
+module mem_from_zero(input logic clk, we, input logic [1:0] wa, ra, input logic [3:0] d,
+                     output logic [3:0] q);
+  logic [3:0] store [0:3];
+  always_ff @(posedge clk) begin
+    if (we) store[wa] <= d;
+    q <= store[ra];
+  end
+endmodule
+)")));
+  auto* fromZero = library_->getSNLDesign(NLName("mem_from_zero"));
+  ASSERT_NE(nullptr, fromZero);
+  EXPECT_EQ(1u, count(fromZero, NLDB0::isMemory));
+  EXPECT_EQ(0u, count(fromZero, NLDB0::isSubtract));
+  EXPECT_EQ(0u, count(fromZero, NLDB0::isCompare));
+  // An index of more bits than the memory has addresses is compared with
+  // the highest index.
+  EXPECT_NO_THROW(SNLSVConstructor(library_).construct(writeSVTestFile("mem_wide_index", R"(
+module mem_wide_index(input logic clk, we, input logic [3:0] wa, ra, input logic [3:0] d,
+                      output logic [3:0] q);
+  logic [3:0] store [0:4];
+  always_ff @(posedge clk) begin
+    if (we) store[wa] <= d;
+    q <= store[ra];
+  end
+endmodule
+)")));
+  auto* wide = library_->getSNLDesign(NLName("mem_wide_index"));
+  ASSERT_NE(nullptr, wide);
+  EXPECT_EQ(1u, count(wide, NLDB0::isMemory));
+  EXPECT_EQ(0u, count(wide, NLDB0::isSubtract));
+  EXPECT_LE(2u, count(wide, NLDB0::isCompare));
+}
+
+// What a clocking block samples can be a signal of an instance below, named
+// by its path (IEEE 1800-2017, 14.5): a property that reads it gets the bits
+// through one more output of the instance. A modport can name a clocking
+// block (14.9): the module has the signals that the block samples as ports.
+TEST_F(SNLSVConstructorTestSimple, clockingInputOfAnotherModule) {
+  SNLSVConstructor::ConstructOptions options;
+  options.preserveAssertions = true;
+  EXPECT_NO_THROW(SNLSVConstructor(library_).construct(writeSVTestFile("sampled_path", R"(
+module sampled_below(input logic clk, input logic a);
+  logic [1:0] st;
+  always_ff @(posedge clk) st <= {st[0], a};
+endmodule
+interface sampled_link(input logic clk);
+  logic ask, give;
+  clocking at_edge @(posedge clk); input ask, give; endclocking
+  modport watcher(clocking at_edge);
+endinterface
+module sampled_watch(sampled_link.watcher port);
+  w: assert property (@(port.at_edge) port.at_edge.give |-> port.at_edge.ask);
+endmodule
+module sampled_path(input logic clk, input logic a);
+  sampled_below u(clk, a);
+  sampled_link one(clk);
+  assign one.ask = a;
+  assign one.give = a;
+  sampled_watch watch(one);
+  clocking cb @(posedge clk); input part = u.st[0]; endclocking
+  p: assert property (@(cb) cb.part |=> u.st[1]);
+endmodule
+)"), options));
+  auto* below = library_->getSNLDesign(NLName("sampled_below"));
+  ASSERT_NE(nullptr, below);
+  EXPECT_NE(nullptr, below->getTerm(NLName("st_formal_ref")));
+  auto* watch = library_->getSNLDesign(NLName("sampled_watch"));
+  ASSERT_NE(nullptr, watch);
+  for (const char* name : {"port__ask", "port__give", "port__clk"}) {
+    auto* term = watch->getTerm(NLName(name));
+    ASSERT_NE(nullptr, term) << name;
+    EXPECT_EQ(SNLTerm::Direction::Input, term->getDirection()) << name;
+  }
+}
+
+// A latch block with a `case`: the latch is open where a branch assigns it.
+// With assertions kept, an assertion statement in the block builds nothing.
+TEST_F(SNLSVConstructorTestSimple, latchBlockWithACaseAndAnAssertion) {
+  const auto text = R"(
+module latch_case(input logic a, input logic b, input logic [1:0] s, output logic q);
+  always_latch
+    case (s)
+      2'd0: q = a;
+      2'd1: q = b;
+      default: ;
+    endcase
+endmodule
+)";
+  SNLSVConstructor(library_).construct(writeSVTestFile("latch_case", text));
+  auto* top = library_->getSNLDesign(NLName("latch_case"));
+  ASSERT_NE(nullptr, top);
+  EXPECT_EQ(1u, countPrimitiveBits(top, NLDB0::isDLatch));
+  const auto held = R"(
+module latch_assert(input logic en, input logic a, output logic q);
+  always_latch begin
+    held: assert (en | !en);
+    if (en) q = a;
+  end
+endmodule
+)";
+  SNLSVConstructor::ConstructOptions options;
+  options.preserveAssertions = true;
+  EXPECT_NO_THROW(
+    SNLSVConstructor(library_).construct(writeSVTestFile("latch_assert", held), options));
+  auto* kept = library_->getSNLDesign(NLName("latch_assert"));
+  ASSERT_NE(nullptr, kept);
+  EXPECT_EQ(1u, countPrimitiveBits(kept, NLDB0::isDLatch));
 }

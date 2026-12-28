@@ -76,6 +76,77 @@ SNLBitNet* SNLSVConstructorImpl::getIndependentMemoryAddressValidBit(
   return valid;
 }
 
+// An index outside the declared range selects no entry: a write with it
+// does nothing, and a read gives 0 for two-state elements and x for others
+// (IEEE 1800-2017, 7.4.6 and Table 7-1). The address of an entry is counted
+// from the lowest declared index.
+bool SNLSVConstructorImpl::resolveInferredMemoryEntry(
+  SNLDesign* design,
+  const InferredMemory& memory,
+  const Expression* selector,
+  std::optional<int32_t> constantIndex,
+  std::vector<SNLBitNet*>& address,
+  SNLBitNet*& valid) {
+  auto* const0 = static_cast<SNLBitNet*>(getConstNet(design, false));
+  auto* const1 = static_cast<SNLBitNet*>(getConstNet(design, true));
+  const auto abits = memory.signature.abits;
+  const auto range = memory.stateSymbol->getType().getCanonicalType().getFixedRange();
+  const int64_t low = std::min(range.left, range.right);
+  const int64_t high = std::max(range.left, range.right);
+  const auto constant = [&](int64_t value, size_t width) {
+    std::vector<SNLBitNet*> bits;
+    for (size_t bit = 0; bit < width; ++bit)
+      bits.push_back(
+        bit < 64 && ((static_cast<uint64_t>(value) >> bit) & 1ULL) != 0ULL ? const1 : const0);
+    return bits;
+  };
+  valid = const1;
+  int32_t index = constantIndex.value_or(0);
+  if (constantIndex || (selector && getConstantInt32(*selector, index))) {
+    if (index < low || index > high) valid = const0;
+    address = constant(valid == const1 ? index - low : 0, abits);
+    return true;
+  }
+  if (!selector) return false; // LCOV_EXCL_LINE
+  const auto width = getIntegralExpressionBitWidth(*selector);
+  const bool isSigned = selector->type->isSigned();
+  // An index that cannot leave a range that starts at 0 is the address.
+  if (!width || *width > 62 ||
+      (low == 0 && !isSigned && (int64_t(1) << *width) - 1 <= high)) {
+    return resolveExpressionBits(design, *selector, abits, address) &&
+           address.size() == abits;
+  }
+  std::vector<SNLBitNet*> bits;
+  if (!resolveExpressionBits(design, *selector, *width, bits) || bits.size() != *width)
+    return false; // LCOV_EXCL_LINE
+  // One bit more than the index and both bounds need, so that all three
+  // compare as signed numbers.
+  size_t wide = *width + 1;
+  while (wide < 63 &&
+         ((int64_t(1) << (wide - 1)) <= high || -(int64_t(1) << (wide - 1)) > low))
+    ++wide;
+  resizeBitsToWidth(bits, wide, isSigned ? bits.back() : const0);
+  const auto sourceRange = getSourceRange(*selector);
+  auto* below = createLessThanBit(design, bits, constant(low, wide), true, sourceRange);
+  auto* above = createLessThanBit(design, constant(high, wide), bits, true, sourceRange);
+  if (!below || !above) return false; // LCOV_EXCL_LINE
+  valid = combineConditionAnd(
+    design,
+    negateCondition(design, below, sourceRange),
+    negateCondition(design, above, sourceRange),
+    sourceRange);
+  if (low != 0) {
+    std::vector<SNLBitNet*> entry;
+    for (size_t bit = 0; bit < wide; ++bit) entry.push_back(SNLScalarNet::create(design));
+    if (!createAddSubInstance(design, bits, constant(low, wide), entry, true, sourceRange))
+      return false; // LCOV_EXCL_LINE
+    bits = std::move(entry);
+  }
+  address.assign(bits.begin(), bits.begin() + std::min(abits, bits.size()));
+  resizeBitsToWidth(address, abits, const0);
+  return true;
+}
+
 SNLSVConstructorImpl::InferredMemoryReadPort* SNLSVConstructorImpl::getOrCreateInferredMemoryReadPort(
   SNLDesign* design,
   InferredMemory& memory,
@@ -86,13 +157,17 @@ SNLSVConstructorImpl::InferredMemoryReadPort* SNLSVConstructorImpl::getOrCreateI
   const bool hasConstantSelector = constantIndex.has_value() ||
     (selectorExpr && getConstantInt32(*selectorExpr, constantSelectorIndex));
   std::vector<SNLBitNet*> selectorBits;
+  SNLBitNet* valid = nullptr;
   if (hasConstantSelector) {
     if (auto it = memory.readPortByConstantSelectorIndex.find(constantSelectorIndex);
         it != memory.readPortByConstantSelectorIndex.end()) {
       return &memory.readPorts[it->second];
     }
+    resolveInferredMemoryEntry(
+      design, memory, nullptr, constantSelectorIndex, selectorBits, valid);
   } else {
-    if (!resolveExpressionBits(design, *selectorExpr, memory.signature.abits, selectorBits) ||
+    if (!resolveInferredMemoryEntry(
+          design, memory, selectorExpr, std::nullopt, selectorBits, valid) ||
         selectorBits.size() != memory.signature.abits) { // LCOV_EXCL_LINE
       return nullptr; // LCOV_EXCL_LINE
     }
@@ -115,17 +190,6 @@ SNLSVConstructorImpl::InferredMemoryReadPort* SNLSVConstructorImpl::getOrCreateI
     memory.signature.width,
     sourceRange);
 
-  if (hasConstantSelector) {
-    auto* const0 = static_cast<SNLBitNet*>(getConstNet(design, false));
-    auto* const1 = static_cast<SNLBitNet*>(getConstNet(design, true));
-    selectorBits.reserve(memory.signature.abits);
-    for (size_t bitIndex = 0; bitIndex < memory.signature.abits; ++bitIndex) {
-      const bool one =
-        ((static_cast<uint64_t>(static_cast<uint32_t>(constantSelectorIndex)) >> bitIndex) &
-         1ULL) != 0ULL;
-      selectorBits.push_back(one ? const1 : const0);
-    }
-  }
   connectBusNetBits(design, addrNet, selectorBits, sourceRange);
 
   InferredMemoryReadPort port;
@@ -134,6 +198,7 @@ SNLSVConstructorImpl::InferredMemoryReadPort* SNLSVConstructorImpl::getOrCreateI
     hasConstantSelector ? std::optional<int32_t>(constantSelectorIndex) : std::nullopt;
   port.addrNet = addrNet;
   port.dataNet = dataNet;
+  port.valid = valid;
   memory.readPorts.push_back(port);
   if (hasConstantSelector) {
     memory.readPortByConstantSelectorIndex[constantSelectorIndex] = portIndex;
@@ -201,6 +266,20 @@ bool SNLSVConstructorImpl::tryResolveInferredMemoryReadBits(
     return false; // LCOV_EXCL_LINE
   }
   auto readBits = collectBits(port->dataNet);
+  if (options_.preserveAssertions && port->valid && !port->valid->isConstant1()) {
+    // What a read with an index outside the range gives (Table 7-1), for
+    // property checking: an equivalence check has no use for an unknown
+    // value and reads the word at the address as it is.
+    const auto* element =
+      memory.stateSymbol->getType().getCanonicalType().getArrayElementType();
+    auto* none = static_cast<SNLBitNet*>(getConstNet(
+      design, element && element->isFourState() ? slang::logic_t::x : slang::logic_t(0)));
+    for (auto*& bit : readBits) {
+      auto* gated = SNLScalarNet::create(design);
+      createMux2Instance(design, port->valid, none, bit, gated, getSourceRange(expr));
+      bit = gated;
+    }
+  }
   if (memory.signature.independentWriteClocks) {
     auto* valid = getIndependentMemoryAddressValidBit(
       design, elementExpr.selector(), memory.signature.abits);
@@ -1222,6 +1301,19 @@ bool SNLSVConstructorImpl::lowerInferredMemoryCombinationalBlock(
           }
           effectiveWe = combineConditionAnd(design, effectiveWe, valid, writeAction.sourceRange);
         }
+        std::vector<SNLBitNet*> selectorBits;
+        SNLBitNet* inRange = nullptr;
+        if (!resolveInferredMemoryEntry(
+              design, memory, writeAction.selectorExpr, std::nullopt, selectorBits,
+              inRange) ||
+            selectorBits.size() != memory.signature.abits) {
+          std::ostringstream reason;
+          reason << "unable to resolve inferred memory write address bits for "
+                 << std::string(memory.stateSymbol->name);
+          failureReason = reason.str();
+          return false;
+        }
+        effectiveWe = combineConditionAnd(design, effectiveWe, inRange, writeAction.sourceRange);
         if (effectiveWe == const0) {
           return true;
         }
@@ -1265,19 +1357,6 @@ bool SNLSVConstructorImpl::lowerInferredMemoryCombinationalBlock(
           joinName(joinName(baseName, "mem_we"), std::to_string(portIndex)),
           writePort.sourceRange);
 
-        std::vector<SNLBitNet*> selectorBits;
-        if (!resolveExpressionBits(
-              design,
-              *writePort.selectorExpr,
-              memory.signature.abits,
-              selectorBits) ||
-            selectorBits.size() != memory.signature.abits) {
-          std::ostringstream reason;
-          reason << "unable to resolve inferred memory write address bits for "
-                 << std::string(memory.stateSymbol->name);
-          failureReason = reason.str();
-          return false;
-        }
         connectBusNetBits(design, writePort.addrNet, selectorBits, writePort.sourceRange);
 
         const bool needsCommitProgram =
@@ -1493,11 +1572,12 @@ void SNLSVConstructorImpl::finalizeInferredMemories(SNLDesign* design) {
     if (stateNet) {
       const auto stateBits = collectBits(stateNet);
       const auto range = memory.stateSymbol->getType().getCanonicalType().getFixedRange();
-      for (size_t index = 0; index < memory.signature.depth; ++index) {
-        const auto offset = static_cast<size_t>(range.translateIndex(
-          static_cast<int32_t>(index))) * memory.signature.width;
+      for (int32_t index = std::min(range.left, range.right);
+           index <= std::max(range.left, range.right); ++index) {
+        const auto offset =
+          static_cast<size_t>(range.translateIndex(index)) * memory.signature.width;
         auto* port = getOrCreateInferredMemoryReadPort(
-          design, memory, nullptr, memory.sourceRange, static_cast<int32_t>(index));
+          design, memory, nullptr, memory.sourceRange, index);
         const auto readBits = collectBits(port->dataNet);
         for (size_t bit = 0; bit < memory.signature.width; ++bit) {
           createAssignInstance(design, readBits[bit], stateBits.at(offset + bit));

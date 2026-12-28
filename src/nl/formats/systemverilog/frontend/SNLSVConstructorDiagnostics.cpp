@@ -1355,14 +1355,26 @@ void SNLSVConstructorImpl::validateLoweringCoverage(
                 "' in module '" + moduleName + "': an output port with an initial value that an "
                 "always_latch procedure assigns", getSourceRange(connection.formal));
           }
-          if (bits.empty() || !resolved || driven.size() != bits.size()) {
+          // The connection is a continuous assignment of the port to what it
+          // is connected to (IEEE 1800-2017, 17.3). One of another width
+          // takes the low bits, or is filled with zeros, or with the sign
+          // bit of a signed port (10.7).
+          auto source = bits;
+          const auto& formalType = connection.formal.as<slang::ast::ValueSymbol>().getType();
+          if (resolved && !bits.empty() && driven.size() != bits.size() &&
+              !checkerOutputOffsets_.contains(&connection.formal) &&
+              formalType.isIntegral() && actual->type->isIntegral()) {
+            source.resize(driven.size(), formalType.isSigned() ? bits.back() :
+              getSingleBitNet(getConstNet(design, SNLNet::Type::Assign0)));
+          }
+          if (bits.empty() || !resolved || driven.size() != source.size()) {
             reportUnsupportedError("Unsupported checker '" + std::string(checker.checker.name) +
                 "' in module '" + moduleName + "': an output port connected to what is not a "
                 "packed variable or net of its width", getSourceRange(connection.formal));
             continue;
           }
-          for (size_t bit = 0; bit < bits.size(); ++bit)
-            createAssignInstance(design, bits[bit], driven[bit], getSourceRange(connection.formal));
+          for (size_t bit = 0; bit < source.size(); ++bit)
+            createAssignInstance(design, source[bit], driven[bit], getSourceRange(connection.formal));
         }
         validateLoweringCoverage(design, checker, moduleName, LoweringCoverageScope::GenerateBody);
         return true;
@@ -1407,6 +1419,20 @@ void SNLSVConstructorImpl::validateLoweringCoverage(
           continue;
         }
         if (lowerNonStateVariableInitializer(design, variableSymbol)) continue;
+        // A variable that is not built has no start value to give.
+        const auto* holder = scope.getContainingInstance();
+        // Only action blocks write the variable, and they run in a simulation
+        // only (IEEE 1800-2017, 16.14.1): it stays without a driver, with any
+        // value, as it does without a start value.
+        if (holder && options_.preserveAssertions &&
+            isWrittenByActionBlocksOnly(*holder, variableSymbol))
+          continue;
+        if (holder && options_.preserveAssertions &&
+            !getLoweredValueSymbolNet(design, variableSymbol) &&
+            getUnsupportedTypeReason(variableSymbol.getType()) &&
+            (!isNamedOutsideActionBlocks(*holder, variableSymbol) ||
+             variableSymbol.getType().isCovergroup()))
+          continue;
         // An initializer on an otherwise unconnected variable has no
         // observable netlist behavior. This is a common lint idiom for
         // consuming intentionally unused inputs in a generate branch.

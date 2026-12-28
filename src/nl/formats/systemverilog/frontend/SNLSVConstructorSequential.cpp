@@ -1702,6 +1702,14 @@ bool SNLSVConstructorImpl::emitSequentialConditionalAssignment(
     }
   }
 
+  if (!useAsyncResetDFFRN && !useAsyncResetDFFR && !useAsyncResetDFFS && levelReadOfChecker_) {
+    // IEEE 1800-2017, 17.5: such a read is of the value as the block runs. A
+    // clear has it; a condition or data of the register has the sampled one.
+    failureReason = "a checker block that reads '" + std::string(levelReadOfChecker_->name) +
+      "', which its event control also uses (IEEE 1800-2017 17.5), where the register does "
+      "not get a constant while that signal is active";
+    return false;
+  }
   if (!useAsyncResetDFFRN && !useAsyncResetDFFR && !useAsyncResetDFFS) {
     const bool resetIsHold = std::equal(resetBits.begin(), resetBits.end(), lhsBits.begin());
     const bool holdsOnAsyncEvent = resetIsHold && (activeLowEvent || activeHighEvent);
@@ -3490,7 +3498,15 @@ bool SNLSVConstructorImpl::lowerSequentialDirectMultiAssignment(
     if (!strippedLhs) {
       continue; // LCOV_EXCL_LINE
     }
+    if (strippedLhs->kind == slang::ast::ExpressionKind::HierarchicalValue &&
+        !isOwnInterfaceSignal(strippedLhs->as<slang::ast::HierarchicalValueExpression>())) {
+      failureReason = formatDescribedFailure(
+        "direct multi-assignment LHS is not a supported integral target: ",
+        describeExpression(*lhsExpr));
+      return false;
+    }
     switch (strippedLhs->kind) {
+      case slang::ast::ExpressionKind::HierarchicalValue:
       case slang::ast::ExpressionKind::NamedValue: {
         // Use the same flattened storage order as combinational assignments
         // and sequential selections, including nested fixed unpacked arrays.
@@ -3764,6 +3780,30 @@ const Expression* SNLSVConstructorImpl::getClockExpression(
       if (firstRead != isRead(signalEvents[1])) return &signalEvents[firstRead ? 1 : 0]->expr;
     }
 
+    // With a reset and a set, the clock is the event that neither of the two
+    // leading conditions tests.
+    if (signalEvents.size() == 3 && stmt) {
+      const auto* outer = unwrapStatement(*stmt);
+      const auto* top = outer && outer->kind == slang::ast::StatementKind::Conditional
+        ? &outer->as<slang::ast::ConditionalStatement>() : nullptr;
+      const auto* inner = top && top->ifFalse ? unwrapStatement(*top->ifFalse) : nullptr;
+      const auto* next = inner && inner->kind == slang::ast::StatementKind::Conditional
+        ? &inner->as<slang::ast::ConditionalStatement>() : nullptr;
+      if (next && top->conditions.size() == 1 && next->conditions.size() == 1) {
+        std::vector<const slang::ast::SignalEventControl*> others;
+        for (const auto* event : signalEvents) {
+          const bool tested = std::ranges::any_of(
+            std::array{top->conditions[0].expr, next->conditions[0].expr},
+            [&](const Expression* condition) {
+              const auto level = getControlConditionActiveLevel(*condition, event->expr);
+              return level && *level == (event->edge == slang::ast::EdgeKind::PosEdge);
+            });
+          if (!tested) others.push_back(event);
+        }
+        if (others.size() == 1) return &others.front()->expr;
+      }
+    }
+
     // Preserve the established convention of treating the first posedge as
     // the clock when the process condition does not identify an async
     // control. Later lowering reports multiple controls or condition/edge
@@ -3893,6 +3933,187 @@ SNLSVConstructorImpl::AsyncEventInfo SNLSVConstructorImpl::getSingleAsyncEventEx
     return info;
   }
   return info;
+}
+
+std::optional<SNLSVConstructorImpl::SetAndReset> SNLSVConstructorImpl::getSetAndReset(
+  SNLDesign* design,
+  const TimingControl& timing,
+  const Expression& clockExpr,
+  slang::ast::EdgeKind clockEdge,
+  const Statement* stmt) {
+  if (timing.kind != slang::ast::TimingControlKind::EventList || !stmt) return std::nullopt;
+  std::vector<const slang::ast::SignalEventControl*> events;
+  for (const auto* control : timing.as<slang::ast::EventListControl>().events) {
+    if (!control || control->kind != slang::ast::TimingControlKind::SignalEvent) return std::nullopt;
+    const auto& event = control->as<slang::ast::SignalEventControl>();
+    if (event.iffCondition) return std::nullopt;
+    if (event.edge == clockEdge && sameLhs(&event.expr, &clockExpr)) continue;
+    if (event.edge != slang::ast::EdgeKind::PosEdge && event.edge != slang::ast::EdgeKind::NegEdge)
+      return std::nullopt;
+    events.push_back(&event);
+  }
+  if (events.size() != 2) return std::nullopt;
+  // if (first) ... else if (second) ... else ...
+  const auto* outer = unwrapStatement(*stmt);
+  if (!outer || outer->kind != slang::ast::StatementKind::Conditional) return std::nullopt;
+  const auto& top = outer->as<slang::ast::ConditionalStatement>();
+  const auto* inner = top.ifFalse ? unwrapStatement(*top.ifFalse) : nullptr;
+  if (top.conditions.size() != 1 || top.conditions[0].pattern || !inner ||
+      inner->kind != slang::ast::StatementKind::Conditional)
+    return std::nullopt;
+  const auto& next = inner->as<slang::ast::ConditionalStatement>();
+  if (next.conditions.size() != 1 || next.conditions[0].pattern) return std::nullopt;
+  SetAndReset control;
+  // The condition of a branch is the level that the edge of its signal leaves.
+  const auto active = [&](const Expression& condition,
+                          const slang::ast::SignalEventControl& event) -> SNLBitNet* {
+    const auto level = getControlConditionActiveLevel(condition, event.expr);
+    if (!level || *level != (event.edge == slang::ast::EdgeKind::PosEdge)) return nullptr;
+    auto* net = getSingleBitNet(resolveExpressionNet(design, event.expr));
+    return net && !*level ? createNotBitGate(design, net, getSourceRange(condition)) : net;
+  };
+  for (size_t i = 0; i < 2 && !control.first; ++i) {
+    if (!getControlConditionActiveLevel(*top.conditions[0].expr, events[i]->expr)) continue;
+    control.first = active(*top.conditions[0].expr, *events[i]);
+    control.second = active(*next.conditions[0].expr, *events[1 - i]);
+  }
+  if (!control.first || !control.second) return std::nullopt;
+  // Each branch gives constants to whole variables.
+  bool known = true;
+  std::function<void(const Statement*, bool)> read;
+  read = [&](const Statement* statement, bool atFirst) {
+    const auto* current = statement ? unwrapStatement(*statement) : nullptr;
+    if (!current || current->kind == slang::ast::StatementKind::Empty) return;
+    if (current->kind == slang::ast::StatementKind::List) {
+      for (const auto* item : current->as<slang::ast::StatementList>().list) read(item, atFirst);
+      return;
+    }
+    if (current->kind == slang::ast::StatementKind::Block) {
+      read(&current->as<slang::ast::BlockStatement>().body, atFirst);
+      return;
+    }
+    const auto* expr = current->kind == slang::ast::StatementKind::ExpressionStatement
+      ? &current->as<slang::ast::ExpressionStatement>().expr : nullptr;
+    if (!expr || expr->kind != slang::ast::ExpressionKind::Assignment) { known = false; return; }
+    const auto& assignment = expr->as<slang::ast::AssignmentExpression>();
+    const auto* left = stripConversions(assignment.left());
+    bool reads = false;
+    assignment.right().visit(slang::ast::makeVisitor(
+      [&](auto&, const slang::ast::ValueExpressionBase&) { reads = true; },
+      [&](auto&, const slang::ast::CallExpression&) { reads = true; }));
+    std::vector<SNLBitNet*> bits;
+    std::vector<SNLBitNet*> values;
+    if (!assignment.isNonBlocking() || assignment.timingControl || reads || !left ||
+        left->kind != slang::ast::ExpressionKind::NamedValue ||
+        !resolveAssignmentLHSBits(design, *left, bits) || bits.empty() ||
+        !resolveExpressionBits(design, assignment.right(), bits.size(), values) ||
+        values.size() != bits.size()) {
+      known = false;
+      return;
+    }
+    std::vector<bool> constant;
+    for (auto* value : values) {
+      if (!value->isConstant0() && !value->isConstant1()) { known = false; return; }
+      constant.push_back(value->isConstant1());
+    }
+    auto target = std::find_if(control.targets.begin(), control.targets.end(),
+      [&](const SetAndReset::Target& other) { return other.bits == bits; });
+    if (target == control.targets.end()) {
+      control.targets.push_back({bits, std::nullopt, std::nullopt});
+      target = std::prev(control.targets.end());
+    }
+    (atFirst ? target->atFirst : target->atSecond) = std::move(constant);
+  };
+  read(&top.ifTrue, true);
+  read(&next.ifTrue, false);
+  if (!known) return std::nullopt;
+  return control;
+}
+
+void SNLSVConstructorImpl::applySetAndReset(
+  SNLDesign* design,
+  const SetAndReset& control,
+  SNLBitNet* clkNet,
+  slang::ast::EdgeKind clockEdge,
+  const std::optional<slang::SourceRange>& sourceRange) {
+  auto* zero = static_cast<SNLBitNet*>(getConstNet(design, false));
+  auto* one = static_cast<SNLBitNet*>(getConstNet(design, true));
+  auto* clock = clockEdge == slang::ast::EdgeKind::NegEdge
+    ? createNotBitGate(design, clkNet, sourceRange) : clkNet;
+  const auto gate = [&](NLDB0::GateType::GateTypeEnum type, SNLBitNet* a, SNLBitNet* b) {
+    return static_cast<SNLBitNet*>(
+      createBinaryGate(design, NLDB0::GateType(type), a, b, nullptr, sourceRange));
+  };
+  const auto latch = [&](SNLBitNet* open, SNLBitNet* data) {
+    auto* held = SNLScalarNet::create(design);
+    createDLatchInstance(design, open, data, held, sourceRange);
+    return static_cast<SNLBitNet*>(held);
+  };
+  // 1 from the moment `active` is 1 to the next edge of the clock without it,
+  // and 0 at the start.
+  const auto since = [&](SNLBitNet* active) {
+    auto* was = SNLScalarNet::create(design);
+    auto* instance = SNLInstance::create(design, NLDB0::getDFFS());
+    annotateSourceInfo(instance, sourceRange);
+    instance->getInstTerm(NLDB0::getDFFSClock())->setNet(clock);
+    instance->getInstTerm(NLDB0::getDFFSData())->setNet(zero);
+    instance->getInstTerm(NLDB0::getDFFSSet())->setNet(active);
+    instance->getInstTerm(NLDB0::getDFFSOutput())->setNet(was);
+    if (auto* init = instance->getModel()->getParameter(NLName("INIT")))
+      SNLInstParameter::create(instance, init, NLDB0::formatDFFInitValue(1, "0"));
+    return static_cast<SNLBitNet*>(was);
+  };
+  auto* first = control.first;
+  auto* notFirst = createNotBitGate(design, first, sourceRange);
+  // The second branch has yet to run: its condition has been 1 since the
+  // first one was, with no edge of the clock after that.
+  auto* watch = gate(NLDB0::GateType::Or, first,
+    createNotBitGate(design, control.second, sourceRange));
+  auto* waits = gate(NLDB0::GateType::And, since(watch),
+    latch(watch, gate(NLDB0::GateType::And, first, control.second)));
+  auto* second = gate(NLDB0::GateType::And,
+    gate(NLDB0::GateType::And, notFirst, control.second),
+    createNotBitGate(design, waits, sourceRange));
+  auto* either = gate(NLDB0::GateType::Or, first, second);
+  // By branches that assign the register: when one of them has run last, and
+  // the values that it has left.
+  std::map<SNLBitNet*, SNLBitNet*> ranLast;
+  std::map<std::pair<SNLBitNet*, SNLBitNet*>, SNLBitNet*> left;
+  for (const auto& target : control.targets) {
+    auto* active = target.atFirst && target.atSecond ? either : target.atFirst ? first : second;
+    auto& last = ranLast[active];
+    if (!last) last = since(active);
+    for (size_t i = 0; i < target.bits.size(); ++i) {
+      const bool atFirst = target.atFirst ? (*target.atFirst)[i] : (*target.atSecond)[i];
+      const bool atSecond = target.atSecond ? (*target.atSecond)[i] : atFirst;
+      auto* value = atFirst == atSecond ? (atFirst ? one : zero) : atFirst ? first : notFirst;
+      auto& kept = left[{active, value}];
+      if (!kept) kept = latch(active, value);
+      // What the clock alone gives the register goes on as its value where
+      // no branch has run since.
+      SNLInstTerm* driver = nullptr;
+      size_t drivers = 0;
+      for (auto* term : target.bits[i]->getInstTerms()) {
+        if (term->getDirection() == SNLTerm::Direction::Input) continue;
+        driver = term;
+        ++drivers;
+      }
+      if (drivers != 1) {
+        reportUnsupportedError(
+          "Unsupported sequential block: a register with a set and a reset that the "
+          "clock alone does not give one value", sourceRange);
+        return;
+      }
+      auto* clocked = SNLScalarNet::create(design);
+      driver->setNet(clocked);
+      std::vector<SNLBitNet*> chosen;
+      if (!createMux2Instance(design, last, {clocked}, {kept}, chosen, sourceRange) ||
+          chosen.size() != 1) {
+        return; // LCOV_EXCL_LINE
+      }
+      createAssignInstance(design, chosen.front(), target.bits[i], sourceRange);
+    }
+  }
 }
 
 bool SNLSVConstructorImpl::isActiveLowResetConditionForSignal(

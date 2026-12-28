@@ -704,6 +704,8 @@ class SNLSVConstructorImpl {
       std::optional<int32_t> selectorConstantIndex {};
       SNLBusNet* addrNet {nullptr};
       SNLBusNet* dataNet {nullptr};
+      // 1 where the index selects an entry of the memory.
+      SNLBitNet* valid {nullptr};
     };
 
     struct InferredMemoryGuard {
@@ -1113,6 +1115,34 @@ class SNLSVConstructorImpl {
     std::string makeActiveFunctionLocalSuffix(); // LCOV_EXCL_LINE
 
     SNLNet* resolveExpressionNet(SNLDesign* design, const Expression& expr);
+    SNLNet* createLoweredValueSymbolNet(SNLDesign* design, const slang::ast::ValueSymbol& symbol);
+    void visitOpenInterfacePortSignals(
+      const slang::ast::InterfacePortSymbol& port,
+      const std::function<void(const std::string&, const slang::ast::ValueSymbol&)>& visit);
+    void directOpenInterfaceTerms(SNLDesign* design);
+    // Whether anything of the module but the action blocks of its assertions
+    // names the variable. A variable of a type without a form in the netlist
+    // stops the run only then: an action block runs in a simulation only
+    // (IEEE 1800-2017, 16.14.1).
+    bool isNamedOutsideActionBlocks(
+      const InstanceBodySymbol& body, const slang::ast::ValueSymbol& symbol);
+    std::unordered_map<const InstanceBodySymbol*, std::unordered_set<const Symbol*>>
+      namedOutsideActionBlocks_ {};
+    // Whether assignments write the variable and each of them is in an action
+    // block of an assertion.
+    bool isWrittenByActionBlocksOnly(
+      const InstanceBodySymbol& body, const slang::ast::ValueSymbol& symbol);
+    struct ActionBlockWrites {
+      std::unordered_set<const Symbol*> inside;
+      std::unordered_set<const Symbol*> outside;
+    };
+    std::unordered_map<const InstanceBodySymbol*, ActionBlockWrites> actionBlockWrites_ {};
+    // A clocking block of an interface that the module has as a port: what
+    // the block reads are ports of the module.
+    bool isBehindInterfacePort(
+      SNLDesign* design, const slang::ast::ClockingBlockSymbol& clocking) const;
+    void connectInterfaceSignals(
+      SNLInstance* inst, const InstanceBodySymbol& body, const InstanceBodySymbol& built);
 
     size_t getMemoryAddressWidth(size_t depth) const;
 
@@ -1554,6 +1584,16 @@ class SNLSVConstructorImpl {
 
     SNLBitNet* getIndependentMemoryAddressValidBit(
       SNLDesign* design, const Expression& selector, size_t addressWidth);
+
+    // The entry of a memory that an index selects, as an address counted
+    // from the lowest declared index, and whether the index selects one.
+    bool resolveInferredMemoryEntry(
+      SNLDesign* design,
+      const InferredMemory& memory,
+      const Expression* selector,
+      std::optional<int32_t> constantIndex,
+      std::vector<SNLBitNet*>& address,
+      SNLBitNet*& valid);
 
     InferredMemoryReadPort* getOrCreateInferredMemoryReadPort(
       SNLDesign* design,
@@ -2821,6 +2861,12 @@ class SNLSVConstructorImpl {
       const slang::ast::SignalEventControl& event, const slang::ast::Scope* from) const;
     // Whether the nets of `body` are those that `symbol` stands for.
     static bool isDeclaredInModule(const Symbol& symbol, const InstanceBodySymbol& body);
+    // A signal of an interface that the module reaches through an interface
+    // port or through its own instance of the interface. It is a net of the
+    // module that holds the instance (IEEE 1800-2017, 25.3), as in Yosys,
+    // `frontends/ast/ast.cc`, expand_interfaces, and in sv2v,
+    // `src/Convert/Interface.hs`.
+    static bool isOwnInterfaceSignal(const slang::ast::HierarchicalValueExpression& value);
     static bool isInChecker(const Symbol& symbol);
     // A block of a checker reads sampled values, but the variables that its
     // event control uses as they are when it runs (IEEE 1800-2017, 17.5).
@@ -3826,6 +3872,44 @@ class SNLSVConstructorImpl {
       bool multiple {false};
     };
 
+    // A block with a clock and two more edges in its event control, as a
+    // register with a reset and a set has:
+    //   always_ff @(posedge ck or posedge rst or posedge set)
+    //     if (rst) q <= 0; else if (set) q <= 1; else q <= a;
+    // The block runs at each of the three edges and at no other moment (IEEE
+    // 1800-2017, 9.4.2): the register changes at an edge and keeps its value
+    // otherwise (ACL2 books, S. Swords, `centaur/sv/vl/vl-svstmt.lisp`, "The
+    // Verilog flop problem"; Schuiki, Kurth, Grosser and Benini, "LLHD", PLDI
+    // 2020, section 2.5.3). So the set does not act when the reset ends while
+    // the set is active: the next edge of the set or of the clock is what
+    // gives its value. `first` and `second` are the conditions of the two
+    // branches, 1 when active, and each target has the constant of each
+    // branch that assigns it.
+    struct SetAndReset {
+      struct Target {
+        std::vector<SNLBitNet*> bits;
+        std::optional<std::vector<bool>> atFirst;
+        std::optional<std::vector<bool>> atSecond;
+      };
+      SNLBitNet* first {nullptr};
+      SNLBitNet* second {nullptr};
+      std::vector<Target> targets;
+    };
+    std::optional<SetAndReset> getSetAndReset(
+      SNLDesign* design,
+      const TimingControl& timing,
+      const Expression& clockExpr,
+      slang::ast::EdgeKind clockEdge,
+      const Statement* stmt);
+    // After the block is built as one on the clock alone: what the two other
+    // edges do to its registers.
+    void applySetAndReset(
+      SNLDesign* design,
+      const SetAndReset& control,
+      SNLBitNet* clkNet,
+      slang::ast::EdgeKind clockEdge,
+      const std::optional<slang::SourceRange>& sourceRange);
+
     AsyncEventInfo getSingleAsyncEventExpression(
       const TimingControl& timing,
       const Expression& clockExpr,
@@ -4183,6 +4267,16 @@ class SNLSVConstructorImpl {
       bool byPath);
     std::map<std::pair<SNLDesign*, std::vector<SNLBitNet*>>, std::vector<SNLBitTerm*>>
       formalReferencePorts_;
+    // The ports that join the signals of an interface to the nets of the
+    // module that holds its instance.
+    std::map<std::pair<SNLDesign*, std::vector<SNLBitNet*>>, std::vector<SNLBitTerm*>>
+      interfaceSignalPorts_;
+    // The body that each design was built from.
+    std::unordered_map<const SNLDesign*, const InstanceBodySymbol*> builtFrom_;
+    // The ports of a module for the signals of an interface port without a
+    // modport.
+    std::map<SNLDesign*, std::vector<std::pair<const slang::ast::ValueSymbol*, SNLTerm*>>>
+      openInterfaceTerms_;
 
     // A signal of a module above, or of an instance of it: the input port that
     // brings it down is connected once the modules above are built.
@@ -4274,10 +4368,16 @@ class SNLSVConstructorImpl {
       waitedClockingBlocks_ {};
     // The reads that followEventControl() knows the value of.
     std::unordered_map<const Expression*, int64_t> eventControlReads_ {};
+    // The signal of the second event of a checker block that the block reads
+    // where no test gives its level: the block is built at both levels of it.
+    const slang::ast::Symbol* levelReadOfChecker_ {nullptr};
     // The clock of the block in work, for the sampled value functions that
     // its statements call, and whether its falling edge is meant. Null
     // outside a block on one edge of a clock.
     SNLBitNet* sampledValueClock_ {nullptr};
+    // Whether a block with an event control is being built: the clock of its
+    // sampled value functions is its own or none (16.9.3 and 16.14.6).
+    bool inClockedBlock_ {false};
     bool sampledValueClockFalls_ {false};
     // The answers of noteInferredDisable().
     mutable std::unordered_map<const Expression*, const slang::ast::CheckerInstanceBodySymbol*>

@@ -11303,10 +11303,13 @@ endmodule
 )";
   svFile.close();
 
-  expectUnsupportedConstruct(
-    constructor,
-    svPath,
-    {"unable to resolve a single-bit clock net"});
+  // The edge of an expression is the edge of its lowest bit (IEEE 1800-2017,
+  // 9.4.2): the block is built as registers on that bit, without a memory.
+  EXPECT_NO_THROW(constructor.construct(svPath));
+  auto* top = library_->getSNLDesign(
+    NLName("qd_memory_inference_sequential_clock_net_fallback"));
+  ASSERT_NE(nullptr, top);
+  EXPECT_EQ(0u, countMemoryInstances(top));
 }
 
 TEST_F(
@@ -11714,35 +11717,55 @@ endmodule
   EXPECT_EQ(65536u + std::string("65536'b").size(), init->getValue().size());
 }
 
+// A word that no initial assignment fills starts with the default value of
+// its type (IEEE 1800-2017, 6.8): x digits in the image for four-state
+// words, 0 for two-state ones.
 TEST_F(SNLSVConstructorTestMemoryInference,
-       parseDirectMemoryPartialInitialFillUnsupported) {
+       parseDirectMemoryPartialInitialFillKeepsDefaultWords) {
   SNLSVConstructor constructor(library_);
   std::filesystem::path outPath(SNL_SV_DUMPER_TEST_PATH);
-  outPath /= "direct_memory_partial_initial_fill_unsupported";
+  outPath /= "direct_memory_partial_initial_fill";
   std::filesystem::remove_all(outPath);
   std::filesystem::create_directory(outPath);
-  const auto svPath = outPath / "direct_memory_partial_initial_fill_unsupported.sv";
+  const auto svPath = outPath / "direct_memory_partial_initial_fill.sv";
   std::ofstream svFile(svPath);
   ASSERT_TRUE(svFile.good());
-  svFile << R"(module direct_memory_partial_initial_fill_unsupported(
+  svFile << R"(module direct_memory_partial_initial_fill(
   input logic clk_i, input logic we_i,
-  input logic [1:0] addr_i, input logic [7:0] data_i, output logic [7:0] data_o);
+  input logic [1:0] addr_i, input logic [7:0] data_i, output logic [7:0] data_o,
+  output bit [3:0] two_o);
   logic [7:0] mem [0:3];
+  bit [3:0] two [0:1];
   integer i;
   initial begin
     for (i = 1; i < 4; i = i + 1)
       mem[i] = 8'h00;
   end
+  initial two[1] = 4'h9;
   always_ff @(posedge clk_i)
-    if (we_i) mem[addr_i] <= data_i;
+    if (we_i) begin
+      mem[addr_i] <= data_i;
+      two[addr_i[0]] <= data_i[3:0];
+    end
   assign data_o = mem[addr_i];
+  assign two_o = two[addr_i[0]];
 endmodule
 )";
   svFile.close();
-  expectUnsupportedConstruct(
-    constructor,
-    svPath,
-    {"unsupported initial memory initialization", "do not fully cover memory 'mem'"});
+  constructor.construct(svPath);
+  auto* top = library_->getSNLDesign(NLName("direct_memory_partial_initial_fill"));
+  ASSERT_NE(nullptr, top);
+  std::vector<std::string> images;
+  for (auto* inst : top->getInstances()) {
+    if (!NLDB0::isMemory(inst->getModel())) continue;
+    auto* init = inst->getInstParameter(NLName("INIT"));
+    ASSERT_NE(nullptr, init);
+    images.push_back(init->getValue());
+  }
+  std::sort(images.begin(), images.end());
+  ASSERT_EQ(2u, images.size());
+  EXPECT_EQ("32'b000000000000000000000000xxxxxxxx", images[0]);
+  EXPECT_EQ("8'b10010000", images[1]);
 }
 
 TEST_F(SNLSVConstructorTestMemoryInference,
@@ -12615,9 +12638,10 @@ TEST_F(SNLSVConstructorTestMemoryInference, independentMemoryResolutionFailuresC
   for (const auto& variant : {"address", "clock", "data"}) {
     SCOPED_TRACE(variant);
     const auto source = directory / "source.sv";
-    const auto address = std::string(variant) == "address" ? "$countbits(addr, 1'b0)" : "addr";
+    // A value the netlist cannot hold; a counting function is built as logic.
+    const auto address = std::string(variant) == "address" ? "$urandom" : "addr";
     const auto clock = std::string(variant) == "clock" ? "$countbits(clk_b, 1'b0)" : "clk_b";
-    const auto data = std::string(variant) == "data" ? "$countbits(d, 1'b0)" : "d";
+    const auto data = std::string(variant) == "data" ? "$urandom" : "d";
     std::ofstream(source)
       << "module top(input logic clk_a, clk_b, we, input logic [2:0] addr,\n"
       << "input logic [7:0] d, output logic [7:0] q); logic [7:0] mem[8];\n"

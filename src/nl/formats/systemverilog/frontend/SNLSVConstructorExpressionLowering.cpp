@@ -379,7 +379,10 @@ bool SNLSVConstructorImpl::tryResolveExpressionBits(
     const auto subroutineName = callExpr.getSubroutineName();
     if (subroutineName == "$rose" || subroutineName == "$fell" ||
         subroutineName == "$stable" || subroutineName == "$changed" ||
-        subroutineName == "$past" || subroutineName == "$sampled") {
+        subroutineName == "$past" || subroutineName == "$sampled" ||
+        subroutineName == "$rose_gclk" || subroutineName == "$fell_gclk" ||
+        subroutineName == "$stable_gclk" || subroutineName == "$changed_gclk" ||
+        subroutineName == "$past_gclk") {
       return resolveSampledValueFunctionBits(design, callExpr, targetWidth, bits);
     }
     if (subroutineName == "$inferred_disable") {
@@ -2648,10 +2651,17 @@ bool SNLSVConstructorImpl::resolveSampledValueFunctionBits(
   const slang::ast::CallExpression& call,
   size_t targetWidth,
   std::vector<SNLBitNet*>& bits) {
-  const auto name = call.getSubroutineName();
+  auto name = call.getSubroutineName();
   const auto args = call.arguments();
-  if (!sampledValueClock_ || args.empty() || !args[0]) {
+  if (args.empty() || !args[0]) {
     return false;
+  }
+  // IEEE 1800-2017, 16.9.4: a past function of the global clock is the plain
+  // one on the event of the global clocking, and can stand in procedural
+  // code like it.
+  const bool onGlobalClock = name.ends_with("_gclk");
+  if (onGlobalClock) {
+    name.remove_suffix(5);
   }
   const auto given = [&](size_t index) {
     return index < args.size() && args[index] &&
@@ -2662,10 +2672,61 @@ bool SNLSVConstructorImpl::resolveSampledValueFunctionBits(
       (!getConstantInt64(*args[1], ticks) || ticks < 1 || ticks > 1024)) {
     return false;
   }
+  // IEEE 1800-2017, 16.9.3: the clock is the one of the last argument, else
+  // the one edge that a clocked block waits for, else outside such a block
+  // the default clocking. The third argument of `$past` is one more
+  // condition of the clock.
+  const size_t clockIndex = name == "$past" ? 3 : name == "$sampled" ? 1 : 1;
   for (size_t index = name == "$past" ? 2 : 1; index < args.size(); ++index) {
-    if (given(index)) {
+    if (given(index) && !(index == clockIndex && name != "$sampled") &&
+        !(index == 2 && name == "$past")) {
       return false;
     }
+  }
+  SNLBitNet* sampledClock = sampledValueClock_;
+  bool sampledClockFalls = sampledValueClockFalls_;
+  const auto takeEdge = [&](const TimingControl& timing) {
+    if (timing.kind != slang::ast::TimingControlKind::SignalEvent) return false;
+    const auto& event = timing.as<slang::ast::SignalEventControl>();
+    if (event.iffCondition || (event.edge != slang::ast::EdgeKind::PosEdge &&
+                               event.edge != slang::ast::EdgeKind::NegEdge))
+      return false;
+    sampledClock = getSingleBitNet(resolveExpressionNet(design, event.expr));
+    sampledClockFalls = event.edge == slang::ast::EdgeKind::NegEdge;
+    return sampledClock != nullptr;
+  };
+  if (onGlobalClock) {
+    // The global clocking declaration nearest to the call, within its
+    // module (14.14).
+    const TimingControl* event = nullptr;
+    for (const auto* scope = std::get<1>(call.subroutine).scope.get(); scope && !event;
+         scope = scope->asSymbol().getHierarchicalParent()) {
+      for (const auto& block : scope->membersOfType<slang::ast::ClockingBlockSymbol>())
+        if (block.isGlobal) event = &block.getEvent();
+      if (scope->asSymbol().kind == SymbolKind::InstanceBody) break;
+    }
+    if (!event || !takeEdge(*event)) return false;
+  } else if (name != "$sampled" && given(clockIndex)) {
+    if (args[clockIndex]->kind != slang::ast::ExpressionKind::ClockingEvent ||
+        !takeEdge(args[clockIndex]->as<slang::ast::ClockingEventExpression>().timingControl))
+      return false;
+  } else if (!sampledClock && !inClockedBlock_ && name != "$sampled") {
+    const auto* scope = call.isSystemCall() ? std::get<1>(call.subroutine).scope.get() : nullptr;
+    const auto* clocking = scope ? compilation_->getDefaultClocking(*scope) : nullptr;
+    if (!clocking || clocking->kind != SymbolKind::ClockingBlock ||
+        !takeEdge(clocking->as<slang::ast::ClockingBlockSymbol>().getEvent()))
+      return false;
+  }
+  if (!sampledClock && name != "$sampled") {
+    return false;
+  }
+  SNLBitNet* gate = nullptr;
+  if (name == "$past" && given(2)) {
+    std::vector<SNLBitNet*> condition;
+    if (getIntegralExpressionBitWidth(*args[2]) != 1 ||
+        !resolveExpressionBits(design, *args[2], 1, condition) || condition.size() != 1)
+      return false;
+    gate = condition.front();
   }
   // The argument: a variable or a net, or a part of one.
   const Expression* root = args[0];
@@ -2696,6 +2757,11 @@ bool SNLSVConstructorImpl::resolveSampledValueFunctionBits(
   // The default sampled value, bit 0 first: the value of the declaration of
   // a static variable, or else that of the type.
   std::string defaults(*width, args[0]->type->isFourState() ? 'x' : '0');
+  // The value of the declaration, of which a part of the variable has its
+  // own bits (16.5.1: the sampled value of an expression is made of those
+  // of its operands).
+  std::optional<int64_t> declared;
+  const auto rootWidth = getIntegralExpressionBitWidth(*root);
   if (symbol.kind == SymbolKind::Variable) {
     const auto& variable = symbol.as<slang::ast::VariableSymbol>();
     if (variable.lifetime != slang::ast::VariableLifetime::Static) {
@@ -2703,12 +2769,10 @@ bool SNLSVConstructorImpl::resolveSampledValueFunctionBits(
     }
     if (const auto* initializer = variable.getInitializer()) {
       int64_t value = 0;
-      if (!whole || *width > 63 || !getConstantInt64(*initializer, value)) {
+      if (!rootWidth || *rootWidth > 63 || !getConstantInt64(*initializer, value)) {
         return false;
       }
-      for (size_t bit = 0; bit < *width; ++bit) {
-        defaults[bit] = (value >> bit) & 1 ? '1' : '0';
-      }
+      declared = value;
     }
   }
   // The sampled value is the one before the time step: not what the block
@@ -2718,11 +2782,26 @@ bool SNLSVConstructorImpl::resolveSampledValueFunctionBits(
     const auto* savedLHS = std::exchange(activeProceduralReplayLHS_, nullptr);
     const auto* savedBits = std::exchange(activeProceduralReplayBits_, nullptr);
     auto* savedEnv = std::exchange(activeProceduralReplayEnv_, nullptr);
-    const bool resolved = resolveExpressionBits(design, *args[0], *width, sampled);
+    bool resolved = resolveExpressionBits(design, *args[0], *width, sampled) &&
+      sampled.size() == *width;
+    if (resolved && declared) {
+      // Each bit of the argument is a bit of the variable.
+      std::vector<SNLBitNet*> all;
+      resolved = whole ? (all = sampled, true)
+                       : resolveExpressionBits(design, *root, *rootWidth, all) &&
+                           all.size() == *rootWidth;
+      for (size_t bit = 0; resolved && bit < sampled.size(); ++bit) {
+        const auto found = std::find(all.begin(), all.end(), sampled[bit]);
+        resolved = found != all.end();
+        if (resolved) {
+          defaults[bit] = (*declared >> (found - all.begin())) & 1 ? '1' : '0';
+        }
+      }
+    }
     activeProceduralReplayLHS_ = savedLHS;
     activeProceduralReplayBits_ = savedBits;
     activeProceduralReplayEnv_ = savedEnv;
-    if (!resolved || sampled.size() != *width) {
+    if (!resolved) {
       return false;
     }
   }
@@ -2734,14 +2813,15 @@ bool SNLSVConstructorImpl::resolveSampledValueFunctionBits(
   SNLBitNet* clock = nullptr;
   const auto held = [&](SNLBitNet* data, char start) {
     if (!clock) {
-      clock = sampledValueClockFalls_
-        ? createNotBitGate(design, sampledValueClock_, source) : sampledValueClock_;
+      clock = sampledClockFalls
+        ? createNotBitGate(design, sampledClock, source) : sampledClock;
     }
     auto* output = SNLScalarNet::create(design);
     if (start != 'x') {
       dffInitDigitByOutputBit_[output] = DFFInitBit {start};
     }
-    createDFFInstance(design, clock, data, output, source);
+    if (gate) createDFFEInstance(design, clock, data, gate, output, source);
+    else createDFFInstance(design, clock, data, output, source);
     return static_cast<SNLBitNet*>(output);
   };
   if (name == "$sampled") {

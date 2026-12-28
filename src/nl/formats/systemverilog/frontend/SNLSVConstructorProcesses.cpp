@@ -58,6 +58,10 @@ std::vector<SNLBitNet*> SNLSVConstructorImpl::getFormalReferenceBits(
     // A signal of an interface port is the one of the interface with that name
     // (IEEE 1800-2017, 25.5.4). It has its net beside the port.
     if (!byPath || value.kind == SymbolKind::ModportPort) return bitsIn(design);
+    // So has the signal of an interface port without a modport (25.5).
+    if (const auto open = openInterfaceTerms_.find(design); open != openInterfaceTerms_.end())
+      for (const auto& [signal, term] : open->second)
+        if (signal == &value) return bitsIn(design);
     // The closest module above that holds the signal or the instance it is in.
     size_t levels = 1;
     for (const auto* instance = body.parentInstance; instance; ++levels) {
@@ -77,6 +81,9 @@ std::vector<SNLBitNet*> SNLSVConstructorImpl::getFormalReferenceBits(
     }
     return {};
   }
+  // A signal of an interface instance of this module is a net of the module
+  // (IEEE 1800-2017, 25.3).
+  if (isDeclaredInModule(value, body)) return bitsIn(design);
   std::vector<SNLInstance*> instances;
   auto* model = design;
   for (auto it = path.rbegin(); it != path.rend(); ++it) {
@@ -93,6 +100,16 @@ std::vector<SNLBitNet*> SNLSVConstructorImpl::getFormalReferenceBits(
     // One output port of the model for the signal, shared by its instances.
     auto& ports = formalReferencePorts_[{lower, bits}];
     if (ports.empty()) {
+      // A module with ports alone is no longer one without a body: the
+      // signal goes through it, by an assignment of its own.
+      if (lower->getInstances().empty() && builtFrom_.contains(lower)) {
+        if (lower->isUserBlackBox()) lower->setType(SNLDesign::Type::Standard);
+        for (auto& bit : bits) {
+          auto* through = SNLScalarNet::create(lower);
+          createAssignInstance(lower, bit, through);
+          bit = through;
+        }
+      }
       auto name = sanitizeName(std::string(value.name)) + "_formal_ref";
       while (lower->getTerm(NLName(name)) || lower->getNet(NLName(name))) name += "_";
       if (bits.size() == 1) {
@@ -695,7 +712,10 @@ void SNLSVConstructorImpl::createFormalProperties(SNLDesign* design, const Insta
           const auto& sampled = value.as<slang::ast::ClockVarSymbol>();
           const auto& clocking =
             sampled.getParentScope()->asSymbol().as<slang::ast::ClockingBlockSymbol>();
-          if (!isDeclaredInModule(clocking, body)) {
+          // A clocking block of an interface port has its signals as ports
+          // of the module (25.5).
+          const bool behindPort = isBehindInterfacePort(design, clocking);
+          if (!isDeclaredInModule(clocking, body) && !behindPort) {
             // Its signal is a name of the other module (IEEE 1800-2017, 14.7).
             fail("signal of a clocking block of another module: " + std::string(value.name));
             return;
@@ -712,10 +732,43 @@ void SNLSVConstructorImpl::createFormalProperties(SNLDesign* design, const Insta
                  std::string(value.name));
             return;
           }
-          if (signal && getWaitFailure(*signal, body)) {
-            fail("signal of a clocking block that is a path into another module: " +
-                 std::string(value.name));
-            return;
+          if (signal && !behindPort && getWaitFailure(*signal, body)) {
+            // What it samples can be a signal of an instance below (14.5):
+            // the bits come up through the instance, as for a path that the
+            // property reads itself.
+            bool reached = true;
+            auto paths = slang::ast::makeVisitor(
+              [&](auto&, const slang::ast::HierarchicalValueExpression& read) {
+                if (!reached || isDeclaredInModule(read.symbol, body) ||
+                    getLoweredValueSymbolNet(design, read.symbol)) return;
+                const auto below = getFormalReferenceBits(design, body, read.symbol, true);
+                const auto width = getReferenceWidth(read.symbol.getType());
+                if (below.empty() || below.size() != width) {
+                  reached = false;
+                  return;
+                }
+                auto name = sanitizeName(read.symbol.getHierarchicalPath()) + "_sampled_ref";
+                while (design->getNet(NLName(name))) name += "_";
+                SNLNet* net = nullptr;
+                if (width == 1) {
+                  net = SNLScalarNet::create(design, NLName(name));
+                  createAssignInstance(design, below.front(), static_cast<SNLBitNet*>(net));
+                } else {
+                  auto* bus = SNLBusNet::create(
+                    design, static_cast<NLID::Bit>(width - 1), 0, NLName(name));
+                  for (size_t bit = 0; bit < width; ++bit)
+                    createAssignInstance(
+                      design, below[bit], bus->getBit(static_cast<NLID::Bit>(bit)));
+                  net = bus;
+                }
+                setLoweredValueSymbolNet(design, read.symbol, net);
+              });
+            signal->visit(paths);
+            if (!reached) {
+              fail("signal of a clocking block that is a path into another module: " +
+                   std::string(value.name));
+              return;
+            }
           }
           if (signal && slang::ast::ValueExpressionBase::isKind(signal->kind))
             createInferredMemoryNet(design, signal->as<slang::ast::ValueExpressionBase>().symbol);
@@ -853,6 +906,16 @@ void SNLSVConstructorImpl::createFormalProperties(SNLDesign* design, const Insta
       const auto context = [&]() {
         if (block.getBody().kind == slang::ast::StatementKind::Timed)
           visitor.visit(block.getBody().template as<slang::ast::TimedStatement>().timing);
+        else if (block.procedureKind == slang::ast::ProceduralBlockKind::Always) {
+          // The event control can be the first statement of the block, as in
+          // `always begin @(e); ... end` (IEEE 1800-2017, 9.2.2.1 and 9.4.2).
+          const Statement* first = unwrapStatement(block.getBody());
+          if (first && first->kind == slang::ast::StatementKind::List &&
+              !first->template as<slang::ast::StatementList>().list.empty())
+            first = unwrapStatement(*first->template as<slang::ast::StatementList>().list.front());
+          if (first && first->kind == slang::ast::StatementKind::Timed)
+            visitor.visit(first->template as<slang::ast::TimedStatement>().timing);
+        }
         for (const auto* statement : around) {
           if (statement->kind == slang::ast::StatementKind::Conditional) {
             for (const auto& condition : statement->template as<slang::ast::ConditionalStatement>().conditions)
@@ -1063,6 +1126,19 @@ void SNLSVConstructorImpl::createFormalProperties(SNLDesign* design, const Insta
           self.visitDefault(call);
         });
       assertion->propertySpec.visit(calls);
+      // A property or a sequence that a clocking block declares has the
+      // clocking event of the block (IEEE 1800-2017, 16.16, rule b).
+      {
+        auto declared = slang::ast::makeVisitor(
+          [&](auto& self, const slang::ast::AssertionInstanceExpression& instance) {
+            const auto* holder = instance.symbol.getParentScope();
+            if (holder && holder->asSymbol().kind == SymbolKind::ClockingBlock)
+              visitor.visit(
+                holder->asSymbol().template as<slang::ast::ClockingBlockSymbol>().getEvent());
+            self.visitDefault(instance);
+          });
+        assertion->propertySpec.visit(declared);
+      }
       // The function can also stand in the default clocking or in the default
       // disable condition of the checker. A checker inside another checker
       // is followed through its instance (17.3).
@@ -1989,6 +2065,7 @@ void SNLSVConstructorImpl::createSequentialLogic(SNLDesign* design, const Instan
         continue;
       }
     }
+    levelReadOfChecker_ = nullptr;
     if (wait.checker && !wait.clocking) {
       // 17.5: what the event control of a checker's block uses is not
       // sampled, in the block neither. It has changed when the block runs
@@ -2058,6 +2135,13 @@ void SNLSVConstructorImpl::createSequentialLogic(SNLDesign* design, const Instan
     auto clockEdge = slang::ast::EdgeKind::PosEdge;
     const Expression* asyncResetEventExpr = nullptr;
     std::optional<slang::ast::EdgeKind> asyncResetEventEdge;
+    // A set and a reset: the block is built as one on its clock, and what the
+    // two other edges do is added when it is left.
+    std::optional<SetAndReset> setAndReset;
+    const auto setAndResetGuard = slang::ScopeGuard([&]() {
+      if (setAndReset && clkNet)
+        applySetAndReset(design, *setAndReset, clkNet, clockEdge, blockSourceRange);
+    });
     if (timing) {
       auto clockEvent = getSequentialClockEventInfo(*timing, stmt);
       if (clockEvent) {
@@ -2065,11 +2149,16 @@ void SNLSVConstructorImpl::createSequentialLogic(SNLDesign* design, const Instan
         clkNet = resolveClockNet(design, *clockEvent->expr);
         auto asyncEvent = getSingleAsyncEventExpression(*timing, *clockEvent->expr, clockEvent->edge);
         if (asyncEvent.multiple) {
-          std::ostringstream reason;
-          reason << "Unsupported sequential block in module '" << moduleName
-                 << "': unsupported event list with multiple async events";
-          reportUnsupportedError(reason.str(), blockSourceRange);
-          continue;
+          // For property checking only.
+          if (options_.preserveAssertions)
+            setAndReset = getSetAndReset(design, *timing, *clockEvent->expr, clockEvent->edge, stmt);
+          if (!setAndReset) {
+            std::ostringstream reason;
+            reason << "Unsupported sequential block in module '" << moduleName
+                   << "': unsupported event list with multiple async events";
+            reportUnsupportedError(reason.str(), blockSourceRange);
+            continue;
+          }
         }
         asyncResetEventExpr = asyncEvent.expr;
         asyncResetEventEdge = asyncEvent.edge;
@@ -2089,8 +2178,10 @@ void SNLSVConstructorImpl::createSequentialLogic(SNLDesign* design, const Instan
     if (!asyncResetEventExpr && timing->kind == slang::ast::TimingControlKind::SignalEvent &&
         !timing->as<slang::ast::SignalEventControl>().iffCondition)
       sampledValueClock_ = clkNet;
+    inClockedBlock_ = true;
     const auto sampledValueClockGuard = slang::ScopeGuard([&]() {
       sampledValueClock_ = nullptr;
+      inClockedBlock_ = false;
     });
 
     auto markSequentialBlockLowered = [&]() {
@@ -2936,13 +3027,16 @@ void SNLSVConstructorImpl::createSequentialLogic(SNLDesign* design, const Instan
   }
   // Initial-only arrays are constant tables, so dynamic reads use the
   // existing array mux lowering. Unspecified entries retain four-state X.
+  // For property checking, so is any variable that only initial blocks
+  // assign: it has the value they leave from the first clock edge on. A bit
+  // of two states that they leave out is 0 (IEEE 1800-2017, 6.8, table 6-7).
   std::vector<const slang::ast::ValueSymbol*> initialArrays;
   for (const auto* block : proceduralBlocks) {
     if (block->procedureKind != slang::ast::ProceduralBlockKind::Initial) continue;
     std::unordered_set<const slang::ast::ValueSymbol*> roots;
     collectInitialAssignmentRoots(getBlockBody(*block), roots);
     for (const auto* root : symbolsInDeclarationOrder(roots)) {
-      if (!root->getType().isUnpackedArray() ||
+      if ((!root->getType().isUnpackedArray() && !options_.preserveAssertions) ||
           std::find(initialArrays.begin(), initialArrays.end(), root) != initialArrays.end()) continue;
       initialArrays.push_back(root);
     }
@@ -2960,7 +3054,7 @@ void SNLSVConstructorImpl::createSequentialLogic(SNLDesign* design, const Instan
     auto* net = getLoweredValueSymbolNet(design, *root);
     if (!net) continue;
     for (auto* bit : collectBits(net)) {
-      char digit = 'x';
+      char digit = root->getType().isFourState() ? 'x' : '0';
       if (auto found = dffInitDigitByOutputBit_.find(bit); found != dffInitDigitByOutputBit_.end()) {
         digit = found->second.digit;
         found->second.consumed = true;

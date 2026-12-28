@@ -334,12 +334,14 @@ const slang::ast::ValueSymbol* SNLSVConstructorImpl::followEventControl(
       [&](auto&, const slang::ast::ConditionalStatement& statement) {
         if (!first) first = &statement;
       }));
+    bool tested = false;
     for (size_t i = 0; i < events.size(); ++i) {
       if (events[i].size() != 1) continue;
       const auto& [clear, level] = events[i].front();
       if (!first || first->conditions.size() != 1 ||
           getControlConditionActiveLevel(*first->conditions.front().expr, *clear) != level)
         continue;
+      tested = true;
       visitReads(*first->conditions.front().expr,
         [&](const ValueExpressionBase& value) { tests.insert(&value); });
       give(first->ifTrue, *clear, level);
@@ -349,6 +351,26 @@ const slang::ast::ValueSymbol* SNLSVConstructorImpl::followEventControl(
       // of them is not known there.
       if (events.size() == 2)
         for (const auto& [signal, risen] : events[1 - i]) give(*first->ifFalse, *signal, risen);
+    }
+    // Without such a test, a block with two events is built at both levels
+    // of the one signal of its event control that it reads: each read has
+    // the level that the signal has as the block runs (17.5, the printed
+    // example with `local_sig <= rst`).
+    if (!tested && events.size() == 2) {
+      std::unordered_set<const Symbol*> read;
+      visitReads(body, [&](const ValueExpressionBase& value) {
+        if (used.contains(&value.symbol)) read.insert(&value.symbol);
+      });
+      for (const Known& known : events) {
+        if (read.size() != 1 || known.size() != 1 ||
+            !ValueExpressionBase::isKind(known.front().first->kind) ||
+            &known.front().first->as<ValueExpressionBase>().symbol != *read.begin())
+          continue;
+        visitReads(body, [&](const ValueExpressionBase& value) {
+          if (&value.symbol == *read.begin()) tests.insert(&value);
+        });
+        levelReadOfChecker_ = *read.begin();
+      }
     }
   }
   const slang::ast::ValueSymbol* unknown = nullptr;
@@ -386,6 +408,117 @@ bool SNLSVConstructorImpl::isDeclaredInModule(
     if (!owner || !owner->isInterface()) return false;
   }
   return false;
+}
+
+bool SNLSVConstructorImpl::isNamedOutsideActionBlocks(
+  const InstanceBodySymbol& body, const slang::ast::ValueSymbol& symbol) {
+  const auto [found, isNew] = namedOutsideActionBlocks_.try_emplace(&body);
+  if (isNew) {
+    auto& named = found->second;
+    auto visitor = slang::ast::makeVisitor(
+      [&](auto&, const slang::ast::ValueExpressionBase& value) { named.insert(&value.symbol); },
+      [&](auto& self, const slang::ast::ConcurrentAssertionStatement& statement) {
+        statement.propertySpec.visit(self);
+      },
+      [&](auto& self, const slang::ast::ImmediateAssertionStatement& statement) {
+        statement.cond.visit(self);
+      });
+    body.visit(visitor);
+  }
+  return found->second.contains(&symbol);
+}
+
+bool SNLSVConstructorImpl::isWrittenByActionBlocksOnly(
+  const InstanceBodySymbol& body, const slang::ast::ValueSymbol& symbol) {
+  const auto [found, isNew] = actionBlockWrites_.try_emplace(&body);
+  if (isNew) {
+    auto& writes = found->second;
+    bool inside = false;
+    const auto written = [&](const Expression& target) {
+      const Expression* root = &target;
+      for (;;) {
+        if (root->kind == slang::ast::ExpressionKind::ElementSelect) {
+          root = &root->as<slang::ast::ElementSelectExpression>().value();
+        } else if (root->kind == slang::ast::ExpressionKind::RangeSelect) {
+          root = &root->as<slang::ast::RangeSelectExpression>().value();
+        } else if (root->kind == slang::ast::ExpressionKind::MemberAccess) {
+          root = &root->as<slang::ast::MemberAccessExpression>().value();
+        } else {
+          break;
+        }
+      }
+      if (slang::ast::ValueExpressionBase::isKind(root->kind))
+        (inside ? writes.inside : writes.outside).insert(
+          &root->as<slang::ast::ValueExpressionBase>().symbol);
+    };
+    const auto actions = [&](auto& self, const Statement* ifTrue, const Statement* ifFalse) {
+      const bool before = std::exchange(inside, true);
+      if (ifTrue) ifTrue->visit(self);
+      if (ifFalse) ifFalse->visit(self);
+      inside = before;
+    };
+    auto visitor = slang::ast::makeVisitor(
+      [&](auto& self, const slang::ast::AssignmentExpression& assignment) {
+        written(assignment.left());
+        self.visitDefault(assignment);
+      },
+      [&](auto& self, const slang::ast::UnaryExpression& unary) {
+        using slang::ast::UnaryOperator;
+        if (unary.op == UnaryOperator::Preincrement || unary.op == UnaryOperator::Predecrement ||
+            unary.op == UnaryOperator::Postincrement || unary.op == UnaryOperator::Postdecrement)
+          written(unary.operand());
+        self.visitDefault(unary);
+      },
+      [&](auto& self, const slang::ast::ConcurrentAssertionStatement& statement) {
+        actions(self, statement.ifTrue, statement.ifFalse);
+      },
+      [&](auto& self, const slang::ast::ImmediateAssertionStatement& statement) {
+        actions(self, statement.ifTrue, statement.ifFalse);
+      });
+    body.visit(visitor);
+  }
+  return found->second.inside.contains(&symbol) && !found->second.outside.contains(&symbol);
+}
+
+bool SNLSVConstructorImpl::isBehindInterfacePort(
+  SNLDesign* design, const slang::ast::ClockingBlockSymbol& clocking) const {
+  const auto open = openInterfaceTerms_.find(design);
+  if (open == openInterfaceTerms_.end()) return false;
+  bool any = false;
+  bool known = true;
+  auto reads = slang::ast::makeVisitor(
+    [&](auto&, const slang::ast::ValueExpressionBase& value) {
+      any = true;
+      known = known && std::any_of(open->second.begin(), open->second.end(),
+        [&](const auto& entry) { return entry.first == &value.symbol; });
+    });
+  clocking.getEvent().visit(reads);
+  for (const auto& sampled : clocking.members())
+    if (sampled.kind == SymbolKind::ClockVar)
+      if (const auto* signal = sampled.as<slang::ast::ClockVarSymbol>().getInitializer())
+        signal->visit(reads);
+  return any && known;
+}
+
+bool SNLSVConstructorImpl::isOwnInterfaceSignal(
+  const slang::ast::HierarchicalValueExpression& value) {
+  if (value.ref.isViaIfacePort())
+    return value.symbol.kind == SymbolKind::Variable || value.symbol.kind == SymbolKind::Net ||
+      value.symbol.kind == SymbolKind::ModportPort;
+  if (value.symbol.kind != SymbolKind::Variable && value.symbol.kind != SymbolKind::Net)
+    return false;
+  if (value.ref.isUpward() || value.ref.path.size() < 2) return false;
+  for (size_t i = 0; i + 1 < value.ref.path.size(); ++i) {
+    const auto& symbol = *value.ref.path[i].symbol;
+    if (symbol.kind == SymbolKind::Instance) {
+      if (!symbol.as<InstanceSymbol>().isInterface()) return false;
+    } else if (symbol.kind != SymbolKind::InstanceArray &&
+               symbol.kind != SymbolKind::GenerateBlock &&
+               symbol.kind != SymbolKind::GenerateBlockArray) {
+      return false;
+    }
+  }
+  return true;
 }
 
 const char* SNLSVConstructorImpl::getWaitFailure(

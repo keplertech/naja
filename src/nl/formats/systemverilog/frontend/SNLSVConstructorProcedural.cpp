@@ -955,9 +955,11 @@ bool SNLSVConstructorImpl::analyzeConfigurationInitialStatement(
     const bool plain = assertion.assertionKind == slang::ast::AssertionKind::Assert &&
                        !assertion.isDeferred && !assertion.isFinal;
     if (options_.preserveAssertions &&
-        (!plain || !evaluateConfigurationConstant(assertion.cond, conditionValue))) {
+        (!plain || !evaluateConfigurationConstant(assertion.cond, conditionValue) ||
+         conditionValue == 0)) {
       // A check of the start of the design: it is captured as a formal
-      // property, and its action blocks say nothing to a proof.
+      // property, and its action blocks say nothing to a proof. One whose
+      // condition is a constant 0 is a property that fails.
       runtimeInitialAssertions_.insert(current);
       return true;
     }
@@ -1933,6 +1935,20 @@ const slang::ast::SignalEventControl* SNLSVConstructorImpl::getInferredClockingE
       event.expr.kind != slang::ast::ExpressionKind::Call)
     return nullptr;
   const auto& call = event.expr.as<slang::ast::CallExpression>();
+  if (call.isSystemCall() && call.getSubroutineName() == "$global_clock") {
+    // The event of the global clocking declaration nearest to the scope,
+    // going up through the instances (IEEE 1800-2017, 14.14).
+    // One declared in a module above is left out: its signals are not in
+    // this module.
+    for (const auto* scope = from; scope; scope = scope->asSymbol().getHierarchicalParent()) {
+      for (const auto& block : scope->membersOfType<slang::ast::ClockingBlockSymbol>())
+        if (block.isGlobal)
+          return block.getEvent().kind == slang::ast::TimingControlKind::SignalEvent
+            ? &block.getEvent().as<slang::ast::SignalEventControl>() : nullptr;
+      if (scope->asSymbol().kind == SymbolKind::InstanceBody) break;
+    }
+    return nullptr;
+  }
   if (!call.isSystemCall() || call.getSubroutineName() != "$inferred_clock") return nullptr;
   // The instance of the checker whose declaration has the call.
   const auto* declared = &std::get<1>(call.subroutine).scope->asSymbol();
@@ -2016,6 +2032,18 @@ const slang::ast::TimedStatement* SNLSVConstructorImpl::resolveEventControl(
         break;
       }
       if (const auto* inferred = getInferredClockingEvent(*event, from)) event = inferred;
+      // `$global_clock iff c` is the global clocking event under the
+      // condition `c` (IEEE 1800-2017, 14.14 and 9.4.2.3).
+      else if (event->iffCondition &&
+               event->expr.as<slang::ast::CallExpression>().getSubroutineName() ==
+                 "$global_clock") {
+        const auto* plain = nodes.emplace<slang::ast::SignalEventControl>(
+          event->edge, event->expr, nullptr, event->sourceRange);
+        if (const auto* global = getInferredClockingEvent(*plain, from);
+            global && !global->iffCondition)
+          event = nodes.emplace<slang::ast::SignalEventControl>(
+            global->edge, global->expr, event->iffCondition, event->sourceRange);
+      }
     }
     if (const auto* clocking = getWaitedClockingBlock(*event)) {
       const auto edge = getClockingEdge(*clocking);
@@ -2999,6 +3027,25 @@ bool SNLSVConstructorImpl::evaluateForLoopStopCondition(
   bool& shouldExecuteBody,
   std::string& failureReason) const {
   const auto* strippedStopExpr = stripConversions(stopExpr);
+  // The loop goes on while its condition is true, that is, not zero
+  // (IEEE 1800-2017, 12.7.1 and 12.4): the variable alone stands for
+  // `variable != 0`, and `!` turns the condition around.
+  if (strippedStopExpr && isForLoopControlSymbolRef(*strippedStopExpr, loopSymbol)) {
+    shouldExecuteBody = loopValue != 0;
+    return true;
+  }
+  if (strippedStopExpr && strippedStopExpr->kind == slang::ast::ExpressionKind::UnaryOp &&
+      strippedStopExpr->as<slang::ast::UnaryExpression>().op ==
+        slang::ast::UnaryOperator::LogicalNot) {
+    bool inner = false;
+    if (!evaluateForLoopStopCondition(
+          strippedStopExpr->as<slang::ast::UnaryExpression>().operand(), loopSymbol,
+          loopValue, inner, failureReason)) {
+      return false;
+    }
+    shouldExecuteBody = !inner;
+    return true;
+  }
   if (!strippedStopExpr ||
       strippedStopExpr->kind != slang::ast::ExpressionKind::BinaryOp) {
     failureReason = "unsupported for-loop stop expression (expected binary comparison)";
@@ -4962,6 +5009,11 @@ bool SNLSVConstructorImpl::lowerIndependentLatchWrites(
       (current->kind == slang::ast::StatementKind::Break ? broken : continued) = const1;
       return true;
     }
+    // Kept as a formal property, whose reader says whether it can be checked.
+    if (options_.preserveAssertions &&
+        (current->kind == slang::ast::StatementKind::ConcurrentAssertion ||
+         current->kind == slang::ast::StatementKind::ImmediateAssertion ||
+         current->kind == slang::ast::StatementKind::ProceduralChecker)) return true;
     if (current->kind == slang::ast::StatementKind::List) {
       const auto& list = current->as<slang::ast::StatementList>().list;
       for (const auto* item : list) {
@@ -5067,7 +5119,7 @@ bool SNLSVConstructorImpl::lowerIndependentLatchWrites(
       return broken && continued && mergeReplay(replayEnv, falseValues, const1) &&
         mergeReplay(replayEnv, trueValues, select);
     }
-    if (retainedBits && current->kind == slang::ast::StatementKind::Case) {
+    if (current->kind == slang::ast::StatementKind::Case) {
       const auto& caseStmt = current->as<slang::ast::CaseStatement>();
       if (!collectReads(caseStmt.expr)) return false;
       // Freeze all matches before visiting any arm: arm writes must not

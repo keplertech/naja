@@ -889,6 +889,7 @@ SNLDesign* SNLSVConstructorImpl::buildDesign(const InstanceBodySymbol& body, boo
   auto design = SNLDesign::create(library_, NLName(name));
   SNLHDLSpecialization::annotate(design, defName, parameters, context);
   bodyToDesign_[&body] = design;
+  builtFrom_[design] = &body;
   representativeBodies.push_back(&body);
   annotateSourceInfo(design, getSourceRange(definition), true);
   bindLiveASTLink(design, body);
@@ -1051,6 +1052,7 @@ SNLDesign* SNLSVConstructorImpl::buildDesign(const InstanceBodySymbol& body, boo
 #ifdef NAJA_ENABLE_SV_CONSTRUCTOR_PERF_REPORT
   maybeWriteSVPerfReportSnapshot();
 #endif
+  directOpenInterfaceTerms(design);
   validateLoweringCoverage(
     design, body, defName, LoweringCoverageScope::ModuleBody);
   orderClockingBlocks(design, body);
@@ -1251,20 +1253,123 @@ SNLNet* SNLSVConstructorImpl::resolveExpressionNet(SNLDesign* design, const Expr
     if (symbol.kind == SymbolKind::ClockVar)
       return createClockingBlockValue(
         design, symbol.as<slang::ast::ClockVarSymbol>(), getSourceRange(expr));
-    auto loweredName = getLoweredSymbolName(symbol);
-    if (isInterfaceMember(symbol)) {
-      const auto baseName = loweredName;
-      size_t suffix = 0;
-      while (design->getNet(NLName(loweredName))) {
-        loweredName = baseName + "_" + std::to_string(suffix++);
-      }
-    }
-    auto* net = getOrCreateNet(design, loweredName, symbol.getType());
-    setLoweredValueSymbolNet(design, symbol, net);
-    annotateSourceInfo(net, getSourceRange(symbol), true);
-    return net;
+    return createLoweredValueSymbolNet(design, symbol);
   }
   return nullptr;
+}
+
+SNLNet* SNLSVConstructorImpl::createLoweredValueSymbolNet(
+  SNLDesign* design, const slang::ast::ValueSymbol& symbol) {
+  auto loweredName = getLoweredSymbolName(symbol);
+  if (isInterfaceMember(symbol)) {
+    const auto baseName = loweredName;
+    size_t suffix = 0;
+    while (design->getNet(NLName(loweredName))) {
+      loweredName = baseName + "_" + std::to_string(suffix++);
+    }
+  }
+  auto* net = getOrCreateNet(design, loweredName, symbol.getType());
+  setLoweredValueSymbolNet(design, symbol, net);
+  annotateSourceInfo(net, getSourceRange(symbol), true);
+  return net;
+}
+
+// The signals of an interface are nets of the module that holds the instance
+// (IEEE 1800-2017, 25.3), as in Yosys, `frontends/ast/ast.cc`,
+// expand_interfaces, and in sv2v, `src/Convert/Interface.hs`. The instance
+// keeps what the interface itself holds, and one port for each signal joins
+// the two: an output where the interface drives the signal, an input
+// otherwise. `built` is the body that the model was made from.
+void SNLSVConstructorImpl::connectInterfaceSignals(
+  SNLInstance* inst, const InstanceBodySymbol& body, const InstanceBodySymbol& built) {
+  auto* design = inst->getDesign();
+  auto* model = inst->getModel();
+  for (const auto& member : body.members()) {
+    const auto* same = built.find(member.name);
+    if (!same || same->kind != member.kind) continue;
+    if (member.kind == SymbolKind::Instance) {
+      // An interface inside the interface.
+      if (member.as<InstanceSymbol>().isInterface())
+        connectInterfaceSignals(
+          inst, member.as<InstanceSymbol>().body, same->as<InstanceSymbol>().body);
+      continue;
+    }
+    if (member.kind != SymbolKind::Variable && member.kind != SymbolKind::Net) continue;
+    const auto& signal = member.as<slang::ast::ValueSymbol>();
+    if (getUnsupportedTypeReason(signal.getType())) continue;
+    auto* inside = getLoweredValueSymbolNet(model, same->as<slang::ast::ValueSymbol>());
+    if (!inside) inside = model->getNet(NLName(getLoweredSymbolName(*same)));
+    if (!inside) continue;
+    auto* outside = getLoweredValueSymbolNet(design, signal);
+    if (!outside) outside = createLoweredValueSymbolNet(design, signal);
+    const auto insideBits = collectBits(inside);
+    const auto outsideBits = collectBits(outside);
+    if (insideBits.empty() || insideBits.size() != outsideBits.size()) continue;
+    auto& ports = interfaceSignalPorts_[{model, insideBits}];
+    if (ports.empty()) {
+      // A signal that is a port of the interface has its port already: the
+      // net of the port is joined to the one that the interface reads.
+      for (const auto* symbol : built.getPortList()) {
+        if (symbol->kind != SymbolKind::Port ||
+            symbol->as<slang::ast::PortSymbol>().internalSymbol != same)
+          continue;
+        auto* term = model->getTerm(NLName(std::string(symbol->name)));
+        auto* net = model->getNet(NLName(std::string(symbol->name)));
+        if (!term || !net || term->getDirection() == SNLTerm::Direction::InOut) break;
+        const auto portBits = collectBits(net);
+        if (portBits.size() != insideBits.size()) break;
+        for (auto* bit : portBits)
+          for (auto* bitTerm : bit->getBitTerms()) {
+            ports.push_back(bitTerm);
+            break;
+          }
+        if (ports.size() != insideBits.size()) {
+          ports.clear();
+          break;
+        }
+        for (size_t i = 0; i < portBits.size(); ++i) {
+          if (portBits[i] == insideBits[i]) continue;
+          if (term->getDirection() == SNLTerm::Direction::Input)
+            createAssignInstance(model, portBits[i], insideBits[i]);
+          else
+            createAssignInstance(model, insideBits[i], portBits[i]);
+        }
+        break;
+      }
+    }
+    if (ports.empty()) {
+      const bool driven = std::any_of(insideBits.begin(), insideBits.end(), [](SNLBitNet* bit) {
+        for (auto* term : bit->getInstTerms())
+          if (term->getDirection() != SNLTerm::Direction::Input) return true;
+        return bit->isConstant();
+      });
+      const auto direction = driven ? SNLTerm::Direction::Output : SNLTerm::Direction::Input;
+      auto name = sanitizeName(std::string(member.name)) + "_interface_ref";
+      while (model->getTerm(NLName(name)) || model->getNet(NLName(name))) name += "_";
+      if (insideBits.size() == 1) {
+        auto* term = SNLScalarTerm::create(model, direction, NLName(name));
+        term->setNet(insideBits.front());
+        ports = {term};
+      } else {
+        const auto msb = static_cast<NLID::Bit>(insideBits.size() - 1);
+        auto* term = SNLBusTerm::create(model, direction, msb, 0, NLName(name));
+        for (NLID::Bit bit = 0; bit <= msb; ++bit) {
+          term->getBit(bit)->setNet(insideBits[static_cast<size_t>(bit)]);
+          ports.push_back(term->getBit(bit));
+        }
+      }
+    }
+    for (size_t i = 0; i < ports.size(); ++i) {
+      auto* instTerm = inst->getInstTerm(ports[i]);
+      if (!instTerm->getNet()) {
+        instTerm->setNet(outsideBits[i]);
+      } else if (instTerm->getNet() != outsideBits[i] &&
+                 ports[i]->getDirection() != SNLTerm::Direction::InOut) {
+        // What a port of the interface is connected to.
+        createAssignInstance(design, instTerm->getNet(), outsideBits[i]);
+      }
+    }
+  }
 }
 
 void SNLSVConstructorImpl::visitInterfacePortSignals(
@@ -1308,6 +1413,75 @@ void SNLSVConstructorImpl::visitInterfacePortSignals(
   visitInstance(*connected, std::string(port.name));
 }
 
+// A port of an interface type without a modport gives the module every net
+// and variable of the interface (IEEE 1800-2017, 25.5). Each is a port of
+// the module, as in Yosys, `frontends/ast/ast.cc`, explode_interface_port.
+void SNLSVConstructorImpl::visitOpenInterfacePortSignals(
+  const slang::ast::InterfacePortSymbol& port,
+  const std::function<void(const std::string&, const slang::ast::ValueSymbol&)>& visit) {
+  auto [connected, modport] = port.getConnection();
+  if (!connected) return;
+  std::function<void(const Symbol&, const std::string&)> visitInstance;
+  visitInstance = [&](const Symbol& symbol, const std::string& prefix) {
+    if (symbol.kind == SymbolKind::InstanceArray) {
+      size_t position = 0;
+      for (const auto* element : symbol.as<slang::ast::InstanceArraySymbol>().elements)
+        visitInstance(*element, prefix + "__" + std::to_string(position++));
+      return;
+    }
+    if (symbol.kind != SymbolKind::Instance) return;
+    const auto& body = symbol.as<InstanceSymbol>().body;
+    const auto take = [&](const Symbol& member) {
+      if (member.kind != SymbolKind::Variable && member.kind != SymbolKind::Net) return;
+      if (member.getParentScope() != &body) return;
+      const auto& signal = member.as<slang::ast::ValueSymbol>();
+      if (getUnsupportedTypeReason(signal.getType())) return;
+      visit(prefix + "__" + std::string(member.name), signal);
+    };
+    if (!modport) {
+      for (const auto& member : body.members()) take(member);
+      return;
+    }
+    // A modport can name a clocking block (25.5 and 14.9): the module has
+    // the signals that the block samples, and those of its event.
+    const auto* own = body.find(modport->name);
+    if (!own || own->kind != SymbolKind::Modport) return;
+    auto reads = slang::ast::makeVisitor(
+      [&](auto&, const slang::ast::ValueExpressionBase& value) { take(value.symbol); });
+    for (const auto& member : own->as<slang::ast::ModportSymbol>().members()) {
+      const auto* target = member.kind == SymbolKind::ModportClocking
+        ? member.as<slang::ast::ModportClockingSymbol>().target : nullptr;
+      if (!target || target->kind != SymbolKind::ClockingBlock) continue;
+      const auto& clocking = target->as<slang::ast::ClockingBlockSymbol>();
+      clocking.getEvent().visit(reads);
+      for (const auto& sampled : clocking.members())
+        if (sampled.kind == SymbolKind::ClockVar)
+          if (const auto* signal = sampled.as<slang::ast::ClockVarSymbol>().getInitializer())
+            signal->visit(reads);
+    }
+  };
+  visitInstance(*connected, std::string(port.name));
+}
+
+// The module drives such a signal or reads it: its port is an output where
+// something of the module drives it, and an input otherwise.
+void SNLSVConstructorImpl::directOpenInterfaceTerms(SNLDesign* design) {
+  const auto found = openInterfaceTerms_.find(design);
+  if (found == openInterfaceTerms_.end()) return;
+  for (const auto& [signal, term] : found->second) {
+    bool driven = false;
+    for (auto* bit : term->getBits()) {
+      const auto* net = bit->getNet();
+      if (!net) continue;
+      for (auto* instTerm : net->getInstTerms())
+        driven = driven || instTerm->getDirection() == SNLTerm::Direction::Output;
+    }
+    const auto direction = driven ? SNLTerm::Direction::Output : SNLTerm::Direction::Input;
+    if (auto* scalar = dynamic_cast<SNLScalarTerm*>(term)) scalar->setDirection(direction);
+    if (auto* bus = dynamic_cast<SNLBusTerm*>(term)) bus->setDirection(direction);
+  }
+}
+
 void SNLSVConstructorImpl::createTerms(SNLDesign* design, const InstanceBodySymbol& body) {
   for (const auto& sym : body.getPortList()) {
 #ifdef NAJA_ENABLE_SV_CONSTRUCTOR_PERF_REPORT
@@ -1342,6 +1516,25 @@ void SNLSVConstructorImpl::createTerms(SNLDesign* design, const InstanceBodySymb
             annotateSourceInfo(net, getSourceRange(port), true);
             bindLiveASTLink(term, port);
             bindLiveASTLink(net, port);
+          });
+        visitOpenInterfacePortSignals(sym->as<slang::ast::InterfacePortSymbol>(),
+          [&](const std::string& name, const slang::ast::ValueSymbol& signal) {
+            if (getLoweredValueSymbolNet(design, signal) || design->getTerm(NLName(name))) return;
+            // The direction is set once the module is built.
+            SNLTerm* term = nullptr;
+            auto range = getRangeFromType(signal.getType());
+            if (range && range->width() > 1) {
+              term = SNLBusTerm::create(design, SNLTerm::Direction::InOut,
+                range->left, range->right, NLName(name));
+            } else {
+              term = SNLScalarTerm::create(design, SNLTerm::Direction::InOut, NLName(name));
+            }
+            auto* net = getOrCreateNet(design, name, signal.getType());
+            term->setNet(net);
+            setLoweredValueSymbolNet(design, signal, net);
+            annotateSourceInfo(term, getSourceRange(*sym), true);
+            annotateSourceInfo(net, getSourceRange(signal), true);
+            openInterfaceTerms_[design].emplace_back(&signal, term);
           });
         continue;
       }
@@ -1479,6 +1672,13 @@ void SNLSVConstructorImpl::createNets(SNLDesign* design, const InstanceBodySymbo
       }
       // LCOV_EXCL_STOP
       if (auto unsupportedTypeReason = getUnsupportedTypeReason(valueSym.getType())) {
+        // For property checking, one that only the action blocks of
+        // assertions name is not built. Nor is a covergroup: it counts what
+        // a simulation samples and gives the design no value (IEEE
+        // 1800-2017, 19.8).
+        if (options_.preserveAssertions &&
+            (!isNamedOutsideActionBlocks(body, valueSym) || valueSym.getType().isCovergroup()))
+          continue;
         const auto& canonical = valueSym.getType().getCanonicalType();
         // Dynamically sized unpacked variables are currently not representable in SNL.
         std::ostringstream reason;
@@ -1557,6 +1757,9 @@ void SNLSVConstructorImpl::createInstance(SNLDesign* design, const InstanceSymbo
   annotateSourceInfo(inst, getSourceRange(instance), true);
   bindLiveASTLink(inst, instance);
   connectInstance(inst, instance);
+  if (const auto built = builtFrom_.find(modelDesign);
+      instance.isInterface() && built != builtFrom_.end())
+    connectInterfaceSignals(inst, instance.body, *built->second);
 #ifdef NAJA_ENABLE_SV_CONSTRUCTOR_PERF_REPORT
   ++svPerfReport_.instancesCreated;
   noteSVPerfProgress();
@@ -2035,6 +2238,20 @@ void SNLSVConstructorImpl::connectInstance(SNLInstance* inst, const InstanceSymb
             auto* signalNet = expression
               ? resolveExpressionNet(inst->getDesign(), *expression) : nullptr;
             if (!flatTerm || !signalNet || flatTerm->getWidth() != signalNet->getWidth()) {
+              reportUnsupportedError(
+                "Unsupported flattened interface connection for '" + name + "'",
+                getSourceRange(instance));
+              return;
+            }
+            inst->setTermNet(flatTerm, signalNet);
+          });
+        visitOpenInterfacePortSignals(conn->port.as<slang::ast::InterfacePortSymbol>(),
+          [&](const std::string& name, const slang::ast::ValueSymbol& signal) {
+            auto* flatTerm = model->getTerm(NLName(name));
+            if (!flatTerm) return;
+            auto* signalNet = getLoweredValueSymbolNet(inst->getDesign(), signal);
+            if (!signalNet) signalNet = createLoweredValueSymbolNet(inst->getDesign(), signal);
+            if (flatTerm->getWidth() != signalNet->getWidth()) {
               reportUnsupportedError(
                 "Unsupported flattened interface connection for '" + name + "'",
                 getSourceRange(instance));

@@ -860,6 +860,18 @@ bool SNLSVConstructorImpl::lowerNonStateVariableInitializer(
   // side effects and hierarchical writes. Connectivity alone cannot prove
   // that a declaration has no writer in another elaborated scope.
   std::vector<const Symbol*> owners(bits.size(), nullptr);
+  // The bits whose register has the start value: a variable keeps the value
+  // of its declaration until something assigns it (IEEE 1800-2017, 6.8 and
+  // 10.5), so each bit that nothing assigns is that constant, whatever the
+  // other bits are.
+  std::vector<bool> held(bits.size(), false);
+  bool anyHeld = false;
+  for (size_t bit = 0; bit < bits.size(); ++bit) {
+    const auto found = dffInitDigitByOutputBit_.find(bits[bit]);
+    held[bit] = found != dffInitDigitByOutputBit_.end() && found->second.consumed &&
+      found->second.variable == &variable;
+    anyHeld = anyHeld || held[bit];
+  }
   bool driven = false;
   for (const auto* driver : getDriverAnalysis().getDrivers(variable)) {
     using namespace slang::analysis;
@@ -870,7 +882,13 @@ bool SNLSVConstructorImpl::lowerNonStateVariableInitializer(
     const auto [low, high] = driver->getBounds();
     if (high >= bits.size()) return false;
     if (driver->kind == DriverKind::Procedural) {
-      if (!loweredCombinationalBlocks_.contains(owner)) return false;
+      if (!loweredCombinationalBlocks_.contains(owner)) {
+        // A block of registers: each bit it writes has to be one.
+        for (size_t bit = low; bit <= high; ++bit) {
+          if (!held[bit]) return false;
+        }
+        continue;
+      }
       const auto& block = owner->as<slang::ast::ProceduralBlockSymbol>();
       const Statement* statement = &getBlockBody(block);
       if (block.procedureKind == slang::ast::ProceduralBlockKind::Always) {
@@ -887,18 +905,33 @@ bool SNLSVConstructorImpl::lowerNonStateVariableInitializer(
       return false;
     }
     for (size_t bit = low; bit <= high; ++bit) {
-      if (owners[bit] && owners[bit] != owner) return false;
+      if (held[bit] || (owners[bit] && owners[bit] != owner)) return false;
       owners[bit] = owner;
       driven = true;
     }
   }
-  if (driven) {
-    if (std::any_of(owners.begin(), owners.end(), [](auto* owner) { return !owner; })) {
-      return false;
+  const auto constant = [&](size_t bit) {
+    const auto type = (*digits)[bit] == '0' ? SNLNet::Type::Assign0 :
+      (*digits)[bit] == '1' ? SNLNet::Type::Assign1 :
+      (*digits)[bit] == 'z' ? SNLNet::Type::AssignZ : SNLNet::Type::AssignX;
+    createAssignInstance(design, getSingleBitNet(getConstNet(design, type)), bits[bit],
+                         getSourceRange(variable));
+  };
+  if (driven || anyHeld) {
+    if (variable.flags.has(slang::ast::VariableFlags::CheckerFreeVariable)) return false;
+    bool left = false;
+    for (size_t bit = 0; bit < bits.size(); ++bit) {
+      if (owners[bit] || held[bit]) continue;
+      constant(bit);
+      left = true;
     }
     reportUnsupportedWarning(
-      "ignored_variable_declaration_init_combinational",
-      "ignoring constant variable declaration initializer on a fully combinational destination",
+      left ? "lowered_variable_declaration_init_constant_bits"
+           : "ignored_variable_declaration_init_combinational",
+      left ? "lowering the never-written bits of a variable declaration initializer as constant "
+             "drivers"
+           : "ignoring constant variable declaration initializer on a fully combinational "
+             "destination",
       getSourceRange(variable));
   } else if (variable.flags.has(slang::ast::VariableFlags::CheckerFreeVariable)) {
     // IEEE 1800-2017, 17.7 and F.3.4.6: a free variable of a checker that is
@@ -916,11 +949,7 @@ bool SNLSVConstructorImpl::lowerNonStateVariableInitializer(
     }
   } else {
     for (size_t bit = 0; bit < bits.size(); ++bit) {
-      const auto type = (*digits)[bit] == '0' ? SNLNet::Type::Assign0 :
-        (*digits)[bit] == '1' ? SNLNet::Type::Assign1 :
-        (*digits)[bit] == 'z' ? SNLNet::Type::AssignZ : SNLNet::Type::AssignX;
-      createAssignInstance(design, getSingleBitNet(getConstNet(design, type)), bits[bit],
-                          getSourceRange(variable));
+      constant(bit);
     }
     reportUnsupportedWarning(
       "lowered_variable_declaration_init_constant",
@@ -3534,12 +3563,15 @@ void SNLSVConstructorImpl::mergeInitialMemoryBlocks(
         if (valid && sawReadMemory && hasInitWrites) {
           memory.initialDigits = std::move(digits);
         }
-        // The memory image currently stores two-state values. Keep requiring
-        // a complete fill rather than inventing values for missing entries.
+        // A word that no assignment fills starts with the default value of
+        // its type (IEEE 1800-2017, 6.8): 0 for two-state bits, x for the
+        // others, kept as a digit of the image as for a file read in part.
         if (valid && !sawReadMemory && !std::all_of(assigned.begin(), assigned.end(), [](bool bit) { return bit; })) {
-          failureReason = "initial assignments do not fully cover memory '" +
-            std::string(stateSymbol->name) + "'";
-          valid = false;
+          const bool fourState = stateSymbol->getType().isFourState();
+          for (size_t bit = 0; bit < digits.size(); ++bit) {
+            if (!assigned[bit]) digits[bit] = fourState ? 'x' : '0';
+          }
+          memory.initialDigits = std::move(digits);
         }
       }
       if (valid && hasInitWrites && memory.hasInitialValue) {
