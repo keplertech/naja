@@ -1008,6 +1008,21 @@ void SNLSVConstructorImpl::createFormalProperties(SNLDesign* design, const Insta
       // block read as they run: their conditions and what they assign at once.
       const auto follow = [&]() {
         bool reads = !constantLoopTurns(around, block);
+        // A block without an edge in its event control runs when a signal
+        // that it reads changes (IEEE 1800-2017, 9.2.2.2 and 9.4.2.2), and a
+        // concurrent assertion in it is tried when such a run reaches it
+        // (16.14.6): its reader needs every signal that the block reads.
+        bool onAChange = false;
+        if constexpr (!immediate) {
+          onAChange = true;
+          auto edges = slang::ast::makeVisitor(
+            [&](auto&, const slang::ast::SignalEventControl& event) {
+              onAChange = onAChange && event.edge == slang::ast::EdgeKind::None;
+            });
+          if (block.getBody().kind == slang::ast::StatementKind::Timed)
+            block.getBody().template as<slang::ast::TimedStatement>().timing.visit(edges);
+          reads = reads || onAChange;
+        }
         // A `disable` ends a named block before the statements after it.
         block.getBody().visit(slang::ast::makeVisitor(
           [&](auto&, const slang::ast::DisableStatement&) { reads = true; }));
@@ -1145,7 +1160,7 @@ void SNLSVConstructorImpl::createFormalProperties(SNLDesign* design, const Insta
           },
           [&](auto&, const slang::ast::ExpressionStatement& statement) {
             // A nonblocking assignment gives nothing to what runs after it.
-            if (statement.expr.kind != slang::ast::ExpressionKind::Assignment ||
+            if (onAChange || statement.expr.kind != slang::ast::ExpressionKind::Assignment ||
                 !statement.expr.template as<slang::ast::AssignmentExpression>().isNonBlocking())
               visitor.visit(statement.expr);
           }));

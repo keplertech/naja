@@ -36381,6 +36381,54 @@ endmodule
   EXPECT_EQ(std::string::npos, readTextFile(*defaults.diagnosticsReportPath).find("immediate assertion"));
 }
 
+// A block without an edge in its event control runs when a signal that it
+// reads changes: a concurrent assertion in it is bound to every signal that
+// the statements of the block read. In a block on an edge it is bound to what
+// it names and to the conditions around it.
+TEST_F(SNLSVConstructorTestSimple, FormalPropertiesOfBlocksWithoutAnEdgeReadWhatTheBlockReads) {
+  const std::string text = R"(
+module top(input logic tick, a, b, c, d, output logic x, y, z);
+  always_comb begin
+    x = a & b;
+    if (a) on_change: assert property (@(posedge tick) a);
+  end
+  always @* begin
+    y <= c;
+    on_any: assert property (@(posedge tick) a);
+  end
+  always_ff @(posedge tick) begin
+    z <= d;
+    if (a) on_edge: assert property (a);
+  end
+endmodule
+)";
+  const auto source = writeSVTestFile("formal_block_without_edge_reads", text);
+  SNLSVConstructor::ConstructOptions options;
+  options.preserveAssertions = true;
+  options.diagnosticsReportPath = source.parent_path() / "diagnostics.log";
+  SNLSVConstructor constructor(library_);
+  constructor.construct(source, options);
+  auto* top = library_->getSNLDesign(NLName("top"));
+  ASSERT_NE(nullptr, top);
+  const auto bound = [&](const char* name, const char* signal) {
+    auto* check = top->getInstance(NLName(name));
+    if (!check) return false;
+    const auto* data = NLDB0::getFormalPropertyData(check->getModel());
+    for (const auto& binding : NLDB0::getFormalProperty(check).bindings)
+      for (size_t bit = 0; bit < binding.width; ++bit)
+        if (check->getInstTerm(data->getBit(binding.offset + bit))->getNet() ==
+            top->getScalarNet(NLName(signal)))
+          return true;
+    return false;
+  };
+  EXPECT_TRUE(bound("on_change", "a"));
+  EXPECT_TRUE(bound("on_change", "b"));
+  EXPECT_TRUE(bound("on_any", "a"));
+  EXPECT_TRUE(bound("on_any", "c"));
+  EXPECT_TRUE(bound("on_edge", "a"));
+  EXPECT_FALSE(bound("on_edge", "d"));
+}
+
 TEST_F(SNLSVConstructorTestSimple, ConcurrentAssertionsIgnoredByDefault) {
   const auto source = writeSVTestFile("ignored_concurrent_assertions", R"(
 module top(input logic clk, reset, a, b, output logic y);
