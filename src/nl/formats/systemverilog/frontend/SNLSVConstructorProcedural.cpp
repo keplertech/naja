@@ -1013,7 +1013,21 @@ bool SNLSVConstructorImpl::analyzeConfigurationInitialStatement(
       return false;
     }
     const auto name = std::string(call.getSubroutineName());
-    if (name == "$display" || name == "$write" || name == "$info" ||
+    // An assertion action control task changes which pass and fail statements
+    // run, and no result of a check (IEEE 1800-2017, 20.12): the six tasks
+    // named after the control types 6 to 11 of $assertcontrol, and that task
+    // with one of these types.
+    bool actionControl =
+      name == "$assertpasson" || name == "$assertpassoff" || name == "$assertfailon" ||
+      name == "$assertfailoff" || name == "$assertnonvacuouson" ||
+      name == "$assertvacuousoff";
+    if (name == "$assertcontrol" && !call.arguments().empty()) {
+      int64_t controlType = 0;
+      actionControl =
+        evaluateConfigurationConstant(*call.arguments().front(), controlType) &&
+        controlType >= 6 && controlType <= 11;
+    }
+    if (actionControl || name == "$display" || name == "$write" || name == "$info" ||
         name == "$warning" || name == "$value$plusargs" || name == "$test$plusargs") {
       reportUnsupportedWarning(
         "discarded_configuration_check_system_task_" + name.substr(1),

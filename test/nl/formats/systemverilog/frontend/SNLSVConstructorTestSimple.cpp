@@ -49706,3 +49706,62 @@ endmodule
     EXPECT_TRUE(link->getAssertion(check)->loopValues.empty()) << name;
   }
 }
+
+// An assertion action control task of an initial block changes which pass and
+// fail statements run, and no result of a check (IEEE 1800-2017, 20.12): it
+// is passed over with a warning, as a message task is.
+TEST_F(SNLSVConstructorTestSimple, actionControlTasksOfAnInitialBlock) {
+  SNLSVConstructor constructor(library_);
+  const auto svPath = writeSVTestFile(
+    "action_control_tasks",
+    R"(module action_control_tasks(input logic a_i, output logic y_o);
+  initial begin
+    $assertpassoff;
+    $assertfailoff(0, action_control_tasks);
+    $assertvacuousoff;
+    $assertpasson;
+    $assertfailon;
+    $assertnonvacuouson;
+    $assertcontrol(7);
+    $assertcontrol(11, 31, 7, 0);
+  end
+  assign y_o = a_i;
+endmodule
+)");
+  const auto reportPath = svPath.parent_path() / "diagnostics.txt";
+  SNLSVConstructor::ConstructOptions options;
+  options.diagnosticsReportPath = reportPath;
+  EXPECT_NO_THROW(constructor.construct(svPath, options));
+  ASSERT_NE(nullptr, library_->getSNLDesign(NLName("action_control_tasks")));
+  const auto report = readTextFile(reportPath);
+  for (const char* task :
+       {"$assertpassoff", "$assertfailoff", "$assertvacuousoff", "$assertpasson",
+        "$assertfailon", "$assertnonvacuouson", "$assertcontrol"}) {
+    EXPECT_NE(std::string::npos,
+              report.find(std::string("discarding non-structural system task '") + task + "'"))
+      << task;
+  }
+  EXPECT_EQ(std::string::npos,
+            report.find("=== Naja Unsupported SystemVerilog Errors ==="));
+}
+
+// With a control type that switches the checks themselves the task is not
+// passed over.
+TEST_F(SNLSVConstructorTestSimple, checkControlTaskOfAnInitialBlockUnsupported) {
+  SNLSVConstructor constructor(library_);
+  const auto svPath = writeSVTestFile(
+    "check_control_task",
+    R"(module check_control_task(input logic a_i, output logic y_o);
+  initial begin
+    $assertcontrol(9);
+    $assertcontrol(4);
+  end
+  assign y_o = a_i;
+endmodule
+)");
+  expectUnsupportedConstruct(
+    constructor,
+    svPath,
+    {"Unsupported initial block in module 'check_control_task'",
+     "unsupported system task '$assertcontrol' in configuration-check initial block"});
+}
