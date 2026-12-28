@@ -13,6 +13,7 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -77,6 +78,21 @@ class SNLSVLiveASTLink {
       const auto found = assertionByObject_.find(object);
       return found == assertionByObject_.end() ? nullptr : &found->second;
     }
+    // A formal property of kind Define: the expression whose value its first
+    // DATA bit has, read by the procedural block bound to it.
+    void bindDefinition(const NLObject* object, const slang::ast::Expression& value) {
+      definitionByObject_[object] = &value;
+    }
+    const slang::ast::Expression* getDefinition(const NLObject* object) const {
+      const auto found = definitionByObject_.find(object);
+      return found == definitionByObject_.end() ? nullptr : found->second;
+    }
+    // An assertion whose action blocks are in the netlist: registers hold
+    // what they assign.
+    void bindActions(const slang::ast::Statement& assertion) { builtActions_.insert(&assertion); }
+    bool hasActions(const slang::ast::Statement& assertion) const {
+      return builtActions_.contains(&assertion);
+    }
     slang::ast::Compilation* getCompilation() const { return compilation_.get(); }
 
     std::unique_ptr<slang::driver::Driver> driver_ {};
@@ -89,6 +105,8 @@ class SNLSVLiveASTLink {
     std::unordered_map<const slang::ast::Symbol*, Objects> objectsBySymbol_ {};
     std::unordered_map<const slang::ast::Expression*, std::string> bindingByOperand_ {};
     std::unordered_map<const NLObject*, Assertion> assertionByObject_ {};
+    std::unordered_map<const NLObject*, const slang::ast::Expression*> definitionByObject_ {};
+    std::unordered_set<const slang::ast::Statement*> builtActions_ {};
 };
 
 /// \brief Owns an SNLSVLiveASTLink as a private property of the NLDB it was

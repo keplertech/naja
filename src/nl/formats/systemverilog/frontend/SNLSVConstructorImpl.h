@@ -2044,6 +2044,23 @@ class SNLSVConstructorImpl {
       size_t targetWidth,
       std::vector<SNLBitNet*>& bits);
 
+    // The end point of a sequence, `s.triggered`, that a block of a checker
+    // on one edge of a clock reads: a net that the reader of the properties
+    // gives its value. False anywhere else.
+    bool resolveEndPointBits(
+      SNLDesign* design,
+      const slang::ast::CallExpression& call,
+      size_t targetWidth,
+      std::vector<SNLBitNet*>& bits);
+
+    // The registers of what the action blocks of an assertion statement of
+    // a checker assign. False, with nothing built, for an assertion outside
+    // the form that the function describes.
+    bool createActionRegisters(
+      SNLDesign* design,
+      const slang::ast::ProceduralBlockSymbol& block,
+      const slang::ast::ConcurrentAssertionStatement& stated);
+
     bool resolveGateOperandBits(
       SNLDesign* design,
       const Expression& expr,
@@ -4361,6 +4378,10 @@ class SNLSVConstructorImpl {
       inferredMemorySequentialBlocks_ {};
     std::unordered_set<const slang::ast::ValueSymbol*> warnedUninferredMemorySymbols_ {};
     std::unordered_set<const slang::ast::ProceduralBlockSymbol*> handledInitialBlocks_ {};
+    // The assertions whose action blocks createActionRegisters() has built.
+    std::unordered_set<const slang::ast::Statement*> actionRegisters_ {};
+    // Whether the design calls an assertion control task, once looked for.
+    std::optional<bool> controlsAssertions_ {};
     // The answers of resolveEventControl(), and the statements it builds.
     std::unordered_map<const slang::ast::TimedStatement*, const slang::ast::TimedStatement*>
       resolvedEventControls_ {};
@@ -4379,6 +4400,18 @@ class SNLSVConstructorImpl {
     // sampled value functions is its own or none (16.9.3 and 16.14.6).
     bool inClockedBlock_ {false};
     bool sampledValueClockFalls_ {false};
+    // The block of a checker in work that can read the end point of a
+    // sequence, or null; and each such read with the net that stands for
+    // its value, for createFormalProperties().
+    struct EndPointRead {
+      SNLDesign* design {nullptr};
+      const slang::ast::ProceduralBlockSymbol* block {nullptr};
+      const slang::ast::CallExpression* call {nullptr};
+      const slang::ast::Symbol* sequence {nullptr};
+      SNLBitNet* net {nullptr};
+    };
+    const slang::ast::ProceduralBlockSymbol* endPointBlock_ {nullptr};
+    std::vector<EndPointRead> endPointReads_ {};
     // The answers of noteInferredDisable().
     mutable std::unordered_map<const Expression*, const slang::ast::CheckerInstanceBodySymbol*>
       inferredDisableReaders_ {};

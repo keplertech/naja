@@ -1279,7 +1279,8 @@ void SNLSVConstructorImpl::validateLoweringCoverage(
             // assign changes after the design (17.7.3): checkClockingBlocks()
             // refuses the clocks where that would show.
             // An action block runs in a simulation only: an output that one
-            // assigns has no value where no simulation runs.
+            // assigns has no value where no simulation runs, apart from the
+            // registers of createActionRegisters().
             bool assigned = false;
             auto target = slang::ast::makeVisitor(
               [&](auto&, const slang::ast::NamedValueExpression& named) {
@@ -1299,7 +1300,8 @@ void SNLSVConstructorImpl::validateLoweringCoverage(
             };
             member.as<slang::ast::ProceduralBlockSymbol>().getBody().visit(slang::ast::makeVisitor(
               [&](auto& self, const slang::ast::ConcurrentAssertionStatement& stated) {
-                actions(stated);
+                // Not one whose action blocks are registers of the netlist.
+                if (!actionRegisters_.contains(&stated)) actions(stated);
                 self.visitDefault(stated);
               },
               [&](auto& self, const slang::ast::ImmediateAssertionStatement& stated) {

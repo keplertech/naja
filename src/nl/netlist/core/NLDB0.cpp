@@ -4236,7 +4236,7 @@ void NLDB0::FormalProperty::validate(size_t width) const {
   const auto validText = [](const std::string& value) {
     return value.find('\0') == std::string::npos;
   };
-  if (!width || unsigned(kind) > unsigned(Kind::Cover) ||
+  if (!width || unsigned(kind) > unsigned(Kind::Define) ||
       unsigned(textOrigin) > unsigned(TextOrigin::MacroExpansion) || sourceFormat.empty() ||
       text.empty() || statementText.empty() || originalText.empty())
     throw NLException("Invalid formal property source capture");
@@ -4335,7 +4335,8 @@ NLDB0::FormalProperty NLDB0::getFormalProperty(const SNLInstance* instance) {
   };
   FormalProperty property;
   const auto kind = value("KIND"), origin = value("TEXT_ORIGIN");
-  if (kind != "0" && kind != "1" && kind != "2") throw NLException("Invalid formal property kind");
+  if (kind != "0" && kind != "1" && kind != "2" && kind != "3")
+    throw NLException("Invalid formal property kind");
   if (origin != "0" && origin != "1") throw NLException("Invalid formal property text origin");
   property.kind = FormalProperty::Kind(kind[0] - '0');
   property.textOrigin = FormalProperty::TextOrigin(origin[0] - '0');

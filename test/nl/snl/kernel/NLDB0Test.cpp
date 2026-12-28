@@ -47,7 +47,7 @@ TEST(NLDB0FormalPropertyTest, ContractAndValidation) {
   property.originalText = property.statementText;
   property.contextText = "arbitrary source context\n";
   property.bindings = {{"a", "binary", 0, 1, false, false}, {"b", "word", 1, 2, true, true}};
-  for (auto kind : {P::Kind::Assert, P::Kind::Assume, P::Kind::Cover}) {
+  for (auto kind : {P::Kind::Assert, P::Kind::Assume, P::Kind::Cover, P::Kind::Define}) {
     property.kind = kind;
     NLDB0::setFormalProperty(instance, property);
     EXPECT_EQ(property, NLDB0::getFormalProperty(instance));

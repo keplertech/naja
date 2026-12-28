@@ -385,6 +385,10 @@ bool SNLSVConstructorImpl::tryResolveExpressionBits(
         subroutineName == "$past_gclk") {
       return resolveSampledValueFunctionBits(design, callExpr, targetWidth, bits);
     }
+    if (subroutineName == "triggered" && callExpr.isSystemCall() &&
+        callExpr.arguments().size() == 1 && callExpr.arguments()[0]->type->isSequenceType()) {
+      return resolveEndPointBits(design, callExpr, targetWidth, bits);
+    }
     if (subroutineName == "$inferred_disable") {
       // IEEE 1800-2017, 16.14.7 and 17.4: as the default value of an argument
       // of a checker, the condition of the default disable declaration in
@@ -2643,6 +2647,47 @@ bool SNLSVConstructorImpl::createBitwiseGateAssign(
     setFailureReason("failed to create word bitwise gate");
     return false;
   }
+  return true;
+}
+
+bool SNLSVConstructorImpl::resolveEndPointBits(
+  SNLDesign* design,
+  const slang::ast::CallExpression& call,
+  size_t targetWidth,
+  std::vector<SNLBitNet*>& bits) {
+  // IEEE 1800-2017, 16.13.6 and 17.7.3: `triggered` tells whether a match of
+  // the sequence ends in the time step, and a procedure of a checker runs
+  // after the sequences of the step were evaluated, so its register takes
+  // the end point of the tick that it waits for. Following a sequence is the
+  // work of the reader of the properties: here the value is a net without a
+  // driver, and a formal property of kind Define tells that reader what the
+  // net stands for. A procedure of a module runs before the end points of
+  // the step are set (17.7.3), and neither a continuous assignment nor an
+  // always_comb procedure wakes up when one is cleared (17.9): those reads
+  // stay refused.
+  if (!options_.preserveAssertions || !endPointBlock_ || !targetWidth) return false;
+  // Two reads of one sequence without arguments in one procedure are one net.
+  const slang::ast::Symbol* sequence = nullptr;
+  if (const auto& argument = *call.arguments()[0];
+      argument.kind == slang::ast::ExpressionKind::AssertionInstance &&
+      argument.as<slang::ast::AssertionInstanceExpression>().arguments.empty())
+    sequence = &argument.as<slang::ast::AssertionInstanceExpression>().symbol;
+  auto read = std::find_if(endPointReads_.begin(), endPointReads_.end(),
+    [&](const EndPointRead& known) {
+      return known.design == design && known.block == endPointBlock_ &&
+        (known.call == &call || (sequence && known.sequence == sequence));
+    });
+  if (read == endPointReads_.end()) {
+    auto name = sanitizeName(endPointBlock_->getParentScope()->asSymbol().getHierarchicalPath() +
+      "." + (call.syntax ? call.syntax->toString() : std::string("triggered")));
+    while (design->getNet(NLName(name))) name += "_";
+    auto* net = SNLScalarNet::create(design, NLName(name));
+    annotateSourceInfo(net, getSourceRange(call), true);
+    endPointReads_.push_back({design, endPointBlock_, &call, sequence, net});
+    read = std::prev(endPointReads_.end());
+  }
+  bits.assign(targetWidth, static_cast<SNLBitNet*>(getConstNet(design, false)));
+  bits.front() = read->net;
   return true;
 }
 

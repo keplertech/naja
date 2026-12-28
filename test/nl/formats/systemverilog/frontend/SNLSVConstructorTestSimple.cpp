@@ -34594,7 +34594,7 @@ endmodule
   const std::pair<const char*, const char*> refused[] = {
       {"follows u_one(a, q, posedge clk);", "follows u_one [2:0] ({a, q}, q, posedge clk);"},
       {"event clock);",
-       "event clock, output logic o);\n  a_o: assert property (@clock x) else o = 1'b1;"}};
+       "event clock, output logic o);\n  a_o: assert property (@clock x) else o = y;"}};
   const char* const reasons[] = {"the connection of the port 'x' of an array of instances",
                                  "an output port that an action block assigns"};
   for (size_t i = 0; i < std::size(refused); ++i) {
@@ -35502,12 +35502,13 @@ endmodule
   EXPECT_EQ((std::set<std::string>{"clk", "b", "u1.w"}), bound("top_u1_p1"));
   EXPECT_EQ((std::set<std::string>{"clk", "b", "en", "u2.w"}), bound("top_u2_p1"));
 
-  // An output that an action block assigns has no value in a proof.
+  // An output that an action block assigns a value that is not a constant
+  // has no value in a proof.
   std::string acted = text;
   for (const auto& [written, changed] :
        {std::pair<std::string, std::string>{"  always_ff @clk o <= b;\n", ""},
         std::pair<std::string, std::string>{"p1: assert property (@clk w |-> b);",
-                                            "p1: assert property (@clk b) else o = 1'b0;"}})
+                                            "p1: assert property (@clk b) else o = !b;"}})
     acted.replace(acted.find(written), written.size(), changed);
   auto* library = NLLibrary::create(library_->getDB(), NLName("ACTED"));
   SNLSVConstructor refusing(library);
@@ -49371,4 +49372,198 @@ endmodule
   auto* kept = library_->getSNLDesign(NLName("latch_assert"));
   ASSERT_NE(nullptr, kept);
   EXPECT_EQ(1u, countPrimitiveBits(kept, NLDB0::isDLatch));
+}
+
+// The action blocks of an assertion statement of a checker that assign
+// constants to variables of the checker are registers on the clock of the
+// assertion (IEEE 1800-2017, 16.14.1 and 17.7.1, and the checker that 17.3
+// prints): one that loads the constant of the pass statements where the
+// Boolean holds and the one of the fail statements where it does not. A
+// two-state variable of a checker without an initial value starts at 0 (6.8).
+TEST_F(SNLSVConstructorTestSimple, actionBlocksOfACheckerAssertionAreRegisters) {
+  const std::string head = R"(
+checker flag(logic [3:0] sig, logic tick, output bit failure, output logic [1:0] code = 2'd1);
+  bit kept;
+  default clocking at_tick @(posedge tick); endclocking
+)";
+  const std::string one =
+      "  one: assert property ($onehot0(sig)) failure = 1'b0; else failure = 1'b1;\n";
+  const std::string tail = R"(
+  two: assert property (sig[0]) else begin code <= 2'd2; $error("low"); end
+  three: assert property (@(negedge tick) sig[1]) kept = 1'b1;
+endchecker
+module action_registers(input logic clk, input logic [3:0] v);
+  logic bad;
+  logic [1:0] why;
+  flag u(v, clk, bad, why);
+endmodule
+)";
+  SNLSVConstructor::ConstructOptions options;
+  options.preserveAssertions = true;
+  SNLSVConstructor(library_).construct(
+      writeSVTestFile("action_registers", head + one + tail), options);
+  auto* top = library_->getSNLDesign(NLName("action_registers"));
+  ASSERT_NE(nullptr, top);
+  // One register for each bit: the output, the two bits of the code, and
+  // the variable on the falling edge.
+  std::multiset<std::string> rising;
+  std::multiset<std::string> falling;
+  for (auto* instance : top->getInstances()) {
+    const bool falls = NLDB0::isDFFN(instance->getModel());
+    if (!falls && !NLDB0::isDFF(instance->getModel())) continue;
+    auto* init = instance->getInstParameter(NLName("INIT"));
+    (falls ? falling : rising).insert(init ? init->getValue() : "none");
+  }
+  EXPECT_EQ((std::multiset<std::string>{"1'b0", "1'b0", "1'b1"}), rising);
+  EXPECT_EQ((std::multiset<std::string>{"1'b0"}), falling);
+  // The assertions are still properties.
+  for (const char* name : {"action_registers_u_one", "action_registers_u_two",
+                           "action_registers_u_three"})
+    EXPECT_NE(nullptr, top->getInstance(NLName(name))) << name;
+
+  // Left as they were: an output of one of these has no value in a proof.
+  const std::string refused[] = {
+      // A disabled attempt runs neither statement (16.12).
+      "  one: assert property (disable iff (sig[3]) $onehot0(sig)) failure = 1'b0;\n",
+      "  default disable iff (sig[3]);\n" + one,
+      "  one: assert property (sig[0]) else failure = sig[1];\n",
+      "  one: assert property (sig[0] |=> sig[1]) else failure = 1'b1;\n",
+      "  one: assert property (sig[0][*2]) else failure = 1'b1;\n",
+      "  one: assert property (@(posedge tick iff sig[3]) sig[0]) else failure = 1'b1;\n",
+      "  one: assert property (@(tick) sig[0]) else failure = 1'b1;\n",
+      "  one: assume property (sig[0]) else failure = 1'b1;\n",
+      "  one: assert property (sig[0]) else failure |= 1'b1;\n",
+      "  one: assert property (sig[0]) else begin failure = 1'b1; failure = 1'b0; end\n",
+      "  one: assert property (sig[0]) else if (sig[1]) failure = 1'b1;\n",
+      "  one: assert property (sig[0]) else code = 2'bx1;\n",
+      one + "  four: assert property (sig[2]) else failure = 1'b1;\n",
+      one + "  always_ff @(posedge tick) failure <= sig[2];\n",
+      // An assertion control task can stop the statements (20.12).
+      one + "  always_ff @(posedge tick) if (sig[2]) $assertpassoff;\n"};
+  for (size_t i = 0; i < std::size(refused); ++i) {
+    SCOPED_TRACE(refused[i]);
+    auto* library = NLLibrary::create(library_->getDB(), NLName("REFUSED" + std::to_string(i)));
+    SNLSVConstructor refusing(library);
+    expectUnsupportedConstruct(refusing,
+        writeSVTestFile("action_registers_refused_" + std::to_string(i),
+                        head + refused[i] + tail),
+        {"Unsupported checker 'flag'", "an output port that an action block assigns"}, options);
+  }
+}
+
+// A procedure of a checker on one edge of a clock can read the end point of
+// a sequence, `s.triggered` (IEEE 1800-2017, 17.7.1 and 17.7.3): the read is
+// a net without a driver and a formal property of kind Define that says what
+// the net is. A procedure of a module and an always_comb procedure cannot
+// (16.13.6 and 17.9).
+TEST_F(SNLSVConstructorTestSimple, endPointReadByAProcedureOfAChecker) {
+  const std::string head = R"(
+checker follow(logic x, y, logic tick, output logic seen);
+  logic a = 1'b0, b = 1'b0;
+  sequence s; @(posedge tick) x ##1 y; endsequence
+)";
+  const std::string tail = R"(
+  assign seen = a;
+endchecker
+module end_point_read(input logic clk, x, y, output logic o);
+  follow u(x, y, clk, o);
+endmodule
+)";
+  SNLSVConstructor::ConstructOptions options;
+  options.preserveAssertions = true;
+  SNLSVConstructor(library_).construct(
+      writeSVTestFile("end_point_read", head +
+        "  always_ff @(posedge tick) begin a <= s.triggered; if (s.triggered) b <= !b; end\n" +
+        tail), options);
+  auto* top = library_->getSNLDesign(NLName("end_point_read"));
+  ASSERT_NE(nullptr, top);
+  using P = NLDB0::FormalProperty;
+  size_t definitions = 0;
+  for (auto* instance : top->getInstances()) {
+    if (!NLDB0::isFormalProperty(instance->getModel())) continue;
+    const auto property = NLDB0::getFormalProperty(instance);
+    if (property.kind != P::Kind::Define) continue;
+    ++definitions;
+    EXPECT_EQ("s.triggered", property.text);
+    ASSERT_FALSE(property.bindings.empty());
+    EXPECT_EQ("(s.triggered)", property.bindings.front().name);
+    // The net that the procedure reads: nothing drives it.
+    auto* net = top->getScalarNet(instance->getName());
+    ASSERT_NE(nullptr, net) << instance->getName().getString();
+    size_t readers = 0;
+    for (auto* pin : net->getInstTerms()) {
+      EXPECT_NE(SNLTerm::Direction::Output, pin->getDirection());
+      readers += pin->getInstance() != instance ? 1 : 0;
+    }
+    EXPECT_NE(0u, readers);
+  }
+  // Both reads of the procedure are one net.
+  EXPECT_EQ(1u, definitions);
+
+  const std::pair<std::string, const char*> refused[] = {
+      {"  always_comb a = s.triggered;\n", "always_comb"},
+      {"  always_ff @(posedge tick iff y) a <= s.triggered;\n", "Unsupported"},
+      {"  always_ff @(posedge tick or posedge y) if (y) a <= 1'b0; else a <= s.triggered;\n",
+       "Unsupported"}};
+  for (size_t i = 0; i < std::size(refused); ++i) {
+    auto* library = NLLibrary::create(library_->getDB(), NLName("REFUSED" + std::to_string(i)));
+    SNLSVConstructor refusing(library);
+    expectUnsupportedConstruct(refusing,
+        writeSVTestFile("end_point_read_refused_" + std::to_string(i),
+                        head + refused[i].first + tail),
+        {refused[i].second}, options);
+  }
+  // A procedure of a module reads it before the sequences of the time step
+  // are evaluated.
+  auto* library = NLLibrary::create(library_->getDB(), NLName("REFUSED_MODULE"));
+  SNLSVConstructor refusing(library);
+  expectUnsupportedConstruct(refusing, writeSVTestFile("end_point_read_module", R"(
+module end_point_module(input logic clk, x, y, output logic o);
+  sequence s; @(posedge clk) x ##1 y; endsequence
+  always_ff @(posedge clk) o <= s.triggered;
+endmodule
+)"), {"Unsupported RHS in sequential assignment"}, options);
+}
+
+// The variable of a `for` loop that is declared before the loop, in an
+// unnamed block, gives one property for each turn (IEEE 1800-2017, 12.7.1
+// and 6.21). A variable of a named block or of the module gives one alone.
+TEST_F(SNLSVConstructorTestSimple, loopVariableDeclaredBeforeTheLoop) {
+  const auto source = writeSVTestFile("loop_before", R"(
+module loop_before(input logic clk, input logic [3:0] v);
+  int shared;
+  initial begin
+    int i;
+    for (i = 3; i >= 2; i--) down: assert (v[i]);
+  end
+  initial begin : named
+    int i;
+    for (i = 0; i < 2; i++) in_named: assert (v[i]);
+  end
+  initial for (shared = 0; shared < 2; shared++) in_module: assert (v[shared]);
+endmodule
+)");
+  SNLSVConstructor::ConstructOptions options;
+  options.preserveAssertions = true;
+  options.keepASTLink = true;
+  SNLSVConstructor constructor(library_);
+  constructor.construct(source, options);
+  auto* top = library_->getSNLDesign(NLName("loop_before"));
+  ASSERT_NE(nullptr, top);
+  const auto* link = SNLSVLiveASTLinkRegistry::get(library_->getDB());
+  ASSERT_NE(nullptr, link);
+  const std::pair<const char*, int64_t> turns[] = {{"down_3", 3}, {"down_2", 2}};
+  for (const auto& [name, value] : turns) {
+    auto* check = top->getInstance(NLName(name));
+    ASSERT_NE(nullptr, check) << name;
+    const auto* assertion = link->getAssertion(check);
+    ASSERT_NE(nullptr, assertion) << name;
+    ASSERT_EQ(1u, assertion->loopValues.size()) << name;
+    EXPECT_EQ(value, assertion->loopValues[0].second) << name;
+  }
+  for (const char* name : {"in_named", "in_module"}) {
+    auto* check = top->getInstance(NLName(name));
+    ASSERT_NE(nullptr, check) << name;
+    EXPECT_TRUE(link->getAssertion(check)->loopValues.empty()) << name;
+  }
 }

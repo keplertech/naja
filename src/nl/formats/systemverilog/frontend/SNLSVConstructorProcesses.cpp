@@ -341,20 +341,41 @@ std::optional<std::vector<LoopValues>> constantLoopTurns(
         return elements(0, outer);
       }
       const auto& loop = around[index]->as<slang::ast::ForLoopStatement>();
-      if (loop.loopVars.empty() || !loop.initializers.empty() || !loop.stopExpr ||
-          writesLoopVariable(loop.body, getLoopVariables(loop))) return false;
+      // The variables of the loop: those of its header, or those that its
+      // header assigns, declared before the loop (IEEE 1800-2017, 12.7.1).
+      // The second kind must be out of the reach of every other process, as
+      // a variable of an unnamed block is: no path names it (6.21).
+      std::vector<const slang::ast::ValueSymbol*> variables(
+        loop.loopVars.begin(), loop.loopVars.end());
+      if (!loop.stopExpr || variables.empty() == loop.initializers.empty()) return false;
       for (const auto* variable : loop.loopVars) {
         const auto* initializer = variable->getInitializer();
         auto value = initializer ? initializer->eval(context) : slang::ConstantValue();
         if (!value.isInteger()) return false;
         context.createLocal(variable, std::move(value));
       }
+      for (const auto* initializer : loop.initializers) {
+        if (initializer->kind != slang::ast::ExpressionKind::Assignment) return false;
+        const auto& assignment = initializer->as<slang::ast::AssignmentExpression>();
+        if (assignment.isCompound() || assignment.isNonBlocking() || assignment.timingControl ||
+            assignment.left().kind != slang::ast::ExpressionKind::NamedValue) return false;
+        const auto& variable = assignment.left().as<slang::ast::NamedValueExpression>().symbol;
+        const auto* scope = variable.getParentScope();
+        if (variable.kind != SymbolKind::Variable || !variable.getType().isIntegral() ||
+            !scope || scope->asSymbol().kind != SymbolKind::StatementBlock ||
+            !scope->asSymbol().name.empty()) return false;
+        auto value = assignment.right().eval(context);
+        if (!value.isInteger()) return false;
+        context.createLocal(&variable, std::move(value));
+        variables.push_back(&variable);
+      }
+      if (writesLoopVariable(loop.body, {variables.begin(), variables.end()})) return false;
       for (size_t turn = 0;; ++turn) {
         const auto more = loop.stopExpr->eval(context);
         if (more.bad() || turn > maxTurns) return false;
         if (!more.isTrue()) return true;
         auto inner = outer;
-        for (const auto* variable : loop.loopVars) {
+        for (const auto* variable : variables) {
           const auto* value = context.findLocal(variable);
           const auto number = value && value->isInteger()
             ? value->integer().as<int64_t>() : std::optional<int64_t>();
@@ -551,10 +572,26 @@ void SNLSVConstructorImpl::createFormalProperties(SNLDesign* design, const Insta
       const auto& around = site.around;
       constexpr bool immediate = std::is_same_v<
           std::remove_cvref_t<decltype(*assertion)>, slang::ast::ImmediateAssertionStatement>;
+      // The end point of a sequence that the block reads is captured like an
+      // assertion, with what the sequence and its clock read: the reader of
+      // the properties gives the net of the read its value.
+      constexpr bool endPoint = std::is_same_v<
+          std::remove_cvref_t<decltype(*assertion)>, EndPointRead>;
+      const auto where = [&] {
+        if constexpr (endPoint) return getSourceRange(*assertion->call);
+        else return getSourceRange(*assertion);
+      };
+      const Statement* self = nullptr;
+      if constexpr (!endPoint) self = assertion;
+      // Shows a visitor the property of a concurrent assertion, or the read.
+      const auto visitRead = [&](auto& reader) {
+        if constexpr (endPoint) assertion->call->visit(reader);
+        else if constexpr (!immediate) assertion->propertySpec.visit(reader);
+      };
       if (!options_.preserveAssertions) {
         reportUnsupportedWarning("ignored_concurrent_assertion",
             "discarding concurrent assertion because preserve_assertions is disabled",
-            getSourceRange(*assertion));
+            where());
         return;
       }
       const auto fail = [&](const std::string& reason) {
@@ -565,21 +602,29 @@ void SNLSVConstructorImpl::createFormalProperties(SNLDesign* design, const Insta
             immediate ? "incomplete_immediate_assertion" : "incomplete_concurrent_assertion",
             std::string(immediate ? "immediate" : "concurrent") +
               " assertion is not fully captured: " + reason,
-            getSourceRange(*assertion));
+            where());
       };
       // A concurrent assertion that cannot be kept at all has no property
       // to report it: it is refused.
       const auto refuse = [&](const std::string& reason) {
         if (immediate) return fail(reason);
-        reportUnsupportedError("Cannot capture concurrent assertion: " + reason,
-            getSourceRange(*assertion));
+        reportUnsupportedError("Cannot capture concurrent assertion: " + reason, where());
       };
+      P property;
+      property.sourceFormat = "systemverilog";
+      std::string labelText;
+      if constexpr (endPoint) {
+        property.kind = P::Kind::Define;
+        if (assertion->call->syntax) property.text = print(*assertion->call->syntax, true);
+        property.text.erase(0, property.text.find_first_not_of(" \t\r\n"));
+        property.text.erase(property.text.find_last_not_of(" \t\r\n") + 1);
+        if (property.text.size() == 0) property.text = "triggered"; // LCOV_EXCL_LINE
+        property.statementText = property.originalText = property.text;
+      } else {
       if (!assertion->syntax) {
         refuse("it has no source text"); // LCOV_EXCL_LINE
         return; // LCOV_EXCL_LINE
       }
-      P property;
-      property.sourceFormat = "systemverilog";
       switch (assertion->assertionKind) {
         case slang::ast::AssertionKind::Assert: property.kind = P::Kind::Assert; break;
         // A restriction limits the traces of a proof like an assumption
@@ -620,7 +665,14 @@ void SNLSVConstructorImpl::createFormalProperties(SNLDesign* design, const Insta
       property.originalText = verbatim(syntax).value_or(print(syntax, false));
       // A macro that expands to several statements is printed with the first.
       if (property.originalText.empty()) property.originalText = property.statementText;
+      if (syntax.label) labelText = std::string(syntax.label->name.valueText());
+      }
       std::vector<SNLBitNet*> data;
+      if constexpr (endPoint) {
+        // The first bit of DATA: the net that the read stands for.
+        property.bindings.push_back({"(" + property.text + ")", "bit", 0, 1, false, false});
+        data.push_back(assertion->net);
+      }
       std::unordered_set<const Symbol*> declarations;
       std::unordered_map<const Symbol*, std::vector<SNLBitNet*>> references;
       const auto declaration = [&](const Symbol& declared) {
@@ -677,7 +729,7 @@ void SNLSVConstructorImpl::createFormalProperties(SNLDesign* design, const Insta
       };
       visitor.declaration = declaration;
       visitor.unsupported = [&](const std::string& reason) {
-        reportUnsupportedError("Cannot capture assertion: " + reason, getSourceRange(*assertion));
+        reportUnsupportedError("Cannot capture assertion: " + reason, where());
       };
       for (const auto* scope = own.getParentScope(); scope && !visitor.globalClocking;
            scope = scope->asSymbol().getHierarchicalParent()) {
@@ -967,7 +1019,7 @@ void SNLSVConstructorImpl::createFormalProperties(SNLDesign* design, const Insta
             }));
           const Statement* place = outermost ? outermost
                                  : site.caller ? site.caller
-                                 : site.instance ? site.instance : assertion;
+                                 : site.instance ? site.instance : self;
           const auto from = place->sourceRange.start();
           visitAssigned(block.getBody(), true, [&](const Expression& target, slang::SourceLocation at) {
             if (clocked || at >= from) target.visit(left);
@@ -1006,7 +1058,7 @@ void SNLSVConstructorImpl::createFormalProperties(SNLDesign* design, const Insta
             else assertion->cond.visit(reader);
           };
           condition(named);
-          if constexpr (!immediate) assertion->propertySpec.visit(kept);
+          visitRead(kept);
           for (const auto* statement : around) {
             if (statement->kind == slang::ast::StatementKind::Conditional) {
               for (const auto& condition : statement->template as<slang::ast::ConditionalStatement>().conditions)
@@ -1025,7 +1077,7 @@ void SNLSVConstructorImpl::createFormalProperties(SNLDesign* design, const Insta
               if (cast.isConstCast) cast.operand().visit(named);
               else self.visitDefault(cast);
             });
-          if constexpr (!immediate) assertion->propertySpec.visit(casts);
+          visitRead(casts);
         }
         if (!reads) return;
         block.getBody().visit(slang::ast::makeVisitor(
@@ -1099,7 +1151,7 @@ void SNLSVConstructorImpl::createFormalProperties(SNLDesign* design, const Insta
       // block and is checked under the conditions that lead to it (IEEE
       // 1800-2017, 16.14.6).
       if (!block.isFromAssertion) context();
-      if (!block.isFromAssertion && !initial) follow();
+      if (!endPoint && !block.isFromAssertion && !initial) follow();
       visitor.reading = Reading::Sampled;
       // Preserve inherited contexts as text and connect their signal references.
       if (const auto* clocking = compilation_->getDefaultClocking(*own.getParentScope())) {
@@ -1125,7 +1177,7 @@ void SNLSVConstructorImpl::createFormalProperties(SNLDesign* design, const Insta
           inferred = inferred || name == "$inferred_clock" || name == "$inferred_disable";
           self.visitDefault(call);
         });
-      assertion->propertySpec.visit(calls);
+      visitRead(calls);
       // A property or a sequence that a clocking block declares has the
       // clocking event of the block (IEEE 1800-2017, 16.16, rule b).
       {
@@ -1137,7 +1189,7 @@ void SNLSVConstructorImpl::createFormalProperties(SNLDesign* design, const Insta
                 holder->asSymbol().template as<slang::ast::ClockingBlockSymbol>().getEvent());
             self.visitDefault(instance);
           });
-        assertion->propertySpec.visit(declared);
+        visitRead(declared);
       }
       // The function can also stand in the default clocking or in the default
       // disable condition of the checker. A checker inside another checker
@@ -1169,7 +1221,8 @@ void SNLSVConstructorImpl::createFormalProperties(SNLDesign* design, const Insta
         if (const auto* disable = compilation_->getDefaultDisable(*outside))
           visitor.visitAs(Reading::AnyTime, *disable);
       }
-      visitor.visit(*assertion);
+      if constexpr (endPoint) visitor.visit(*assertion->call);
+      else visitor.visit(*assertion);
       }
       if (data.empty()) data.push_back(static_cast<SNLBitNet*>(getConstNet(design, false)));
       auto* model = NLDB0::getOrCreateFormalProperty(data.size());
@@ -1179,8 +1232,14 @@ void SNLSVConstructorImpl::createFormalProperties(SNLDesign* design, const Insta
       if (auto counted = constantLoopTurns(around, block)) turns = std::move(*counted);
       for (const auto& turn : turns) {
         NLName name;
-        if (syntax.label) {
-          auto label = std::string(syntax.label->name.valueText());
+        if constexpr (endPoint) {
+          // Named after its net.
+          auto named = assertion->net->getName().getString();
+          while (design->getInstance(NLName(named))) named += "_";
+          name = NLName(named);
+        }
+        if (labelText.size() != 0) {
+          auto label = labelText;
           for (const auto& [variable, value] : turn) label += "_" + std::to_string(value);
           if (isInsideGenerateScope(own) ||
               own.getParentScope()->asSymbol().kind == SymbolKind::CheckerInstanceBody)
@@ -1199,11 +1258,13 @@ void SNLSVConstructorImpl::createFormalProperties(SNLDesign* design, const Insta
           currentReads_.emplace(instance, reads);
         // An assertion of a function stands where the function is called.
         annotateSourceInfo(instance,
-            site.caller ? getSourceRange(*site.caller) : getSourceRange(*assertion));
+            site.caller ? getSourceRange(*site.caller) : where());
         bindLiveASTLink(instance, own);
-        if (liveASTLink_)
-          liveASTLink_->bindAssertion(
+        if (liveASTLink_) {
+          if constexpr (endPoint) liveASTLink_->bindDefinition(instance, *assertion->call);
+          else liveASTLink_->bindAssertion(
             instance, {assertion, site.caller ? site.caller : site.instance, turn});
+        }
       }
     };
     for (const auto& site : found.sites) {
@@ -1238,6 +1299,13 @@ void SNLSVConstructorImpl::createFormalProperties(SNLDesign* design, const Insta
         visitElaboratedNonGenerateMembers(
           held->as<slang::ast::CheckerInstanceSymbol>().body, stated);
       }
+    }
+    // The end points of sequences that the block reads (IEEE 1800-2017,
+    // 17.7.3).
+    for (size_t index = 0; index < endPointReads_.size(); ++index) {
+      const auto read = endPointReads_[index];
+      if (read.design == design && read.block == &block)
+        capture(&read, AssertionSiteVisitor::Site{}, block);
     }
   };
   visitElaboratedNonGenerateMembers(body, collect);
@@ -1301,6 +1369,225 @@ SNLBitNet* SNLSVConstructorImpl::resolveClockNet(SNLDesign* design, const Expres
     return bits.front();
   }
   return nullptr;
+}
+
+// The action blocks of an assertion statement of a checker that assign
+// constants to variables of the checker. The pass statements run when the
+// property is true and the fail statements when it is false. They run in
+// the Reactive region, in the same time step as the end of the attempt
+// (IEEE 1800-2017, 16.14.1); B. Tabbara, message sv-cc 1694 of the committee's public archive
+// (5 January 2004), tells success and failure for each attempt with the time
+// at which it ended. A checker variable may be assigned by a procedural
+// assignment (17.7.1), and 17.3 prints a checker whose output the action
+// blocks of an assertion assign. A property that is one Boolean on one edge
+// of a clock has an attempt at each tick, which ends at that tick on the
+// sampled values. So each variable is a register on that clock: it loads the
+// constant of the pass statements where the Boolean holds and the one of the
+// fail statements where it does not, and keeps its value where the
+// statements that run do not assign it. As a register of a procedure of the
+// checker, it changes after the design (17.7.3).
+// Left as they were: `assume` and `cover`, a property that is more than one
+// Boolean, a disable condition (a disabled attempt runs neither statement,
+// 16.12), a clock that is not one edge, a value that is not a constant, a
+// variable that something else assigns too, statements other than these
+// assignments and messages, and a design with an assertion control task.
+bool SNLSVConstructorImpl::createActionRegisters(
+  SNLDesign* design,
+  const slang::ast::ProceduralBlockSymbol& block,
+  const slang::ast::ConcurrentAssertionStatement& stated) {
+  using slang::ast::AssertionExprKind;
+  using slang::ast::StatementKind;
+  if (stated.assertionKind != slang::ast::AssertionKind::Assert) return false;
+  const auto* scope = block.getParentScope();
+  const auto* checker = scope;
+  while (checker && checker->asSymbol().kind != SymbolKind::CheckerInstanceBody &&
+         checker->asSymbol().kind != SymbolKind::InstanceBody)
+    checker = checker->asSymbol().getParentScope();
+  if (!checker || checker->asSymbol().kind != SymbolKind::CheckerInstanceBody) return false;
+
+  struct Write {
+    const slang::ast::ValueSymbol* variable {nullptr};
+    const Expression* value {nullptr};
+  };
+  std::unordered_set<const slang::ast::AssignmentExpression*> own;
+  const auto collect = [&](const auto& self, const Statement* statement,
+                           std::vector<Write>& writes) -> bool {
+    if (!statement) return true;
+    if (statement->kind == StatementKind::Block) {
+      const auto& held = statement->as<slang::ast::BlockStatement>();
+      return held.blockKind == slang::ast::StatementBlockKind::Sequential &&
+        self(self, &held.body, writes);
+    }
+    if (statement->kind == StatementKind::List) {
+      for (const auto* item : statement->as<slang::ast::StatementList>().list)
+        if (!self(self, item, writes)) return false;
+      return true;
+    }
+    if (statement->kind == StatementKind::ExpressionStatement &&
+        statement->as<slang::ast::ExpressionStatement>().expr.kind ==
+          slang::ast::ExpressionKind::Assignment) {
+      const auto& assignment = statement->as<slang::ast::ExpressionStatement>().expr
+        .as<slang::ast::AssignmentExpression>();
+      if (assignment.isCompound() || assignment.timingControl ||
+          assignment.left().kind != slang::ast::ExpressionKind::NamedValue)
+        return false;
+      const auto& variable = assignment.left().as<slang::ast::NamedValueExpression>().symbol;
+      const auto* holder = variable.getParentScope();
+      if (!holder || holder->asSymbol().kind != SymbolKind::CheckerInstanceBody ||
+          (variable.kind != SymbolKind::FormalArgument && variable.kind != SymbolKind::Variable) ||
+          (variable.kind == SymbolKind::Variable &&
+           variable.as<slang::ast::VariableSymbol>().flags.has(
+             slang::ast::VariableFlags::CheckerFreeVariable)) ||
+          !variable.getType().isIntegral())
+        return false;
+      for (const auto& write : writes)
+        if (write.variable == &variable) return false;
+      writes.push_back({&variable, &assignment.right()});
+      own.insert(&assignment);
+      return true;
+    }
+    return statement->kind == StatementKind::Empty ||
+      isIgnorableSequentialStatementTree(*statement);
+  };
+  std::vector<Write> pass;
+  std::vector<Write> fail;
+  if (!collect(collect, stated.ifTrue, pass) || !collect(collect, stated.ifFalse, fail) ||
+      (pass.empty() && fail.empty()))
+    return false;
+  // An assertion control task can stop the pass or the fail statements, or
+  // the check itself (IEEE 1800-2017, 20.12): with one anywhere in the
+  // design, the statements are not known to run.
+  if (!controlsAssertions_) {
+    static const std::unordered_set<std::string_view> tasks {
+      "$assertcontrol", "$asserton", "$assertoff", "$assertkill", "$assertpasson",
+      "$assertpassoff", "$assertfailon", "$assertfailoff", "$assertnonvacuouson",
+      "$assertvacuousoff"};
+    bool found = false;
+    compilation_->getRoot().visit(slang::ast::makeVisitor(
+      [&](auto& self, const slang::ast::CallExpression& call) {
+        found = found || (call.isSystemCall() && tasks.contains(call.getSubroutineName()));
+        self.visitDefault(call);
+      },
+      // The body of a checker instance is not among its members.
+      [&](auto& self, const slang::ast::CheckerInstanceSymbol& instance) {
+        instance.body.visit(self);
+      },
+      [&](auto& self, const slang::ast::ProceduralCheckerStatement& statement) {
+        for (const auto* instance : statement.instances)
+          if (instance->kind == SymbolKind::CheckerInstance)
+            instance->template as<slang::ast::CheckerInstanceSymbol>().body.visit(self);
+      }));
+    controlsAssertions_ = found;
+  }
+  if (*controlsAssertions_) return false;
+
+  // One Boolean on one edge of a clock, without a disable condition.
+  const slang::ast::AssertionExpr* spec = &stated.propertySpec;
+  const TimingControl* clocking = nullptr;
+  if (spec->kind == AssertionExprKind::Clocking) {
+    const auto& clocked = spec->as<slang::ast::ClockingAssertionExpr>();
+    clocking = &clocked.clocking;
+    spec = &clocked.expr;
+  } else if (const auto* declared = compilation_->getDefaultClocking(*scope);
+             declared && declared->kind == SymbolKind::ClockingBlock) {
+    clocking = &declared->as<slang::ast::ClockingBlockSymbol>().getEvent();
+  }
+  if (!clocking || clocking->kind != slang::ast::TimingControlKind::SignalEvent ||
+      spec->kind != AssertionExprKind::Simple || compilation_->getDefaultDisable(*scope))
+    return false;
+  const auto* event = &clocking->as<slang::ast::SignalEventControl>();
+  if (const auto* inferred = getInferredClockingEvent(*event, scope)) event = inferred;
+  const auto& simple = spec->as<slang::ast::SimpleAssertionExpr>();
+  const bool falls = event->edge == slang::ast::EdgeKind::NegEdge;
+  if (event->iffCondition || (!falls && event->edge != slang::ast::EdgeKind::PosEdge) ||
+      simple.repetition || !simple.expr.type->isIntegral())
+    return false;
+
+  // Nothing else assigns the variables, and each value is a constant.
+  struct Register {
+    std::vector<SNLBitNet*> bits;
+    std::optional<std::vector<char>> pass;
+    std::optional<std::vector<char>> fail;
+  };
+  std::vector<std::pair<const slang::ast::ValueSymbol*, Register>> registers;
+  const auto registerOf = [&](const Write& write) -> Register* {
+    for (auto& [variable, held] : registers)
+      if (variable == write.variable) return &held;
+    auto* net = getLoweredValueSymbolNet(design, *write.variable);
+    auto bits = net ? collectBits(net) : std::vector<SNLBitNet*>{};
+    for (const auto* bit : bits) {
+      const auto terms = bit->getInstTerms();
+      if (std::any_of(terms.begin(), terms.end(), [](const SNLInstTerm* term) {
+            return term->getDirection() != SNLTerm::Direction::Input;
+          }))
+        return nullptr;
+    }
+    if (bits.empty()) return nullptr;
+    return &registers.emplace_back(write.variable, Register{std::move(bits), {}, {}}).second;
+  };
+  const auto constants = [&](const std::vector<Write>& writes, bool passes) {
+    for (const auto& write : writes) {
+      auto* held = registerOf(write);
+      if (!held) return false;
+      auto digits = getConstantDFFInitDigits(*write.value, block, held->bits.size());
+      if (!digits || std::any_of(digits->begin(), digits->end(), [](char digit) {
+            return digit != '0' && digit != '1';
+          }))
+        return false;
+      (passes ? held->pass : held->fail) = std::move(digits);
+    }
+    return true;
+  };
+  if (!constants(pass, true) || !constants(fail, false)) return false;
+  bool shared = false;
+  auto target = slang::ast::makeVisitor(
+    [&](auto&, const slang::ast::NamedValueExpression& named) {
+      for (const auto& [variable, held] : registers) shared = shared || variable == &named.symbol;
+    });
+  checker->asSymbol().visit(slang::ast::makeVisitor(
+    [&](auto& self, const slang::ast::AssignmentExpression& assignment) {
+      if (!own.contains(&assignment)) assignment.left().visit(target);
+      self.visitDefault(assignment);
+    },
+    [&](auto& self, const slang::ast::UnaryExpression& unary) {
+      if (slang::ast::OpInfo::isLValue(unary.op)) unary.operand().visit(target);
+      self.visitDefault(unary);
+    }));
+  if (shared) return false;
+
+  auto* clock = resolveClockNet(design, event->expr);
+  if (!clock) return false;
+  const auto source = getSourceRange(stated);
+  // The Boolean reads sampled values: those before the edge, which a
+  // register loads.
+  auto* const outerClock = std::exchange(sampledValueClock_, clock);
+  const bool outerFalls = std::exchange(sampledValueClockFalls_, falls);
+  const bool outerClocked = std::exchange(inClockedBlock_, true);
+  auto* holds = resolveConditionNet(design, simple.expr, "action", source);
+  sampledValueClock_ = outerClock;
+  sampledValueClockFalls_ = outerFalls;
+  inClockedBlock_ = outerClocked;
+  if (!holds) return false;
+  for (auto& [variable, held] : registers) {
+    for (size_t bit = 0; bit < held.bits.size(); ++bit) {
+      const auto value = [&](const std::optional<std::vector<char>>& digits) -> SNLBitNet* {
+        return digits ? static_cast<SNLBitNet*>(getConstNet(design, (*digits)[bit] == '1'))
+                      : held.bits[bit];
+      };
+      auto* yes = value(held.pass);
+      auto* no = value(held.fail);
+      auto* data = yes;
+      if (yes != no) {
+        data = SNLScalarNet::create(design);
+        createMux2Instance(design, holds, no, yes, data, source);
+      }
+      if (falls) createDFFNInstance(design, clock, data, held.bits[bit], source, &block);
+      else createDFFInstance(design, clock, data, held.bits[bit], source, &block);
+    }
+  }
+  actionRegisters_.insert(&stated);
+  if (liveASTLink_) liveASTLink_->bindActions(stated);
+  return true;
 }
 
 void SNLSVConstructorImpl::createSequentialLogic(SNLDesign* design, const InstanceBodySymbol& body) {
@@ -1944,6 +2231,11 @@ void SNLSVConstructorImpl::createSequentialLogic(SNLDesign* design, const Instan
       continue;
     }
 
+    if (const auto* stated = block.isFromAssertion && options_.preserveAssertions
+          ? unwrapStatement(getBlockBody(block)) : nullptr;
+        stated && stated->kind == slang::ast::StatementKind::ConcurrentAssertion)
+      createActionRegisters(
+        design, block, stated->as<slang::ast::ConcurrentAssertionStatement>());
     if (isIgnorableSequentialStatementTree(getBlockBody(block))) {
       continue;
     }
@@ -2179,9 +2471,13 @@ void SNLSVConstructorImpl::createSequentialLogic(SNLDesign* design, const Instan
         !timing->as<slang::ast::SignalEventControl>().iffCondition)
       sampledValueClock_ = clkNet;
     inClockedBlock_ = true;
+    // A block of a checker on one edge of a clock can read the end point of
+    // a sequence (17.7.3).
+    endPointBlock_ = wait.checker && sampledValueClock_ ? &block : nullptr;
     const auto sampledValueClockGuard = slang::ScopeGuard([&]() {
       sampledValueClock_ = nullptr;
       inClockedBlock_ = false;
+      endPointBlock_ = nullptr;
     });
 
     auto markSequentialBlockLowered = [&]() {

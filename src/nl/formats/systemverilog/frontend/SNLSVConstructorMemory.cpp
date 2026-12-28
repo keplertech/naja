@@ -705,6 +705,17 @@ void SNLSVConstructorImpl::analyzeDFFDeclarationInitializers(SNLDesign* design, 
   // The initial value of an output of a checker is written with the port and
   // is the initial value of a variable (IEEE 1800-2017, 17.2).
   std::unordered_map<const slang::ast::VariableSymbol*, const Expression*> outputInitial;
+  // A variable of a checker of a two-state type without an initial value
+  // starts at 0 (IEEE 1800-2017, 6.8, Table 6-7). For property checking
+  // only, and not for a free variable. A register of a module without a
+  // written start value keeps any start value.
+  std::vector<const slang::ast::VariableSymbol*> zeros;
+  const auto startsAtZero = [&](const slang::ast::VariableSymbol& variable) {
+    return options_.preserveAssertions && isInChecker(variable) &&
+      variable.lifetime == slang::ast::VariableLifetime::Static &&
+      !variable.flags.has(slang::ast::VariableFlags::CheckerFreeVariable) &&
+      variable.getType().isIntegral() && !variable.getType().isFourState();
+  };
   auto collectVariable = [&](const Symbol& sym) {
     if (sym.kind == SymbolKind::FormalArgument &&
         sym.getParentScope()->asSymbol().kind == SymbolKind::CheckerInstanceBody) {
@@ -712,8 +723,14 @@ void SNLSVConstructorImpl::analyzeDFFDeclarationInitializers(SNLDesign* design, 
         sym.getParentScope()->asSymbol().as<slang::ast::CheckerInstanceBodySymbol>();
       if (!checker.parentInstance) return; // LCOV_EXCL_LINE
       for (const auto& connection : checker.parentInstance->getPortConnections()) {
-        if (&connection.formal != &sym || !connection.getOutputInitialExpr()) continue;
+        if (&connection.formal != &sym) continue;
         const auto& output = sym.as<slang::ast::VariableSymbol>();
+        if (!connection.getOutputInitialExpr()) {
+          if (sym.as<slang::ast::FormalArgumentSymbol>().direction ==
+                slang::ast::ArgumentDirection::Out && startsAtZero(output))
+            zeros.push_back(&output);
+          continue;
+        }
         outputInitial.emplace(&output, connection.getOutputInitialExpr());
         variables.push_back(&output);
       }
@@ -723,8 +740,11 @@ void SNLSVConstructorImpl::analyzeDFFDeclarationInitializers(SNLDesign* design, 
       return;
     }
     const auto& variable = sym.as<slang::ast::VariableSymbol>();
-    if (variable.flags.has(slang::ast::VariableFlags::Const) ||
-        !variable.getInitializer()) {
+    if (variable.flags.has(slang::ast::VariableFlags::Const)) {
+      return;
+    }
+    if (!variable.getInitializer()) {
+      if (startsAtZero(variable)) zeros.push_back(&variable);
       return;
     }
     variables.push_back(&variable);
@@ -767,6 +787,11 @@ void SNLSVConstructorImpl::analyzeDFFDeclarationInitializers(SNLDesign* design, 
         bits[bit],
         DFFInitBit{(*digits)[bit], nullptr, variable, false});
     }
+  }
+  for (const auto* variable : zeros) {
+    auto* net = getLoweredValueSymbolNet(design, *variable);
+    if (!net) continue;
+    for (auto* bit : collectBits(net)) dffInitDigitByOutputBit_.emplace(bit, DFFInitBit{'0'});
   }
 }
 

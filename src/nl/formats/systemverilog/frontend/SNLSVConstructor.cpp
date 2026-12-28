@@ -268,6 +268,9 @@ void SNLSVConstructorImpl::construct(const SNLSVConstructor::Paths& paths) {
   moduleBodies_.clear();
   waitingBlocks_.clear();
   checkerNets_.clear();
+  endPointReads_.clear();
+  actionRegisters_.clear();
+  controlsAssertions_.reset();
   currentReads_.clear();
   checkerOutputOffsets_.clear();
   ownSymbolNames_.clear();

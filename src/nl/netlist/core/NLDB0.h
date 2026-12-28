@@ -45,7 +45,10 @@ class NLDB0 {
     /// source text or define a Boolean / temporal execution model. Bindings
     /// connect source symbols to contiguous DATA bit slices, LSB first.
     struct FormalProperty {
-      enum class Kind { Assert = 0, Assume = 1, Cover = 2 };
+      /// Define: no property. The first bit of DATA is a net without a
+      /// driver, and the text is the value that it has: one that only the
+      /// reader of the properties can compute.
+      enum class Kind { Assert = 0, Assume = 1, Cover = 2, Define = 3 };
       enum class TextOrigin { Source = 0, MacroExpansion = 1 };
       struct Binding {
         std::string name;
