@@ -784,11 +784,6 @@ void SNLSVConstructorImpl::createFormalProperties(SNLDesign* design, const Insta
           // A clocking block of an interface port has its signals as ports
           // of the module (25.5).
           const bool behindPort = isBehindInterfacePort(design, clocking);
-          if (!isDeclaredInModule(clocking, body) && !behindPort) {
-            // Its signal is a name of the other module (IEEE 1800-2017, 14.7).
-            fail("signal of a clocking block of another module: " + std::string(value.name));
-            return;
-          }
           visitor.clocking(clocking);
           const auto skew = sampled.inputSkew.hasValue()
             ? sampled.inputSkew : clocking.getDefaultInputSkew();
@@ -802,13 +797,16 @@ void SNLSVConstructorImpl::createFormalProperties(SNLDesign* design, const Insta
             return;
           }
           if (signal && !behindPort && getWaitFailure(*signal, body)) {
-            // What it samples can be a signal of an instance below (14.5):
-            // the bits come up through the instance, as for a path that the
+            // What it samples can be a signal of an instance below (14.5),
+            // and the block itself one of another module (14.7 and 23.6):
+            // the bits come through the instance, as for a path that the
             // property reads itself.
             bool reached = true;
             auto paths = slang::ast::makeVisitor(
-              [&](auto&, const slang::ast::HierarchicalValueExpression& read) {
+              [&](auto&, const slang::ast::ValueExpressionBase& read) {
                 if (!reached || isDeclaredInModule(read.symbol, body) ||
+                    (read.symbol.kind != SymbolKind::Variable &&
+                     read.symbol.kind != SymbolKind::Net) ||
                     getLoweredValueSymbolNet(design, read.symbol)) return;
                 const auto below = getFormalReferenceBits(design, body, read.symbol, true);
                 const auto width = getReferenceWidth(read.symbol.getType());
@@ -2349,10 +2347,20 @@ void SNLSVConstructorImpl::createSequentialLogic(SNLDesign* design, const Instan
       if (conditionalList) conditionalLists_.emplace_back(wait.registers, blockSourceRange);
       if (wait.clocking) clockingBlocks_[design].waits.push_back(std::move(wait));
     });
-    if (wait.clocking && !isDeclaredInModule(*wait.clocking, body)) {
-      reportUnsupportedError("Unsupported event control: the name of a clocking block of "
-        "another module", blockSourceRange);
-      continue;
+    if (wait.clocking && !isBehindInterfacePort(design, *wait.clocking)) {
+      // The block can be one of another module (IEEE 1800-2017, 14.10 and
+      // 23.6): the signals of its event come to this module as a path that
+      // the design reads does.
+      bool reached = true;
+      if (const auto edge = getClockingEdge(*wait.clocking))
+        for (const auto* read : {edge->clock, edge->condition})
+          if (read)
+            reached = createDesignReferences(design, body, *read, blockSourceRange) && reached;
+      if (!reached) {
+        reportUnsupportedError("Unsupported event control: the name of a clocking block whose "
+          "event this module cannot reach", blockSourceRange);
+        continue;
+      }
     }
     if (wait.clocking && !conditions.empty()) {
       // IEEE 1800-2017, 14.13 and 9.4.2.3: the condition is read as the
@@ -2364,9 +2372,6 @@ void SNLSVConstructorImpl::createSequentialLogic(SNLDesign* design, const Instan
     }
     if (wait.clocking) {
       const char* failure = wait.checker ? nullptr : getWaitFailure(*stmt, body);
-      if (const auto edge = getClockingEdge(*wait.clocking))
-        for (const auto* read : {edge->clock, edge->condition})
-          if (read && !failure) failure = getWaitFailure(*read, body);
       if (failure) {
         reportUnsupportedError(
           std::string("Unsupported block that waits for a clocking block: it has ") + failure,

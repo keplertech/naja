@@ -4304,6 +4304,18 @@ class SNLSVConstructorImpl {
       SNLDesign* design,
       const slang::ast::HierarchicalValueExpression& value,
       const std::optional<slang::SourceRange>& range);
+    SNLNet* createDesignReference(
+      SNLDesign* design,
+      const slang::ast::ValueSymbol& symbol,
+      const std::optional<slang::SourceRange>& range);
+    // Makes a net in this module for each signal of another module that
+    // `expr` reads, as for a path that the design reads (IEEE 1800-2017,
+    // 23.6). False when one of them cannot be reached.
+    bool createDesignReferences(
+      SNLDesign* design,
+      const InstanceBodySymbol& body,
+      const Expression& expr,
+      const std::optional<slang::SourceRange>& range);
     void connectDesignReferences(SNLDesign* design, const InstanceBodySymbol& body);
     // The connection of an output port that is a variable is a continuous
     // assignment from the port to the signal outside (IEEE 1800-2017, 23.3.3
@@ -4470,7 +4482,6 @@ class SNLSVConstructorImpl {
     // The same for all modules, for checkClockingBlocks(), with the conditions
     // of the clocking events and the variables of the checkers.
     std::vector<ClockingBlockSample> clockingSamples_ {};
-    std::vector<std::pair<const SNLBitNet*, std::optional<slang::SourceRange>>> clockingClocks_ {};
     std::unordered_set<const SNLInstance*> waitingRegisters_ {};
     std::unordered_set<const SNLBitNet*> clockingConditions_ {};
     // With assertions: the modules, and the blocks that wait for a clocking

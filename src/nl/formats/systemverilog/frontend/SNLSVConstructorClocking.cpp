@@ -45,12 +45,27 @@ struct ClockSource {
   bool operator==(const ClockSource&) const = default;
 };
 
-ClockSource getClockSource(const SNLBitNet* net) {
+// With `throughModules`, a module that hands the signal of one of its inputs
+// to an output is passed, as for a path that a module above reads (IEEE
+// 1800-2017, 23.6): the signal is the one beside the instance.
+ClockSource getClockSource(const SNLBitNet* net, bool throughModules = false) {
   ClockSource source {net};
   std::unordered_set<const SNLBitNet*> seen;
   while (source.net && seen.insert(source.net).second) {
     const auto* driver = getDrivingTerm(source.net);
     const auto* model = driver ? driver->getInstance()->getModel() : nullptr;
+    if (throughModules && model && !model->isPrimitive()) {
+      const auto inside = getClockSource(driver->getBitTerm()->getNet(), true);
+      const SNLNet* outside = nullptr;
+      if (inside.net)
+        for (auto* term : inside.net->getBitTerms())
+          if (term->getDirection() == SNLTerm::Direction::Input)
+            outside = driver->getInstance()->getInstTerm(term)->getNet();
+      if (!outside) break;
+      source.rising = source.rising == inside.rising;
+      source.net = static_cast<const SNLBitNet*>(outside);
+      continue;
+    }
     const bool inverter = model && Modeling::isInv(model);
     if (!model || (!inverter && !NLDB0::isAssign(model))) break;
     source.rising = source.rising != inverter;
@@ -80,10 +95,10 @@ SNLInstTerm* getTermOfRole(const SNLInstance* instance, Role role) {
   return nullptr;
 }
 
-ClockSource getRegisterClock(const SNLInstance* instance) {
+ClockSource getRegisterClock(const SNLInstance* instance, bool throughModules = false) {
   const auto* clock = getTermOfRole(instance, Role::Clock);
   if (!clock || !clock->getNet()) return {};
-  auto source = getClockSource(clock->getNet());
+  auto source = getClockSource(clock->getNet(), throughModules);
   if (NLDB0::isDFFN(instance->getModel())) source.rising = !source.rising;
   return source;
 }
@@ -553,8 +568,9 @@ const char* SNLSVConstructorImpl::getWaitFailure(
   expr.visit(slang::ast::makeVisitor(
     [&](auto&, const slang::ast::ValueExpressionBase& value) {
       const auto& symbol = value.symbol;
-      if ((symbol.kind != SymbolKind::Variable && symbol.kind != SymbolKind::Net &&
-           symbol.kind != SymbolKind::ClockVar) ||
+      // A signal of a clocking block of another module has its register in
+      // the module that reads it: see createClockingBlockRegisters().
+      if ((symbol.kind != SymbolKind::Variable && symbol.kind != SymbolKind::Net) ||
           (value.kind == slang::ast::ExpressionKind::HierarchicalValue &&
            value.as<slang::ast::HierarchicalValueExpression>().ref.isViaIfacePort())) {
         return;
@@ -648,17 +664,22 @@ void SNLSVConstructorImpl::createClockingBlockRegisters(
       continue;
     }
     const auto edge = getClockingEdge(clocking);
-    if (!edge || !isDeclaredInModule(clocking, body)) {
-      refuse(edge ? "its clocking block belongs to another module"
-                  : "its clocking block is not on one edge of a signal");
+    if (!edge) {
+      refuse("its clocking block is not on one edge of a signal");
       continue;
     }
     const auto* signal = value->getInitializer();
-    const char* failure = nullptr;
-    for (const auto* read : {signal, edge->clock, edge->condition})
-      if (read && !failure) failure = getWaitFailure(*read, body);
-    if (failure) {
-      refuse(std::string("its clocking block reads ") + failure);
+    // The block can be one of another module, read by its path (14.7 and
+    // 23.6), and its signal a path into another module (14.5): what the block
+    // reads comes to this module as a path that the design reads does. A
+    // block of an interface port has its signals as ports of the module
+    // (14.9 and 25.5).
+    bool reached = true;
+    if (!isBehindInterfacePort(design, clocking))
+      for (const auto* read : {signal, edge->clock, edge->condition})
+        if (read) reached = createDesignReferences(design, body, *read, sourceRange) && reached;
+    if (!reached) {
+      refuse("its clocking block reads a signal that this module cannot reach");
       continue;
     }
     if (signal && slang::ast::ValueExpressionBase::isKind(signal->kind))
@@ -690,6 +711,7 @@ void SNLSVConstructorImpl::createClockingBlockRegisters(
 void SNLSVConstructorImpl::orderClockingBlocks(
   SNLDesign* design, const InstanceBodySymbol& body) {
   createClockingBlockRegisters(design, body);
+  connectDesignReferences(design, body);
   // The variables of the checkers of the module, for checkClockingBlocks().
   // Without assertions there are no checkers.
   const auto collect = [&](const Symbol& symbol) {
@@ -740,8 +762,6 @@ void SNLSVConstructorImpl::orderClockingBlocks(
   // (17.5): what their logic gives before the edge.
   for (const auto& wait : blocks.waits)
     if (!wait.checker) waitingRegisters_.insert(wait.registers.begin(), wait.registers.end());
-  for (const auto& sampled : blocks.sampled)
-    clockingClocks_.emplace_back(sampled.clock, getSourceRange(*sampled.value));
   // The netlist has no delays: a signal that a delay holds back has its old
   // value when a block that waits for a clocking block runs (9.4.1, 9.4.5 and
   // 10.3.3).
@@ -776,7 +796,6 @@ void SNLSVConstructorImpl::orderClockingBlocks(
     const auto edge = getClockingEdge(*wait.clocking);
     if (wait.registers.size() == 0 || !edge) continue;
     const auto* clockTerm = getTermOfRole(wait.registers.front(), Role::Clock);
-    if (clockTerm) clockingClocks_.emplace_back(clockTerm->getNet(), wait.sourceRange);
     const auto sameEvent = [&](const slang::ast::ClockingBlockSymbol& clocking) {
       const auto other = getClockingEdge(clocking);
       return &clocking == wait.clocking ||
@@ -864,7 +883,7 @@ void SNLSVConstructorImpl::orderClockingBlocks(
       if (isLogic(model) && declared.contains(net) && followsSample(net))
         return fail("a signal that follows one of a clocking block", net);
       if (isRegister(model)) {
-        if (!marked && getRegisterClock(instance) != source)
+        if (!marked && getRegisterClock(instance, true) != source)
           return fail("a register of another clock", net);
         if (waitingRegisters_.contains(instance)) {
           // 4.7: the order of two processes is open, and `=` writes at once.
@@ -929,7 +948,7 @@ void SNLSVConstructorImpl::orderClockingBlocks(
     }
     for (auto* instance : wait.registers) {
       if (failure.size() != 0) break;
-      source = getRegisterClock(instance);
+      source = getRegisterClock(instance, true);
       const auto* enable = getTermOfRole(instance, Role::Enable);
       std::vector<std::pair<SNLInstTerm*, SNLBitNet*>> connections;
       for (auto* term : instance->getInstTerms()) {
@@ -984,8 +1003,9 @@ void SNLSVConstructorImpl::checkClockingBlocks() {
     return false;
   };
 
-  // Only a clock that comes from a signal of its own, and not from logic, such
-  // as a gate for the clock: that form is left out.
+  // A clock that logic makes, such as a gate for the clock, can have both of
+  // its edges in one time step: the logic follows the clock, and then what the
+  // registers of that edge give it (IEEE 1800-2017, 4.4.2.2 and 4.4.2.4).
   Nets passed;
   const std::function<bool(const SNLBitNet*)> isMadeByLogic = [&](const SNLBitNet* clock) {
     const auto* net = getClockSource(clock).net;
@@ -1000,14 +1020,6 @@ void SNLSVConstructorImpl::checkClockingBlocks() {
         if (isMadeByLogic(instance->getInstTerm(term)->getNet())) return true;
     return false;
   };
-  for (const auto& [clock, sourceRange] : clockingClocks_) {
-    passed.clear();
-    if (isMadeByLogic(clock)) {
-      reportUnsupportedError("Unsupported clocking block that the design reads or waits for: "
-        "logic makes its clock", sourceRange);
-    }
-  }
-
   for (const auto& sampled : clockingSamples_) {
     const auto refuse = [&](const std::string& reason) {
       reportUnsupportedError("Unsupported clocking block signal '" +
@@ -1024,9 +1036,12 @@ void SNLSVConstructorImpl::checkClockingBlocks() {
     // 14.13: a process that runs at the clocking event without waiting for the
     // clocking block reads the old or the new value, and no one value is
     // right. So does one on another clock that can run in the same time step
-    // (4.7). The other edge of the clock comes in another time step.
-    auto otherEdge = getClockSource(sampled.clock);
+    // (4.7). The other edge of the clock comes in another time step, unless
+    // logic makes the clock.
+    auto otherEdge = getClockSource(sampled.clock, true);
     otherEdge.rising = !otherEdge.rising;
+    passed.clear();
+    const bool bothEdges = isMadeByLogic(sampled.clock);
     const char* reader = nullptr;
     const auto readBy = [&](const char* what) { if (!reader) reader = what; };
     // Follows `nets` through the logic of their module and through the modules
@@ -1059,10 +1074,11 @@ void SNLSVConstructorImpl::checkClockingBlocks() {
               const auto& [events, atEvent, anyTime, atEachChange] = reads->second;
               if (!atEachChange && (atEvent.contains(net) || anyTime.contains(net)) &&
                   !std::all_of(events.begin(), events.end(), [&](const auto& event) {
-                    auto source = getClockSource(event.first);
+                    auto source = getClockSource(event.first, true);
                     if (event.second == slang::ast::EdgeKind::NegEdge)
                       source.rising = !source.rising;
-                    return source == otherEdge && event.second != slang::ast::EdgeKind::None &&
+                    return !bothEdges && source == otherEdge &&
+                      event.second != slang::ast::EdgeKind::None &&
                       event.second != slang::ast::EdgeKind::BothEdges;
                   })) {
                 readBy("an assertion that reads its current value at a clock edge");
@@ -1075,10 +1091,11 @@ void SNLSVConstructorImpl::checkClockingBlocks() {
               readBy("a latch or a memory");
             } else if (Modeling::getTermRole(term->getBitTerm()) == Role::Clock) {
               readBy("the clock of a register");
-            } else if (getRegisterClock(instance) != otherEdge &&
+            } else if ((bothEdges || getRegisterClock(instance, true) != otherEdge) &&
                        (!drives(instance, held) ||
                         Modeling::getTermRole(term->getBitTerm()) != Role::DataInput)) {
               readBy(drives(instance, checkerNets_) ? "a register of a checker"
+                : bothEdges ? "a register, and logic makes the clock of the clocking block"
                 : instance->getDesign() != otherEdge.net->getDesign()
                   ? "a register of another module"
                   : "a register that is not on the other edge of its clock");

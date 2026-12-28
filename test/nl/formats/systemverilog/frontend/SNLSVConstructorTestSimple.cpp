@@ -34876,10 +34876,8 @@ endmodule
       {"assign q = cb.clk;", "follow the same signal"},
       {"logic half; always_ff @(posedge clk) half <= !half; clocking cx @(posedge half); input clk; "
        "endclocking assign q = cx.clk;", "follow the same signal"},
-      {"assign none = clk & en; clocking cx @(posedge none); input v; endclocking assign w = cx.v;",
-       "logic makes its clock"},
-      {"assign none = clk & en; clocking cx @(posedge none); endclocking always @(cx) q <= 1'b1;",
-       "logic makes its clock"},
+      {"assign none = clk & en; clocking cx @(posedge none); input v; endclocking "
+       "always_ff @(negedge none) w <= cx.v;", "logic makes the clock of the clocking block"},
       // Clocks that change after the registers of the design.
       {"always @(cb) none <= !none; always_ff @(posedge none) q <= one;",
        "Unsupported clock or latch enable 'none'"},
@@ -34893,6 +34891,29 @@ endmodule
                         head + "  " + refused[i].first + "\nendmodule\n"),
         {refused[i].second});
   }
+
+  // A clock that logic makes: the register of the signal is on that clock, and
+  // a block can wait for the clocking block.
+  auto* gatedLibrary = NLLibrary::create(library_->getDB(), NLName("GATED"));
+  SNLSVConstructor(gatedLibrary).construct(writeSVTestFile("clocking_blocks_gated", head + R"(
+  assign none = clk & en;
+  clocking cx @(posedge none); input v; endclocking
+  assign w = cx.v;
+  always @(cx) q <= 1'b1;
+endmodule
+)"));
+  auto* gated = gatedLibrary->getSNLDesign(NLName("top"));
+  ASSERT_NE(nullptr, gated);
+  auto* sampled = getSourceThroughAssigns(gated->getBusNet(NLName("w"))->getBit(0));
+  ASSERT_NE(nullptr, sampled);
+  auto* gate = pinNet(sampled, SNLDesignModeling::SNLTermRole::Clock);
+  ASSERT_NE(nullptr, gate);
+  const SNLInstance* gating = nullptr;
+  for (auto* pin : gate->getInstTerms())
+    if (pin->getDirection() == SNLTerm::Direction::Output) gating = pin->getInstance();
+  ASSERT_NE(nullptr, gating);
+  EXPECT_TRUE(gating->getModel()->isPrimitive());
+  EXPECT_FALSE(SNLDesignModeling::isSequential(gating->getModel()));
 }
 
 TEST_F(SNLSVConstructorTestSimple, WhatACheckerMakesChangesAfterTheDesign) {
@@ -34996,6 +35017,9 @@ module top(input logic clk, en, rst, a, b, output logic q, r, w);
       "always @(cb) q <= c;",
       "always_latch if (clk) n = one; always @(cb) q <= n;",
       "logic m [2]; always_ff @(posedge clk) m[a] <= b; always @(cb) q <= m[a];",
+      // A clocking block of another module, and one that samples a path.
+      "always @(far.cb) q <= one;",
+      "clocking path @(posedge clk); input y = deep.y; endclocking assign q = path.y;",
       // Latches of a checker.
       "keep k(one, low, q);",
       "keep k(one, b, q);",
@@ -35025,9 +35049,6 @@ module top(input logic clk, en, rst, a, b, output logic q, r, w);
       {"always @(cb) begin static logic s = 1; q <= s & one; end",
        "a static variable with an initial value"},
       {"always @(cb) q <= deep.y;", "it has a path to a signal of another module"},
-      {"always @(far.cb) q <= one;", "the name of a clocking block of another module"},
-      {"clocking path @(posedge clk); input y = deep.y; endclocking assign q = path.y;",
-       "its clocking block reads a path to a signal of another module"},
       {"assign q = early.a;", "its input skew is not #1step"},
       {"always_ff @(posedge clk) out.w <= one;", "drives it through the clocking block"},
       {"wire #1 slow = one; always @(cb) q <= slow;", "a signal that a delay holds back"},
@@ -49764,4 +49785,100 @@ endmodule
     svPath,
     {"Unsupported initial block in module 'check_control_task'",
      "unsupported system task '$assertcontrol' in configuration-check initial block"});
+}
+
+TEST_F(SNLSVConstructorTestSimple, ClockingBlocksOfOtherModules) {
+  // A clocking block is read from another module by its path (IEEE 1800-2017,
+  // 14.7 and 23.6) or through an interface port (14.9 and 25.5), and its
+  // signal can be a path (14.5). The register of a signal is in the module
+  // that reads it: the clock and the signal come to it through the instance.
+  const std::string head = R"(
+package pick;
+  function automatic logic same(logic x); return x; endfunction
+endpackage
+interface lines(input logic clk);
+  logic req;
+  clocking cb @(posedge clk); input req; endclocking
+  modport tb(clocking cb);
+endinterface
+module holder(input logic clk, a);
+  logic kept;
+  always_ff @(posedge clk) kept <= a;
+  clocking cb @(posedge clk); input a; endclocking
+endmodule
+module user(lines.tb b, output logic z, y);
+  assign z = b.cb.req;
+  always @(b.cb) y <= b.cb.req;
+endmodule
+module top(input logic clk, a, output logic q, r, s, t, z, y, v);
+  holder far(clk, a);
+  lines wires(clk);
+  assign wires.req = a;
+  user u(wires, z, y);
+  clocking path @(posedge clk); input kept = far.kept; endclocking
+  // A function of a package reads no signal of another module.
+  clocking made @(posedge clk); input both = pick::same(a); endclocking
+  assign v = made.both;
+)";
+  for (const bool assertions : {false, true}) {
+    auto* library =
+      NLLibrary::create(library_->getDB(), NLName(assertions ? "PATHS_KEPT" : "PATHS"));
+    SNLSVConstructor::ConstructOptions options;
+    options.preserveAssertions = assertions;
+    SNLSVConstructor(library).construct(
+      writeSVTestFile("clocking_blocks_paths_" + std::to_string(assertions), head + R"(
+  assign q = far.cb.a;
+  assign r = path.kept;
+  always @(far.cb) s <= far.cb.a;
+  // Through the module, the clock is the one of this register: its other edge
+  // comes in another time step.
+  always_ff @(negedge clk) t <= far.cb.a;
+endmodule
+)"), options);
+    auto* top = library->getSNLDesign(NLName("top"));
+    ASSERT_NE(nullptr, top);
+    // The register is one of `top`, and `holder` hands it the signal and the
+    // clock.
+    auto* held = getSourceThroughAssigns(top->getScalarNet(NLName("q")));
+    ASSERT_NE(nullptr, held);
+    const SNLInstance* sampler = nullptr;
+    for (auto* pin : held->getInstTerms())
+      if (pin->getDirection() == SNLTerm::Direction::Output) sampler = pin->getInstance();
+    ASSERT_NE(nullptr, sampler);
+    EXPECT_TRUE(SNLDesignModeling::isSequential(sampler->getModel()));
+    auto* holder = library->getSNLDesign(NLName("holder"));
+    ASSERT_NE(nullptr, holder);
+    EXPECT_NE(nullptr, holder->getScalarTerm(NLName("a_formal_ref")));
+    EXPECT_NE(nullptr, holder->getScalarTerm(NLName("clk_formal_ref")));
+    EXPECT_NE(nullptr, holder->getScalarTerm(NLName("kept_formal_ref")));
+  }
+
+  const std::pair<const char*, const char*> refused[] = {
+      // The edge of the clocking block itself (14.13).
+      {"always_ff @(posedge clk) t <= far.cb.a;", "a register that is not on the other edge"},
+      // The statements of a block that waits.
+      {"always @(far.cb) s <= far.kept;", "it has a path to a signal of another module"}};
+  for (size_t i = 0; i < std::size(refused); ++i) {
+    auto* library = NLLibrary::create(library_->getDB(), NLName("REFUSED" + std::to_string(i)));
+    SNLSVConstructor refusing(library);
+    expectUnsupportedConstruct(refusing,
+        writeSVTestFile("clocking_blocks_paths_refused_" + std::to_string(i),
+                        head + "  " + refused[i].first + "\nendmodule\n"),
+        {refused[i].second});
+  }
+
+  // A clocking block of the module above is not reached by the design.
+  auto* aboveLibrary = NLLibrary::create(library_->getDB(), NLName("ABOVE"));
+  SNLSVConstructor above(aboveLibrary);
+  expectUnsupportedConstruct(above,
+      writeSVTestFile("clocking_blocks_paths_above", R"(
+module leaf(input logic clk, output logic q);
+  assign q = top.cb.a;
+endmodule
+module top(input logic clk, a, output logic q);
+  clocking cb @(posedge clk); input a; endclocking
+  leaf u(clk, q);
+endmodule
+)"),
+      {"its clocking block reads a signal that this module cannot reach"});
 }

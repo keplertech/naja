@@ -260,7 +260,6 @@ void SNLSVConstructorImpl::construct(const SNLSVConstructor::Paths& paths) {
   eventControlReads_.clear();
   clockingBlocks_.clear();
   clockingSamples_.clear();
-  clockingClocks_.clear();
   waitingRegisters_.clear();
   conditionedRegisters_.clear();
   conditionalLists_.clear();
@@ -1303,9 +1302,15 @@ SNLNet* SNLSVConstructorImpl::createDesignReference(
   SNLDesign* design,
   const slang::ast::HierarchicalValueExpression& value,
   const std::optional<slang::SourceRange>& range) {
-  const auto& symbol = value.symbol;
+  return value.ref.isViaIfacePort() ? nullptr : createDesignReference(design, value.symbol, range);
+}
+
+SNLNet* SNLSVConstructorImpl::createDesignReference(
+  SNLDesign* design,
+  const slang::ast::ValueSymbol& symbol,
+  const std::optional<slang::SourceRange>& range) {
   const auto built = builtFrom_.find(design);
-  if (built == builtFrom_.end() || value.ref.isViaIfacePort() ||
+  if (built == builtFrom_.end() ||
       (symbol.kind != SymbolKind::Variable && symbol.kind != SymbolKind::Net) ||
       isDeclaredInModule(symbol, *built->second))
     return nullptr;
@@ -1334,6 +1339,38 @@ SNLNet* SNLSVConstructorImpl::createDesignReference(
   setLoweredValueSymbolNet(design, symbol, net);
   designReferences_.push_back({design, &symbol, net, range});
   return net;
+}
+
+bool SNLSVConstructorImpl::createDesignReferences(
+  SNLDesign* design,
+  const InstanceBodySymbol& body,
+  const Expression& expr,
+  const std::optional<slang::SourceRange>& range) {
+  bool reached = true;
+  expr.visit(slang::ast::makeVisitor(
+    [&](auto&, const slang::ast::ValueExpressionBase& read) {
+      const auto& symbol = read.symbol;
+      if ((symbol.kind != SymbolKind::Variable && symbol.kind != SymbolKind::Net) ||
+          (read.kind == slang::ast::ExpressionKind::HierarchicalValue &&
+           read.as<slang::ast::HierarchicalValueExpression>().ref.isViaIfacePort()) ||
+          isDeclaredInModule(symbol, body) || getLoweredValueSymbolNet(design, symbol)) {
+        return;
+      }
+      reached = createDesignReference(design, symbol, range) && reached;
+    },
+    [&](auto& self, const slang::ast::CallExpression& call) {
+      // What a function of another module reads is not followed. A function
+      // of a package reads no signal of a module.
+      if (!call.isSystemCall()) {
+        const auto& called = *std::get<0>(call.subroutine);
+        const auto* scope = called.getParentScope();
+        while (scope && scope->asSymbol().kind != SymbolKind::InstanceBody)
+          scope = scope->asSymbol().getParentScope();
+        if (scope && !isDeclaredInModule(called, body)) reached = false;
+      }
+      self.visitDefault(call);
+    }));
+  return reached;
 }
 
 void SNLSVConstructorImpl::connectDesignReferences(
