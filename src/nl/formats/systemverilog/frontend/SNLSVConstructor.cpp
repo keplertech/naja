@@ -1056,6 +1056,8 @@ SNLDesign* SNLSVConstructorImpl::buildDesign(const InstanceBodySymbol& body, boo
   maybeWriteSVPerfReportSnapshot();
 #endif
   directOpenInterfaceTerms(design);
+  connectDesignReferences(design, body);
+  separateVariableOutputPorts(design);
   validateLoweringCoverage(
     design, body, defName, LoweringCoverageScope::ModuleBody);
   orderClockingBlocks(design, body);
@@ -1256,9 +1258,112 @@ SNLNet* SNLSVConstructorImpl::resolveExpressionNet(SNLDesign* design, const Expr
     if (symbol.kind == SymbolKind::ClockVar)
       return createClockingBlockValue(
         design, symbol.as<slang::ast::ClockVarSymbol>(), getSourceRange(expr));
+    if (current->kind == slang::ast::ExpressionKind::HierarchicalValue)
+      if (auto* elsewhere = createDesignReference(
+            design, current->as<slang::ast::HierarchicalValueExpression>(),
+            getSourceRange(expr)))
+        return elsewhere;
     return createLoweredValueSymbolNet(design, symbol);
   }
   return nullptr;
+}
+
+void SNLSVConstructorImpl::separateVariableOutputPorts(SNLDesign* design) {
+  std::vector<SNLInstTerm*> pins;
+  for (auto* instance : design->getInstances()) {
+    const auto built = builtFrom_.find(instance->getModel());
+    if (built == builtFrom_.end()) continue;
+    for (auto* pin : instance->getInstTerms()) {
+      auto* outside = pin->getNet();
+      if (!outside || pin->getDirection() != SNLTerm::Direction::Output) continue;
+      bool shared = false;
+      for (auto* other : outside->getInstTerms())
+        shared = shared ||
+          (other != pin && other->getDirection() == SNLTerm::Direction::Output);
+      for (auto* term : outside->getBitTerms())
+        shared = shared || term->getDirection() == SNLTerm::Direction::Input;
+      if (!shared) continue;
+      const SNLTerm* port = pin->getBitTerm();
+      if (const auto* bit = dynamic_cast<const SNLBusTermBit*>(port)) port = bit->getBus();
+      const auto* symbol = built->second->findPort(port->getName().getString());
+      if (!symbol || symbol->kind != SymbolKind::Port) continue;
+      const auto* inside = symbol->as<slang::ast::PortSymbol>().internalSymbol;
+      if (inside && inside->kind == SymbolKind::Variable) pins.push_back(pin);
+    }
+  }
+  for (auto* pin : pins) {
+    auto* outside = pin->getNet();
+    auto* own = SNLScalarNet::create(design);
+    pin->setNet(own);
+    createAssignInstance(design, own, outside);
+  }
+}
+
+SNLNet* SNLSVConstructorImpl::createDesignReference(
+  SNLDesign* design,
+  const slang::ast::HierarchicalValueExpression& value,
+  const std::optional<slang::SourceRange>& range) {
+  const auto& symbol = value.symbol;
+  const auto built = builtFrom_.find(design);
+  if (built == builtFrom_.end() || value.ref.isViaIfacePort() ||
+      (symbol.kind != SymbolKind::Variable && symbol.kind != SymbolKind::Net) ||
+      isDeclaredInModule(symbol, *built->second))
+    return nullptr;
+  // Only a signal of an instance below this module is reached from it.
+  bool below = false;
+  for (const auto* scope = symbol.getParentScope(); scope && !below;) {
+    const auto& owner = scope->asSymbol();
+    if (owner.kind != SymbolKind::InstanceBody) {
+      scope = owner.getParentScope();
+      continue;
+    }
+    below = &owner == built->second;
+    const auto* instance = owner.as<InstanceBodySymbol>().parentInstance;
+    scope = instance ? instance->getParentScope() : nullptr;
+  }
+  if (!below) {
+    reportUnsupportedError(
+      "a path to a signal of a module that is not below this one: " +
+        symbol.getHierarchicalPath(), range);
+    return nullptr;
+  }
+  auto name = sanitizeName(symbol.getHierarchicalPath()) + "_design_ref";
+  while (design->getNet(NLName(name))) name += "_";
+  auto* net = getOrCreateNet(design, name, symbol.getType());
+  if (!net) return nullptr;
+  setLoweredValueSymbolNet(design, symbol, net);
+  designReferences_.push_back({design, &symbol, net, range});
+  return net;
+}
+
+void SNLSVConstructorImpl::connectDesignReferences(
+  SNLDesign* design, const InstanceBodySymbol& body) {
+  for (size_t i = 0; i < designReferences_.size(); ++i) {
+    const auto reference = designReferences_[i];
+    if (reference.design != design) continue;
+    const auto own = collectBits(reference.net);
+    // A module that assigns to the signal drives it. Any other one reads it.
+    size_t driven = 0;
+    for (auto* bit : own) driven += bit->isConstant() || hasOutputInstTermDriver(bit) ? 1 : 0;
+    const bool write = driven != 0;
+    std::vector<SNLBitNet*> bits;
+    if (driven == 0 || driven == own.size())
+      bits = getFormalReferenceBits(design, body, *reference.value, true, write);
+    if (own.empty() || bits.size() != own.size()) {
+      reportUnsupportedError(
+        std::string("a path to a signal of an instance, which cannot be ") +
+          (write ? "driven" : "read") + " from this module: " +
+          reference.value->getHierarchicalPath(), reference.range);
+      continue;
+    }
+    for (size_t bit = 0; bit < bits.size(); ++bit) {
+      if (write) createAssignInstance(design, own[bit], bits[bit]);
+      else createAssignInstance(design, bits[bit], own[bit]);
+    }
+  }
+  std::erase_if(designReferences_, [&](const DesignReference& reference) {
+    return reference.design == design;
+  });
 }
 
 SNLNet* SNLSVConstructorImpl::createLoweredValueSymbolNet(

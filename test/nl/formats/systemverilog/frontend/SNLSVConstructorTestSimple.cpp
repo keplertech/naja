@@ -49340,6 +49340,145 @@ endmodule
   }
 }
 
+// A path in the code of a module to a signal of an instance below it names
+// that signal (IEEE 1800-2017, 23.6), not one of the module with the same
+// name. What the module reads comes up through an output of each instance on
+// the path, and what it assigns goes down through an input.
+TEST_F(SNLSVConstructorTestSimple, pathToASignalOfAnInstanceBelow) {
+  EXPECT_NO_THROW(SNLSVConstructor(library_).construct(writeSVTestFile("path_above", R"(
+module path_leaf(input logic a, output logic y);
+  logic e, k;
+  logic [1:0] v;
+  assign e = a;
+  assign y = e & k & v[0];
+endmodule
+module path_mid(input logic a, output logic y);
+  path_leaf l(a, y);
+endmodule
+module path_above(input logic a, output logic y, output logic w, output logic z);
+  logic e;
+  path_mid m(a, y);
+  path_leaf n(a, z);
+  assign e = !a;
+  assign w = m.l.e & e;
+  assign m.l.k = 1'b1;
+  assign m.l.v = {a, e};
+endmodule
+)")));
+  auto* leaf = library_->getSNLDesign(NLName("path_leaf"));
+  ASSERT_NE(nullptr, leaf);
+  auto* read = leaf->getScalarTerm(NLName("e_formal_ref"));
+  ASSERT_NE(nullptr, read);
+  EXPECT_EQ(SNLTerm::Direction::Output, read->getDirection());
+  EXPECT_EQ(leaf->getNet(NLName("e")), read->getNet());
+  auto* driven = leaf->getScalarTerm(NLName("k_design_ref"));
+  ASSERT_NE(nullptr, driven);
+  EXPECT_EQ(SNLTerm::Direction::Input, driven->getDirection());
+  EXPECT_EQ(leaf->getNet(NLName("k")), driven->getNet());
+  auto* wide = leaf->getBusTerm(NLName("v_design_ref"));
+  ASSERT_NE(nullptr, wide);
+  EXPECT_EQ(SNLTerm::Direction::Input, wide->getDirection());
+  EXPECT_EQ(2u, wide->getWidth());
+  auto* mid = library_->getSNLDesign(NLName("path_mid"));
+  ASSERT_NE(nullptr, mid);
+  auto* up = mid->getScalarTerm(NLName("e_formal_ref"));
+  ASSERT_NE(nullptr, up);
+  EXPECT_NE(nullptr, mid->getScalarTerm(NLName("k_design_ref")));
+  auto* above = library_->getSNLDesign(NLName("path_above"));
+  ASSERT_NE(nullptr, above);
+  // The `e` of the module itself is another signal.
+  auto* own = above->getNet(NLName("e"));
+  ASSERT_NE(nullptr, own);
+  auto* seen = above->getInstance(NLName("m"))->getInstTerm(up)->getNet();
+  ASSERT_NE(nullptr, seen);
+  EXPECT_NE(own, seen);
+  // The other instance of the leaf leaves these ports open.
+  auto* other = above->getInstance(NLName("n"));
+  ASSERT_NE(nullptr, other);
+  EXPECT_EQ(nullptr, other->getInstTerm(read)->getNet());
+  EXPECT_EQ(nullptr, other->getInstTerm(driven)->getNet());
+
+  // A signal with a driver of its own takes no other one (6.5), and a path
+  // to a signal that is not below the module is not followed.
+  {
+    SNLSVConstructor refusing(library_);
+    expectUnsupportedConstruct(refusing, writeSVTestFile("path_twice", R"(
+module path_twice_leaf(input logic a, output logic y);
+  logic k;
+  assign k = a;
+  assign y = k;
+endmodule
+module path_twice(input logic a, output logic y);
+  path_twice_leaf l(a, y);
+  assign l.k = 1'b1;
+endmodule
+)"), {"a path to a signal of an instance, which cannot be driven from this module"});
+  }
+  {
+    SNLSVConstructor refusing(library_);
+    expectUnsupportedConstruct(refusing, writeSVTestFile("path_up", R"(
+module path_up_leaf(input logic a, output logic y);
+  assign y = a & path_up.held;
+endmodule
+module path_up(input logic a, output logic y);
+  logic held;
+  assign held = !a;
+  path_up_leaf l(a, y);
+endmodule
+)"), {"a path to a signal of a module that is not below this one"});
+  }
+}
+
+// The connection of an output port that is a variable is a continuous
+// assignment from the port to the signal outside (IEEE 1800-2017, 23.3.3 and
+// 23.3.3.2). Where that signal has another driver, the port drives it through
+// an assignment of its own, so that what is inside the instance reads the
+// variable alone. A port that is a net may be merged with the net outside
+// (23.3.3.7) and stays one net with it, and a signal with one driver is
+// connected as it is.
+TEST_F(SNLSVConstructorTestSimple, variableOutputPortsOnASharedSignal) {
+  EXPECT_NO_THROW(SNLSVConstructor(library_).construct(writeSVTestFile("tied", R"(
+module tied_unit(input logic a, output logic y, output wire n);
+  assign y = a;
+  assign n = a;
+endmodule
+module tied(input logic a, input logic b, output logic y, output wire n, output logic z);
+  wire open;
+  tied_unit u0(a, y, n);
+  tied_unit u1(b, y, n);
+  tied_unit u2(a, z, open);
+endmodule
+)")));
+  auto* unit = library_->getSNLDesign(NLName("tied_unit"));
+  auto* top = library_->getSNLDesign(NLName("tied"));
+  ASSERT_NE(nullptr, unit);
+  ASSERT_NE(nullptr, top);
+  auto* y = unit->getScalarTerm(NLName("y"));
+  auto* n = unit->getScalarTerm(NLName("n"));
+  ASSERT_NE(nullptr, y);
+  ASSERT_NE(nullptr, n);
+  for (const char* name : {"u0", "u1"}) {
+    auto* instance = top->getInstance(NLName(name));
+    ASSERT_NE(nullptr, instance) << name;
+    auto* own = instance->getInstTerm(y)->getNet();
+    ASSERT_NE(nullptr, own) << name;
+    EXPECT_NE(top->getNet(NLName("y")), own) << name;
+    // Its own net drives the signal outside through one assignment.
+    size_t readers = 0;
+    for (auto* pin : own->getInstTerms()) {
+      if (pin == instance->getInstTerm(y)) continue;
+      ++readers;
+      EXPECT_TRUE(NLDB0::isAssign(pin->getInstance()->getModel())) << name;
+      EXPECT_EQ(top->getNet(NLName("y")),
+                pin->getInstance()->getInstTerm(NLDB0::getAssignOutput())->getNet()) << name;
+    }
+    EXPECT_EQ(1u, readers) << name;
+    EXPECT_EQ(top->getNet(NLName("n")), instance->getInstTerm(n)->getNet()) << name;
+  }
+  EXPECT_EQ(top->getNet(NLName("z")),
+            top->getInstance(NLName("u2"))->getInstTerm(y)->getNet());
+}
+
 // A latch block with a `case`: the latch is open where a branch assigns it.
 // With assertions kept, an assertion statement in the block builds nothing.
 TEST_F(SNLSVConstructorTestSimple, latchBlockWithACaseAndAnAssertion) {

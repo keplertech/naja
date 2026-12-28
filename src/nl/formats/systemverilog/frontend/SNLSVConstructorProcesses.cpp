@@ -10,7 +10,8 @@ std::vector<SNLBitNet*> SNLSVConstructorImpl::getFormalReferenceBits(
   SNLDesign* design,
   const InstanceBodySymbol& body,
   const slang::ast::ValueSymbol& value,
-  bool byPath) {
+  bool byPath,
+  bool write) {
   // The module that declares the signal, and the instances from it up to
   // this module. The signal is looked for in the module that declares it
   // only: a module above can hold another signal of the same name.
@@ -98,11 +99,23 @@ std::vector<SNLBitNet*> SNLSVConstructorImpl::getFormalReferenceBits(
     auto* lower = instance->getModel();
     auto* upper = instance->getDesign();
     // One output port of the model for the signal, shared by its instances.
-    auto& ports = formalReferencePorts_[{lower, bits}];
+    // For a signal that is driven from above, one input port.
+    auto& ports = (write ? designWritePorts_ : formalReferencePorts_)[{lower, bits}];
+    if (ports.empty() && write) {
+      // A variable has one driver (IEEE 1800-2017, 6.5), and the drivers of
+      // a net are not resolved here: the signal must have no other one.
+      for (auto* bit : bits) {
+        bool driven = bit->isConstant() || hasOutputInstTermDriver(bit);
+        for (auto* term : bit->getBitTerms())
+          driven = driven || term->getDirection() != SNLTerm::Direction::Output;
+        if (driven) return {};
+      }
+    }
+    const auto direction = write ? SNLTerm::Direction::Input : SNLTerm::Direction::Output;
     if (ports.empty()) {
       // A module with ports alone is no longer one without a body: the
       // signal goes through it, by an assignment of its own.
-      if (lower->getInstances().empty() && builtFrom_.contains(lower)) {
+      if (!write && lower->getInstances().empty() && builtFrom_.contains(lower)) {
         if (lower->isUserBlackBox()) lower->setType(SNLDesign::Type::Standard);
         for (auto& bit : bits) {
           auto* through = SNLScalarNet::create(lower);
@@ -110,15 +123,19 @@ std::vector<SNLBitNet*> SNLSVConstructorImpl::getFormalReferenceBits(
           bit = through;
         }
       }
-      auto name = sanitizeName(std::string(value.name)) + "_formal_ref";
+      auto name = sanitizeName(std::string(value.name)) +
+        (write ? "_design_ref" : "_formal_ref");
       while (lower->getTerm(NLName(name)) || lower->getNet(NLName(name))) name += "_";
       if (bits.size() == 1) {
-        auto* term = SNLScalarTerm::create(lower, SNLTerm::Direction::Output, NLName(name));
+        auto* term = SNLScalarTerm::create(lower, direction, NLName(name));
         term->setNet(bits.front());
+        // In an instance that leaves the port open the signal is as declared.
+        if (write) bindLiveASTLink(term, value);
         ports = {term};
       } else {
         const auto msb = static_cast<NLID::Bit>(bits.size() - 1);
-        auto* term = SNLBusTerm::create(lower, SNLTerm::Direction::Output, msb, 0, NLName(name));
+        auto* term = SNLBusTerm::create(lower, direction, msb, 0, NLName(name));
+        if (write) bindLiveASTLink(term, value);
         for (NLID::Bit bit = 0; bit <= msb; ++bit) {
           term->getBit(bit)->setNet(bits[static_cast<size_t>(bit)]);
           ports.push_back(term->getBit(bit));

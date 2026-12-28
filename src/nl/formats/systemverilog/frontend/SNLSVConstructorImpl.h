@@ -4277,13 +4277,40 @@ class SNLSVConstructorImpl {
     // instance below comes up through one output port per level, and a signal
     // of a module above comes down through one input port per level. `byPath`
     // tells a signal named with its path from one named alone.
+    // With `write`, a signal of an instance below is driven from `design`
+    // instead: it goes down through one input port per level.
     std::vector<SNLBitNet*> getFormalReferenceBits(
       SNLDesign* design,
       const InstanceBodySymbol& body,
       const slang::ast::ValueSymbol& value,
-      bool byPath);
+      bool byPath,
+      bool write = false);
     std::map<std::pair<SNLDesign*, std::vector<SNLBitNet*>>, std::vector<SNLBitTerm*>>
       formalReferencePorts_;
+    std::map<std::pair<SNLDesign*, std::vector<SNLBitNet*>>, std::vector<SNLBitTerm*>>
+      designWritePorts_;
+    // A path in the code of a module to a signal of an instance below it
+    // names that signal (IEEE 1800-2017, 23.6), not one of the module with
+    // the same name. The module gets a net of its own for it, which is
+    // joined to the signal once the instances of the module are built.
+    struct DesignReference {
+      SNLDesign* design {nullptr};
+      const slang::ast::ValueSymbol* value {nullptr};
+      SNLNet* net {nullptr};
+      std::optional<slang::SourceRange> range;
+    };
+    std::vector<DesignReference> designReferences_;
+    SNLNet* createDesignReference(
+      SNLDesign* design,
+      const slang::ast::HierarchicalValueExpression& value,
+      const std::optional<slang::SourceRange>& range);
+    void connectDesignReferences(SNLDesign* design, const InstanceBodySymbol& body);
+    // The connection of an output port that is a variable is a continuous
+    // assignment from the port to the signal outside (IEEE 1800-2017, 23.3.3
+    // and 23.3.3.2): what is inside the instance reads the variable, and not
+    // another driver of that signal. Where the signal outside has another
+    // driver, the port drives it through an assignment of its own.
+    void separateVariableOutputPorts(SNLDesign* design);
     // The ports that join the signals of an interface to the nets of the
     // module that holds its instance.
     std::map<std::pair<SNLDesign*, std::vector<SNLBitNet*>>, std::vector<SNLBitTerm*>>
