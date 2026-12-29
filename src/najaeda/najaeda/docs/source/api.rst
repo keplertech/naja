@@ -37,6 +37,17 @@ call without constructing descendant paths and raise ``ValueError`` for a
 recursive model hierarchy. If you already have an ``SNLDesign``, use
 :ref:`native-python-operations`.
 
+Bit lookup
+----------
+
+Use ``Instance.get_bit_net(name)`` and ``Instance.get_bit_term(name)`` to
+look up a scalar or a single bus bit in an instance. The result retains
+the instance's path. For example, ``u.get_bit_net("data[3]")`` selects bit 3
+and ``u.get_bit_term("enable")`` selects a scalar port. An exact scalar
+name takes precedence over an indexed bus name. A missing bit or a whole
+bus returns ``None``. Use ``get_net`` and ``get_term`` for whole buses.
+For raw objects and slash-separated paths, see :ref:`native-python-operations`.
+
 Content identity
 ----------------
 

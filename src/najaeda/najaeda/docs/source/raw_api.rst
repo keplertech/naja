@@ -107,6 +107,44 @@ black-box occurrences, excluding the starting design. The histogram uses
 ``ValueError``. For code using ``netlist.Instance``, the methods in :doc:`api`
 use the same counting implementation.
 
+Name and path lookup
+~~~~~~~~~~~~~~~~~~~~
+
+.. code-block:: python
+
+   from najaeda import operations
+
+   cell = operations.get_design(library, "cell")
+   pin = operations.get_bit_term(cell, "input[-1]")
+   wire = operations.get_bit_net(cell, "data[3]")
+   if wire is not None:
+       print(operations.bit_name(wire))  # data[3]
+
+   result = operations.get_net_by_path(top, "u0/u1/data[3]")
+   if result is not None:
+       path, net = result
+
+The bit lookups return a scalar or a bus bit. They check the literal name
+first, so a scalar named ``data[3]`` takes precedence over bit 3 of ``data``.
+Use a signed decimal index in brackets for a bus bit. A bare bus name,
+missing bit or out-of-range index returns ``None``. ``bit_name(bit)`` formats
+the local name of a bit net or bit term and raises ``TypeError`` for a whole bus.
+
+Paths are relative to the supplied ``SNLDesign``. Separate instance names
+with ``/`` and use exact spelling. Empty components raise ``ValueError``.
+Both path helpers return ``None`` for a missing object. On success they return
+a pair with an ``SNLPath`` first.
+
+* ``get_instance_by_path(top, "u0/u1")`` returns the full path through
+  ``u1`` and the ``SNLInstance`` for ``u1``.
+* ``get_net_by_path(top, "u0/u1/data")`` returns the path to the containing
+  instance and the scalar net, whole bus or indexed bit. A net directly in
+  ``top`` has an empty path.
+
+``get_design(library, name, case_insensitive=True)`` searches one library
+using the native case-insensitive rules below. Pass ``case_insensitive=False``
+for exact spelling. A missing design returns ``None``.
+
 Case-insensitive name lookup
 ----------------------------
 
