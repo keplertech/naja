@@ -1638,6 +1638,11 @@ class Instance:
             return Net(self.pathIDs, net)
         return None
 
+    def get_bit_net(self, name: str) -> Optional[Net]:
+        """Return a scalar net or an indexed bus bit, or None if missing."""
+        net = operations.get_bit_net(self.__get_snl_model(), name)
+        return Net(self.pathIDs, net) if net is not None else None
+
     def is_primitive(self) -> bool:
         """
         :return: True if this is a primitive.
@@ -1703,6 +1708,11 @@ class Instance:
         if term is not None:
             return Term(self.pathIDs, self.__get_snl_model().getTerm(name))
         return None
+
+    def get_bit_term(self, name: str) -> Optional[Term]:
+        """Return a scalar term or an indexed bus bit, or None if missing."""
+        term = operations.get_bit_term(self.__get_snl_model(), name)
+        return Term(self.pathIDs, term) if term is not None else None
 
     def get_input_terms(self):
         """Iterate over all scalar input terms and bus input terms

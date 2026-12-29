@@ -6,8 +6,109 @@
 
 from collections import Counter
 from graphlib import CycleError, TopologicalSorter
+import re
+from typing import Optional, Union
 
 from najaeda import naja
+
+
+def _indexed_bit(name, lookup):
+    match = re.fullmatch(r"(.+)\[(-?[0-9]+)\]", name, re.DOTALL)
+    if match is None:
+        return None
+    bus = lookup(match[1])
+    if not isinstance(bus, (naja.SNLBusNet, naja.SNLBusTerm)):
+        return None
+    try:
+        index = int(match[2])
+    except ValueError:
+        return None
+    low, high = sorted((bus.getMSB(), bus.getLSB()))
+    if not low <= index <= high:
+        return None
+    if isinstance(bus, naja.SNLBusNet):
+        return bus.getBit(index)
+    return bus.getBusTermBit(index)
+
+
+def get_bit_net(design: naja.SNLDesign, name: str) -> Optional[naja.SNLBitNet]:
+    """Look up a scalar net or an indexed bus bit by name."""
+    # A literal scalar name can itself contain brackets.
+    net = design.getNet(name)
+    if net is not None:
+        return net if isinstance(net, naja.SNLBitNet) else None
+    return _indexed_bit(name, design.getNet)
+
+
+def get_bit_term(design: naja.SNLDesign, name: str) -> Optional[naja.SNLBitTerm]:
+    """Look up a scalar term or an indexed bus bit by name."""
+    term = design.getTerm(name)
+    if term is not None:
+        return term if isinstance(term, naja.SNLBitTerm) else None
+    return _indexed_bit(name, design.getTerm)
+
+
+def bit_name(bit: Union[naja.SNLBitNet, naja.SNLBitTerm]) -> str:
+    """Return the local name of a scalar or the indexed name of a bus bit."""
+    if isinstance(bit, (naja.SNLBusNetBit, naja.SNLBusTermBit)):
+        return f"{bit.getName()}[{bit.getBit()}]"
+    if isinstance(bit, (naja.SNLBitNet, naja.SNLBitTerm)):
+        return bit.getName()
+    raise TypeError("Expected a bit net or bit term")
+
+
+def _resolve_path(top, path):
+    names = path.split("/")
+    if not all(names):
+        raise ValueError("Expected a relative path with non-empty names")
+    parent = naja.SNLPath()
+    model = top
+    for name in names[:-1]:
+        instance = model.getInstance(name)
+        if instance is None:
+            return None
+        parent = naja.SNLPath(parent, instance)
+        model = instance.getModel()
+    return parent, model, names[-1]
+
+
+def get_instance_by_path(
+    top: naja.SNLDesign, path: str
+) -> Optional[tuple[naja.SNLPath, naja.SNLInstance]]:
+    """Return the full occurrence path and instance, or None if missing."""
+    resolved = _resolve_path(top, path)
+    if resolved is None:
+        return None
+    parent, model, name = resolved
+    instance = model.getInstance(name)
+    if instance is None:
+        return None
+    return naja.SNLPath(parent, instance), instance
+
+
+def get_net_by_path(
+    top: naja.SNLDesign, path: str
+) -> Optional[tuple[naja.SNLPath, naja.SNLNet]]:
+    """Return the containing instance path and net, or None if missing."""
+    resolved = _resolve_path(top, path)
+    if resolved is None:
+        return None
+    parent, model, name = resolved
+    net = model.getNet(name)
+    if net is None:
+        net = _indexed_bit(name, model.getNet)
+    if net is None:
+        return None
+    return parent, net
+
+
+def get_design(
+    library: naja.NLLibrary, name: str, *, case_insensitive: bool = True
+) -> Optional[naja.SNLDesign]:
+    """Look up a design in one library, requiring a unique ASCII case match."""
+    if case_insensitive:
+        return library.getSNLDesignCaseInsensitive(name)
+    return library.getSNLDesign(name)
 
 
 def _model_id(model):
