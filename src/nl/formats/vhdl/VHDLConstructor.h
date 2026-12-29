@@ -7,6 +7,7 @@
 #include "NLLibrary.h"
 
 #include <filesystem>
+#include <map>
 #include <optional>
 #include <string_view>
 #include <string>
@@ -31,6 +32,8 @@ class VHDLConstructor {
       std::optional<std::filesystem::path> diagnosticsReportPath {"naja_vhdl_diagnostics.log"};
       /// Create black boxes for declared components with no entity or primitive binding.
       bool blackboxUnknownComponents {false};
+      /// Top entity generic names and VHDL expressions. Strings also accept plain text.
+      std::map<std::string, std::string> generics;
     };
 
     void setProgressCallback(NajaProgressCallback callback) { progress_.setCallback(std::move(callback)); }

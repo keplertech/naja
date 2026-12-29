@@ -9,6 +9,7 @@
 #include "NajaProgress.h"
 #include <cstddef>
 #include <functional>
+#include <map>
 #include <vector>
 
 namespace naja::NL {
@@ -44,5 +45,6 @@ SNLDesign* constructVHDLRTL(NLLibrary* library, const vhdl::DesignFile& syntax,
                           const VHDLRTLWarning& warn,
                           const VHDLIntent::SessionPtr& intentSession = {},
                           NajaProgressReporter* progress = nullptr,
-                          bool blackboxUnknownComponents = false);
+                          bool blackboxUnknownComponents = false,
+                          const std::map<std::string, std::string>& generics = {});
 }

@@ -23,6 +23,16 @@ public:
             result_.diagnostics.push_back({diagnostic.message, diagnostic.span});
     }
 
+    std::unique_ptr<Expression> runExpression(ParseDiagnostic& diagnostic) {
+        auto expression = parseExpression(0);
+        if (!atEnd()) error("unexpected token after expression", current().span);
+        if (result_.hasErrors()) {
+            diagnostic = result_.diagnostics.front();
+            return nullptr;
+        }
+        return expression;
+    }
+
     ParseResult run() {
         while (!atEnd()) {
             const auto before = current().span.start.offset;
@@ -2358,6 +2368,10 @@ private:
 
 ParseResult Parser::parse(std::string_view source, bool synthesis) {
     return RecursiveParser(source, synthesis).run();
+}
+
+std::unique_ptr<Expression> Parser::parseExpression(std::string_view source, ParseDiagnostic& diagnostic) {
+    return RecursiveParser(source, true).runExpression(diagnostic);
 }
 
 } // namespace vhdl

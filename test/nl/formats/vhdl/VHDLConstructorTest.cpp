@@ -7167,6 +7167,35 @@ end;
   EXPECT_EQ(library_->getSNLDesign(NLName("top")), top);
 }
 
+TEST_F(VHDLConstructorTest, TopGenericOverrides) {
+  VHDLConstructor::ConstructOptions options;
+  options.generics = {{"WIDTH", "4"}, {"Enabled", "true"}, {"Title", "main core"},
+                      {"mask", "x\"A\""}};
+  auto* top = VHDLConstructor(library_, options).construct(R"(
+entity top is
+  generic(width : positive; enabled : boolean := false; title : string := "base";
+          mask : bit_vector(width-1 downto 0) := (others => '0'));
+  port(a : in bit_vector(width-1 downto 0); y : out bit_vector(width-1 downto 0));
+end;
+architecture rtl of top is begin
+  active: if enabled generate y <= a xor mask;
+  else generate y <= a; end generate;
+end;
+)");
+  ASSERT_NE(top, nullptr);
+  EXPECT_EQ(top->getBusTerm(NLName("a"))->getWidth(), 4);
+  EXPECT_EQ(top->getParameter(NLName("width"))->getValue(), "4");
+  EXPECT_EQ(top->getParameter(NLName("enabled"))->getValue(), "true");
+  EXPECT_EQ(top->getParameter(NLName("title"))->getValue(), "\"main core\"");
+  EXPECT_EQ(top->getParameter(NLName("mask"))->getValue(), "x\"A\"");
+  for (int bit = 0; bit < 4; ++bit) {
+    std::unordered_map<SNLBitNet*, bool> values{{top->getBusTerm(NLName("a"))->getBit(bit)->getNet(), false}};
+    std::unordered_set<SNLBitNet*> visiting;
+    EXPECT_EQ(evaluateRTL(top->getBusTerm(NLName("y"))->getBit(bit)->getNet(), values, visiting),
+              bool(0xA & (1 << bit)));
+  }
+}
+
 TEST_F(VHDLConstructorTest, SimpleDefaultedGenericSpecializations) {
   auto* top = VHDLConstructor(library_).construct(R"(
 entity leaf is generic(n, m : positive := 2; extra : natural := 0);
