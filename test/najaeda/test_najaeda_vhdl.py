@@ -407,6 +407,65 @@ end;
                     self.assertIsNotNone(netlist.naja.NLUniverse.get().getTopDB().getLibrary("Cells"))
                     netlist.reset()
 
+    def test_top_generics(self):
+        from najaeda import naja
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "top.vhd"
+            path.write_text("""
+entity top is
+  generic(n : integer range 1 to 5; tag : string := ""; flag : boolean := false;
+          mask : bit_vector(n-1 downto 0) := (others => '0'));
+  port(y : out bit_vector(n-1 downto 0));
+end;
+architecture rtl of top is begin y <= (others => '0'); end;
+""")
+            db = naja.NLDB.create(naja.NLUniverse.create())
+            self.assertIsNone(db.loadVHDL(str(path), diagnostics_report_path=None))
+            for overrides, name in [
+                ({"unknown": "1"}, "unknown"), ({"n": "6"}, "generic n"),
+                ({"n": "2", "N": "3"}, "duplicate"), ({"n": "2", "flag": "1"}, "flag"),
+                ({"n": "2", "tag": '"unterminated'}, "tag"), ({"flag": "true"}, "missing generic value: n"),
+                ({"n": "2; 3"}, "generic n"), ({"n": "2", "mask": '"001"'}, "mask"),
+            ]:
+                with self.subTest(overrides=overrides), self.assertRaisesRegex(RuntimeError, name):
+                    db.loadVHDL(str(path), generics=overrides, diagnostics_report_path=None)
+            for invalid in ([], {1: "2"}, {"n": 2}):
+                with self.assertRaises(TypeError):
+                    db.loadVHDL(str(path), generics=invalid)
+            top = db.loadVHDL(str(path), generics={"N": "3", "tag": '"a""b"'}, diagnostics_report_path=None)
+            self.assertEqual(top.getParameter("tag").getValue(), '"a""b"')
+            self.assertEqual(top.getParameter("n").getValue(), "3")
+
+    def test_generic_on_entity_without_generics(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "plain.vhd"
+            path.write_text("entity plain is port(y : out bit); end; "
+                            "architecture rtl of plain is begin y <= '0'; end;")
+            with self.assertRaisesRegex(RuntimeError, "unknown generic.*width"):
+                netlist.load_vhdl(path, top="plain", generics={"width": "4"}, diagnostics_report_path=None)
+
+    def test_inferred_top_generics(self):
+        with tempfile.TemporaryDirectory() as directory:
+            leaf = Path(directory) / "leaf.vhd"
+            root = Path(directory) / "root.vhd"
+            leaf.write_text("""
+entity leaf is generic(n : positive := 2); port(y : out bit_vector(n-1 downto 0)); end;
+architecture rtl of leaf is begin y <= (others => '0'); end;
+""")
+            root.write_text("""
+entity root is generic(n : positive := 1); port(y : out bit_vector(n-1 downto 0)); end;
+architecture rtl of root is begin
+  u: entity work.leaf port map(y(1 downto 0));
+  y(n-1 downto 2) <= (others => '1');
+end;
+""")
+            top = netlist.load_vhdl([root, leaf], generics={"N": "4"}, diagnostics_report_path=None)
+            self.assertEqual(top.get_model_name(), "root")
+            design = netlist.naja.NLUniverse.get().getTopDesign()
+            self.assertEqual(design.getTerm("y").getWidth(), 4)
+            self.assertEqual(design.getInstance("u").getModel().getParameter("n").getValue(), "2")
+
     def test_load_boolean_generic_default(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "boolean.vhd"

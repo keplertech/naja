@@ -302,7 +302,8 @@ SNLDesign* VHDLConstructor::constructInputs(
   }
   // LCOV_EXCL_STOP
   auto* sources = VHDLSources::get(library_);
-  if (!library_->getDB()->getPrimitiveLibraries().empty() || requiresVHDLRTL(parsed.syntax) || !sources->source.empty() || !path.empty() ||
+  if (!options_.generics.empty() || !library_->getDB()->getPrimitiveLibraries().empty() ||
+      requiresVHDLRTL(parsed.syntax) || !sources->source.empty() || !path.empty() ||
       !library_->getName().getString().empty()) {
     auto combined = sources->source;
     auto combinedInputs = sources->inputs;
@@ -345,7 +346,7 @@ SNLDesign* VHDLConstructor::constructInputs(
     };
     // A generic-dependent unit is parsed now and elaborated when its parent
     // supplies actuals. An explicitly selected top must still be complete.
-    if (!batch && top.empty() && parsed.syntax.entities.size() == 1 &&
+    if (options_.generics.empty() && !batch && top.empty() && parsed.syntax.entities.size() == 1 &&
         std::any_of(parsed.syntax.entities.front().generics.begin(),
             parsed.syntax.entities.front().generics.end(),
             [](const auto& generic) { return !generic.defaultValue; })) {
@@ -359,7 +360,8 @@ SNLDesign* VHDLConstructor::constructInputs(
         warn(code, message, compilationMap.reference(span).range);
       };
       design = constructVHDLRTL(library_, all.syntax, selected, compilation, libraries, compilationMap,
-          warnRTL, intentSession, progress_ ? &progress_ : nullptr, options_.blackboxUnknownComponents);
+          warnRTL, intentSession, progress_ ? &progress_ : nullptr, options_.blackboxUnknownComponents,
+          options_.generics);
     } catch (const VHDLRTLException& exception) {
       const auto offset = exception.span.start.offset;
       size_t start = 0;

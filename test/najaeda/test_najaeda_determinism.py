@@ -575,6 +575,9 @@ def worker(kind, source, output, run):
             obj.addAttribute(naja.SNLAttribute("tag", "23"))
             obj.addAttribute(naja.SNLAttribute("tag", 23))
             obj.addAttribute(naja.SNLAttribute("marker"))
+    elif kind == "vhd_top_generics":
+        db.loadVHDL(source, generics={"WIDTH": "4", "enabled": "true", "mask": 'x"5"'},
+                    diagnostics_report_path=None)
     elif kind in ("vhd", "vhd_intent", "vhd_lowered", "vhd_blackbox"):
         db.loadVHDL(source, top="top", diagnostics_report_path=None, keep_ast_link=kind == "vhd_intent",
                     blackbox_unknown_components=kind == "vhd_blackbox")
@@ -877,6 +880,18 @@ library (timing_cells) {
     def test_liberty_vhdl(self):
         from test_najaeda_hdl_primitives import LIBERTY, VHDL_COMPONENT
         self.check_determinism("vhd_liberty", VHDL_COMPONENT, {"cells.lib": LIBERTY})
+
+    def test_vhdl_top_generics(self):
+        self.check_determinism("vhd_top_generics", """
+entity top is
+  generic(width : positive; enabled : boolean := false; mask : bit_vector(width-1 downto 0));
+  port(a : in bit_vector(width-1 downto 0); y : out bit_vector(width-1 downto 0));
+end;
+architecture rtl of top is begin
+  active: if enabled generate y <= a xor mask;
+  else generate y <= a; end generate;
+end;
+""")
 
     def test_vhdl_blackbox_components(self):
         self.check_determinism("vhd_blackbox", """

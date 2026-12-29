@@ -1739,7 +1739,7 @@ using the raw API is not required. See :doc:`loading` for matching semantics.
    the library owning the source unit, including imported packages. SV uses
    this option for destination storage, without cross-library source binding.
 
-   :meth:`NLDB.loadVHDL(file, top=None, diagnostics_report_path="naja_vhdl_diagnostics.log", library="DESIGN", keep_ast_link=False, progress=None, blackbox_unknown_components=False) <najaeda.naja.NLDB.loadVHDL>` accepts a single path or a ``list[str]`` and returns the selected top's
+   :meth:`NLDB.loadVHDL(file, top=None, diagnostics_report_path="naja_vhdl_diagnostics.log", library="DESIGN", keep_ast_link=False, progress=None, blackbox_unknown_components=False, *, generics=None) <najaeda.naja.NLDB.loadVHDL>` accepts a single path or a ``list[str]`` and returns the selected top's
    :class:`SNLDesign <najaeda.naja.SNLDesign>`. ``files=`` is an alias for the legacy ``file=`` keyword; the
    legacy positional argument order is unchanged. All files are parsed before
    elaboration, and packages, entities, and architectures resolve independently
@@ -1753,10 +1753,16 @@ using the raw API is not required. See :doc:`loading` for matching semantics.
    ``instance.getInstParameters()`` to inspect overrides. Logic values use
    width-qualified binary literals in declaration order. The high-level
    ``netlist.load_vhdl`` accepts the same option.
-   A package-only load returns ``None`` and preserves the current top design.
+   The keyword-only ``generics`` dictionary maps case-insensitive top entity
+   generic names to strings, for example ``{"WIDTH": "16", "ENABLE": "true"}``.
+   Values are checked as static VHDL expressions against the formal types
+   and constraints. String generics also accept unquoted text. Inspect the
+   effective values with ``top.getParameters()``. The high-level
+   ``netlist.load_vhdl`` exposes the same option.
+   A package-only load without overrides returns ``None`` and preserves the current top design.
    A file containing one entity with required generic values also returns
-   ``None`` when ``top`` is omitted: its source is retained until a parent
-   supplies those values through a generic map. Pass ``top`` explicitly to
+   ``None`` when ``top`` and generic overrides are omitted. Its source is retained until a parent
+   supplies those values through a generic map. Pass ``top`` or nonempty ``generics`` to
    require immediate elaboration and diagnose any missing generic values.
    Arithmetic feeding unsigned ``resize`` or a static expression slice is
    elaborated at the required width. Loading preserves dead RTL objects and

@@ -1486,10 +1486,28 @@ and dependency cycles include the file, line, and column of the reference.
    top = netlist.load_vhdl(
        ["firdec.vhd", "fir16.vhd", "types.vhd"], top="firdec_DSP")
 
+Both loaders accept ``generics`` to specialize the selected or inferred top entity.
+The C++ equivalent is ``VHDLConstructor::ConstructOptions::generics``.
+
+.. code-block:: python
+
+   top = netlist.load_vhdl("counter.vhd", top="counter", generics={
+       "WIDTH": "16", "RESET_ACTIVE": "true", "LABEL_TEXT": "main",
+       "MASK": 'x"00FF"',
+   })
+
+Use a dictionary of strings. Names are case-insensitive and values are static
+VHDL expressions checked against the declared types and constraints. For a
+``string`` generic, plain text is used verbatim. A value starting with a double
+quote is parsed as a VHDL expression, so ``'"a""b"'`` supplies ``a"b``.
+Omitted generics use their defaults. Child instances still use their own
+generic maps and defaults. Unknown names, duplicate names differing only in
+case, invalid values and missing required values raise errors.
+
 Separate incremental calls on the same database remain supported. A single file with one entity that
-requires generic values returns ``None`` when no ``top`` is specified; its
-source is retained for later elaboration by its parent. An explicit ``top``
-requires immediate elaboration and reports missing generic values. The raw API
+requires generic values returns ``None`` when both ``top`` and generic overrides
+are omitted. Its source is retained for later elaboration by its parent.
+An explicit ``top`` or a nonempty ``generics`` dictionary requires immediate elaboration. The raw API
 also supports package-only files returning ``None``; the high-level loader
 expects a completed top design.
 

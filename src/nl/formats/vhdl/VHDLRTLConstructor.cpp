@@ -368,6 +368,8 @@ struct GenericValue {
   std::optional<std::string> text;
   std::optional<double> real;
   std::optional<Shape> compositeShape;
+  // Top actuals need the formal's type and any preceding generic bindings.
+  std::optional<std::string> external;
 };
 using GenericValues = std::map<std::string, GenericValue>;
 
@@ -453,8 +455,14 @@ class RTLConstructor {
         if (interfaceBindings_->names.contains(id)) fail("duplicate generic");
         const auto* expected = target ? &*target : nullptr;
         const auto* openArray = unconstrained ? arrayDeclarations_.at(base) : nullptr;
-        if (genericOverrides_.contains(id) && genericActual_)
-          genericOverrides_.at(id) = genericActual_(id, expected, openArray);
+        if (genericOverrides_.contains(id)) {
+          auto& actual = genericOverrides_.at(id);
+          if (actual.external) {
+            actual = externalGenericValue(name, *actual.external, expected, openArray);
+          } else if (genericActual_) {
+            actual = genericActual_(id, expected, openArray);
+          }
+        }
         auto value = genericOverrides_.contains(id) ? genericOverrides_.at(id) :
             genericValue(*generic.defaultValue, expected, openArray);
         if (composite) {
@@ -558,9 +566,16 @@ class RTLConstructor {
         } else {
           if (value.real || value.text || value.bits || value.scalar.boolean != (type == "boolean")) fail("generic value type mismatch: " + id);
           if (type == "boolean" && generic.type.constraint) fail("boolean generic constraints are unsupported");
-          if (generic.type.constraint) range(*generic.type.constraint).position(value.scalar.value);
-          if ((type == "positive" && value.scalar.value < 1) || (type == "natural" && value.scalar.value < 0))
-            fail("generic value violates its subtype");
+          if (generic.type.constraint) {
+            try {
+              range(*generic.type.constraint).position(value.scalar.value);
+            } catch (const NLException& error) {
+              fail("generic " + id + ": " + error.what());
+            }
+          }
+          const auto bounds = predefinedIntegerBounds(type);
+          if (bounds && (value.scalar.value < bounds->left || value.scalar.value > bounds->right))
+            fail("generic value violates its subtype: " + id);
           if (value.scalar.boolean) booleans_.emplace(id, value.scalar.value);
           else integers_.emplace(id, value.scalar.value);
         }
@@ -729,6 +744,22 @@ class RTLConstructor {
     const auto bit = bits.at(offset++);
     if (type.types.front() == "boolean") return bit == '1' ? "true" : "false";
     return std::string{"'"} + bit + "'";
+  }
+
+  GenericValue externalGenericValue(const vhdl::Name& name, const std::string& text,
+                                    const Shape* expected, const vhdl::ArrayTypeDeclaration* openArray) {
+    if (expected && expected->types == std::vector<std::string>{"string"} && !text.starts_with('"'))
+      return {{}, {}, text};
+    vhdl::ParseDiagnostic diagnostic;
+    auto expression = vhdl::Parser::parseExpression(text, diagnostic);
+    if (!expression) fail("invalid value for generic " + key(name) + ": " + diagnostic.message);
+    // External expressions have no location in the compilation buffer.
+    expression->span = name.span;
+    try {
+      return genericValue(*expression, expected, openArray);
+    } catch (const NLException& error) {
+      fail("invalid value for generic " + key(name) + ": " + error.what());
+    }
   }
 
   GenericValue genericValue(const Expr& actual, const Shape* expected,
@@ -8533,7 +8564,8 @@ SNLDesign* constructVHDLRTL(NLLibrary* library, const vhdl::DesignFile& syntax,
                           const std::vector<VHDLLibrarySource>& libraries,
                           const VHDLSourceMap& sourceMap, const VHDLRTLWarning& warn,
                           const VHDLIntent::SessionPtr& intentSession,
-                          NajaProgressReporter* progress, bool blackboxUnknownComponents) {
+                          NajaProgressReporter* progress, bool blackboxUnknownComponents,
+                          const std::map<std::string, std::string>& generics) {
   std::vector<SNLDesign*> created;
   const LibraryContext context{library, libraries, syntax, sourceMap, warn, source, intentSession, progress,
       blackboxUnknownComponents, created};
@@ -8578,6 +8610,7 @@ SNLDesign* constructVHDLRTL(NLLibrary* library, const vhdl::DesignFile& syntax,
   };
   for (const auto& package : syntax.packages) visitPackage(package);
   if (syntax.entities.empty() && syntax.architectures.empty()) {
+    if (!generics.empty()) fail("no top entity for generic: " + generics.begin()->first);
     if (!top.empty()) fail("package source does not define a top entity");
     if (intentSession) {
       // Package-only loads have no SNL design or effective generic environment.
@@ -8638,6 +8671,14 @@ SNLDesign* constructVHDLRTL(NLLibrary* library, const vhdl::DesignFile& syntax,
       architecture = &candidate;
     }
     if (!entity || !architecture) fail("missing RTL entity or architecture: " + name);
+    if (owner == library && name == selected && !overrides.empty()) {
+      DiagnosticScope location(entity->name.span);
+      std::set<std::string> declared;
+      for (const auto& generic : entity->generics)
+        for (const auto& formal : generic.names) declared.insert(key(formal));
+      for (const auto& [id, value] : overrides)
+        if (!declared.contains(id)) fail("unknown generic on top entity " + name + ": " + id);
+    }
     // Resolve the full environment before looking up a specialization. Actuals
     // have already been evaluated in the parent; defaults use the entity scope.
     auto scratchDeleter = [](SNLDesign* design) { design->destroy(); };
@@ -8700,7 +8741,14 @@ SNLDesign* constructVHDLRTL(NLLibrary* library, const vhdl::DesignFile& syntax,
     return design;
   };
   try {
-    auto* design = build(library, selected, {});
+    GenericValues overrides;
+    for (const auto& [name, value] : generics) {
+      auto id = name;
+      for (char& c : id) c = std::tolower(static_cast<unsigned char>(c));
+      if (overrides.contains(id)) fail("duplicate top generic: " + name);
+      overrides[id].external = value;
+    }
+    auto* design = build(library, selected, overrides);
     if (noRoot) fail("cannot infer a unique RTL top entity; specify an explicit top");
     for (auto* owner : namingLibraries) SNLHDLSpecialization::finalizeNames(owner);
     return design;

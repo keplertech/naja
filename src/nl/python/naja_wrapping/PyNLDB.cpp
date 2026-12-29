@@ -595,8 +595,9 @@ PyObject* PyNLDB_loadVHDL(PyNLDB* self, PyObject* args, PyObject* kwargs) {
   PyObject* diagnosticsReportPath = nullptr;
   int keepASTLink = 0;
   int blackboxUnknownComponents = 0;
+  PyObject* generics = nullptr;
   static const char* const kwords[] = {"file", "top", "diagnostics_report_path", "library",
-    "keep_ast_link", "progress", "blackbox_unknown_components", nullptr};
+    "keep_ast_link", "progress", "blackbox_unknown_components", "generics", nullptr};
   // Keep the legacy file keyword and positional argument order.
   if (kwargs && PyDict_GetItemString(kwargs, "files")) {
     if (PyDict_GetItemString(kwargs, "file")) {
@@ -612,9 +613,9 @@ PyObject* PyNLDB_loadVHDL(PyNLDB* self, PyObject* args, PyObject* kwargs) {
     return result;
   }
   if (not PyArg_ParseTupleAndKeywords(
-      args, kwargs, "O|OOOpOp:NLDB.loadVHDL", const_cast<char**>(kwords),
+      args, kwargs, "O|OOOpOp$O:NLDB.loadVHDL", const_cast<char**>(kwords),
       &file, &topObject, &diagnosticsReportPath, &libraryObject, &keepASTLink, &progress,
-      &blackboxUnknownComponents)) {
+      &blackboxUnknownComponents, &generics)) {
     return nullptr;
   }
   std::string libraryName;
@@ -661,6 +662,27 @@ PyObject* PyNLDB_loadVHDL(PyNLDB* self, PyObject* args, PyObject* kwargs) {
   }
 
   VHDLConstructor::ConstructOptions options;
+  if (generics && generics != Py_None) {
+    if (!PyDict_Check(generics)) {
+      PyErr_SetString(PyExc_TypeError, "NLDB.loadVHDL: generics must be a dict[str, str] or None");
+      return nullptr;
+    }
+    PyObject* key;
+    PyObject* value;
+    Py_ssize_t position = 0;
+    while (PyDict_Next(generics, &position, &key, &value)) {
+      if (!PyUnicode_Check(key) || !PyUnicode_Check(value)) {
+        PyErr_SetString(PyExc_TypeError, "NLDB.loadVHDL: generic names and values must be strings");
+        return nullptr;
+      }
+      Py_ssize_t nameLength, valueLength;
+      const auto* name = PyUnicode_AsUTF8AndSize(key, &nameLength);
+      if (!name) return nullptr;
+      const auto* text = PyUnicode_AsUTF8AndSize(value, &valueLength);
+      if (!text) return nullptr;
+      options.generics.emplace(std::string(name, nameLength), std::string(text, valueLength));
+    }
+  }
   options.blackboxUnknownComponents = blackboxUnknownComponents;
   options.keepASTLink = keepASTLink;
   if (diagnosticsReportPath == Py_None) {
@@ -1154,7 +1176,7 @@ PyMethodDef PyNLDB_Methods[] = {
     "Accepted values: 'forbid' (default), 'first', 'last', 'verify'."},
   { "loadVHDL", (PyCFunction)PyNLDB_loadVHDL, METH_VARARGS|METH_KEYWORDS,
     "load VHDL source files; package-only files return None.\n"
-    "A single-file entity with required generics is retained and returns None when top is omitted.\n"
+    "A single-file entity with required generics is retained and returns None when top and overrides are omitted.\n"
     "An explicit top selects the root; batches otherwise infer a unique uninstantiated entity.\n\n"
     "Warning:\n"
     "  VHDL support is experimental and uses a restricted two-state RTL subset.\n\n"
@@ -1163,6 +1185,7 @@ PyMethodDef PyNLDB_Methods[] = {
     "  library (str): destination root library (default DESIGN)\n"
     "  diagnostics_report_path (str | None): all warning occurrences; defaults to naja_vhdl_diagnostics.log.\n"
     "  top (str | None, optional): entity selected as the structural top\n"
+    "  generics (dict[str, str] | None): case-insensitive top generic names and VHDL expressions or plain strings\n"
     "  keep_ast_link (bool): retain copied VHDL source intent for this load (default False)\n"
     "  blackbox_unknown_components (bool): create black boxes for unbound declared components (default False)"},
   { "loadSystemVerilog", (PyCFunction)PyNLDB_loadSystemVerilog, METH_VARARGS|METH_KEYWORDS,

@@ -389,6 +389,8 @@ struct ParseResult {
 class Parser {
 public:
     static ParseResult parse(std::string_view source, bool synthesis = false);
+    /// Parse one complete expression, returning nullptr and a diagnostic on failure.
+    static std::unique_ptr<Expression> parseExpression(std::string_view source, ParseDiagnostic& diagnostic);
 };
 
 } // namespace vhdl
