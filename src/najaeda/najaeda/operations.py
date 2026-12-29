@@ -7,6 +7,7 @@
 from collections import Counter
 from graphlib import CycleError, TopologicalSorter
 import re
+from typing import Optional, Union
 
 from najaeda import naja
 
@@ -30,7 +31,7 @@ def _indexed_bit(name, lookup):
     return bus.getBusTermBit(index)
 
 
-def get_bit_net(design: naja.SNLDesign, name: str) -> naja.SNLBitNet | None:
+def get_bit_net(design: naja.SNLDesign, name: str) -> Optional[naja.SNLBitNet]:
     """Look up a scalar net or an indexed bus bit by name."""
     # A literal scalar name can itself contain brackets.
     net = design.getNet(name)
@@ -39,7 +40,7 @@ def get_bit_net(design: naja.SNLDesign, name: str) -> naja.SNLBitNet | None:
     return _indexed_bit(name, design.getNet)
 
 
-def get_bit_term(design: naja.SNLDesign, name: str) -> naja.SNLBitTerm | None:
+def get_bit_term(design: naja.SNLDesign, name: str) -> Optional[naja.SNLBitTerm]:
     """Look up a scalar term or an indexed bus bit by name."""
     term = design.getTerm(name)
     if term is not None:
@@ -47,7 +48,7 @@ def get_bit_term(design: naja.SNLDesign, name: str) -> naja.SNLBitTerm | None:
     return _indexed_bit(name, design.getTerm)
 
 
-def bit_name(bit: naja.SNLBitNet | naja.SNLBitTerm) -> str:
+def bit_name(bit: Union[naja.SNLBitNet, naja.SNLBitTerm]) -> str:
     """Return the local name of a scalar or the indexed name of a bus bit."""
     if isinstance(bit, (naja.SNLBusNetBit, naja.SNLBusTermBit)):
         return f"{bit.getName()}[{bit.getBit()}]"
@@ -73,7 +74,7 @@ def _resolve_path(top, path):
 
 def get_instance_by_path(
     top: naja.SNLDesign, path: str
-) -> tuple[naja.SNLPath, naja.SNLInstance] | None:
+) -> Optional[tuple[naja.SNLPath, naja.SNLInstance]]:
     """Return the full occurrence path and instance, or None if missing."""
     resolved = _resolve_path(top, path)
     if resolved is None:
@@ -87,7 +88,7 @@ def get_instance_by_path(
 
 def get_net_by_path(
     top: naja.SNLDesign, path: str
-) -> tuple[naja.SNLPath, naja.SNLNet] | None:
+) -> Optional[tuple[naja.SNLPath, naja.SNLNet]]:
     """Return the containing instance path and net, or None if missing."""
     resolved = _resolve_path(top, path)
     if resolved is None:
@@ -103,7 +104,7 @@ def get_net_by_path(
 
 def get_design(
     library: naja.NLLibrary, name: str, *, case_insensitive: bool = True
-) -> naja.SNLDesign | None:
+) -> Optional[naja.SNLDesign]:
     """Look up a design in one library, requiring a unique ASCII case match."""
     if case_insensitive:
         return library.getSNLDesignCaseInsensitive(name)
