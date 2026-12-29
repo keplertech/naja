@@ -3173,7 +3173,8 @@ bool SNLSVConstructorImpl::replayFunctionLoopTransfers(
     activeProceduralReplayLHS_ = savedLhs;
     activeProceduralReplayBits_ = savedBits;
   });
-  // A condition reads the active value, which a merge can have moved.
+  // A statement and a loop condition read the active value, which a merge can
+  // have moved.
   const auto refreshBits = [&]() {
     if (scheduled) activeProceduralReplayBits_ = &getActiveProceduralReplayValue(trackedLhs, lhsBits);
   };
@@ -3255,6 +3256,7 @@ bool SNLSVConstructorImpl::replayFunctionLoopTransfers(
           *current, trackedLhs, *loopReplay->subtreeSummaryCache,
           loopReplay->ignoredSymbols, &replaySymbols)) return true;
     failed = current;
+    refreshBits();
     switch (current->kind) {
       case Kind::List:
         for (const auto* item : current->as<slang::ast::StatementList>().list) {
@@ -3352,6 +3354,7 @@ bool SNLSVConstructorImpl::replayFunctionLoopTransfers(
           if (!advance(loopBody)) return false;
           failed = current;
           if (state.broken == one || state.returned == one) requestCurrentForLoopBreak();
+          refreshBits();
           return true;
         };
         if (loop ? !unrollForLoopStatement(*loop, iteration, reason, updateIndex, bound) :
