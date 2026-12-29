@@ -5,6 +5,10 @@ SPDX-License-Identifier: Apache-2.0
 
 # SystemVerilog External Regress
 
+The [non-synthesizable SystemVerilog report](NONSYNTH_RESULTS.md) measures
+direct loader behavior on synthetic probes and existing fixtures. Its runner
+uses the local najaeda package and requires no external designs or simulator.
+
 ## OpenTitan Earl Grey
 
 `opentitan_regress.py` pins one OpenTitan revision and generates the
