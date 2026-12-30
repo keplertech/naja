@@ -51,6 +51,7 @@
 
 #include "NetlistGraph.h"
 
+#include <limits>
 #include <optional>
 #include <string>
 
@@ -718,9 +719,48 @@ GetObjectByName(SNLDesign, SNLNet, getNet)
 GetObjectByName(SNLDesign, SNLScalarNet, getScalarNet)
 GetObjectByName(SNLDesign, SNLBusNet, getBusNet)
 GetObjectByName(SNLDesign, SNLParameter, getParameter)
-GetObjectByIndex(SNLDesign, SNLInstance, InstanceByID)
-GetObjectByIndex(SNLDesign, SNLTerm, TermByID)
-GetObjectByIndex(SNLDesign, SNLNet, NetByID)
+
+static bool parseDesignObjectID(PyObject* args, const char* method, NLID::DesignObjectID& id) {
+  PyObject* arg = nullptr;
+  if (not PyArg_ParseTuple(args, "O", &arg)) {
+    setError(std::string("invalid number of parameters for ") + method + ".");
+    return false;
+  }
+  PyObject* index = PyNumber_Index(arg);
+  if (not index) {
+    if (PyErr_ExceptionMatches(PyExc_TypeError)) {
+      setError(std::string(method) + " requires an integer ID.");
+    }
+    return false;
+  }
+  const auto value = PyLong_AsUnsignedLongLong(index);
+  Py_DECREF(index);
+  if (PyErr_Occurred() or value > std::numeric_limits<NLID::DesignObjectID>::max()) {
+    setError(std::string(method) + " ID out of range (0 to 4294967295).");
+    return false;
+  }
+  id = static_cast<NLID::DesignObjectID>(value);
+  return true;
+}
+
+#define GetDesignObjectByID(OBJECT_TYPE, METHOD) \
+  static PyObject* PySNLDesign_##METHOD(PySNLDesign* self, PyObject* args) { \
+    METHOD_HEAD("SNLDesign." #METHOD "()") \
+    NLID::DesignObjectID id; \
+    if (not parseDesignObjectID(args, #METHOD, id)) { \
+      return nullptr; \
+    } \
+    TRY \
+    return Py##OBJECT_TYPE##_Link(selfObject->METHOD(id)); \
+    NLCATCH \
+    return nullptr; \
+  }
+
+GetDesignObjectByID(SNLInstance, getInstanceByID)
+GetDesignObjectByID(SNLTerm, getTermByID)
+GetDesignObjectByID(SNLNet, getNetByID)
+#undef GetDesignObjectByID
+
 GetNameMethod(SNLDesign)
 SetNameMethod(SNLDesign)
 DirectGetNumericMethod(PySNLDesign_getID, getID, PySNLDesign, SNLDesign)
