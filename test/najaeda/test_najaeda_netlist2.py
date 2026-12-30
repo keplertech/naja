@@ -384,6 +384,8 @@ class NajaNetlistTest2(unittest.TestCase):
         self.assertEqual(mod0, top.get_child_instance_by_id(0))
         self.assertIsNone(top.get_child_instance_by_id([2, 0]))
         self.assertIsNone(top.get_child_instance_by_id([-1]))
+        self.assertIsNone(top.get_child_instance_by_id(2**32))
+        self.assertIsNone(top.get_child_instance_by_id([0, -1]))
         self.assertRaises(ValueError, top.get_child_instance_by_id, [])
 
         topO = top.get_term('O')
