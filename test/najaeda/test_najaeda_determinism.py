@@ -2554,6 +2554,20 @@ begin
 end;
 """)
 
+    def test_whole_array_memory_initialization(self):
+        self.check_determinism("sv", """
+module top(input clk, we, input [1:0] a, input [2:0] d, output [2:0] q);
+  logic [2:0] left [3:0] = '{default:3'd2, 1:3'd6};
+  logic [2:0] right [0:3];
+  initial right = '{3'd1, 3'd3, 3'd5, 3'd7};
+  always @(posedge clk) if (we) begin
+    left[a] <= d;
+    right[a] <= left[a];
+  end
+  assign q = right[a];
+endmodule
+""")
+
     def test_registered_memory(self):
         self.check_determinism("sv", """
 module top(input clk, we, en, rst, input [2:0] a,
