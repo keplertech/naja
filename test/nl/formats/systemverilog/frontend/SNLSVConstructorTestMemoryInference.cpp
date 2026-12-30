@@ -12923,6 +12923,82 @@ TEST_F(SNLSVConstructorTestMemoryInference, wholeArrayMemoryReadsBehavior) {
 }
 
 
+TEST_F(SNLSVConstructorTestMemoryInference, wholeArrayMemoryInitialization) {
+  const auto directory = std::filesystem::path(SNL_SV_DUMPER_TEST_PATH) / "whole_array_init";
+  std::filesystem::create_directories(directory);
+  std::ofstream(directory / "empty.mem").close();
+  const auto source = directory / "arrays.sv";
+  std::ofstream(source) << R"(
+module arrays(input logic clk, we, input logic [1:0] a, b, input logic [4:0] d,
+              output logic [4:0] q, r, s, t);
+  logic [4:0] zeros [3:0] = '{default:0};
+  logic [4:0] fill [0:3];
+  logic [4:0] down [3:0] = '{5'd1, 5'd2, 5'd3, 5'd4};
+  logic [4:0] up [0:3];
+  initial begin
+    fill = '{default:5'h15};
+    $readmemh("empty.mem", up);
+    up = '{5'd4, 5'd3, 5'd2, 5'd1};
+  end
+  always_ff @(posedge clk) if (we) begin
+    zeros[a] <= d;
+    down[a] <= d;
+  end
+  always @(posedge clk) if (we) begin
+    fill[a] <= d;
+    up[a] <= d;
+  end
+  assign q = zeros[a];
+  assign r = fill[b];
+  assign s = down[a] ^ down[b];
+  assign t = up[b];
+endmodule
+)";
+  SNLSVConstructor constructor(library_);
+  ASSERT_NO_THROW(constructor.construct(source));
+  auto* top = library_->getSNLDesign(NLName("arrays"));
+  ASSERT_NE(nullptr, top);
+  ASSERT_EQ(4u, countMemoryInstances(top));
+  const auto check = [&](const char* name, const char* expected) {
+    auto* inst = top->getInstance(NLName(name));
+    ASSERT_NE(nullptr, inst);
+    ASSERT_TRUE(NLDB0::isMemory(inst->getModel()));
+    ASSERT_NE(nullptr, inst->getInstParameter(NLName("INIT_ENABLE")));
+    EXPECT_EQ("1", inst->getInstParameter(NLName("INIT_ENABLE"))->getValue());
+    ASSERT_NE(nullptr, inst->getInstParameter(NLName("INIT")));
+    EXPECT_EQ(expected, inst->getInstParameter(NLName("INIT"))->getValue());
+  };
+  check("zeros_mem", "20'b00000000000000000000");
+  check("fill_mem", "20'b10101101011010110101");
+  check("down_mem", "20'b00001000100001100100");
+  check("up_mem", "20'b00001000100001100100");
+}
+
+TEST_F(SNLSVConstructorTestMemoryInference, rejectInvalidWholeArrayMemoryInitialization) {
+  const auto directory = std::filesystem::path(SNL_SV_DUMPER_TEST_PATH) / "invalid_array_init";
+  std::filesystem::create_directories(directory);
+  const auto source = directory / "arrays.sv";
+  size_t caseIndex = 0;
+  const auto check = [&](const char* declaration, const char* initial, const char* reason) {
+    std::ofstream(source) << R"(
+module arrays(input logic clk, we, input logic [1:0] a, input logic [4:0] d,
+              output logic [4:0] q);
+  logic [4:0] mem [0:3])" << declaration << ";\n" << initial << R"(
+  always @(posedge clk) if (we) mem[a] <= d;
+  assign q = mem[a];
+endmodule
+)";
+    auto* library = NLLibrary::create(library_->getDB(), NLName("invalid_init_" + std::to_string(caseIndex++)));
+    SNLSVConstructor constructor(library);
+    expectUnsupportedConstruct(constructor, source, {reason});
+  };
+  check("= '{default:d}", "", "unsupported declaration initializer for inferred memory");
+  check("", "initial mem = '{default:d};", "expected a constant array of known bits");
+  check("= '{default:0}", "initial mem = '{default:1};", "declaration initializer conflicts");
+  check("= '{default:0}", "initial mem[0] = $random;", "declaration initializer conflicts");
+  check("", "initial begin mem[1] = 0; mem = '{default:1}; end", "multiple initial memory assignments");
+}
+
 TEST_F(SNLSVConstructorTestMemoryInference, constantInitialArrayPatternsBehavior) {
   struct Case { const char* name; const char* declarations; const char* logic; size_t memories; };
   const Case cases[] = {

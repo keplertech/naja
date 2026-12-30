@@ -19,6 +19,25 @@ class SNLDesignTest(unittest.TestCase):
       naja.NLUniverse.get().destroy()
       del self.lib
 
+  def testDesignObjectByID(self):
+    design = naja.SNLDesign.create(self.lib, "top")
+    model = naja.SNLDesign.create(self.lib, "model")
+    objects = (
+      (design.getInstanceByID, naja.SNLInstance.create(design, model, "i")),
+      (design.getTermByID, naja.SNLScalarTerm.create(design, naja.SNLTerm.Direction.Input, "t")),
+      (design.getNetByID, naja.SNLScalarNet.create(design, "n")),
+    )
+    for getter, obj in objects:
+      with self.subTest(getter=getter.__name__):
+        self.assertIs(obj, getter(obj.getID()))
+        for value in (2**31 - 1, 2**31, 2**32 - 1):
+          self.assertIsNone(getter(value))
+        for value in (-1, 2**32, 2**64):
+          with self.assertRaisesRegex(RuntimeError, "out of range"):
+            getter(value)
+        with self.assertRaisesRegex(RuntimeError, "integer"):
+          getter(1.5)
+
   def test_dump_gate_level_verilog_split_packed_signals(self):
     top = naja.SNLDesign.create(self.lib, "top")
     child = naja.SNLDesign.create(self.lib, "child")

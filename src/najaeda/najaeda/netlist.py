@@ -1564,7 +1564,8 @@ class Instance:
         """
         :param ids: the ID of the child instance
             or the path to the child Instance as a list of IDs.
-        :return: the child Instance at the given path or None if it does not exist.
+        :return: the child Instance at the given path or None if it does not exist
+            or any ID is outside the unsigned 32-bit range.
         :rtype: Instance or None
         """
         if isinstance(ids, int):
@@ -1574,6 +1575,8 @@ class Instance:
         model = self.__get_snl_model()
         path = self.pathIDs.copy()
         for id in ids:
+            if isinstance(id, int) and not 0 <= id < 2**32:
+                return None
             childInst = model.getInstanceByID(id)
             if childInst is None:
                 return None

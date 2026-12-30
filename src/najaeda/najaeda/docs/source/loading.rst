@@ -424,6 +424,11 @@ assigned combinational destinations are ignored with
 with uncovered bits or paths, mixed drivers and observable nonconstant
 initializers remain unsupported.
 Initializers consumed by registers retain the existing DFF initialization policy.
+Inferred RAMs accept a constant whole-array declaration initializer or a
+whole-array assignment in an ``initial`` block, such as ``'{default:0}``.
+The loader sets ``INIT_ENABLE=1`` and packs the words into ``INIT`` with the
+lowest address in the least significant bits for either declaration direction.
+These assignments require known bits and a single initialization source.
 
 ``initial`` blocks support constant assignments to several scalar
 and unpacked-array targets, including statically bounded fill loops and

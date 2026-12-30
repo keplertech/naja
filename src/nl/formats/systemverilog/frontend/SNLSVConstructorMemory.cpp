@@ -3421,6 +3421,39 @@ void SNLSVConstructorImpl::mergeInitialMemoryBlocks(
   const std::vector<const slang::ast::ProceduralBlockSymbol*>& initialBlocks) {
   // Random-only blocks count as writers even though they produce no INIT image.
   std::unordered_set<const slang::ast::ValueSymbol*> initializedMemories;
+  const auto wholeArrayBits = [&](const InferredMemory& memory, const Expression& rhs) {
+    const auto width = memory.signature.width;
+    const auto depth = memory.signature.depth;
+    auto bits = getConstantInitBits(rhs, *memory.stateSymbol, width * depth);
+    // Slang returns array elements in declaration order. INIT stores the
+    // lowest numeric address first, with each word's least significant bit first.
+    if (bits && memory.stateSymbol->getType().getCanonicalType().getFixedRange().isDescending()) {
+      for (size_t i = 0; i < depth / 2; ++i) {
+        const auto first = bits->begin() + i * width;
+        std::swap_ranges(first, first + width, bits->begin() + (depth - 1 - i) * width);
+      }
+    }
+    return bits;
+  };
+
+  for (auto& memory : inferredMemories_) {
+    if (memory.stateSymbol->kind != SymbolKind::Variable) continue;
+    const auto& variable = memory.stateSymbol->as<slang::ast::VariableSymbol>();
+    const auto* initializer = variable.getInitializer();
+    if (!initializer) continue;
+    auto bits = wholeArrayBits(memory, *initializer);
+    if (!bits) {
+      reportUnsupportedError("unsupported declaration initializer for inferred memory '" +
+        std::string(variable.name) + "': expected a constant array of known bits",
+        getSourceRange(variable));
+      continue;
+    }
+    memory.initBits = std::move(*bits);
+    memory.hasInitialValue = true;
+    initializedMemories.insert(memory.stateSymbol);
+    loweredVariableInitializers_.insert(&variable);
+  }
+
   for (const auto* block : initialBlocks) {
     if (!block) continue; // LCOV_EXCL_LINE
     std::unordered_set<const slang::ast::ValueSymbol*> roots;
@@ -3448,6 +3481,7 @@ void SNLSVConstructorImpl::mergeInitialMemoryBlocks(
       std::string failureReason;
       const slang::ast::CallExpression* randomCall = nullptr;
       bool sawReadMemory = false;
+      std::optional<std::string> initialDigits;
       bool valid = analyzeUniformInitialMemoryFill(
         block->getBody(), memory, initBits, randomCall, failureReason);
       bool hasInitWrites = valid && !randomCall;
@@ -3478,23 +3512,35 @@ void SNLSVConstructorImpl::mergeInitialMemoryBlocks(
             const slang::ast::ValueSymbol* root = nullptr;
             if (!tryGetRootValueSymbolReference(lhs, root)) return false;
             if (root != stateSymbol) return true;
-            const Expression* selector = nullptr;
-            size_t offset = 0, width = 0;
-            int32_t index = 0;
-            if (!tryExtractInferredMemoryEntryTarget(lhs, *stateSymbol, memory.signature.width,
-                  selector, offset, width, failureReason) || !selector ||
-                !getConstantInt32(*selector, index)) return false;
-            const auto range = stateSymbol->getType().getCanonicalType().getFixedRange();
-            if (!range.containsPoint(index)) return true;
-            // Memory ports use numeric entry addresses, independently of
-            // the declaration's ascending / descending flattening order.
-            const auto entry = static_cast<size_t>(index - std::min(range.left, range.right));
-            const auto base = entry * memory.signature.width + offset;
-            const auto* random = getRandomInitializer(*action.rhs);
-            auto bits = random ? std::nullopt : getConstantInitBits(*action.rhs, *stateSymbol, width);
-            if (!random && !bits) return false;
-            if (random) randomCall = random;
-            hasInitWrites |= !random;
+            size_t base = 0, width = initBits.size();
+            std::optional<std::vector<bool>> bits;
+            if (isValueSymbolReference(lhs, *stateSymbol)) {
+              bits = wholeArrayBits(memory, *action.rhs);
+              if (!bits) {
+                failureReason = "expected a constant array of known bits";
+                return false;
+              }
+            } else {
+              const Expression* selector = nullptr;
+              size_t offset = 0;
+              int32_t index = 0;
+              if (!tryExtractInferredMemoryEntryTarget(lhs, *stateSymbol, memory.signature.width,
+                    selector, offset, width, failureReason) || !selector ||
+                  !getConstantInt32(*selector, index)) return false;
+              const auto range = stateSymbol->getType().getCanonicalType().getFixedRange();
+              if (!range.containsPoint(index)) return true;
+              // Memory ports use numeric entry addresses, independently of
+              // the declaration's ascending / descending flattening order.
+              const auto entry = static_cast<size_t>(index - std::min(range.left, range.right));
+              base = entry * memory.signature.width + offset;
+              if (const auto* random = getRandomInitializer(*action.rhs)) {
+                randomCall = random;
+              } else {
+                bits = getConstantInitBits(*action.rhs, *stateSymbol, width);
+                if (!bits) return false;
+              }
+            }
+            hasInitWrites |= bits.has_value();
             for (size_t bit = 0; bit < width; ++bit) {
               if (assigned[base + bit]) {
                 failureReason = "multiple initial memory assignments target the same bit";
@@ -3509,7 +3555,7 @@ void SNLSVConstructorImpl::mergeInitialMemoryBlocks(
             return true;
           }, failureReason, false, readMemory);
         if (valid && (sawReadMemory || randomCall) && hasInitWrites) {
-          memory.initialDigits = std::move(digits);
+          initialDigits = std::move(digits);
         }
         // A random-only fill needs no image. Mixed fills use the same
         // four-state representation as file images for the unknown bits.
@@ -3521,7 +3567,10 @@ void SNLSVConstructorImpl::mergeInitialMemoryBlocks(
         }
       }
       if (valid && (hasInitWrites || randomCall) && !initializedMemories.insert(stateSymbol).second) {
-        failureReason = "multiple initial blocks initialize the same inferred memory";
+        failureReason = stateSymbol->kind == SymbolKind::Variable &&
+          stateSymbol->as<slang::ast::VariableSymbol>().getInitializer()
+          ? "declaration initializer conflicts with an initial block"
+          : "multiple initial blocks initialize the same inferred memory";
         valid = false;
       }
       if (!valid) {
@@ -3536,6 +3585,7 @@ void SNLSVConstructorImpl::mergeInitialMemoryBlocks(
       }
       if (hasInitWrites) {
         memory.initBits = std::move(initBits);
+        memory.initialDigits = std::move(initialDigits);
         memory.hasInitialValue = true;
         memory.sourceRange = getSourceRange(*block);
         if (sawReadMemory) {

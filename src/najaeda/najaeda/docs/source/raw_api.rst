@@ -2050,6 +2050,13 @@ using the raw API is not required. See :doc:`loading` for matching semantics.
    :undoc-members:
    :inherited-members:
 
+:meth:`SNLDesign.getInstanceByID <najaeda.naja.SNLDesign.getInstanceByID>`,
+:meth:`SNLDesign.getTermByID <najaeda.naja.SNLDesign.getTermByID>` and
+:meth:`SNLDesign.getNetByID <najaeda.naja.SNLDesign.getNetByID>` accept a
+design-local integer ID from 0 through 4,294,967,295 inclusive. Each returns
+``None`` if the design has no object of the requested kind with that ID.
+Non-integer arguments and IDs outside this range raise ``RuntimeError``.
+
 Design objects
 ~~~~~~~~~~~~~~
 
