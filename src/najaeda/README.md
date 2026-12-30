@@ -35,7 +35,10 @@ top.get_net('old_name').set_name('new_name')
 ## What you can do
 
 - **Load** gate-level Verilog netlists and elaborate supported
-  Verilog/SystemVerilog RTL, with or without Liberty standard-cell libraries
+  Verilog/SystemVerilog RTL, with or without Liberty standard-cell libraries.
+  Experimental [VHDL loading](https://najaeda.readthedocs.io/en/latest/loading.html#vhdl)
+  supports a bounded, two-state RTL subset. The loader rejects multiple drivers
+  and general event-driven processes.
 - **Navigate** hierarchy, nets, and ports at any level of detail —
   instance-by-instance or flat via equipotentials
 - **Edit** netlists: rename instances and nets, disconnect and reconnect
@@ -49,7 +52,7 @@ top.get_net('old_name').set_name('new_name')
 pip install najaeda
 ```
 
-For the optional [schematic viewer](https://github.com/najaeda/naja-schematic),
+For the optional [schematic viewer](https://github.com/keplertech/naja-schematic),
 run `pip install "najaeda[schematic]"`. In a notebook, use
 `from najaeda.schematic import show; show()` to display the currently loaded design.
 Without a display, `from najaeda.schematic import export_svg` draws part of it to a file
@@ -63,6 +66,17 @@ Requires Python 3.10 or later. Pre-built wheels are published for:
 
 The release matrix includes wheels for free-threaded CPython 3.14 and 3.15 on
 all four platforms. The native extension uses the GIL.
+
+## Use with an AI agent
+
+Install [naja-scope](https://github.com/keplertech/naja-scope) to let an
+MCP-compatible agent explore the design hierarchy and trace signal drivers.
+
+```bash
+pip install naja-scope
+```
+
+To edit the netlist, use najaeda in Python as shown above.
 
 ## Building from a checkout
 

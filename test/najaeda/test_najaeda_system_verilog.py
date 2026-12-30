@@ -2,6 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+import doctest
 import os
 import shutil
 import subprocess
@@ -27,6 +28,11 @@ if not najaeda_test_path:
 class NajaEDASystemVerilogTest(unittest.TestCase):
     def tearDown(self):
         netlist.reset()
+
+    def test_netlist_module_example(self):
+        examples = doctest.DocTestFinder(recurse=False).find(netlist)
+        self.assertEqual(len(examples), 1)
+        doctest.DebugRunner().run(examples[0])
 
     @unittest.skipUnless(shutil.which("iverilog") and shutil.which("vvp"),
                          "Icarus Verilog is required for RTL comparison")

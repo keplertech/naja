@@ -150,7 +150,7 @@ all four platforms. The native extension uses the GIL.
 
 Full documentation: [najaeda.readthedocs.io](https://najaeda.readthedocs.io/en/latest/)
 
-For AI-assisted design exploration, [`naja-scope`](https://github.com/najaeda/naja-scope)
+For AI-assisted design exploration, [`naja-scope`](https://github.com/keplertech/naja-scope)
 is a najaeda-based MCP server that gives MCP-compatible assistants a precise,
 structured view of elaborated SystemVerilog or VHDL designs. Instead of pasting large
 RTL files into chat, agents can ask targeted questions — what drives a signal,
