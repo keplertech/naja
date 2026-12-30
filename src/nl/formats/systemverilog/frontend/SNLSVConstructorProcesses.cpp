@@ -1923,7 +1923,7 @@ void SNLSVConstructorImpl::createSequentialLogic(SNLDesign* design, const Instan
     for (auto* bit : collectBits(net)) {
       char digit = 'x';
       if (auto found = dffInitDigitByOutputBit_.find(bit); found != dffInitDigitByOutputBit_.end()) {
-        digit = found->second.digit;
+        digit = found->second.digit.value_or('x');
         found->second.consumed = true;
       }
       const auto type = digit == '0' ? SNLNet::Type::Assign0 : digit == '1' ? SNLNet::Type::Assign1 :

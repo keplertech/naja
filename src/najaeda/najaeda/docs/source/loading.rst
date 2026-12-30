@@ -441,8 +441,12 @@ arrays lowered to registers carry per-register ``INIT`` metadata. Arrays written
 only by these initial assignments become constant tables using the existing
 mux lowering for dynamic reads. Unwritten table entries retain ``X``. Signed element reads retain their assignment
 sizing conversions: widening a signed word sign-extends it, while unsigned
-casts, part-selects and concatenations remain zero-extended. Event controls,
-nonconstant values and conflicting initial assignments remain unsupported.
+casts, part-selects and concatenations remain zero-extended.
+Direct calls to ``$random`` and ``$urandom`` without arguments in initial
+assignments emit ``ignored_random_initialization`` and leave the affected bits
+unknown. A random-only fill leaves memory ``INIT_ENABLE`` disabled. A register
+initialized only this way has no explicit ``INIT``. Other nonconstant values,
+event controls and conflicting initial assignments remain unsupported.
 
 ``$readmemh`` and ``$readmemb`` in initial blocks support one-dimensional fixed
 arrays of integral words, with constant filenames and

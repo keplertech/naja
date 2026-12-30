@@ -1149,7 +1149,8 @@ class SNLSVConstructorImpl {
     std::string encodeInitBits(const std::vector<bool>& bits) const;
 
     struct DFFInitBit {
-      char digit {'x'};
+      // A random write participates in overlap checks but supplies no INIT digit.
+      std::optional<char> digit {};
       const slang::ast::ProceduralBlockSymbol* block {nullptr};
       const slang::ast::VariableSymbol* variable {nullptr};
       bool consumed {false};
@@ -1496,12 +1497,14 @@ class SNLSVConstructorImpl {
       const InferredMemory& memory,
       const Symbol& selectorSymbol,
       std::vector<bool>& entryBits,
+      const slang::ast::CallExpression*& randomCall,
       std::string& failureReason) const;
 
     bool analyzeUniformInitialMemoryFill(
       const Statement& stmt,
       const InferredMemory& memory,
       std::vector<bool>& initBits,
+      const slang::ast::CallExpression*& randomCall,
       std::string& failureReason) const;
 
     void mergeInitialMemoryBlocks(

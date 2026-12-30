@@ -1351,6 +1351,24 @@ module top(input logic clk, input logic [4:0] d,
 endmodule
 """)
 
+    def test_systemverilog_random_initialization(self):
+        self.check_determinism("sv", """
+module top(input logic clk, input logic [1:0] addr, input logic [5:0] data,
+           output logic [5:0] q, r);
+  logic [5:0] words [0:3];
+  initial begin
+    q = $urandom;
+    q[2:0] = 3'b101;
+    for (int i = 0; i < 4; i++) words[i] = $random();
+  end
+  always @(posedge clk) begin
+    q <= data;
+    words[addr] <= q;
+  end
+  assign r = words[addr];
+endmodule
+""")
+
     def test_systemverilog_initial_arrays_and_dynamic_slices(self):
         self.check_determinism("sv", """
 module top(input logic clk, reset, we, input logic [1:0] addr,

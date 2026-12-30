@@ -12995,6 +12995,7 @@ endmodule
   check("= '{default:d}", "", "unsupported declaration initializer for inferred memory");
   check("", "initial mem = '{default:d};", "expected a constant array of known bits");
   check("= '{default:0}", "initial mem = '{default:1};", "declaration initializer conflicts");
+  check("= '{default:0}", "initial mem[0] = $random;", "declaration initializer conflicts");
   check("", "initial begin mem[1] = 0; mem = '{default:1}; end", "multiple initial memory assignments");
 }
 
@@ -13086,6 +13087,89 @@ endmodule
     EXPECT_EQ(traces[0], traces[1]);
 
   }
+}
+
+TEST_F(SNLSVConstructorTestMemoryInference, randomInitialMemoryFillsLeaveInitDisabled) {
+  const auto directory = std::filesystem::path(SNL_SV_DUMPER_TEST_PATH) / "random_memory";
+  std::filesystem::create_directories(directory);
+  const auto source = directory / "random_memory.sv";
+  std::ofstream(source) << R"(module random_memory(
+  input logic clk, we, input logic [2:0] addr, input logic [7:0] d,
+  output logic [7:0] a, b, c, e
+);
+  localparam bit CLEAR = 0;
+  logic [7:0] first [7:0], second [0:7], third [0:7], mixed [0:7];
+  initial for (int i = 0; i < 8; i++) first[i] = $random();
+  initial for (int i = 0; i < 8; i++)
+    for (int j = 0; j < 8; j++)
+      if (!CLEAR) second[i][j] = $urandom();
+      else second[i][j] = '0;
+  initial for (int i = 0; i < 8; i++)
+    if (CLEAR) third[i] = $random;
+    else third[i] = '0;
+  initial for (int i = 0; i < 8; i++) begin
+    mixed[i][7:4] = 4'ha;
+    mixed[i][3:0] = $random;
+  end
+  always @(posedge clk) if (we) begin
+    first[addr] <= d;
+    second[addr] <= d;
+    third[addr] <= d;
+    mixed[addr] <= d;
+  end
+  assign a = first[addr];
+  assign b = second[addr];
+  assign c = third[addr];
+  assign e = mixed[addr];
+endmodule
+)";
+  SNLSVConstructor constructor(library_);
+  SNLSVConstructor::ConstructOptions options;
+  options.diagnosticsReportPath = directory / "diagnostics.txt";
+  constructor.construct(source, options);
+  const auto report = readTextFile(*options.diagnosticsReportPath);
+  EXPECT_EQ(3u, countSubstring(report, "code=\"ignored_random_initialization\""));
+  auto* top = library_->getSNLDesign(NLName("random_memory"));
+  ASSERT_NE(nullptr, top);
+  size_t memories = 0, uninitialized = 0;
+  std::vector<std::string> images;
+  for (auto* inst : top->getInstances()) {
+    if (!NLDB0::isMemory(inst->getModel())) continue;
+    ++memories;
+    auto* enable = inst->getInstParameter(NLName("INIT_ENABLE"));
+    auto* init = inst->getInstParameter(NLName("INIT"));
+    if (!enable) {
+      EXPECT_EQ(nullptr, init);
+      ++uninitialized;
+      continue;
+    }
+    EXPECT_EQ("1", enable->getValue());
+    ASSERT_NE(nullptr, init);
+    images.push_back(init->getValue());
+  }
+  EXPECT_EQ(4u, memories);
+  EXPECT_EQ(2u, uninitialized);
+  std::sort(images.begin(), images.end());
+  EXPECT_EQ((std::vector<std::string>{"64'b" + std::string(64, '0'),
+    "64'b1010xxxx1010xxxx1010xxxx1010xxxx1010xxxx1010xxxx1010xxxx1010xxxx"}), images);
+}
+
+TEST_F(SNLSVConstructorTestMemoryInference, randomInitialFillRejectsConflictingMemoryBlock) {
+  const auto directory = std::filesystem::path(SNL_SV_DUMPER_TEST_PATH) / "random_memory_conflict";
+  std::filesystem::create_directories(directory);
+  const auto source = directory / "conflict.sv";
+  std::ofstream(source) << R"(module conflict(
+  input logic clk, input logic [1:0] addr, input logic [7:0] d, output logic [7:0] q
+);
+  logic [7:0] words [0:3];
+  initial for (int i = 0; i < 4; i++) words[i] = $random;
+  initial for (int i = 0; i < 4; i++) words[i] = '0;
+  always @(posedge clk) words[addr] <= d;
+  assign q = words[addr];
+endmodule
+)";
+  SNLSVConstructor constructor(library_);
+  expectUnsupportedConstruct(constructor, source, {"multiple initial blocks initialize the same inferred memory"});
 }
 
 TEST_F(SNLSVConstructorTestMemoryInference, initialArrayDelaysIgnoredAndEventsRejected) {
