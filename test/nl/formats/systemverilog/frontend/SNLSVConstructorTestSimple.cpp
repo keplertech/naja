@@ -41886,6 +41886,48 @@ endmodule
   expectUnsupportedConstruct(constructor, svPath, {"Unsupported initial block"});
 }
 
+TEST_F(SNLSVConstructorTestSimple, sequentialEmptyTaskCallsPreserveUnconditionalCapture) {
+  const auto path = writeSVTestFile("sequential_empty_tasks", R"(
+module top(input logic clock, check, value, output logic stored);
+  task automatic idle();
+  endtask
+  task placeholder;
+    begin ; begin end end
+  endtask
+  always @(posedge clock) begin
+    idle();
+    if (check) placeholder;
+    stored <= value;
+  end
+endmodule
+)");
+  ASSERT_NO_THROW(SNLSVConstructor(library_).construct(path));
+  auto* top = library_->getSNLDesign(NLName("top"));
+  ASSERT_NE(top, nullptr);
+  ASSERT_EQ(1u, top->getInstances().size());
+  const auto* dff = findOnlyPrimitiveInstance(top, NLDB0::isDFF);
+  ASSERT_NE(dff, nullptr);
+  EXPECT_EQ(top->getNet(NLName("clock")), dff->getInstTerm(NLDB0::getDFFClock())->getNet());
+  EXPECT_EQ(top->getNet(NLName("value")), dff->getInstTerm(NLDB0::getDFFData())->getNet());
+  EXPECT_EQ(top->getNet(NLName("stored")), dff->getInstTerm(NLDB0::getDFFOutput())->getNet());
+}
+
+TEST_F(SNLSVConstructorTestSimple, sequentialTaskWithSideEffectIsRejected) {
+  const auto path = writeSVTestFile("sequential_task_write", R"(
+module top(input logic clock, value, output logic stored, flag);
+  task update;
+    flag <= value;
+  endtask
+  always @(posedge clock) begin
+    update;
+    stored <= value;
+  end
+endmodule
+)");
+  SNLSVConstructor constructor(library_);
+  expectUnsupportedConstruct(constructor, path, {"Unsupported sequential block"});
+}
+
 TEST_F(SNLSVConstructorTestSimple, parseGuardedClockEvent) {
   SNLSVConstructor constructor(library_);
   const auto svPath = writeSVTestFile("guarded_clock_event", R"(

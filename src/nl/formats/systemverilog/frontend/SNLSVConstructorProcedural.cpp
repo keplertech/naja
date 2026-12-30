@@ -132,6 +132,39 @@ bool SNLSVConstructorImpl::isDiscardedInputOnlyFunctionCall(const Expression& ex
   return true;
 }
 
+static bool isEmptyTaskBody(const Statement& stmt) {
+  using namespace slang::ast;
+  switch (stmt.kind) {
+    case StatementKind::Empty:
+      return true;
+    case StatementKind::Block: {
+      const auto& block = stmt.as<BlockStatement>();
+      return block.blockKind == StatementBlockKind::Sequential && isEmptyTaskBody(block.body);
+    }
+    case StatementKind::List: {
+      const auto& list = stmt.as<StatementList>().list;
+      return std::all_of(list.begin(), list.end(), [](const Statement* item) {
+        return isEmptyTaskBody(*item);
+      });
+    }
+    default:
+      return false;
+  }
+}
+
+static bool isEmptyTaskCall(const Expression& expr) {
+  using namespace slang::ast;
+  if (expr.kind != ExpressionKind::Call) return false;
+  const auto& call = expr.as<CallExpression>();
+  if (call.isSystemCall() || call.thisClass() || !call.arguments().empty()) return false;
+  const auto* task = std::get<0>(call.subroutine);
+  if (!task || task->subroutineKind != SubroutineKind::Task || task->isVirtual()) return false;
+  // Slang also supplies an empty body for imports and prototypes.
+  const auto* syntax = task->getSyntax();
+  return syntax && syntax->kind == slang::syntax::SyntaxKind::TaskDeclaration &&
+         isEmptyTaskBody(task->getBody());
+}
+
 bool SNLSVConstructorImpl::isIgnorableSequentialTimingStatement(const Statement& stmt) const {
   switch (stmt.kind) {
     case slang::ast::StatementKind::Empty:
@@ -140,7 +173,7 @@ bool SNLSVConstructorImpl::isIgnorableSequentialTimingStatement(const Statement&
       return true;
     case slang::ast::StatementKind::ExpressionStatement: {
       const auto& expr = stmt.as<slang::ast::ExpressionStatement>().expr;
-      return isDiscardedInputOnlyFunctionCall(expr);
+      return isDiscardedInputOnlyFunctionCall(expr) || isEmptyTaskCall(expr);
     }
     default:
       return false;

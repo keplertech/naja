@@ -1325,6 +1325,19 @@ module top(input logic [6:0] data, input logic [1:0] count, offset,
 endmodule
 """)
 
+    def test_systemverilog_empty_task_calls(self):
+        self.check_determinism("sv", """
+module top(input logic clock, select, input logic [2:0] data, output logic [2:0] saved);
+  task automatic idle();
+    begin end
+  endtask
+  always_ff @(posedge clock) begin
+    if (select) idle();
+    saved <= data;
+  end
+endmodule
+""")
+
     def test_systemverilog_zero_iteration_sequential_loops(self):
         self.check_determinism("sv", """
 module top(input logic clk, reset, data, output logic sampled, output wire flag);
