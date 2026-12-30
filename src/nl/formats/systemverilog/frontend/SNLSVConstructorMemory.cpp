@@ -396,8 +396,8 @@ std::optional<std::string> SNLSVConstructorImpl::getDFFInitValueForOutputBits(
     char digit = 'x';
     if (auto found = dffInitDigitByOutputBit_.find(*it);
         found != dffInitDigitByOutputBit_.end()) {
-      digit = found->second.digit;
-      hasExplicitInit = true;
+      digit = found->second.digit.value_or('x');
+      hasExplicitInit |= found->second.digit.has_value();
     }
     msbDigits.push_back(digit);
   }
@@ -419,16 +419,15 @@ void SNLSVConstructorImpl::attachDFFInitParameter(
     return;
   }
   auto initValue = getDFFInitValueForOutputBits(outputBits);
-  if (!initValue) {
-    return;
-  }
   for (auto* bit : outputBits) {
     if (auto found = dffInitDigitByOutputBit_.find(bit);
         found != dffInitDigitByOutputBit_.end()) {
       found->second.consumed = true;
     }
   }
-  SNLInstParameter::create(inst, initParam, *initValue);
+  if (initValue) {
+    SNLInstParameter::create(inst, initParam, *initValue);
+  }
 }
 
 const slang::ast::CallExpression* SNLSVConstructorImpl::getReadMemoryCall(const Statement& stmt) const {
@@ -604,6 +603,14 @@ const SNLSVConstructorImpl::ReadMemoryImage* SNLSVConstructorImpl::readMemoryFil
   return &image;
 }
 
+static const slang::ast::CallExpression* getRandomInitializer(const Expression& rhs) {
+  const auto* expr = stripConversions(rhs);
+  if (expr->kind != slang::ast::ExpressionKind::Call) return nullptr;
+  const auto& call = expr->as<slang::ast::CallExpression>();
+  return call.isSystemCall() && call.arguments().empty() &&
+    (call.getSubroutineName() == "$random" || call.getSubroutineName() == "$urandom") ? &call : nullptr;
+}
+
 bool SNLSVConstructorImpl::analyzeDFFInitialBlock(
   SNLDesign* design,
   const slang::ast::ProceduralBlockSymbol& block,
@@ -617,6 +624,7 @@ bool SNLSVConstructorImpl::analyzeDFFInitialBlock(
   std::unordered_map<SNLBitNet*, InitialWrite> seenLHSBits;
   size_t statement = 0;
   bool initializedRegister = false;
+  std::vector<const slang::ast::CallExpression*> randomCalls;
   auto analyzeAssignment = [&](const Expression& lhs, const AssignAction& action) -> bool {
     const slang::ast::ValueSymbol* rootSymbol = nullptr;
     if (!tryGetRootValueSymbolReference(lhs, rootSymbol) || !rootSymbol ||
@@ -639,22 +647,27 @@ bool SNLSVConstructorImpl::analyzeDFFInitialBlock(
       // LCOV_EXCL_STOP
     }
 
-    auto digits = getConstantDFFInitDigits(*action.rhs, *rootSymbol, lhsBits.size());
-    if (!digits || digits->size() != lhsBits.size()) {
+    const auto* random = getRandomInitializer(*action.rhs);
+    auto digits = random ? std::nullopt : getConstantDFFInitDigits(*action.rhs, *rootSymbol, lhsBits.size());
+    if (!random && (!digits || digits->size() != lhsBits.size())) {
       // LCOV_EXCL_START
       failureReason = "initial register value is not a constant integral value";
       return false;
       // LCOV_EXCL_STOP
     }
 
+    if (random && std::find(randomCalls.begin(), randomCalls.end(), random) == randomCalls.end()) {
+      randomCalls.push_back(random);
+    }
     const bool blocking = action.scheduling == ProceduralAssignmentScheduling::Blocking;
     ++statement;
     for (size_t bit = 0; bit < lhsBits.size(); ++bit) {
+      const std::optional<char> digit = digits ? std::optional<char>((*digits)[bit]) : std::nullopt;
       const auto [seen, inserted] = seenLHSBits.try_emplace(
         lhsBits[bit], InitialWrite{pendingInitBits.size(), statement, blocking});
       if (!inserted && blocking && seen->second.blocking && seen->second.statement != statement) {
         // Blocking assignments in this block execute in statement order.
-        pendingInitBits[seen->second.index].second.digit = (*digits)[bit];
+        pendingInitBits[seen->second.index].second.digit = digit;
         seen->second.statement = statement;
         continue;
       }
@@ -663,9 +676,9 @@ bool SNLSVConstructorImpl::analyzeDFFInitialBlock(
         return false;
       }
       pendingInitBits.emplace_back(
-        lhsBits[bit], DFFInitBit{(*digits)[bit], &block, nullptr, false});
+        lhsBits[bit], DFFInitBit{digit, &block, nullptr, false});
     }
-    initializedRegister = true;
+    initializedRegister |= !random;
     return true;
   };
   bool sawReadMemory = false;
@@ -701,6 +714,11 @@ bool SNLSVConstructorImpl::analyzeDFFInitialBlock(
   // Commit only after every statement and target bit has been validated.
   for (const auto& [bit, init] : pendingInitBits) {
     dffInitDigitByOutputBit_.emplace(bit, init);
+  }
+  for (const auto* randomCall : randomCalls) {
+    reportWarning("ignored_random_initialization",
+      "Ignoring " + std::string(randomCall->getSubroutineName()) + " register initialization; leaving bits unknown",
+      getSourceRange(*randomCall));
   }
   if (loadedReadMemory) {
     reportWarning("lowered_readmem_memory_init", "Lowering readmem array initialization",
@@ -3269,6 +3287,7 @@ bool SNLSVConstructorImpl::extractUniformInitialMemoryAssignment(
   const InferredMemory& memory,
   const Symbol& selectorSymbol,
   std::vector<bool>& entryBits,
+  const slang::ast::CallExpression*& randomCall,
   std::string& failureReason) const {
   const Statement* assignmentStmt = getOnlyInitialStatement(stmt, memory.stateSymbol);
   const Expression* lhs = nullptr;
@@ -3296,6 +3315,8 @@ bool SNLSVConstructorImpl::extractUniformInitialMemoryAssignment(
     failureReason = "initial assignment is not a full entry indexed by the loop variable";
     return false;
   }
+  randomCall = getRandomInitializer(*action.rhs);
+  if (randomCall) return true;
   auto bits = getConstantInitBits(
     *action.rhs, *memory.stateSymbol, memory.signature.width);
   if (!bits) {
@@ -3310,6 +3331,7 @@ bool SNLSVConstructorImpl::analyzeUniformInitialMemoryFill(
   const Statement& stmt,
   const InferredMemory& memory,
   std::vector<bool>& initBits,
+  const slang::ast::CallExpression*& randomCall,
   std::string& failureReason) const {
   const Statement* top = getOnlyInitialStatement(stmt, memory.stateSymbol);
   if (!top || top->kind != slang::ast::StatementKind::ForLoop) {
@@ -3338,7 +3360,7 @@ bool SNLSVConstructorImpl::analyzeUniformInitialMemoryFill(
   if (outerBody && outerBody->kind != slang::ast::StatementKind::ForLoop) {
     if (outerStart != 0 || outerLimit != depth || outerStep != 1 ||
         !extractUniformInitialMemoryAssignment(
-          *outerBody, memory, *outerSymbol, entryBits, failureReason)) {
+          *outerBody, memory, *outerSymbol, entryBits, randomCall, failureReason)) {
       if (failureReason.empty()) {
         failureReason = "loop range does not fully cover memory '" +
           std::string(memory.stateSymbol->name) + "'";
@@ -3375,7 +3397,7 @@ bool SNLSVConstructorImpl::analyzeUniformInitialMemoryFill(
         innerBoundCoefficient != 1 || innerBoundOffset != outerStep ||
         innerStep != 1 ||
         !extractUniformInitialMemoryAssignment(
-          inner.body, memory, *innerSymbol, entryBits, failureReason)) {
+          inner.body, memory, *innerSymbol, entryBits, randomCall, failureReason)) {
       if (failureReason.empty()) {
         failureReason = "nested loop ranges do not form a complete non-overlapping memory fill";
       }
@@ -3386,6 +3408,7 @@ bool SNLSVConstructorImpl::analyzeUniformInitialMemoryFill(
     return false;
   }
 
+  if (randomCall) return true;
   initBits.clear();
   initBits.reserve(memory.signature.width * memory.signature.depth);
   for (size_t entry = 0; entry < memory.signature.depth; ++entry) {
@@ -3396,6 +3419,8 @@ bool SNLSVConstructorImpl::analyzeUniformInitialMemoryFill(
 
 void SNLSVConstructorImpl::mergeInitialMemoryBlocks(
   const std::vector<const slang::ast::ProceduralBlockSymbol*>& initialBlocks) {
+  // Random-only blocks count as writers even though they produce no INIT image.
+  std::unordered_set<const slang::ast::ValueSymbol*> initializedMemories;
   for (const auto* block : initialBlocks) {
     if (!block) continue; // LCOV_EXCL_LINE
     std::unordered_set<const slang::ast::ValueSymbol*> roots;
@@ -3421,9 +3446,11 @@ void SNLSVConstructorImpl::mergeInitialMemoryBlocks(
       auto& memory = inferredMemories_[found->second];
       std::vector<bool> initBits;
       std::string failureReason;
-      bool hasInitWrites = true;
+      const slang::ast::CallExpression* randomCall = nullptr;
       bool sawReadMemory = false;
-      bool valid = analyzeUniformInitialMemoryFill(block->getBody(), memory, initBits, failureReason);
+      bool valid = analyzeUniformInitialMemoryFill(
+        block->getBody(), memory, initBits, randomCall, failureReason);
+      bool hasInitWrites = valid && !randomCall;
       if (!valid) {
         initBits.assign(memory.signature.width * memory.signature.depth, false);
         std::vector<bool> assigned(initBits.size(), false);
@@ -3431,6 +3458,7 @@ void SNLSVConstructorImpl::mergeInitialMemoryBlocks(
         const auto readMemory = [&](const ReadMemoryImage& image) {
           if (image.symbol != stateSymbol) return true;
           sawReadMemory = true;
+          hasInitWrites |= !image.words.empty();
           for (const auto& [index, word] : image.words) {
             const auto range = stateSymbol->getType().getCanonicalType().getFixedRange();
             const auto base = static_cast<size_t>(index - std::min(range.left, range.right)) * memory.signature.width;
@@ -3462,33 +3490,37 @@ void SNLSVConstructorImpl::mergeInitialMemoryBlocks(
             // the declaration's ascending / descending flattening order.
             const auto entry = static_cast<size_t>(index - std::min(range.left, range.right));
             const auto base = entry * memory.signature.width + offset;
-            auto bits = getConstantInitBits(*action.rhs, *stateSymbol, width);
-            if (!bits) return false;
+            const auto* random = getRandomInitializer(*action.rhs);
+            auto bits = random ? std::nullopt : getConstantInitBits(*action.rhs, *stateSymbol, width);
+            if (!random && !bits) return false;
+            if (random) randomCall = random;
+            hasInitWrites |= !random;
             for (size_t bit = 0; bit < width; ++bit) {
               if (assigned[base + bit]) {
                 failureReason = "multiple initial memory assignments target the same bit";
                 return false;
               }
-              initBits[base + bit] = (*bits)[bit];
-              digits[base + bit] = (*bits)[bit] ? '1' : '0';
+              if (bits) {
+                initBits[base + bit] = (*bits)[bit];
+                digits[base + bit] = (*bits)[bit] ? '1' : '0';
+              }
               assigned[base + bit] = true;
             }
             return true;
           }, failureReason, false, readMemory);
-        hasInitWrites = !sawReadMemory ||
-          std::any_of(assigned.begin(), assigned.end(), [](bool bit) { return bit; });
-        if (valid && sawReadMemory && hasInitWrites) {
+        if (valid && (sawReadMemory || randomCall) && hasInitWrites) {
           memory.initialDigits = std::move(digits);
         }
-        // The memory image currently stores two-state values. Keep requiring
-        // a complete fill rather than inventing values for missing entries.
-        if (valid && !sawReadMemory && !std::all_of(assigned.begin(), assigned.end(), [](bool bit) { return bit; })) {
+        // A random-only fill needs no image. Mixed fills use the same
+        // four-state representation as file images for the unknown bits.
+        if (valid && !sawReadMemory && (hasInitWrites || !randomCall) &&
+            !std::all_of(assigned.begin(), assigned.end(), [](bool bit) { return bit; })) {
           failureReason = "initial assignments do not fully cover memory '" +
             std::string(stateSymbol->name) + "'";
           valid = false;
         }
       }
-      if (valid && hasInitWrites && memory.hasInitialValue) {
+      if (valid && (hasInitWrites || randomCall) && !initializedMemories.insert(stateSymbol).second) {
         failureReason = "multiple initial blocks initialize the same inferred memory";
         valid = false;
       }
@@ -3496,6 +3528,11 @@ void SNLSVConstructorImpl::mergeInitialMemoryBlocks(
         reportUnsupportedError("unsupported initial memory initialization for memory '" +
           std::string(stateSymbol->name) + "': " + failureReason, getSourceRange(*block));
         continue;
+      }
+      if (randomCall) {
+        reportWarning("ignored_random_initialization",
+          "Ignoring " + std::string(randomCall->getSubroutineName()) + " initialization of memory '" +
+            std::string(stateSymbol->name) + "'; leaving bits unknown", getSourceRange(*randomCall));
       }
       if (hasInitWrites) {
         memory.initBits = std::move(initBits);
