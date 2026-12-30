@@ -9,6 +9,7 @@ build-backend = "scikit_build_core.build"
 [project]
 name = "najaeda"
 description = "Python package for elaborating, navigating, analyzing, and editing hardware designs"
+keywords = ["eda", "netlist", "verilog", "systemverilog", "rtl", "liberty", "hardware", "vhdl"]
 authors = [{name = "Naja Authors", email = "contact@keplertech.io"}]
 readme = {file = "src/najaeda/README.md", content-type = "text/markdown"}
 requires-python = ">=3.10"
@@ -59,6 +60,7 @@ input = "src/core/NajaVersion.h.in"
 regex = 'NAJA_VERSION\s*\{\s*"(?P<value>[^"]+)"\s*\}'
 
 [project.urls]
+Documentation = "https://najaeda.readthedocs.io/en/latest/"
 Homepage = "https://github.com/keplertech/naja"
 Repository = "https://github.com/keplertech/naja"
 Issues = "https://github.com/keplertech/naja/issues"
