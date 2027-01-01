@@ -2613,6 +2613,38 @@ module top(input clk, we, en, rst, input [2:0] a,
 endmodule
 """)
 
+    def test_systemverilog_expression_clock(self):
+        self.check_determinism("sv", """
+module top(input [2:0] a, input d, output logic q);
+  always_ff @(posedge (a[0] & a[1])) q <= d;
+endmodule
+""")
+
+    def test_systemverilog_procedural_memory_write(self):
+        self.check_determinism("sv", """
+module top(input clk, input [1:0] a, input [3:0] d, output [3:0] q);
+  logic [3:0] cells [0:3];
+  logic [1:0] index;
+  always_ff @(posedge clk) begin
+    index = a + 1;
+    cells[index] <= d;
+  end
+  assign q = cells[a];
+endmodule
+""")
+
+    def test_systemverilog_replayed_memory_addresses(self):
+        self.check_determinism("sv", """
+module top(input clk, input [1:0] a, b, input [3:0] d, output [7:0] q);
+  logic [3:0] cells [0:3];
+  always_ff @(posedge clk) cells[a] <= d;
+  function automatic logic [3:0] fetch(input logic [1:0] addr);
+    return cells[addr];
+  endfunction
+  assign q = {fetch(a), fetch(b)};
+endmodule
+""")
+
     def test_shared_registered_memory_reads(self):
         self.check_determinism("vhd", """
 library ieee; use ieee.std_logic_1164.all; use ieee.numeric_std.all;

@@ -68,6 +68,12 @@ SNLBitNet* SNLSVConstructorImpl::getMemoryAddressFitsBit(
   std::vector<SNLBitNet*> bits;
   if (!width || !resolveExpressionBits(design, selector, *width, bits) || bits.empty())
     return nullptr;
+  return getMemoryAddressFitsBit(design, selector, addressWidth, bits);
+}
+
+SNLBitNet* SNLSVConstructorImpl::getMemoryAddressFitsBit(
+  SNLDesign* design, const Expression& selector, size_t addressWidth,
+  const std::vector<SNLBitNet*>& bits) {
   SNLBitNet* valid = static_cast<SNLBitNet*>(getConstNet(design, true));
   const auto range = getSourceRange(selector);
   for (size_t bit = addressWidth; bit < bits.size(); ++bit)
@@ -86,14 +92,34 @@ SNLSVConstructorImpl::InferredMemoryReadPort* SNLSVConstructorImpl::getOrCreateI
   int32_t constantSelectorIndex = constantIndex.value_or(0);
   const bool hasConstantSelector = constantIndex.has_value() ||
     (selectorExpr && getConstantInt32(*selectorExpr, constantSelectorIndex));
+  std::vector<SNLBitNet*> selectorBits;
   if (hasConstantSelector) {
     if (auto it = memory.readPortByConstantSelectorIndex.find(constantSelectorIndex);
         it != memory.readPortByConstantSelectorIndex.end()) {
       return &memory.readPorts[it->second];
     }
-  } else if (auto it = memory.readPortBySelectorExpr.find(selectorExpr);
-             it != memory.readPortBySelectorExpr.end()) {
-    return &memory.readPorts[it->second]; // LCOV_EXCL_LINE
+  } else {
+    // Keep the full ROM index in the key: high bits distinguish an invalid
+    // address from a valid one with the same low bits.
+    const auto width = memory.readOnly ? getIntegralExpressionBitWidth(*selectorExpr)
+                                       : std::optional<size_t>(memory.signature.abits);
+    if (!width || !*width || !resolveExpressionBits(design, *selectorExpr, *width, selectorBits) ||
+        selectorBits.size() != *width) {
+      return nullptr;
+    }
+    auto key = std::pair{selectorExpr, selectorBits};
+    if (auto it = memory.readPortBySelector.find(key); it != memory.readPortBySelector.end()) {
+      return &memory.readPorts[it->second];
+    }
+    if (memory.readOnly) {
+      const auto indexWidth = memory.signature.abits - 1;
+      auto* fits = getMemoryAddressFitsBit(design, *selectorExpr, indexWidth, selectorBits);
+      auto* fill = selectorExpr->type->isSigned() ? selectorBits.back()
+        : static_cast<SNLBitNet*>(getConstNet(design, false));
+      resizeBitsToWidth(selectorBits, indexWidth, fill);
+      selectorBits.push_back(negateCondition(design, fits, sourceRange));
+    }
+    memory.readPortBySelector.emplace(std::move(key), memory.readPorts.size());
   }
 
   const auto baseName = getInferredMemoryBaseName(*memory.stateSymbol);
@@ -109,7 +135,6 @@ SNLSVConstructorImpl::InferredMemoryReadPort* SNLSVConstructorImpl::getOrCreateI
     memory.signature.width,
     sourceRange);
 
-  std::vector<SNLBitNet*> selectorBits;
   if (hasConstantSelector) {
     auto* const0 = static_cast<SNLBitNet*>(getConstNet(design, false));
     auto* const1 = static_cast<SNLBitNet*>(getConstNet(design, true));
@@ -121,17 +146,6 @@ SNLSVConstructorImpl::InferredMemoryReadPort* SNLSVConstructorImpl::getOrCreateI
     for (size_t bitIndex = 0; bitIndex < memory.signature.abits; ++bitIndex) {
       const bool one = ((address >> bitIndex) & 1ULL) != 0ULL;
       selectorBits.push_back(one ? const1 : const0);
-    }
-  } else {
-    const auto indexWidth = memory.signature.abits - (memory.readOnly ? 1 : 0);
-    if (!resolveExpressionBits(design, *selectorExpr, indexWidth, selectorBits) ||
-        selectorBits.size() != indexWidth) {
-      return nullptr; // LCOV_EXCL_LINE
-    }
-    if (memory.readOnly) {
-      auto* fits = getMemoryAddressFitsBit(design, *selectorExpr, indexWidth);
-      if (!fits) return nullptr;
-      selectorBits.push_back(negateCondition(design, fits, sourceRange));
     }
   }
   connectBusNetBits(design, addrNet, selectorBits, sourceRange);
@@ -145,8 +159,6 @@ SNLSVConstructorImpl::InferredMemoryReadPort* SNLSVConstructorImpl::getOrCreateI
   memory.readPorts.push_back(port);
   if (hasConstantSelector) {
     memory.readPortByConstantSelectorIndex[constantSelectorIndex] = portIndex;
-  } else {
-    memory.readPortBySelectorExpr[selectorExpr] = portIndex;
   }
   return &memory.readPorts.back();
 }
@@ -1238,8 +1250,7 @@ bool SNLSVConstructorImpl::lowerInferredMemoryCombinationalBlock(
         writePort.bitOffset = writeAction.bitOffset;
         writePort.bitWidth = writeAction.bitWidth;
         if (memory.signature.independentWriteClocks) {
-          writePort.clockNet = getSingleBitNet(
-            resolveExpressionNet(design, *writeAction.clockExpr));
+          writePort.clockNet = resolveClockEventNet(design, *writeAction.clockExpr);
           if (!writePort.clockNet) {
             failureReason = "unable to resolve independent memory write clock";
             return false;
@@ -1413,7 +1424,8 @@ bool SNLSVConstructorImpl::lowerInferredMemoryCombinationalBlock(
     return false;
     // LCOV_EXCL_STOP
   }
-  if (!getSingleBitNet(resolveExpressionNet(design, *memory.clockExpr))) {
+  memory.clockNet = resolveClockEventNet(design, *memory.clockExpr);
+  if (!memory.clockNet) {
     failureReason = "unable to resolve inferred memory clock net";
     return false;
   }
@@ -1465,7 +1477,8 @@ bool SNLSVConstructorImpl::lowerInferredMemoryDirectSequentialBlock(
     return false;
     // LCOV_EXCL_STOP
   }
-  if (!getSingleBitNet(resolveExpressionNet(design, *memory.clockExpr))) {
+  memory.clockNet = resolveClockEventNet(design, *memory.clockExpr);
+  if (!memory.clockNet) {
     // LCOV_EXCL_START
     failureReason = "unable to resolve inferred memory clock net";
     return false;
@@ -1579,7 +1592,7 @@ void SNLSVConstructorImpl::finalizeInferredMemories(SNLDesign* design) {
       if (!clkTerm || !rstTerm) {
         throw SNLSVInternalError("Failed to resolve inferred memory scalar ports"); // LCOV_EXCL_LINE
       }
-      auto* clkNet = getSingleBitNet(resolveExpressionNet(design, *memory.clockExpr));
+      auto* clkNet = memory.clockNet;
       if (!clkNet) {
         throw SNLSVInternalError("Failed to resolve inferred memory clock net"); // LCOV_EXCL_LINE
       }

@@ -11391,7 +11391,8 @@ TEST_F(SNLSVConstructorTestMemoryInference, parseQDMemoryInferenceSequentialCloc
     mem_d[addr_i] = data_i;
   end
 
-  always @(posedge (clk_i + 2'd1)) begin
+  import "DPI-C" function bit external_clock(input logic value);
+  always @(posedge external_clock(clk_i)) begin
     mem_q <= mem_d;
   end
 
@@ -12473,6 +12474,142 @@ TEST_F(SNLSVConstructorTestMemoryInference, memoryWriterCensusRejectsOverlapping
       EXPECT_EQ(0u, countMemoryInstances(top));
     }
   }
+}
+
+TEST_F(SNLSVConstructorTestMemoryInference, memoryWriteDependenciesFollowControlFlow) {
+  const auto directory = std::filesystem::path(SNL_SV_DUMPER_TEST_PATH) / "write_dependencies";
+  std::filesystem::create_directories(directory);
+  const std::string edge = "always_ff @(posedge clk) ";
+  const std::string shadow = edge + "mem <= next_mem; always_comb begin next_mem = mem; index = a; ";
+  const std::vector<std::pair<std::string, bool>> cases {
+    {edge + "begin value = d; mem[a] <= value; end", false},
+    {edge + "begin gate = en; if (gate) mem[a] <= d; end", false},
+    {edge + "begin index = a; mem[fetch()] <= d; end", false},
+    {edge + "begin mem[index] <= d; index = a; end", true},
+    {edge + "if (en) index = a; else mem[index] <= d;", true},
+    {shadow + "next_mem[index] = d; index = 0; end", false},
+    {shadow + "next_mem[index] = d; end", true},
+    {"always_ff @(posedge (clk & en)) mem[a] <= d;", true},
+  };
+  for (size_t i = 0; i < cases.size(); ++i) {
+    const auto& [body, inferred] = cases[i];
+    SCOPED_TRACE(body);
+    auto* library = NLLibrary::create(library_->getDB(), NLName("case_" + std::to_string(i)));
+    const auto source = directory / ("case_" + std::to_string(i) + ".sv");
+    std::ofstream(source) << R"(module top(input logic clk, en, input logic [1:0] a,
+  input logic [5:0] d, output logic [5:0] q);
+  logic [5:0] mem [0:3], next_mem [0:3], value;
+  logic [1:0] index;
+  logic gate;
+  function automatic logic [1:0] fetch(); return index; endfunction
+)" << body << "\n  assign q = mem[a];\nendmodule\n";
+    SNLSVConstructor(library).construct(source);
+    auto* top = library->getSNLDesign(NLName("top"));
+    ASSERT_NE(nullptr, top);
+    EXPECT_EQ(inferred ? 1u : 0u, countMemoryInstances(top));
+  }
+}
+
+TEST_F(SNLSVConstructorTestMemoryInference, memoryWritesObserveBlockingAssignments) {
+  const auto directory = std::filesystem::path(SNL_SV_DUMPER_TEST_PATH) / "procedural_write";
+  std::filesystem::create_directories(directory);
+  const auto source = directory / "top.sv";
+  std::ofstream(source) << R"(module top(input logic clk, input logic [1:0] a,
+  input logic [5:0] d, output logic [5:0] q);
+  logic [5:0] mem [0:3];
+  logic [1:0] index;
+  always_ff @(posedge clk) begin
+    index = a + 1;
+    mem[index] <= d;
+  end
+  assign q = mem[a];
+endmodule
+)";
+  SNLSVConstructor(library_).construct(source);
+  auto* top = library_->getSNLDesign(NLName("top"));
+  ASSERT_NE(nullptr, top);
+  EXPECT_EQ(0u, countMemoryInstances(top));
+  const auto dumped = dumpTopAndGetVerilogPath(top, "procedural_write_dump");
+  const auto bench = directory / "tb.sv";
+  std::ofstream(bench) << R"(module tb;
+  reg clk = 0;
+  reg [1:0] a;
+  reg [5:0] d;
+  wire [5:0] q;
+  top dut(.*);
+  initial begin
+    for (int i = 0; i < 4; i++) begin
+      a = i; d = 13 + i; #1; clk = 1; #1; clk = 0;
+      a = i + 1; #1;
+      if (q !== d) $fatal(1, "wrong write at %d", a);
+    end
+    $finish;
+  end
+endmodule
+)";
+  const auto executable = directory / "sim.out";
+  const auto compile = "iverilog -g2012 -s tb -o '" + executable.string() +
+    "' '" + dumped.string() + "' '" + bench.string() + "' '" +
+    (dumped.parent_path() / "naja_primitives.v").string() + "'";
+  ASSERT_EQ(0, std::system(compile.c_str()));
+  EXPECT_EQ(0, std::system(("vvp '" + executable.string() + "'").c_str()));
+}
+
+TEST_F(SNLSVConstructorTestMemoryInference, memoryReadsUseEachCallAndLoopAddress) {
+  const auto directory = std::filesystem::path(SNL_SV_DUMPER_TEST_PATH) / "replayed_addresses";
+  std::filesystem::create_directories(directory);
+  const auto source = directory / "top.sv";
+  std::ofstream(source) << R"(module top(input logic clk, we, input logic [1:0] a, b,
+  input logic [5:0] d, output logic [5:0] x, y, z, output logic [2:0] flags);
+  logic [5:0] mem [0:3];
+  always_ff @(posedge clk) if (we) mem[a] <= d;
+  function automatic logic [5:0] fetch(input logic [1:0] index);
+    return mem[index];
+  endfunction
+  assign x = fetch(a);
+  assign y = fetch(b);
+  assign z = fetch(a);
+  always_comb for (int i = 0; i < 3; i++) flags[i] = mem[b + 2'(i)][0];
+endmodule
+)";
+  SNLSVConstructor(library_).construct(source);
+  auto* top = library_->getSNLDesign(NLName("top"));
+  ASSERT_NE(nullptr, top);
+  ASSERT_EQ(1u, countMemoryInstances(top));
+  for (auto* inst : top->getInstances()) {
+    if (NLDB0::isMemory(inst->getModel())) {
+      EXPECT_EQ(5u, NLDB0::getMemorySignature(inst).readPorts);
+    }
+  }
+  const auto dumped = dumpTopAndGetVerilogPath(top, "replayed_addresses_dump");
+  const auto bench = directory / "tb.sv";
+  std::ofstream(bench) << R"(module tb;
+  reg clk = 0, we = 1;
+  reg [1:0] a, b;
+  reg [5:0] d;
+  wire [5:0] x, y, z;
+  wire [2:0] flags;
+  top dut(.*);
+  initial begin
+    for (int i = 0; i < 4; i++) begin
+      a = i; d = 7 + i; #1; clk = 1; #1; clk = 0;
+    end
+    we = 0;
+    for (int i = 0; i < 4; i++) begin
+      a = i; b = i + 1; #1;
+      if (x !== 7+a || y !== 7+b || z !== x || flags !== (b[0] ? 3'b010 : 3'b101))
+        $fatal(1, "wrong read for a=%d b=%d", a, b);
+    end
+    $finish;
+  end
+endmodule
+)";
+  const auto executable = directory / "sim.out";
+  const auto compile = "iverilog -g2012 -s tb -o '" + executable.string() +
+    "' '" + dumped.string() + "' '" + bench.string() + "' '" +
+    (dumped.parent_path() / "naja_primitives.v").string() + "'";
+  ASSERT_EQ(0, std::system(compile.c_str()));
+  EXPECT_EQ(0, std::system(("vvp '" + executable.string() + "'").c_str()));
 }
 
 TEST_F(SNLSVConstructorTestMemoryInference, memoryWriterCensusSingleBlockMultipleWrites) {
