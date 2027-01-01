@@ -15,6 +15,15 @@ ENV GCC_TOOLSET_ROOT=/opt/rh/gcc-toolset-${GCC_TOOLSET_VERSION}/root
 ENV PATH=${GCC_TOOLSET_ROOT}/usr/bin:${PATH}
 ENV LD_LIBRARY_PATH=${GCC_TOOLSET_ROOT}/usr/lib64:/usr/local/lib
 
+# Use Rocky's direct HTTPS repositories if mirror discovery fails.
+RUN if ! dnf -y --setopt=timeout=15 --setopt=retries=1 --refresh makecache; then \
+        echo "Rocky mirror lookup failed, retrying with download.rockylinux.org" >&2; \
+        sed -i -e 's/^mirrorlist=/#mirrorlist=/' \
+            -e 's|^#baseurl=http://dl.rockylinux.org/|baseurl=https://download.rockylinux.org/|' \
+            /etc/yum.repos.d/[Rr]ocky*.repo \
+        && dnf -y --refresh makecache; \
+    fi
+
 # Install required packages
 RUN dnf -y update \
     && dnf -y install dnf-plugins-core epel-release \
