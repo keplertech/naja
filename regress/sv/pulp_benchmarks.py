@@ -19,8 +19,8 @@ import time
 
 ROOT = Path(__file__).resolve().parents[2]
 REPOSITORY = "https://github.com/pulp-platform/eda-benchmarks.git"
-# Update this single pin when advancing the local runner and nightly inputs.
-REVISION = "b4bd97823aa93737dda0bf1f3b2bd5c6dcb47ecc"
+# When advancing this pin, update PULP_SHA in cvfpu_simulation.py as well.
+REVISION = "07721f491c219878db85594037825441c83cbe94"
 PACKAGE = f"pulp-benchmarks-{REVISION}"
 MANIFEST = "naja-pulp-source.json"
 DEFAULT_CACHE = ROOT / "build/pulp-benchmark-sources"

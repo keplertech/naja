@@ -24,7 +24,7 @@ import pulp_benchmarks as pulp
 CVFPU_REV = "2f787402256b76d00e397d72a00b57120db455cf"
 HELPERS_REV = "1dfa4836868fc2fc8e3754ee5c1c43fb42948aa3"
 VERILATOR_REV = "08bbef72acdc8f3ec5b27e3275e75475bc974e2b"
-PULP_SHA = "4510f42b6065ce024ce86e3014826cd149a1892844f4302fed690743387d4821"
+PULP_SHA = "af3f3ec9d4424fd5154c6c59ec9eaa5ac956b6afe58a92b544c7ad1f3d2f506b"
 UVM_SHA = "b6f74e64dda5efa08e86dd15c22e921c404dd7d4eb4334ab62afe61fca0f6369"
 TESTS = ("fpu_single_op_test", "fpu_random_test", "fpu_op_group_test",
          "fpu_fmt_single_op_test", "fpu_fmt_random_test", "fpu_fmt_op_group_test")
@@ -102,7 +102,7 @@ def export_git(source, destination, paths=()):
 def prepare_sources(inputs, output):
     inputs.mkdir(parents=True, exist_ok=True)
     recipes = fetch(f"https://codeload.github.com/pulp-platform/eda-benchmarks/tar.gz/{pulp.REVISION}",
-                    inputs / "eda-benchmarks.tar.gz", PULP_SHA)
+                    inputs / f"eda-benchmarks-{pulp.REVISION}.tar.gz", PULP_SHA)
     uvm = fetch("https://www.accellera.org/images/downloads/standards/uvm/uvm-1.1d.tar.gz",
                 inputs / "uvm-1.1d.tar.gz", UVM_SHA)
     source = checkout("https://github.com/openhwfoundation/cvfpu-uvm.git", CVFPU_REV,
