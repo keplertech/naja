@@ -821,7 +821,7 @@ or `--archive <tar.gz>`. These must contain the runner's pinned-source manifest;
 the former v0.1.0 release archive is no longer an input to this runner.
 
 ```sh
-# PR tier: CV32E40P, FP32 FMA, minimal Ibex, SPI host, NVDLA, and minimal Snitch cluster.
+# PR tier: CV32E40P, FP32 FMA, minimal Ibex, SPI host, NVDLA, minimal Snitch cluster, Ara, and Cheshire.
 # Prepares/caches the pinned Git revision unless a prepared input is supplied.
 python3 regress/sv/pulp_benchmarks.py --lint-runner local
 
@@ -887,22 +887,21 @@ Every consumer checks the restored native runtime before running a benchmark.
 There is no workflow `max-parallel` cap; GitHub schedules jobs according to the
 account's available runner concurrency.
 
-Regular runs fan out into **13 independent verification jobs**: seven complete
+Regular runs fan out into **14 independent verification jobs**: eight complete
 smoke checks, four larger-design elaboration checks, C910 strict lint, and ITA
 functional validation. A nightly run at 02:23 UTC or manual `survey=true` adds
-15 further complete-check jobs, covering **all 23 release variants** together
-with the eight regular full checks. That produces **28 independent verification
+14 further complete-check jobs, covering **all 23 release variants** together
+with the nine regular full checks. That produces **28 independent verification
 jobs**, including the four elaboration checks and ITA. Each additional survey
 variant has its own 600-second limit per load/dump and per lint, matching C910.
 Frontend matrix jobs have a 30-minute overall limit to allow both stages,
 setup, container cleanup, and artifact publication. Known failures fail only their own jobs.
 Matrix fail-fast is disabled, so other variants finish and retain reports.
 No complete-check case is duplicated between regular and survey jobs.
-The regular smoke set includes `nvdla.top` alongside CV32E40P, FP32 FMA,
-minimal Ibex, SPI host, `snitch_cluster.minimal`, and `ara.default`. The Snitch
-cluster and Ara checks load, dump, and lint the complete design on every regular
-run. Ara retains the same strict lint and 600-second stage limits as the survey;
-a lint failure or timeout fails its independent regression job.
+The regular smoke set includes CV32E40P, FP32 FMA, minimal Ibex, SPI host,
+`nvdla.top`, `snitch_cluster.minimal`, `ara.default`, and `cheshire.default`.
+Each case loads, dumps, and lints the complete design with the same 600-second
+stage limits as the survey. A lint failure or timeout fails its independent job.
 NVDLA uses `frontend_options={"slang": ["--timescale=1ns/1ps"]}` for
 modules without an explicit time scale; source time scales still take precedence.
 The runner records this fallback in each case's `summary.json`.

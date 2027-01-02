@@ -110,6 +110,77 @@ endmodule
             result = subprocess.run(["vvp", str(simulator)], text=True, capture_output=True)
             self.assertEqual(0, result.returncode, result.stdout + result.stderr)
 
+    @unittest.skipUnless(shutil.which("iverilog") and shutil.which("vvp"),
+                         "Icarus Verilog is required for RTL comparison")
+    def test_runtime_loop_assignment_steps(self):
+        rtl = """
+module top(input logic [1:0] count, input logic [4:0] data,
+           output logic [4:0] a, b, c);
+  always_comb begin
+    logic [1:0] limit;
+    limit = count ^ 2'b01;
+    a = data;
+    for (int i = 0; i <= limit; i = i + 1)
+      a[i] = ~data[i];
+    b = data;
+    for (int i = 0; i < count; i = 1 + i)
+      b[i] = 1'b0;
+    c = data;
+    for (int i = 1; count >= i; i += 1)
+      c[i] = 1'b1;
+  end
+endmodule
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "source.sv"
+            path.write_text(rtl)
+            design = netlist.load_system_verilog(str(path), diagnostics_report_path=None)
+            dump = path.with_suffix(".v")
+            design.dump_gate_level_verilog(str(dump))
+            bench = path.with_name("bench.sv")
+            bench.write_text(rtl.replace("module top(", "module reference_rtl(") + """
+module tb;
+  logic [1:0] count;
+  logic [4:0] data;
+  wire [14:0] actual, expected;
+  top dut(count, data, actual[14:10], actual[9:5], actual[4:0]);
+  reference_rtl original(count, data, expected[14:10], expected[9:5], expected[4:0]);
+  initial begin
+    for (int i = 0; i < 128; i++) begin
+      {count, data} = i[6:0];
+      #1;
+      if (actual !== expected) $fatal(1, "input=%d got=%h expected=%h", i, actual, expected);
+    end
+    $finish;
+  end
+endmodule
+""")
+            simulator = path.with_name("simulation")
+            sources = [str(dump), str(bench)]
+            primitives = path.with_name("naja_primitives.v")
+            if primitives.exists():
+                sources.append(str(primitives))
+            subprocess.run(["iverilog", "-g2012", "-s", "tb", "-o", str(simulator), *sources],
+                           check=True)
+            subprocess.run(["vvp", str(simulator)], check=True)
+
+    def test_runtime_loop_rejects_unsafe_assignment_steps(self):
+        for step in ("i = i + 2", "i = i + stride", "i = 2'(i + 1)", "i -= 1"):
+            with self.subTest(step=step), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "source.sv"
+                path.write_text(f"""
+module top(input logic [1:0] count, stride, output logic value);
+  always_comb begin
+    value = 0;
+    for (int i = 0; i <= count; {step})
+      value = ~value;
+  end
+endmodule
+""")
+                with self.assertRaisesRegex(RuntimeError, "unsupported non-constant for-loop bound"):
+                    netlist.load_system_verilog(str(path), diagnostics_report_path=None)
+                netlist.reset()
+
     def test_always_comb_rejects_unsupported_runtime_loop_bound(self):
         cases = (
             ("logic [31:0]", "int", "value = ~value;",

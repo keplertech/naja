@@ -3096,12 +3096,7 @@ std::optional<int64_t> SNLSVConstructorImpl::getRuntimeForLoopCeiling(
   const auto& index = *loop.loopVars.front();
   const auto& indexType = index.getType();
   const auto* stop = stripConversions(*loop.stopExpr);
-  const auto* step = stripConversions(*loop.steps.front());
-  if (!indexType.isIntegral() || stop->kind != ExpressionKind::BinaryOp ||
-      step->kind != ExpressionKind::UnaryOp) return std::nullopt;
-  const auto& increment = step->as<UnaryExpression>();
-  if ((increment.op != UnaryOperator::Preincrement && increment.op != UnaryOperator::Postincrement) ||
-      !isForLoopControlSymbolRef(increment.operand(), index)) return std::nullopt;
+  if (!indexType.isIntegral() || stop->kind != ExpressionKind::BinaryOp) return std::nullopt;
 
   const auto& comparison = stop->as<BinaryExpression>();
   const bool reversed = comparison.op == BinaryOperator::GreaterThan ||
@@ -3122,6 +3117,46 @@ std::optional<int64_t> SNLSVConstructorImpl::getRuntimeForLoopCeiling(
     }
     return expr;
   };
+  // The ceiling assumes a unit increment. Slang represents += with an
+  // LValueReference on the left of the addition. Reject narrowing casts
+  // that could wrap the index before it reaches the first failing value.
+  const auto* step = stripConversions(*loop.steps.front());
+  const auto isUnitIncrement = [&]() {
+    if (step->kind == ExpressionKind::UnaryOp) {
+      const auto& increment = step->as<UnaryExpression>();
+      return (increment.op == UnaryOperator::Preincrement ||
+              increment.op == UnaryOperator::Postincrement) &&
+             isForLoopControlSymbolRef(increment.operand(), index);
+    }
+    if (step->kind != ExpressionKind::Assignment) return false;
+    const auto& assignment = step->as<AssignmentExpression>();
+    if (assignment.isNonBlocking() || !isForLoopControlSymbolRef(assignment.left(), index) ||
+        (assignment.op && *assignment.op != BinaryOperator::Add)) return false;
+    const auto* rhs = &assignment.right();
+    while (rhs->kind == ExpressionKind::Conversion) {
+      const auto& conversion = rhs->as<ConversionExpression>();
+      if (!conversion.isImplicit() || rhs->type->getBitWidth() < indexType.getBitWidth()) {
+        return false;
+      }
+      rhs = &conversion.operand();
+    }
+    if (rhs->kind != ExpressionKind::BinaryOp) return false;
+    const auto& addition = rhs->as<BinaryExpression>();
+    if (addition.op != BinaryOperator::Add ||
+        addition.type->getBitWidth() < indexType.getBitWidth()) return false;
+    const auto addsOne = [&](const Expression& operand, const Expression& amount) {
+      const auto* base = unpromotedOperand(operand, false);
+      const auto* delta = unpromotedOperand(amount, false);
+      return base && isForLoopControlStepOperand(*base, index, assignment.isCompound()) &&
+             delta && (delta->kind == ExpressionKind::IntegerLiteral ||
+                       isConstantValueReferenceExpression(*delta)) &&
+             isConstantOneExpression(*delta);
+    };
+    return addsOne(addition.left(), addition.right()) ||
+           addsOne(addition.right(), addition.left());
+  };
+  if (!isUnitIncrement()) return std::nullopt;
+
   const auto* control = unpromotedOperand(reversed ? comparison.right() : comparison.left(), false);
   const auto* bound = unpromotedOperand(reversed ? comparison.left() : comparison.right(), true);
   if (!control || !isForLoopControlSymbolRef(*control, index) ||

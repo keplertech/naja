@@ -749,6 +749,17 @@ module top(input logic [2:0] p, q, output logic [15:0] total,
 endmodule
 """)
 
+    def test_systemverilog_runtime_loop_assignment_step(self):
+        self.check_determinism("sv", """
+module top(input logic [1:0] count, input logic [4:0] data, output logic [4:0] result);
+  always_comb begin
+    result = data;
+    for (int i = 0; i <= count; i = i + 1)
+      result[i] = ~data[i];
+  end
+endmodule
+""")
+
     def test_systemverilog_auto_blackbox_parameters(self):
         self.check_determinism("sv_auto_blackbox", r"""
 module top(input a);
