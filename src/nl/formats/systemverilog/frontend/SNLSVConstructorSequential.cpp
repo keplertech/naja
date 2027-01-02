@@ -3623,6 +3623,18 @@ std::optional<bool> SNLSVConstructorImpl::getControlConditionActiveLevel(
   return std::nullopt;
 }
 
+SNLBitNet* SNLSVConstructorImpl::resolveClockEventNet(SNLDesign* design, const Expression& expr) {
+  if (auto* bit = resolveEdgeEventNet(design, expr)) return bit;
+  // An edge on an integral expression is detected on its least significant bit.
+  const auto width = getIntegralExpressionBitWidth(expr);
+  std::vector<SNLBitNet*> bits;
+  if (!width || !*width || !resolveExpressionBits(design, expr, *width, bits) ||
+      bits.size() != *width || bits.front()->isConstant()) {
+    return nullptr;
+  }
+  return bits.front();
+}
+
 SNLBitNet* SNLSVConstructorImpl::resolveEdgeEventNet(
   SNLDesign* design,
   const Expression& expr) {
@@ -3940,7 +3952,7 @@ bool SNLSVConstructorImpl::lowerAsyncSetResetDFF(
   }
   if (!first || !second || !clock) return false;
 
-  auto* clkNet = getSingleBitNet(resolveExpressionNet(design, clock->expr));
+  auto* clkNet = resolveClockEventNet(design, clock->expr);
   auto* firstNet = getSingleBitNet(resolveExpressionNet(design, first->expr));
   auto* secondNet = getSingleBitNet(resolveExpressionNet(design, second->expr));
   if (!clkNet || !firstNet || !secondNet ||

@@ -1060,20 +1060,7 @@ void SNLSVConstructorImpl::createSequentialLogic(SNLDesign* design, const Instan
       auto clockEvent = getSequentialClockEventInfo(*timing, stmt);
       if (clockEvent) {
         clockEdge = clockEvent->edge;
-        clkNet = resolveEdgeEventNet(design, *clockEvent->expr);
-        const auto* clockExpr = stripConversions(*clockEvent->expr);
-        if (!clkNet && clockExpr &&
-            clockExpr->kind == slang::ast::ExpressionKind::MemberAccess &&
-            getIntegralExpressionBitWidth(*clockExpr) == 1) {
-          const auto& member = clockExpr->as<slang::ast::MemberAccessExpression>();
-          if (member.value().type->getCanonicalType().kind == SymbolKind::PackedStructType) {
-            std::vector<SNLBitNet*> clockBits;
-            if (resolveExpressionBits(design, *clockExpr, 1, clockBits) &&
-                clockBits.size() == 1) {
-              clkNet = clockBits.front();
-            }
-          }
-        }
+        clkNet = resolveClockEventNet(design, *clockEvent->expr);
         auto asyncEvent = getSingleAsyncEventExpression(*timing, *clockEvent->expr, clockEvent->edge);
         if (asyncEvent.multiple) {
           std::ostringstream reason;

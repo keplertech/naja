@@ -3599,6 +3599,130 @@ void SNLSVConstructorImpl::mergeInitialMemoryBlocks(
   }
 }
 
+bool SNLSVConstructorImpl::memoryWriteDependsOnProceduralValue(const InferredMemory& memory) const {
+  using namespace slang::ast;
+  using Symbols = std::unordered_set<const ValueSymbol*>;
+  const auto isMemory = [&](const ValueSymbol* symbol) {
+    return symbol && (symbol == memory.stateSymbol || symbol == memory.shadowSymbol ||
+                      symbol == memory.commitSymbol);
+  };
+  const auto checkBlock = [&](const ProceduralBlockSymbol& block, bool clocked) {
+    // A clocked port sees the pre-edge values. A combinational port sees
+    // the final values. Track earlier blocking writes or earlier port reads
+    // respectively, joining only paths that reach the same statement.
+    Symbols before, locals, indices;
+    bool conflict = false;
+    const auto checkReads = [&](const Symbols& reads) {
+      for (const auto* symbol : reads) {
+        if (indices.contains(symbol)) continue;
+        if (locals.contains(symbol) || (clocked && before.contains(symbol))) conflict = true;
+        if (!clocked && !isMemory(symbol)) before.insert(symbol);
+      }
+    };
+    const auto read = [&](const Expression& expr) {
+      Symbols reads;
+      collectExpressionRootValueSymbols(expr, reads);
+      checkReads(reads);
+    };
+    const auto writesMemory = [&](const Statement& stmt) {
+      bool writes = false;
+      stmt.visit(slang::ast::makeVisitor([&](auto&, const AssignmentExpression& assignment) {
+        const ValueSymbol* root = nullptr;
+        if (tryGetRootValueSymbolReference(assignment.left(), root) && isMemory(root)) writes = true;
+      }));
+      return writes;
+    };
+    const auto write = [&](const Expression& lhs, bool blocking) {
+      std::vector<const Expression*> leaves;
+      appendFlattenedConcatenationLHSExpressions(lhs, leaves);
+      for (const auto* leaf : leaves) {
+        const ValueSymbol* root = nullptr;
+        if (!tryGetRootValueSymbolReference(*leaf, root) || indices.contains(root)) continue;
+        if (clocked && blocking) before.insert(root);
+        if (!clocked && before.contains(root)) conflict = true;
+      }
+    };
+    const auto branches = [&](auto& visitor, const std::vector<const Statement*>& paths) {
+      const auto incoming = before;
+      auto joined = incoming;
+      for (const auto* path : paths) {
+        if (!path) continue;
+        before = incoming;
+        path->visit(visitor);
+        joined.insert(before.begin(), before.end());
+      }
+      before = std::move(joined);
+    };
+    const auto loop = [&](auto& visitor, const Statement& body, const Symbols& controls) {
+      const auto outer = indices;
+      indices.insert(controls.begin(), controls.end());
+      // Include dependencies carried from one iteration to the next.
+      const auto incomingSize = before.size();
+      body.visit(visitor);
+      if (!conflict && before.size() != incomingSize) body.visit(visitor);
+      indices = outer;
+    };
+    auto visitor = slang::ast::makeVisitor(
+      [&](auto&, const VariableDeclStatement& declaration) {
+        locals.insert(&declaration.symbol);
+      },
+      [&](auto& self, const ConditionalStatement& stmt) {
+        if (writesMemory(stmt)) {
+          for (const auto& condition : stmt.conditions) read(*condition.expr);
+        }
+        branches(self, {&stmt.ifTrue, stmt.ifFalse});
+      },
+      [&](auto& self, const CaseStatement& stmt) {
+        const bool guarded = writesMemory(stmt);
+        if (guarded) read(stmt.expr);
+        std::vector<const Statement*> paths {stmt.defaultCase};
+        for (const auto& item : stmt.items) {
+          if (guarded) {
+            for (const auto* match : item.expressions) read(*match);
+          }
+          paths.push_back(item.stmt);
+        }
+        branches(self, paths);
+      },
+      [&](auto& self, const ForLoopStatement& stmt) {
+        Symbols controls(stmt.loopVars.begin(), stmt.loopVars.end());
+        for (const auto* init : stmt.initializers) {
+          if (init->kind != ExpressionKind::Assignment) continue;
+          const ValueSymbol* index = nullptr;
+          if (tryGetRootValueSymbolReference(init->as<AssignmentExpression>().left(), index)) {
+            controls.insert(index);
+          }
+        }
+        loop(self, stmt.body, controls);
+        if (clocked) before.insert(controls.begin(), controls.end());
+      },
+      [&](auto& self, const ForeachLoopStatement& stmt) {
+        Symbols controls;
+        for (const auto& dim : stmt.loopDims) controls.insert(dim.loopVar);
+        loop(self, stmt.body, controls);
+      },
+      [&](auto&, const AssignmentExpression& assignment) {
+        const ValueSymbol* target = nullptr;
+        if (tryGetRootValueSymbolReference(assignment.left(), target) && isMemory(target)) {
+          Symbols reads;
+          collectExpressionRootValueSymbols(assignment.right(), reads);
+          collectProceduralLHSIndexSymbols(assignment.left(), reads);
+          checkReads(reads);
+        }
+        write(assignment.left(), assignment.isBlocking());
+      },
+      [&](auto& self, const UnaryExpression& unary) {
+        if (OpInfo::isLValue(unary.op)) write(unary.operand(), true);
+        self.visitDefault(unary);
+      });
+    block.getBody().visit(visitor);
+    return conflict;
+  };
+  return (memory.seqBlock && checkBlock(*memory.seqBlock, true)) ||
+         (memory.combBlock && checkBlock(*memory.combBlock, false)) ||
+         (memory.commitBlock && checkBlock(*memory.commitBlock, false));
+}
+
 void SNLSVConstructorImpl::inferMemories(
   SNLDesign* /*design*/, const InstanceBodySymbol& body, MemoryWriterCensus& writerCensus) {
   inferredMemories_.clear();
@@ -3906,6 +4030,16 @@ void SNLSVConstructorImpl::inferMemories(
 
   std::erase_if(inferredMemories_, [&](const InferredMemory& memory) {
     const auto* symbol = memory.stateSymbol;
+    if (memoryWriteDependsOnProceduralValue(memory)) {
+      warnedUninferredMemorySymbols_.insert(symbol);
+      if (!isBelowUninferredMemoryWarningThreshold(*symbol)) {
+        reportWarning("uninferred_memory_generic_sequential_lowering",
+          "Memory '" + std::string(symbol->name) +
+            "' uses a value that changes within the block; using generic sequential lowering",
+          getSourceRange(*symbol));
+      }
+      return true;
+    }
     const bool hasInitializer = initializedSymbols.contains(symbol) || readMemorySymbols.contains(symbol) ||
       (symbol->kind == SymbolKind::Variable &&
        symbol->as<slang::ast::VariableSymbol>().getInitializer());

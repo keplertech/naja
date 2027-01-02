@@ -19879,10 +19879,7 @@ TEST_F(
   output logic       q_o
 );
   function automatic logic [1:0] wide_cond(input logic [3:0] op_i);
-    case (op_i) inside
-      [4'bxxxx : 4'd7]: wide_cond = 2'b11;
-      default:          wide_cond = 2'b00;
-    endcase
+    return op_i[1:0];
   endfunction
 
   always_ff @(posedge clk_i or negedge rst_ni) begin
@@ -30106,21 +30103,21 @@ endmodule
 
 TEST_F(
   SNLSVConstructorTestSimple,
-  parseSequentialMultiAssignmentElseBlockConditionCallFallbackSupported) {
+  parseSequentialMultiAssignmentElseBlockConditionCallUnsupported) {
   SNLSVConstructor constructor(library_);
   std::filesystem::path outPath(SNL_SV_DUMPER_TEST_PATH);
-  outPath = outPath / "seq_multi_assignment_else_block_condition_call_fallback_supported";
+  outPath = outPath / "seq_multi_assignment_else_block_condition_call_unsupported";
   if (std::filesystem::exists(outPath)) {
     std::filesystem::remove_all(outPath);
   }
   std::filesystem::create_directory(outPath);
 
   const auto svPath =
-    outPath / "seq_multi_assignment_else_block_condition_call_fallback_supported.sv";
+    outPath / "seq_multi_assignment_else_block_condition_call_unsupported.sv";
   std::ofstream svFile(svPath);
   ASSERT_TRUE(svFile.good());
   svFile
-    << R"(module seq_multi_assignment_else_block_condition_call_fallback_supported(
+    << R"(module seq_multi_assignment_else_block_condition_call_unsupported(
   input  logic       clk_i,
   input  logic       rst_ni,
   input  logic [3:0] a_i,
@@ -30151,13 +30148,9 @@ endmodule
 )";
   svFile.close();
 
-  // bad_cond(a_i) is an unresolvable 1-bit Call — resolves to constant-false,
-  // so the if-branch is never taken and construction succeeds.
-  EXPECT_NO_THROW(constructor.construct(svPath));
-  auto top = SNLUtils::findTop(library_);
-  ASSERT_NE(nullptr, top);
-  EXPECT_NE(top->getNet(NLName("q0_o")), nullptr);
-  EXPECT_NE(top->getNet(NLName("q1_o")), nullptr);
+  expectUnsupportedConstruct(
+    constructor, svPath,
+    {"case inside bound without a known constant value is not supported in function 'bad_cond'"});
 }
 
 TEST_F(
@@ -33662,21 +33655,21 @@ endmodule
 
 TEST_F(
   SNLSVConstructorTestSimple,
-  parseSequentialEnableCondLogicalAndLHSCallFallbackSupported) {
+  parseSequentialEnableCondLogicalAndLHSCallUnsupported) {
   SNLSVConstructor constructor(library_);
   std::filesystem::path outPath(SNL_SV_DUMPER_TEST_PATH);
-  outPath = outPath / "seq_enable_cond_logical_and_lhs_call_fallback_supported";
+  outPath = outPath / "seq_enable_cond_logical_and_lhs_call_unsupported";
   if (std::filesystem::exists(outPath)) {
     std::filesystem::remove_all(outPath);
   }
   std::filesystem::create_directory(outPath);
 
   const auto svPath =
-    outPath / "seq_enable_cond_logical_and_lhs_call_fallback_supported.sv";
+    outPath / "seq_enable_cond_logical_and_lhs_call_unsupported.sv";
   std::ofstream svFile(svPath);
   ASSERT_TRUE(svFile.good());
   svFile
-    << R"(module seq_enable_cond_logical_and_lhs_call_fallback_supported(
+    << R"(module seq_enable_cond_logical_and_lhs_call_unsupported(
   input  logic       clk_i,
   input  logic       rst_ni,
   input  logic [3:0] a_i,
@@ -33700,33 +33693,28 @@ endmodule
 )";
   svFile.close();
 
-  // bad_cond() is a 1-bit Call whose result cannot be synthesised; the
-  // resolveSingleBitExpression() fallback now treats it as constant-false so
-  // the else-if branch is statically not taken → construction succeeds.
-  EXPECT_NO_THROW(constructor.construct(svPath));
-  auto top = SNLUtils::findTop(library_);
-  ASSERT_NE(nullptr, top);
-  // q_o is always driven by the reset branch (constant 0).
-  EXPECT_NE(top->getNet(NLName("q_o")), nullptr);
+  expectUnsupportedConstruct(
+    constructor, svPath,
+    {"case inside bound without a known constant value is not supported in function 'bad_cond'"});
 }
 
 TEST_F(
   SNLSVConstructorTestSimple,
-  parseSequentialEnableCondLogicalAndRHSCallFallbackSupported) {
+  parseSequentialEnableCondLogicalAndRHSCallUnsupported) {
   SNLSVConstructor constructor(library_);
   std::filesystem::path outPath(SNL_SV_DUMPER_TEST_PATH);
-  outPath = outPath / "seq_enable_cond_logical_and_rhs_call_fallback_supported";
+  outPath = outPath / "seq_enable_cond_logical_and_rhs_call_unsupported";
   if (std::filesystem::exists(outPath)) {
     std::filesystem::remove_all(outPath);
   }
   std::filesystem::create_directory(outPath);
 
   const auto svPath =
-    outPath / "seq_enable_cond_logical_and_rhs_call_fallback_supported.sv";
+    outPath / "seq_enable_cond_logical_and_rhs_call_unsupported.sv";
   std::ofstream svFile(svPath);
   ASSERT_TRUE(svFile.good());
   svFile
-    << R"(module seq_enable_cond_logical_and_rhs_call_fallback_supported(
+    << R"(module seq_enable_cond_logical_and_rhs_call_unsupported(
   input  logic       clk_i,
   input  logic       rst_ni,
   input  logic       en_i,
@@ -33751,12 +33739,9 @@ endmodule
 )";
   svFile.close();
 
-  // en_i && bad_cond(a_i): bad_cond is an unresolvable 1-bit Call — treated as
-  // constant-false, so the else-if branch is statically not taken → succeeds.
-  EXPECT_NO_THROW(constructor.construct(svPath));
-  auto top = SNLUtils::findTop(library_);
-  ASSERT_NE(nullptr, top);
-  EXPECT_NE(top->getNet(NLName("q_o")), nullptr);
+  expectUnsupportedConstruct(
+    constructor, svPath,
+    {"case inside bound without a known constant value is not supported in function 'bad_cond'"});
 }
 
 TEST_F(SNLSVConstructorTestSimple, parseSequentialEnableCondLogicalShortcutsSupported) {
@@ -36408,7 +36393,31 @@ endmodule
   }
 }
 
-TEST_F(SNLSVConstructorTestSimple, parseSequentialDynamicClockBitRejected) {
+TEST_F(SNLSVConstructorTestSimple, parseSequentialExpressionClocks) {
+  const auto source = writeSVTestFile("expression_clocks", R"(
+module top(input logic [3:0] a, input logic d, output logic rising, falling);
+  always_ff @(posedge (a[0] & a[1])) rising <= d;
+  always_ff @(negedge (a[3:2] + 2'd1)) falling <= d;
+endmodule
+)");
+  SNLSVConstructor(library_).construct(source);
+  auto* top = library_->getSNLDesign(NLName("top"));
+  ASSERT_NE(nullptr, top);
+  ASSERT_EQ(1u, countPrimitiveInstances(top, NLDB0::isDFF));
+  ASSERT_EQ(1u, countPrimitiveInstances(top, NLDB0::isDFFN));
+  for (auto* inst : top->getInstances()) {
+    const bool rising = NLDB0::isDFF(inst->getModel());
+    if (!rising && !NLDB0::isDFFN(inst->getModel())) continue;
+    auto* clock = inst->getInstTerm(rising ? NLDB0::getDFFClock() : NLDB0::getDFFNClock())->getNet();
+    ASSERT_NE(nullptr, clock);
+    for (unsigned input = 0; input < 16; ++input) {
+      const bool expected = rising ? (input & 3) == 3 : (input & 4) == 0;
+      EXPECT_EQ(expected, evaluateFunctionResultBit(top, clock, input)) << input;
+    }
+  }
+}
+
+TEST_F(SNLSVConstructorTestSimple, parseSequentialDynamicClockBitSupported) {
   SNLSVConstructor constructor(library_);
   const auto svPath = writeSVTestFile("seq_dynamic_clock_bit", R"(
 module seq_dynamic_clock_bit(
@@ -36419,8 +36428,10 @@ module seq_dynamic_clock_bit(
   always @(posedge clocks[select]) sampled <= data;
 endmodule
 )");
-  expectUnsupportedConstruct(
-    constructor, svPath, {"unable to resolve a single-bit clock net"});
+  constructor.construct(svPath);
+  auto* top = library_->getSNLDesign(NLName("seq_dynamic_clock_bit"));
+  ASSERT_NE(nullptr, top);
+  EXPECT_EQ(1u, countPrimitiveInstances(top, NLDB0::isDFF));
 }
 
 TEST_F(SNLSVConstructorTestSimple, parseSequentialUnresolvedExplicitClockRejected) {
@@ -36432,7 +36443,8 @@ TEST_F(SNLSVConstructorTestSimple, parseSequentialUnresolvedExplicitClockRejecte
   input logic [1:0] edge_input,
   output logic result
 );
-  always_ff @(posedge (edge_input + 2'd1)) result <= clk;
+  import "DPI-C" function bit external_clock(input logic [1:0] value);
+  always_ff @(posedge external_clock(edge_input)) result <= clk;
 endmodule
 )");
 

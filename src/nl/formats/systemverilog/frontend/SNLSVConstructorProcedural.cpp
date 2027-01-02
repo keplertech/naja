@@ -649,14 +649,35 @@ void SNLSVConstructorImpl::collectExpressionRootValueSymbols(
       collectExpressionRootValueSymbols(replication.concat(), symbols);
       return;
     }
-    case slang::ast::ExpressionKind::Call:
-      for (const auto* argument :
-           stripped->as<slang::ast::CallExpression>().arguments()) {
+    case slang::ast::ExpressionKind::Call: {
+      const auto& call = stripped->as<slang::ast::CallExpression>();
+      for (const auto* argument : call.arguments()) {
         if (argument) {
           collectExpressionRootValueSymbols(*argument, symbols);
         }
       }
+      // A function can read a module variable without taking it as an argument.
+      // Follow nested calls once and exclude each callee's formals and locals.
+      std::unordered_set<const slang::ast::SubroutineSymbol*> visited;
+      const slang::ast::SubroutineSymbol* active = nullptr;
+      auto visitor = slang::ast::makeVisitor(
+        [&](auto& self, const slang::ast::CallExpression& nested) {
+          if (active) self.visitDefault(nested);
+          if (nested.isSystemCall()) return;
+          const auto* callee = std::get<0>(nested.subroutine);
+          if (!callee || !visited.insert(callee).second) return;
+          const auto* saved = std::exchange(active, callee);
+          callee->getBody().visit(self);
+          active = saved;
+        },
+        [&](auto&, const slang::ast::ValueExpressionBase& value) {
+          if (!active || !isSymbolInSubroutineScope(value.symbol, *active)) {
+            symbols.insert(&value.symbol);
+          }
+        });
+      call.visit(visitor);
       return;
+    }
     // LCOV_EXCL_START
     case slang::ast::ExpressionKind::Assignment: {
       // Assignment expressions are legal expression tree nodes, but the
@@ -4595,21 +4616,14 @@ bool SNLSVConstructorImpl::analyzeCombinationalNonBlockingSafety(
   const auto rejectPendingRead = [this, &pendingNonBlocking, &failureReason](
     const Expression& expr) {
     std::unordered_set<const slang::ast::ValueSymbol*> reads;
-    collectExpressionRootValueSymbols(expr, reads);
-    // Input-only calls can still read nonlocal variables. Include callee
-    // bodies when checking whether a pending NBA value would be consumed.
+    // Include references in expression forms outside the replay dependency
+    // collector's supported subset, including nested function calls.
     if (!pendingNonBlocking.empty()) {
-      std::unordered_set<const slang::ast::SubroutineSymbol*> visited;
-      auto visitor = slang::ast::makeVisitor(
+      expr.visit(slang::ast::makeVisitor(
         [&](auto&, const slang::ast::ValueExpressionBase& value) { reads.insert(&value.symbol); },
-        [&](auto& visitor, const slang::ast::CallExpression& call) {
-          visitor.visitDefault(call);
-          if (!call.isSystemCall() && call.subroutine.index() == 0) {
-            const auto* subroutine = std::get<0>(call.subroutine);
-            if (subroutine && visited.insert(subroutine).second) subroutine->getBody().visit(visitor);
-          }
-        });
-      expr.visit(visitor);
+        [&](auto&, const slang::ast::CallExpression& call) {
+          collectExpressionRootValueSymbols(call, reads);
+        }));
     }
     for (const auto* pending : symbolsInDeclarationOrder(pendingNonBlocking)) {
       if (pending && reads.contains(pending)) {

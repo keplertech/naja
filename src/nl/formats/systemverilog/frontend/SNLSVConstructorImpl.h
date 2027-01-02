@@ -790,6 +790,7 @@ class SNLSVConstructorImpl {
       const slang::ast::ProceduralBlockSymbol* seqBlock {nullptr};
       std::vector<const slang::ast::ProceduralBlockSymbol*> writerBlocks {};
       const slang::ast::Expression* clockExpr {nullptr};
+      SNLBitNet* clockNet {nullptr};
       const slang::ast::Expression* resetSignalExpr {nullptr};
       NLDB0::MemorySignature signature {};
       std::vector<bool> initBits {};
@@ -799,7 +800,8 @@ class SNLSVConstructorImpl {
       std::vector<InferredMemoryWriteAction> sequentialOverrideActions {};
       std::vector<InferredMemoryWritePort> writePorts {};
       std::vector<InferredMemoryReadPort> readPorts {};
-      std::unordered_map<const slang::ast::Expression*, size_t> readPortBySelectorExpr {};
+      // A function call or loop iteration can bind the same selector to different nets.
+      std::map<std::pair<const Expression*, std::vector<SNLBitNet*>>, size_t> readPortBySelector {};
       std::unordered_map<int32_t, size_t> readPortByConstantSelectorIndex {};
       std::optional<slang::SourceRange> sourceRange {};
       bool readOnly {false};
@@ -1510,6 +1512,8 @@ class SNLSVConstructorImpl {
     void mergeInitialMemoryBlocks(
       const std::vector<const slang::ast::ProceduralBlockSymbol*>& initialBlocks);
 
+    bool memoryWriteDependsOnProceduralValue(const InferredMemory& memory) const;
+
     void inferMemories(
       SNLDesign* /*design*/, const InstanceBodySymbol& body, MemoryWriterCensus& writerCensus);
 
@@ -1517,6 +1521,10 @@ class SNLSVConstructorImpl {
 
     SNLBitNet* getMemoryAddressFitsBit(
       SNLDesign* design, const Expression& selector, size_t addressWidth);
+
+    SNLBitNet* getMemoryAddressFitsBit(
+      SNLDesign* design, const Expression& selector, size_t addressWidth,
+      const std::vector<SNLBitNet*>& bits);
 
     InferredMemoryReadPort* getOrCreateInferredMemoryReadPort(
       SNLDesign* design,
@@ -3613,6 +3621,7 @@ class SNLSVConstructorImpl {
       const Expression& conditionExpr,
       const Expression& controlExpr) const;
 
+    SNLBitNet* resolveClockEventNet(SNLDesign* design, const Expression& expr);
     SNLBitNet* resolveEdgeEventNet(SNLDesign* design, const Expression& expr);
 
     const Expression* getTopLevelSequentialCondition(const Statement* stmt) const;
